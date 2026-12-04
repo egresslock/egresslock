@@ -69,6 +69,7 @@ repository root:
 | `examples/` | Starter conf + empty allowlist shipped by `install-kit.sh` for `egresslock-setup --init-conf`; recipes under `recipes/`; `egl-base/` (shared example image) (includes `build-egl-base`) |
 | `tests/` | Mock battery: `bash tests/run.sh` runs every `tests/test-*.sh` harness (`test-engine.sh`, `test-kit.sh`, `test-docs.sh`, …; no root/Podman needed; `--track fast` skips the registered slow sections — `bash tests/run.sh` still runs everything) |
 | `packaging/` | `build-deb.sh` (FHS `.deb`, thin `dpkg-deb` build) and `build-tarball.sh` (self-contained manual-install tar.gz incl. `uninstall-kit.sh`); `README.md` (the packaging guide). Builds stage in `/tmp/egresslock-deb.XXXXXX` / `/tmp/egresslock-tarball.XXXXXX` and clean the stage on exit |
+| `scripts/` | Checkout-only maintenance tools (`check-base-pin.sh`, the §5.2 `base-pin-watchlist.tsv`); not installed by the kit or the `.deb` |
 | `docs/` | the shipped docs tree (quickstart / setup / reference / troubleshooting; see the [docs map](../README.md)) |
 
 ## Other paths on the host

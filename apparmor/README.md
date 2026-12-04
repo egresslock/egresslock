@@ -14,10 +14,12 @@ operation (`ensure`/`verify`, or a bare `podman unshare
 Error: rootless netns: kill network process: permission denied
 ```
 
-On unaffected hosts (stock Debian, noble, Fedora/RHEL, ...) the
-denial cannot fire; the amendment is harmless there and applied
-anyway as future-proofing — a label can return (Debian removed its
-stub podman profile once; the upstream stub still exists).
+On unaffected hosts (stock Debian, noble, ...) the denial cannot
+fire; the amendment is harmless there and applied anyway as
+future-proofing — a label can return (Debian removed its stub podman
+profile once; the upstream stub still exists). Hosts with no AppArmor
+module at all (Fedora/RHEL) or with AppArmor switched off need no
+amendment and `apparmor add` skips them at rc 0.
 `egresslock-setup apparmor check` tells you which case your host
 is in.
 
@@ -91,15 +93,20 @@ AppArmor: pasta profile reloaded (<path>); as the account, confirm:
 podman unshare --rootless-netns true
 ```
 
-Diagnose the amendment state (read-only, no root needed) with
+Diagnose the amendment state (read-only; run it as root for the full
+verdict — where the kernel policy listing is root-only, an
+unprivileged run reports `CHECK UNKNOWN`, rc 1) with
 `egresslock-setup apparmor check`; it reports
-`AppArmor: enabled|not enabled` and `pasta enforcement:
+`AppArmor: enabled|not installed (no AppArmor in this kernel)|
+installed, but not enabled|not enabled` and `pasta enforcement:
 enforced|NOT enforced|unknown|n/a` on two lines, then the podman
 label tri-state and the amendment verdict (`podman label:
 labeled|unlabeled|unknown` — any mode counts as labeled, the label
-not the mode is the discriminator — and `pasta amendment: required
-on this host|not required on this host (pasta not enforced|podman
-unlabeled)|condition unknown (verify: podman
+not the mode is the discriminator; on a host with no AppArmor the
+label is known unlabeled, with the reason — and `pasta amendment:
+required on this host|not required on this host (pasta not
+enforced|podman unlabeled|no AppArmor on this host|AppArmor not
+enabled)|condition unknown (verify: podman
 unshare --rootless-netns true as the account)`; an UNKNOWN listing
 never produces a "not needed" claim), then `pasta profile: found`,
 `pasta local extension: present (stock) / present (egresslock) /
@@ -108,7 +115,18 @@ separate `egresslock compatibility patch:` line is dropped), and
 `egresslock rule in local file: absent / present (stock) /
 present (egresslock)`
 (absent is healthy — rc 0 — only on a KNOWN not-needed host),
-exiting nonzero when a required element is missing. (The enforce
+exiting nonzero when a required element is missing.
+
+On a host with no AppArmor at all (Fedora/RHEL) or with the module
+installed but switched off, the check reports that fact and ends
+`Summary: CHECK OK (AppArmor patch not needed)` at rc 0 — there is
+nothing to patch and never can be; `apparmor add` agrees and skips
+with `AppArmor: not installed; skipping` / `AppArmor: not
+enabled; skipping` (rc 0). Kernel presence is read from
+`/sys/module/apparmor` (its `parameters/enabled` file), never from
+`/sys/kernel/security/apparmor`, which can be unmounted while
+AppArmor is loaded. `CHECK UNKNOWN` stays reserved for an AppArmor
+that is present with its policy listing unreadable. (The enforce
 state is read from the kernel `/sys/kernel/security/apparmor/
 profiles` listing, which is root-only on some hosts — non-root there
 reports `pasta enforcement: unknown`, never a false `NOT enforced`.)

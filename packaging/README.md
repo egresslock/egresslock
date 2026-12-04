@@ -16,7 +16,7 @@ ownership in the archive):
 
 ```sh
 ./packaging/build-deb.sh
-# -> packaging/egresslock_<VERSION>_all.deb
+# -> packaging/egresslock_<VERSION>_<arch>.deb  (amd64|arm64)
 #    (redirect with EGRESSLOCK_DEB_OUT=<path>)
 ```
 
@@ -24,21 +24,28 @@ Requires `dpkg-deb` (any Debian with dpkg ≥ 1.19); no debhelper, no
 `debian/` project — the script stages an FHS tree and runs
 `dpkg-deb --root-owner-group --build`.
 
-Package facts: name `egresslock`, `Architecture: all`,
+Package facts: name `egresslock`, `Architecture: amd64` or `arm64`
 version `<VERSION_BASE>+git<YYYYMMDDHHMMSS>.<12-char-sha>` (`-dirty` on
 a dirty tree; the UTC second-resolution timestamp is the dpkg ordering
 key so rebuilds never compare as a downgrade),
-`Depends: bash, podman, netavark, nftables, conntrack`, `Recommends: apparmor`.
+`Depends: podman, netavark, nftables, conntrack`, `Recommends: apparmor`.
+`EGRESSLOCK_DEB_ARCH=amd64|arm64` overrides the host-derived arch; the
+engine comes from `EGRESSLOCK_BIN`, else a cargo build of the matching
+static `musl` target, else an existing `target/<triple>/release` (or
+`bin/<arch>/`) binary. The build refuses `rc 2` for a missing,
+non-ELF, dynamically linked, or wrong-architecture engine.
 Layout: `/usr/bin/egresslock` and `/usr/sbin/egresslock-setup` are
-wrappers around `/usr/lib/egresslock/` (engine, helpers, `gateway/`,
-`VERSION`); data under `/usr/share/egresslock/{examples,doc,apparmor}`;
-unit templates in `/usr/lib/systemd/system/`. A site-name screen keeps
-fleet-fact docs/recipes out of the package.
+wrappers around `/usr/lib/egresslock/` (one static multicall `egresslock`
+ELF plus relative symlinks `egresslock-start`/`-verify`/`-setup` ->
+`egresslock`, `gateway/`, `VERSION`); data under
+`/usr/share/egresslock/{examples,doc,apparmor}`; unit templates in
+`/usr/lib/systemd/system/`. A site-name screen keeps fleet-fact
+docs/recipes out of the package.
 
 Install + first run on the target host:
 
 ```sh
-sudo dpkg -i ./packaging/egresslock_<VERSION>_all.deb
+sudo dpkg -i ./packaging/egresslock_<VERSION>_<arch>.deb
 sudo egresslock-setup init <acct> --init-conf --enable
 sudo egresslock-setup apparmor check   # confirm pasta AppArmor compatibility on this host
 ```
@@ -113,9 +120,14 @@ sudo ./install-kit.sh --prefix /opt/egresslock
 sudo /opt/egresslock/egresslock-setup init <acct> --init-conf --enable
 ```
 
-The tarball is the full kit tree (engine, helpers, gateway, examples,
-docs, apparmor, `install-kit.sh` **and** `uninstall-kit.sh`) plus the
-`systemd/` unit templates, so on-box uninstall needs no repo clone.
+The tarball is the kit tree (gateway, examples, docs, apparmor,
+`install-kit.sh` **and** `uninstall-kit.sh`, the `systemd/` unit
+templates) plus the prebuilt static engine under
+`bin/amd64/egresslock` and/or `bin/arm64/egresslock`, so an extracted
+tarball needs no Rust toolchain and an on-box uninstall needs no repo
+clone. `EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"` pins the staged arch
+set (default: both when both static targets are available, else the
+host arch); `EGRESSLOCK_BIN=<path>` stages that one binary's arch.
 Before the uninstaller runs, per account: stop that account's verify
 timer (stopping the timer also stops a verify run it already started)
 and tear down its runtime (`egresslock teardown all --yes` then
@@ -131,6 +143,9 @@ sudo ./uninstall-kit.sh --prefix /opt/egresslock
 | Variable | Purpose |
 |---|---|
 | `EGRESSLOCK_DEB_OUT` / `EGRESSLOCK_TARBALL_OUT` | redirect the artifact path |
+| `EGRESSLOCK_DEB_ARCH=amd64\|arm64` | package architecture override (default: mapped from `uname -m`; unsupported values are refused rc 2) |
+| `EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"` | tarball engine arches to stage (default: both when available, else the host arch) |
+| `EGRESSLOCK_BIN=<path>` | explicit static engine override for the .deb/tarball producers and `install-kit.sh`; a relative path resolves from the caller's cwd. The ELF class/arch is verified (the .deb/tarball producers also require static, no `PT_INTERP`) |
 | `EGRESSLOCK_DEB_KEEP_STAGE=<dir>` | keep the staged .deb tree instead of building (file-set asserts without dpkg); the value is classified at its lexical path (`.`/`..` resolved without following symlinks) and must be absent or an empty real directory — a symlink, a non-empty directory, a regular file, or any other shape is refused rc 2 before anything is written; a failed `readlink`/`realpath`/`dirname` is refused rather than trusted (even if it printed a complete record); only an empty real directory is replaced (with `rmdir`, never a recursive delete), a leaf this run creates is copied into, and the success line names that lexical destination (shell-quoted), not the input spelling |
 | `EGRESSLOCK_UNIT_SRC=<dir>` | build-time builder input (not a runtime test hook): selects the unit-template source at build time. The packaging builds run as any user, so there is no `EGRESSLOCK_KIT_ALLOW_NON_ROOT` test-mode gate here; `install-kit.sh` keeps its own gated runtime hook. |
 

@@ -1,0 +1,26 @@
+# egl-sys — the thin OS boundary (Chunk 1.2a, EGL-671 P3/D2, D5).
+#
+# The ONLY crate permitted to contain `unsafe`: every raw Linux/POSIX
+# call (geteuid, getpwuid_r, and Chunk 1.3's flock/fsync) lives here,
+# behind safe wrappers, with `#![deny(unsafe_op_in_unsafe_fn)]` and a
+# SAFETY comment on every FFI block. Portable across musl and glibc
+# without an external libc crate: only C-ABI declarations with
+# layout-identical struct definitions are used.
+[package]
+name = "egl-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egl-model = { path = "../egl-model" }
+
+[features]
+# Test-only failure-injection hooks for the egl-cli lifecycle tests
+# (EGL-699: `set_stage_cleanup_fails` / `set_rename_fails`). Enabled
+# only by egl-cli's dev-dependency, so no hook compiles into a release
+# build.
+test-hooks = []

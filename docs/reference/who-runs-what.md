@@ -6,13 +6,14 @@ levels, three separate worlds.
 ## 1. root — install and forget
 
 Root's standing jobs, once per host / once per account — plus a
-one-time `apparmor add` only where the check says `FAILED`. It
-never runs the engine, never starts workloads, never edits policy:
+one-time `apparmor add` only where the check's `pasta amendment:`
+line says `required on this host`. It never runs the
+engine, never starts workloads, never edits policy:
 
 ```sh
-sudo dpkg -i ./egresslock_VERSION_all.deb          # once per host
+sudo dpkg -i "./egresslock_<VERSION>_$(dpkg --print-architecture).deb"  # once per host
 sudo egresslock-setup init ACCOUNT --init-conf --enable   # once per account
-# only where `egresslock-setup apparmor check` says CHECK FAILED:
+# only where the check says `pasta amendment: required on this host`:
 # sudo egresslock-setup apparmor add
 ```
 

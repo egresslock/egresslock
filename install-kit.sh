@@ -9,9 +9,9 @@
 #
 # What it does:
 #   1. Deploys the shared, ROOT-OWNED kit to --prefix (default
-#      /opt/egresslock): egresslock (engine), egresslock-start
-#      (wrapper), egresslock-verify (timer entry), egresslock-setup
-#      (per-account bootstrap), gateway/ (image build context),
+#      /opt/egresslock): the static multicall egresslock engine plus the
+#      relative applet symlinks egresslock-start/-verify/-setup ->
+#      egresslock, gateway/ (image build context),
 #      examples/ (starter conf + empty allowlist for egresslock-setup
 #      --init-conf, recipes/, egl-base/), apparmor/ (pasta snippet for
 #      --apparmor-add), docs/ (the installed copy of the shipped pages
@@ -36,6 +36,13 @@
 # Options:
 #   --prefix <path>   deploy the kit here (default: /opt/egresslock)
 #   -h, --help        print this help
+#
+# Environment:
+#   EGRESSLOCK_BIN=<path>             engine ELF to deploy (build input;
+#                                default: <kit>/bin/<arch>/egresslock ->
+#                                <repo>/target/<triple>/release/egresslock,
+#                                built via cargo when absent and available
+#                                -> <kit>/egresslock when that is an ELF)
 #
 # Environment (test hooks; the mock harness runs non-root):
 #   EGRESSLOCK_KIT_ALLOW_NON_ROOT=1   allow non-root runs (tests only);
@@ -70,8 +77,9 @@
 #                                EGRESSLOCK_KIT_ALLOW_NON_ROOT=1)
 #
 # Defaults that are not parameter-changeable:
-#   - deployed kit file set: egresslock, egresslock-start,
-#     egresslock-verify, egresslock-setup, gateway/, examples/ (starter
+#   - deployed kit file set: egresslock (static multicall ELF) plus the
+#     relative applet symlinks egresslock-start/-verify/-setup ->
+#     egresslock, gateway/, examples/ (starter
 #     conf + allowlist + recipes/ incl. the container example +
 #     egl-base/), apparmor/ (pasta snippet), docs/ (regular .md pages;
 #     no tickets/ or BOARD.md), VERSION (all root-owned)
@@ -272,25 +280,126 @@ base="$(tr -d ' \t\n' < "$src/VERSION_BASE")"
     exit 1
 }
 
+# EGL-703 D2: deploy one static multicall ELF plus three relative applet
+# symlinks (argv[0] dispatch keeps every existing ExecStart/wrapper path
+# working). Resolve the host architecture and engine before the manifest
+# gate so a missing/wrong-arch binary fails closed before any write.
+# `$HOSTTYPE` is a bash built-in value (no PATH lookup); uname is only
+# the fallback, so isolated-PATH runs (the EGL-121 no-systemctl leg)
+# still resolve the arch.
+kit_machine="${HOSTTYPE:-}"
+if [[ -z "$kit_machine" ]]; then
+    kit_machine="$(uname -m 2>/dev/null || true)"
+fi
+case "$kit_machine" in
+    x86_64|amd64)  kit_deb_arch=amd64; kit_rust_target=x86_64-unknown-linux-musl;  kit_e_machine=62  ;;
+    aarch64|arm64) kit_deb_arch=arm64; kit_rust_target=aarch64-unknown-linux-musl; kit_e_machine=183 ;;
+    *)
+        echo "install-kit: FAIL - unsupported machine: ${kit_machine:-unknown} (supported: amd64, arm64)" >&2
+        exit 1
+        ;;
+esac
+
+# Small ELF reader (coreutils `od` only; no binutils dependency).
+_kit_elf_u8()  { od -An -v -tu1 -j "$2" -N1 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_kit_elf_u16() { od -An -v -tu2 -j "$2" -N2 -- "$1" 2>/dev/null | tr -d ' \n'; }
+
+_kit_verify_elf() { # <path> <label> — magic + 64-bit LE + e_machine
+    local bin="$1" label="$2" machine
+    [[ -f "$bin" && -r "$bin" ]] || {
+        echo "install-kit: FAIL - $label is missing or unreadable: $bin" >&2
+        return 1
+    }
+    if [[ "$(_kit_elf_u8 "$bin" 0)" != 127 || "$(_kit_elf_u8 "$bin" 1)" != 69 \
+          || "$(_kit_elf_u8 "$bin" 2)" != 76 || "$(_kit_elf_u8 "$bin" 3)" != 70 ]]; then
+        echo "install-kit: FAIL - $label is not an ELF file: $bin" >&2
+        return 1
+    fi
+    if [[ "$(_kit_elf_u8 "$bin" 4)" != 2 || "$(_kit_elf_u8 "$bin" 5)" != 1 ]]; then
+        echo "install-kit: FAIL - $label is not a 64-bit little-endian ELF: $bin" >&2
+        return 1
+    fi
+    machine="$(_kit_elf_u16 "$bin" 18)"
+    if [[ "$machine" != "$kit_e_machine" ]]; then
+        echo "install-kit: FAIL - $label ELF architecture mismatch: $bin has e_machine=$machine, expected $kit_deb_arch (e_machine=$kit_e_machine)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# cargo honours CARGO_TARGET_DIR (the tier-0 job sets it); the build and
+# the read-back path must agree (R-EGL-703-2 F2). A relative value is
+# relative to the cargo invocation's cwd, which is $repo below.
+_kit_cargo_target_dir() {
+    local dir="${CARGO_TARGET_DIR:-}"
+    if [[ -z "$dir" ]]; then
+        dir="$repo/target"
+    elif [[ "$dir" != /* ]]; then
+        dir="$repo/$dir"
+    fi
+    while [[ "$dir" == */ && "$dir" != / ]]; do
+        dir="${dir%/}"
+    done
+    printf '%s\n' "$dir"
+}
+
+# Resolution order (EGL-703 D2): EGRESSLOCK_BIN -> bin/<arch>/egresslock
+# (tarball) -> target/<triple>/release/egresslock (cargo-built when
+# absent and the toolchain is present) -> a kit-root egresslock that is
+# already an ELF. The frozen Bash egresslock is not an ELF and is never
+# deployed as the engine.
+kit_egl_bin="${EGRESSLOCK_BIN:-}"
+if [[ -z "$kit_egl_bin" ]]; then
+    kit_cargo_target_dir="$(_kit_cargo_target_dir)"
+    if [[ -f "$src/bin/$kit_deb_arch/egresslock" ]]; then
+        kit_egl_bin="$src/bin/$kit_deb_arch/egresslock"
+    else
+        kit_egl_bin="$kit_cargo_target_dir/$kit_rust_target/release/egresslock"
+        if [[ ! -f "$kit_egl_bin" && -f "$repo/Cargo.toml" ]] \
+           && command -v cargo >/dev/null 2>&1; then
+            echo "install-kit: building $kit_cargo_target_dir/$kit_rust_target/release/egresslock" >&2
+            if ! ( cd "$repo" && cargo build --manifest-path "$repo/Cargo.toml" \
+                    --release --locked --target "$kit_rust_target" --offline ); then
+                echo "install-kit: FAIL - cargo build failed for $kit_rust_target" >&2
+                exit 1
+            fi
+        fi
+        if [[ ! -f "$kit_egl_bin" ]]; then
+            kit_egl_bin="$src/egresslock"
+        fi
+    fi
+fi
+# R-EGL-703-2 F3: the override is verified from the caller's cwd, but the
+# copy runs after `cd` into the prefix; resolve a relative path once so
+# both operations read the same file.
+if [[ "$kit_egl_bin" != /* ]]; then
+    _kit_resolved kit_egl_bin "$kit_egl_bin" || true
+fi
+if [[ ! -f "$kit_egl_bin" ]]; then
+    echo "install-kit: FAIL - no egresslock binary for $kit_deb_arch (set EGRESSLOCK_BIN, stage bin/$kit_deb_arch/egresslock, or build target/$kit_rust_target/release/egresslock)" >&2
+    exit 1
+fi
+_kit_verify_elf "$kit_egl_bin" "egresslock binary" || exit 1
+
 # EGL-102-D6-R2: the whole source set must exist BEFORE any copy. A
 # mid-deploy `install: cannot stat` used to leave a partial prefix
 # (binaries or templates missing, no next action); this gate fails
 # closed naming the missing files, before anything is written.
 # EGL-549-D5: ONE manifest drives this gate and the copy below. Rows are
-# `file <mode> <rel-path>`, `dir <mode> <rel-path>` and
-# `tree <mode> <rel-root>`; a `tree` root is installed by staging a temp
-# copy of the root and swapping it in. The modes are the DEPLOYED modes
-# (0644 everywhere except the four entry points and build-egl-base, and
-# all directories at 0755), so `install -m` makes them real even under a
-# nonstandard umask. systemd/ stays outside: its source is
-# EGRESSLOCK_UNIT_SRC when the test hook is on and it installs to the
-# unit dir, not the prefix.
+# `file <mode> <rel-path>`, `dir <mode> <rel-path>`,
+# `tree <mode> <rel-root>` and `link <target> <rel-path>`; a `tree` root
+# is installed by staging a temp copy of the root and swapping it in. The
+# modes are the DEPLOYED modes (0644 everywhere except egresslock and
+# build-egl-base, and all directories at 0755), so `install -m` makes
+# them real even under a nonstandard umask. systemd/ stays outside: its
+# source is EGRESSLOCK_UNIT_SRC when the test hook is on and it installs
+# to the unit dir, not the prefix.
 _kit_manifest() {
     cat <<'EOF'
 file 0755 egresslock
-file 0755 egresslock-start
-file 0755 egresslock-verify
-file 0755 egresslock-setup
+link egresslock egresslock-start
+link egresslock egresslock-verify
+link egresslock egresslock-setup
 dir 0755 examples
 file 0644 examples/main.conf
 file 0644 examples/main-allowlist
@@ -354,7 +463,11 @@ while IFS=' ' read -r _kind _mode _rel; do
     [[ -n "$_kind" ]] || continue
     case "$_kind" in
         tree|dir) [[ -d "$src/$_rel" ]] || _kit_missing+="$_rel " ;;
-        file) [[ -f "$src/$_rel" ]] || _kit_missing+="$_rel " ;;
+        # The engine row's source is the resolved ELF (above), not a
+        # kit-root leaf: a tarball carries it under bin/<arch>/ only.
+        file) [[ "$_rel" == egresslock ]] \
+                  || [[ -f "$src/$_rel" ]] || _kit_missing+="$_rel " ;;
+        link) : ;;   # target lives at the deployed egresslock row
     esac
 done <<<"$_kit_rows"
 # EGL-556-D2: docs must be a real directory, not a link — `-d` accepts a
@@ -505,11 +618,23 @@ while IFS=' ' read -r _kind _mode _rel; do
     case "$_kind" in
         file)
             if _kit_in_tree "$_rel"; then continue; fi
-            install -m "$_mode" "$src/$_rel" "$_rel"
+            if [[ "$_rel" == egresslock ]]; then
+                install -m "$_mode" "$kit_egl_bin" "$_rel"
+            else
+                install -m "$_mode" "$src/$_rel" "$_rel"
+            fi
             ;;
         dir)
             if _kit_in_tree "$_rel"; then continue; fi
             install -d -m "$_mode" "$_rel"
+            ;;
+        link)
+            # Relative target in the same directory (EGL-703 D2): the
+            # shared uninstall fence follows it, and argv[0] names the
+            # applet. Remove any previous entry so a reinstall/upgrade
+            # from the old regular-file layout converges.
+            rm -f -- "$_rel"
+            ln -s -- "$_mode" "$_rel"
             ;;
     esac
 done <<<"$_kit_rows"

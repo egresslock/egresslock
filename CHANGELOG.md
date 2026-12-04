@@ -4,6 +4,244 @@ All notable changes between egresslock releases. The public repository
 ships without history (each release is a fresh snapshot tree), so this
 file is the record of what changed since the previous release.
 
+## 0.14.0 - 2026-12-04
+
+> **Fresh Rust rewrite (`v0.14.0` MVP):** `v0.14.0` replaces the legacy
+> ~18,000-line Bash scripts (`egresslock`, `egresslock-setup`,
+> `egresslock-verify`, `egresslock-start`) with a single zero-dependency
+> static `musl` Rust multicall binary (`amd64` / `arm64`). Core
+> fail-closed enforcement invariants, CLI contracts, and the QEMU VM +
+> adversarial test batteries pass against the Rust engine, **but this
+> rewrite is brand new — edge-case bugs may exist, and significant
+> internal refactoring or module rewrites are expected in upcoming
+> `0.15+` releases.** Test in staging before production cutover and
+> report any security discrepancy privately via [SECURITY.md](SECURITY.md).
+>
+> **Goal 1 trust-boundary changes:** the engine, setup, verify, and start
+> entry points no longer depend on runtime `bash`, `awk`, `grep`, `sed`,
+> `flock`, or `coreutils`, nor on an external `unshare(1)` binary; the
+> Rust workspace adds zero external crates; engine locks use `O_CLOEXEC`
+> guards; and staging uses private directories with atomic `fsync`.
+>
+> **Upgrading from `0.12.0`:** `0.13.0` was an internal-only final Bash
+> baseline, first published here in `0.14.0`. Its action items (rebuild
+> the gateway and `egl-base` images for the zlib security fix) and this
+> release's architecture-specific `.deb` change both apply — read the
+> `0.13.0` section below before upgrading.
+
+### Changed
+
+- **The engine, setup, verify, and start entry points are now one static
+  `musl` Rust binary; the legacy Bash scripts are removed from the source
+  tree.** `egresslock`, `egresslock-setup`, `egresslock-verify`, and
+  `egresslock-start` still work exactly as commands — installers deploy
+  the single binary plus relative applet symlinks — but a checkout no
+  longer carries `./egresslock*` shell scripts (the permanent private
+  reference is the `v0.13.0-bash-final` tag). Runtime `bash` is no longer
+  required by any entry point.
+- **The `.deb` and tarball are now per-architecture and carry the static
+  `musl` engine instead of the Bash scripts.** The package is named
+  `egresslock_<version>_amd64.deb` or `egresslock_<version>_arm64.deb`
+  (the old `_all.deb` name is retired), declares `Architecture:
+  amd64`/`arm64`, and no longer depends on `bash`. Install the file for
+  the host's architecture:
+  ```sh
+  sudo dpkg -i "./packaging/egresslock_<VERSION>_$(dpkg --print-architecture).deb"
+  ```
+  Tarballs carry `bin/amd64/egresslock` and/or `bin/arm64/egresslock`;
+  `install-kit.sh` deploys one static binary plus the
+  `egresslock-{start,verify,setup}` symlinks, so target hosts need no
+  Rust toolchain. No action is required beyond upgrading, unless a
+  script hard-codes the old `_all.deb` name — use the arch-named file
+  instead.
+
+### Fixed
+
+- **`ensure` no longer reads a failed pre-install `nft list chain` probe
+  as "the chain does not exist".** A transient `nft`/netlink or spawn
+  failure during that probe used to omit the `flush chain` line from the
+  atomic install batch, so the new rules were appended to the chain that
+  was still there — and a zero-`allow-host` profile reported success
+  without the accept-count readback that catches a doubled chain. Absence
+  now requires the kernel's `No such file or directory` answer; any other
+  probe failure refuses with a named `cannot probe the nft chain …` line
+  before `nft -f -` runs. Re-run `ensure` once pasta/podman answers the
+  probe.
+
+## 0.13.0 - 2026-11-29 (internal final Bash baseline; first published in 0.14.0)
+
+> **Action required:**
+>
+> 1. **Rebuild the gateway image to pick up Debian's zlib security
+>    fix (Debian DSA-6613-1: CVE-2026-27171, CVE-2026-85091).** The
+>    gateway image is built from a digest-pinned Debian base that
+>    carries `zlib1g`, and a rebuild does not update a package frozen
+>    in that base. This release moves the pin to the 2026-11-23 image
+>    carrying trixie-security's `1:1.3.dfsg+really1.3.1-1+deb13u1`; a
+>    plain rebuild takes it, and a rebuild before this release does
+>    not. The affected zlib functions are not on the gateway's request
+>    path, so this is not an emergency. As each workload account (not
+>    root; the image is per-account), rebuild once and replace every
+>    gateway profile in it:
+>    ```sh
+>    egresslock build-gateway && egresslock ensure --replace-gateway <profile>
+>    ```
+>    If `build-gateway` reports `already built from deployed pin …`, the
+>    image already carries the fix; no rebuild is needed. Each replace
+>    drops that profile's proxied sessions while the new gateway starts;
+>    until then running gateways keep the image they were built from,
+>    and `egresslock doctor` shows `stale: base pin moved` for that
+>    profile. Steps and pitfalls:
+>    [The gateway image](docs/reference/gateway-image.md#rebuild-and-replace-the-gateway).
+> 2. **If you use the `egl-base` example image, rebuild it to pick up
+>    the same zlib1g fix.** It shares the gateway's base pin, so a plain
+>    rebuild takes `zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1`:
+>    ```sh
+>    /usr/share/egresslock/examples/egl-base/build-egl-base
+>    ```
+>    If it reports `already built from deployed pin …`, the image
+>    already carries the fix. Background: [the egl-base example
+>    image](examples/egl-base/README.md).
+
+### Security
+
+- **Gateway and egl-base base refreshed for zlib DSA-6613-1.** The
+  pinned `debian:13-slim` digest now carries
+  `zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1`, fixing CVE-2026-27171
+  and CVE-2026-85091. The gateway's request path does
+  not call the affected zlib write/combine functions, so the exposure
+  was hygiene rather than a fail-closed gap; the fix arrives with the
+  image rebuild from the new pin — see action-required item 1. The
+  `egl-base` example shares the pin (item 2). The move also carries
+  the base's current `libssl3t64`/`openssl-provider-legacy`
+  `3.5.9-1~deb13u1`, `libc6` `2.41-12+deb13u5` and `base-files`
+  `13.8+deb13u8`.
+
+### Fixed
+
+- **Fixed `ensure` failing on hosts where SELinux denies nft the open of
+  the generated `/tmp` policy file (observed on Fedora 45 with SELinux
+  enforcing).** The install used to run `nft -f <temp file>`; the
+  Fedora `iptables_t` domain may read that file but not open it, so
+  `ensure` stopped with `Could not open file
+  "/tmp/egresslock-policy.….nft": Permission denied`, then
+  `nft policy install failed for profile '…' (fail closed)`. The policy
+  is now fed to `nft -f -` on standard input, so nft never opens the
+  file and `ensure` works under enforcing. Re-run
+  `egresslock ensure <profile>` after upgrading; no other action is
+  needed.
+- **Fixed `egresslock-setup apparmor check` reporting `CHECK UNKNOWN`
+  (exit 1) on hosts whose kernel has no AppArmor module (Fedora/RHEL)
+  or has AppArmor switched off, while `apparmor add` skipped the same
+  hosts at exit 0.** The check now states the fact — `AppArmor: not
+  installed (no AppArmor in this kernel)` or `AppArmor: installed, but
+  not enabled` — names the same reason in the `pasta amendment:`
+  verdict and the `podman label:` row, and ends
+  `Summary: CHECK OK (AppArmor patch not needed)` at exit 0. The
+  `AppArmor:` probe reads the kernel module, not securityfs, so
+  `CHECK UNKNOWN` stays reserved for an AppArmor that is present with
+  its policy listing unreadable (still exit 1). No action is required;
+  re-run the check after upgrading.
+- **Fixed an issue with podman 4.9 hosts (e.g. Ubuntu 24.04 with
+  slirp4netns) where the account lock file got stuck and egresslock
+  commands failed with "another egresslock command is running" even
+  though none was running.** After the first `ensure` or a `teardown`,
+  the Podman network helper started by it outlived the engine and
+  kept holding `~/.local/state/egresslock/engine.lock`, so every later
+  command waited 30 s and failed. The fix stops every helper from
+  keeping the lock (`slirp4netns` on podman 4, `pasta` on podman 5).
+  A normal host needs no action. A host already stuck by a helper
+  started before this upgrade is not cleared by upgrading alone:
+  reboot once, or — with no egresslock command running — remove
+  `~/.local/state/egresslock/engine.lock` once, then re-run.
+- **Fixed `egresslock-setup apparmor check` reporting `CHECK FAILED
+  (AppArmor patch incomplete)` (exit 1) on hosts that need no
+  amendment — most commonly Ubuntu 24.04 with podman 4.9 and
+  slirp4netns.** On those hosts the old check ended with a
+  `CHECK FAILED` summary and exit code 1 even though every detail line
+  was correct, so install step 3's `Summary:` grep read a healthy host
+  as broken. It now ends `Summary: CHECK OK (AppArmor patch not
+  needed)` with exit code 0; the detail lines are unchanged. No action
+  is required — re-run the check after upgrading and it reports
+  `CHECK OK`.
+- **Fixed `egresslock doctor` claiming `network_backend: pasta` on
+  hosts where pasta is installed but not used — for example Ubuntu
+  24.04 with podman 4.9, where slirp4netns is the network helper.**
+  The old row reported a backend based only on which helper binary was
+  present, so a host could read "the backend is pasta" while its
+  shared namespace was slirp4netns. The row is now named for what it
+  measures: `rootless_network_helpers: pasta, slirp4netns` (one name,
+  or `none found`), and it never names the active helper. Advisory
+  only — exit codes are unchanged and no action is required.
+- **`teardown --orphans` now names the shared firewall table it keeps
+  when a kit container could not be removed.** The sweep prints one
+  `kept nft table inet egresslock (container … could not be removed; …)`
+  line with the manual `podman rm -f` and the re-run, beside the
+  existing removal note. Exit codes are unchanged, and normal use needs
+  no action.
+- **Fixed a stray `awk: ... warning: regexp escape sequence ...` line
+  printed by `ensure` and `verify` — on hosts whose `awk` is gawk (for
+  example Ubuntu 24.04).** On those hosts every policy command printed
+  a gawk warning before the real output, and the same line appeared in
+  the verify timer's journal — noise that made a healthy engine look
+  broken. The parser now writes the quote unescaped, which behaves
+  identically on every awk; output and exit codes are otherwise
+  unchanged, and no action is required.
+
+### Docs
+
+- **The CI-runner recipe covers the runner-specific controls.**
+  [ci-runner.md](examples/recipes/ci-runner.md) now shows
+  `container.docker_host: "-"` (no container runtime mounted into a
+  job), a job-only proxy env generated at service start and named by
+  the runner config's `env_file`, the runner-config home for the
+  hardening flags, `valid_volumes: []`, a complete systemd unit, the
+  JVM/Gradle proxy exception, the multi-instance pattern, and the
+  registration boundary. It is one copy-paste happy path with expected
+  output after each command and complete example files for the profile
+  pair, runner config and unit. No action is required.
+- **Install step 3's AppArmor check acts on the `Summary:` line.**
+  [install.md](docs/setup/install.md) now greps
+  `pasta amendment|Summary` and treats `Summary: CHECK OK (AppArmor
+  patch not needed)` as the healthy result; the `pasta amendment:` line
+  gives the reason (`pasta not enforced` or `podman unlabeled`). The
+  old "Summary says incomplete" exception block is gone: a host that
+  needs no amendment ends `CHECK OK`. No action is required.
+- **The first-run AppArmor check now runs as root.**
+  [first-run-checks.md](docs/quickstart/first-run-checks.md) shows
+  `sudo egresslock-setup apparmor check`; an unprivileged run reports
+  `CHECK UNKNOWN` where the kernel policy listing is root-only. No
+  action is required.
+- **The `egresslock-setup apparmor check` help and reference table say
+  the check needs root for the full verdict.** Both describe it as
+  read-only and safe to run unprivileged, but where the kernel AppArmor
+  policy listing is root-only, an unprivileged run reports `CHECK
+  UNKNOWN` (exit code 1). No action is required.
+- **Root's one-time `apparmor add` is scoped to the amendment line.**
+  [who-runs-what.md](docs/reference/who-runs-what.md) says to apply it
+  only when the check reports `pasta amendment: required on this
+  host`; the `Summary:` now agrees with that line. No action is
+  required.
+- **The [netns-inspection](docs/troubleshooting/netns-inspection.md)
+  page locates the shared rootless netns by podman version.** On
+  podman 4.x it is the `rootless-netns-<hash>` file under
+  `/run/user/<uid>/netns/`; on podman 5.x those entries are
+  per-container namespaces and the shared netns lives under the
+  runroot (`<runRoot>/networks/rootless-netns/rootless-netns`, the
+  path the holder's `--netns` argument names). The inspection command
+  itself is unchanged: `podman unshare --rootless-netns`, as the
+  account. No action is required.
+- **The [pasta/AppArmor matrix](docs/troubleshooting/pasta-apparmor.md)
+  now carries a dated, pre-fix live note for Ubuntu 24.04.** The note
+  records that noble ships no pasta profile, needs no amendment, and
+  passes the rootless-netns probe; current releases end `CHECK OK
+  (AppArmor patch not needed)` on that shape. No action is required.
+- **The [uninstall](docs/setup/uninstall.md) page's expected output
+  matches the current commands.** `teardown` prints
+  `removed egresslock-<profile>`, a `not present nft chain …` line is
+  a clean result, and `dpkg -l` shows status `rc` after removal. No
+  action is required.
+
 ## 0.12.0 - 2026-11-23
 
 > **Action required:**

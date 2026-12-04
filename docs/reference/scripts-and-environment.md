@@ -1,7 +1,7 @@
 # Engine, scripts, and environment — configuration reference
 
 This page answers: **"which environment variables, config-resolution
-rules, and script defaults govern the engine and its entry scripts?"**
+rules, and entry-point defaults govern the engine and its applets?"**
 The conf grammar itself is the
 [policy reference](policy-reference.md).
 
@@ -112,7 +112,7 @@ in its help: `egresslock-setup help VERB`).
 | `egresslock-setup init NAME [--from PATH] [--init-conf] [--prefix PATH] [--enable]` | the account bundle: import with `--from` (or ship the starter with `--init-conf`), then validate every conf already in the fixed confdir (the same aggregate the verify timer checks), build the gateway image (one line on the terminal; the full stream goes to the account's `~/.config/egresslock/gateway-build.log`), optionally enable linger + the verify timer. No conf path required |
 | `egresslock-setup doctor [NAME] [--profile NAME] [--prefix PATH]` | read-only kit/account state check with the fix command for each missing item (distinct from the engine's `egresslock doctor`); `--profile` narrows the account slice to that one conf |
 | `egresslock-setup build-gateway [--force] [--prefix PATH]` | build the gateway image in the invoking user's own shell (an `egresslock build-gateway` alias) |
-| `egresslock-setup apparmor add\|remove\|check` | apply/unapply the pasta AppArmor rule (`add` idempotent; may be combined with the init bundle or used alone); `check` reports AppArmor/pasta amendment health (read-only, no root; prints a `Summary:` verdict line) |
+| `egresslock-setup apparmor add\|remove\|check` | apply/unapply the pasta AppArmor rule (`add` idempotent; may be combined with the init bundle or used alone); `check` reports AppArmor/pasta amendment health (read-only and safe to run unprivileged; run as root for the full verdict — where the AppArmor policy listing is root-only, an unprivileged run reports `CHECK UNKNOWN` (rc 1); prints a `Summary:` verdict line) |
 | `egresslock-setup help [VERB]` | the verb summary / one verb's topical page |
 
 ### Modifiers
@@ -221,8 +221,9 @@ after it executed).
   `apparmor check`, not duplicated. This is distinct from the
   engine's `egresslock doctor` (the host environment probe: podman,
   netavark, nft, conntrack, unprivileged userns, plus labeled
-  account-side advisories — backend, netns, bridge driver, gateway
-  image base, and running gateway image identity). The engine doctor
+  account-side advisories — rootless network helper binaries found on
+  PATH, netns, bridge driver, gateway image base, and running gateway
+  image identity). The engine doctor
   also carries three advisory groups: `podman_cve:` after the
   `podman:` row for each known-vulnerable advisory that matches the
   version — one line per matching advisory (the threat model's CVE
@@ -312,7 +313,7 @@ the result with `egresslock-setup doctor NEW` and
   [policy reference](policy-reference.md). The `*.conf` set in the
   fixed confdir is also the registry the verify timer checks.
 
-`egresslock-setup --help` (`-h`) is the script's source of truth;
+`egresslock-setup --help` (`-h`) is the applet's source of truth;
 `egresslock-setup help VERB` prints one verb's topical page.
 
 ## `egresslock-start` — the daemon start wrapper
@@ -368,7 +369,7 @@ ExecStart=/opt/egresslock/egresslock-start <daemon args>
 The arguments after the wrapper path are the daemon's own: no
 argument is consumed, so `egresslock-start daemon -c /path/to/conf`
 passes `daemon -c /path/to/conf` through unchanged. That is also why
-the script has no `-h`/`--help`.
+the applet has no `-h`/`--help`.
 
 Use one `ExecStart` rather than an `ExecStartPre=` that runs
 `ensure`: the wrapper sets `XDG_RUNTIME_DIR` from `id -u` (`%U`/`%h`
@@ -377,15 +378,14 @@ needs the account's own runtime dir), resolves the engine directory,
 and keeps `ensure` and the daemon in one fail-closed command with the
 same environment.
 
-## Script parameters & defaults
+## Entry-point parameters & defaults
 
-Every script's `-h`/`--help` is the reference for its options and
+Every applet's `-h`/`--help` is the reference for its options and
 environment overrides (including the defaults that are not
 parameter-changeable, e.g. `XDG_RUNTIME_DIR=/run/user/$(id -u)` for
-the entry scripts and the `egresslock` nft table).
+the entry applets and the `egresslock` nft table).
 `egresslock-start` deliberately has no `-h` — every argument is
-passed through to the daemon unchanged; its header is the reference
-for its flags and arguments, and the
+passed through to the daemon unchanged; the
 [wrapper section above](#egresslock-start--the-daemon-start-wrapper) holds
 its environment table and unit shape.
 
@@ -421,12 +421,12 @@ the kernel listing unless `EGRESSLOCK_KIT_ALLOW_NON_ROOT=1` is set,
 while a non-root run may point it at a copied listing (the kernel
 listing is root-only on many kernels). The installer's advisory read is
 test-mode only.
-`EGRESSLOCK_DIR` selects the engine directory for the entry scripts;
-the default is `/opt/egresslock`, then the script's own directory.
+`EGRESSLOCK_DIR` selects the engine directory for the entry applets;
+the default is `/opt/egresslock`, then the applet's own directory.
 
 `EGRESSLOCK_SKIP_NETNS_PROBE=1` is a test-harness hook too, and unlike
 the list above it is **not** gated by `EGRESSLOCK_KIT_ALLOW_NON_ROOT`:
-the engine and the verify timer entry script honor it unconditionally,
+the engine and the verify timer entry applet honor it unconditionally,
 and it skips the rootless-network-namespace preflight that fails closed
 on a broken netns. Keep it out of timer, service, and shell
 environments.

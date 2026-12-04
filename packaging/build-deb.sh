@@ -8,8 +8,9 @@
 #
 #   /usr/bin/egresslock              wrapper -> /usr/lib/egresslock/egresslock
 #   /usr/sbin/egresslock-setup       wrapper -> /usr/lib/egresslock/egresslock-setup
-#   /usr/lib/egresslock/             engine, egresslock-start, egresslock-verify,
-#                                    egresslock-setup, gateway/, VERSION
+#   /usr/lib/egresslock/             static musl engine + relative applet
+#                                    symlinks (egresslock-start/-verify/-setup
+#                                    -> egresslock), gateway/, VERSION
 #   /usr/share/egresslock/examples/  starter conf + allowlist + recipes + egl-base
 #   /usr/share/egresslock/doc/       docs/ tree (EGL-28 structure,
 #                                    structure-preserving) + README.md
@@ -40,9 +41,14 @@
 #
 # Environment:
 #   EGRESSLOCK_DEB_OUT=<path>     output .deb path (default:
-#                            packaging/egresslock_<version>_all.deb
+#                            packaging/egresslock_<version>_<arch>.deb
 #                            next to this script; build artifacts are
 #                            NOT committed)
+#   EGRESSLOCK_DEB_ARCH=amd64|arm64  package architecture (default: mapped
+#                            from uname -m; only these two are supported)
+#   EGRESSLOCK_BIN=<path>         static musl engine to package (explicit
+#                            override; otherwise built/read as described
+#                            below)
 #   EGRESSLOCK_DEB_KEEP_STAGE=<dir>  copy the staged tree here (tests:
 #                            file-set asserts without building)
 #   EGRESSLOCK_UNIT_SRC=<dir>     unit-template dir override (see above)
@@ -106,9 +112,141 @@ if installed="$(dpkg-query -W -f='${Version}' egresslock 2>/dev/null)" && [[ -n 
     fi
 fi
 
-# Default artifact name carries the version (matches packaging/README.md
-# and the maintainer's apt install sketch: apt install ./<name>.deb).
-out="${EGRESSLOCK_DEB_OUT:-$pkg_dir/egresslock_${version}_all.deb}"
+# Package architecture (EGL-703 D1): explicit override, else the host's.
+# The two supported Debian arches map to the two static musl rust targets.
+deb_arch="${EGRESSLOCK_DEB_ARCH:-}"
+if [[ -z "$deb_arch" ]]; then
+    case "$(uname -m)" in
+        x86_64|amd64)  deb_arch=amd64 ;;
+        aarch64|arm64) deb_arch=arm64 ;;
+        *)
+            echo "build-deb: FAIL - unsupported machine: $(uname -m) (supported: amd64, arm64)" >&2
+            exit 2
+            ;;
+    esac
+else
+    case "$deb_arch" in
+        amd64|arm64) ;;
+        *)
+            echo "build-deb: FAIL - unsupported EGRESSLOCK_DEB_ARCH: $deb_arch (supported: amd64, arm64)" >&2
+            exit 2
+            ;;
+    esac
+fi
+case "$deb_arch" in
+    amd64) rust_target=x86_64-unknown-linux-musl; e_machine=62  ;;
+    arm64) rust_target=aarch64-unknown-linux-musl; e_machine=183 ;;
+esac
+
+# Small ELF reader (coreutils `od` only: a dpkg-deb host needs no
+# binutils). Values are little-endian, matching both supported targets.
+_elf_u8()  { od -An -v -tu1 -j "$2" -N1 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_elf_u16() { od -An -v -tu2 -j "$2" -N2 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_elf_u32() { od -An -v -tu4 -j "$2" -N4 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_elf_u64() { od -An -v -tu8 -j "$2" -N8 -- "$1" 2>/dev/null | tr -d ' \n'; }
+
+# Fail-closed static-ELF gate (EGL-703 D1/R1): ELF magic, 64-bit
+# little-endian, the expected e_machine, and no PT_INTERP segment. A
+# wrong-arch or dynamically linked binary must never be packaged.
+_verify_static_elf() { # <path> <label>
+    local bin="$1" label="$2" magic0 magic1 magic2 magic3 class data machine
+    local phoff phentsize phnum i ptype
+    [[ -f "$bin" && -r "$bin" ]] || {
+        echo "build-deb: FAIL - $label is missing or unreadable: $bin" >&2
+        return 2
+    }
+    magic0="$(_elf_u8 "$bin" 0)"; magic1="$(_elf_u8 "$bin" 1)"
+    magic2="$(_elf_u8 "$bin" 2)"; magic3="$(_elf_u8 "$bin" 3)"
+    if [[ "$magic0" != 127 || "$magic1" != 69 || "$magic2" != 76 || "$magic3" != 70 ]]; then
+        echo "build-deb: FAIL - $label is not an ELF file: $bin" >&2
+        return 2
+    fi
+    class="$(_elf_u8 "$bin" 4)"; data="$(_elf_u8 "$bin" 5)"
+    if [[ "$class" != 2 || "$data" != 1 ]]; then
+        echo "build-deb: FAIL - $label is not a 64-bit little-endian ELF: $bin" >&2
+        return 2
+    fi
+    machine="$(_elf_u16 "$bin" 18)"
+    if [[ "$machine" != "$e_machine" ]]; then
+        echo "build-deb: FAIL - $label ELF architecture mismatch: $bin has e_machine=$machine, expected $deb_arch (e_machine=$e_machine)" >&2
+        return 2
+    fi
+    phoff="$(_elf_u64 "$bin" 32)"
+    phentsize="$(_elf_u16 "$bin" 54)"
+    phnum="$(_elf_u16 "$bin" 56)"
+    if [[ ! "$phoff" =~ ^[0-9]+$ || ! "$phentsize" =~ ^[0-9]+$ \
+          || ! "$phnum" =~ ^[0-9]+$ || "$phentsize" -lt 4 || "$phnum" -eq 0 ]]; then
+        echo "build-deb: FAIL - $label has no readable ELF program headers: $bin" >&2
+        return 2
+    fi
+    for ((i = 0; i < phnum; i++)); do
+        ptype="$(_elf_u32 "$bin" $(( phoff + i * phentsize )) )"
+        if [[ "$ptype" == 3 ]]; then
+            echo "build-deb: FAIL - $label is dynamically linked (PT_INTERP present): $bin; build the static musl target instead" >&2
+            return 2
+        fi
+    done
+    return 0
+}
+
+# cargo honours CARGO_TARGET_DIR (the tier-0 job sets it); the build and
+# the read-back path must agree (R-EGL-703-2 F2). A relative value is
+# relative to the cargo invocation's cwd, which is $repo below.
+_cargo_target_dir() {
+    local dir="${CARGO_TARGET_DIR:-}"
+    if [[ -z "$dir" ]]; then
+        dir="$repo/target"
+    elif [[ "$dir" != /* ]]; then
+        dir="$repo/$dir"
+    fi
+    while [[ "$dir" == */ && "$dir" != / ]]; do
+        dir="${dir%/}"
+    done
+    printf '%s\n' "$dir"
+}
+
+# Resolve the engine to package (EGL-703 D1):
+#   1. EGRESSLOCK_BIN (explicit override)
+#   2. cargo build --target <triple> when Cargo.toml + cargo are present
+#   3. prebuilt target/<triple>/release/egresslock, bin/<arch>/egresslock,
+#      or a kit-root egresslock that is an ELF (guest VM / tarball)
+egl_bin="${EGRESSLOCK_BIN:-}"
+if [[ -n "$egl_bin" ]]; then
+    _verify_static_elf "$egl_bin" "EGRESSLOCK_BIN" || exit 2
+else
+    cargo_target_dir="$(_cargo_target_dir)"
+    if [[ -f "$repo/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+        cargo_args=(build --manifest-path "$repo/Cargo.toml" --release --locked --target "$rust_target")
+        if [[ -f "$repo/.cargo/config.toml" ]] \
+           && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$repo/.cargo/config.toml"; then
+            cargo_args+=(--offline)
+        fi
+        if ! ( cd "$repo" && cargo "${cargo_args[@]}" ); then
+            echo "build-deb: FAIL - cargo build failed for $rust_target" >&2
+            exit 1
+        fi
+        egl_bin="$cargo_target_dir/$rust_target/release/egresslock"
+    else
+        for cand in "$cargo_target_dir/$rust_target/release/egresslock" \
+                    "$kit/bin/$deb_arch/egresslock" \
+                    "$kit/egresslock"; do
+            if [[ -f "$cand" ]]; then
+                egl_bin="$cand"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$egl_bin" ]]; then
+        echo "build-deb: FAIL - no egresslock binary for $deb_arch (set EGRESSLOCK_BIN or build $cargo_target_dir/$rust_target/release/egresslock)" >&2
+        exit 2
+    fi
+    _verify_static_elf "$egl_bin" "egresslock binary" || exit 2
+fi
+
+# Default artifact name carries the version and package arch (matches
+# packaging/README.md and the maintainer's apt install sketch:
+# apt install ./<name>.deb).
+out="${EGRESSLOCK_DEB_OUT:-$pkg_dir/egresslock_${version}_${deb_arch}.deb}"
 
 # Unit templates: in-tree (see header); no out-of-tree fallback.
 # EGL-456: a build-time builder input (selects the unit-template source),
@@ -121,9 +259,6 @@ for f in egresslock-verify@.service egresslock-verify@.timer; do
     }
 done
 
-for f in egresslock egresslock-start egresslock-verify egresslock-setup; do
-    [[ -f "$kit/$f" ]] || { echo "build-deb: kit file missing: $kit/$f" >&2; exit 2; }
-done
 [[ -f "$kit/gateway/Containerfile" ]] || { echo "build-deb: gateway context missing: $kit/gateway" >&2; exit 2; }
 [[ -f "$kit/examples/main.conf" && -f "$kit/examples/main-allowlist" ]] || {
     echo "build-deb: examples missing under $kit/examples" >&2
@@ -161,11 +296,15 @@ exec /usr/lib/egresslock/egresslock-setup "$@"
 EOF
 chmod 0755 "$root/usr/bin/egresslock" "$root/usr/sbin/egresslock-setup"
 
-# Libdir kit.
-install -m 0755 "$kit/egresslock"        "$libdir/egresslock"
-install -m 0755 "$kit/egresslock-start"  "$libdir/egresslock-start"
-install -m 0755 "$kit/egresslock-verify" "$libdir/egresslock-verify"
-install -m 0755 "$kit/egresslock-setup"  "$libdir/egresslock-setup"
+# Libdir kit (EGL-703 D1): one static multicall ELF plus relative applet
+# symlinks. The links keep argv[0] (`Applet::from_arg0`) and systemd's
+# ExecStart=<libdir>/egresslock-verify working unchanged, and the
+# uninstall/uninstall-kit marker fence (`-f egresslock-verify`) follows
+# the valid relative link.
+install -m 0755 "$egl_bin" "$libdir/egresslock"
+ln -s egresslock "$libdir/egresslock-start"
+ln -s egresslock "$libdir/egresslock-verify"
+ln -s egresslock "$libdir/egresslock-setup"
 cp -R "$kit/gateway" "$libdir/gateway"
 chmod -R go-w "$libdir/gateway"
 
@@ -266,8 +405,8 @@ Package: egresslock
 Version: $version
 Section: net
 Priority: optional
-Architecture: all
-Depends: bash, podman, netavark, nftables, conntrack
+Architecture: $deb_arch
+Depends: podman, netavark, nftables, conntrack
 Recommends: apparmor
 Maintainer: egresslock maintainers <onyxcoyote@users.noreply.github.com>
 Description: restricted egress for untrusted workloads (rootless podman + nftables + squid)

@@ -101,8 +101,9 @@ rc=0
 Troubleshooting: rc!=0 with `kill network process: permission
 denied`? The pasta/AppArmor blocker —
 [pasta-apparmor](../troubleshooting/pasta-apparmor.md). Check first
-(`egresslock-setup apparmor check` runs without root); apply the
-amendment only when the check reports
+from your own shell as root: `sudo egresslock-setup apparmor check` —
+an unprivileged run reports `CHECK UNKNOWN` where the kernel policy
+listing is root-only. Apply the amendment only when it reports
 `pasta amendment: required on this host` — as root, and with the full
 path on a prefix install:
 `sudo /opt/egresslock/egresslock-setup apparmor add`

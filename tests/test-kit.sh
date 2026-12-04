@@ -61,6 +61,26 @@ fi
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
+# EGL-703: the installer/deb/tarball producers consume a compiled ELF,
+# never the frozen Bash engine. The EGRESSLOCK_USE_FROZEN_BASH=1 A/B run
+# points EGRESSLOCK_BIN at that script; drop a non-ELF value here so the
+# packaging calls use their build/resolution fallbacks instead of
+# failing the static-binary gate (the engine harness keeps its own A/B
+# behavior).
+if [[ -n "${EGRESSLOCK_BIN:-}" && -f "$EGRESSLOCK_BIN" ]] \
+   && [[ "$(head -c4 "$EGRESSLOCK_BIN" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]]; then
+    EGRESSLOCK_BIN=""
+fi
+
+# EGL-704: setup is the static multicall applet by default. A handful of
+# legacy legs inject failures by shimming the shell tools the frozen Bash
+# `egresslock-setup` used (`cp`, `mv`, `ln`, `id`); the Rust applet uses
+# syscalls, so those legs only apply to the frozen A/B run. Mark the mode
+# once; each such leg skips with a named cause and points at the Rust
+# unit/integration pins.
+EGL704_RUST_SETUP=1
+[[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]] && EGL704_RUST_SETUP=0
+
 # EGL-491-D7: the no-flag strict controls compare full output against an
 # unset-hook run. The new ignored-hook warning is the one permitted delta,
 # so strip exactly its two sentences (never another WARNING line) before
@@ -227,11 +247,16 @@ mkdir -p "$UNITS" "$OPT"
 # installer — R-016-2 F5.
 a16_x=1
 [[ -x "$KIT" ]] || { a16_x=0; a16 fail "install-kit.sh is executable in git"; }
-[[ -x "$TREE_ROOT/egresslock-verify" ]] || { a16_x=0; a16 fail "egresslock-verify is executable in git (F6)"; }
+# EGL-704: the four frozen root Bash entry points are gone from HEAD
+# (v0.13.0-bash-final remains the permanent private tag).
+for frozen16 in egresslock egresslock-setup egresslock-start egresslock-verify; do
+    [[ ! -e "$TREE_ROOT/$frozen16" ]] \
+        || { a16_x=0; a16 fail "frozen root Bash $frozen16 is still in HEAD (EGL-704)"; }
+done
 if (( a16_x )); then a16 pass; fi
 i_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$OPT/wbin" EGRESSLOCK_PATH_SBINDIR="$OPT/wsbin" \
-    "$KIT" --prefix "$OPT" 2>&1)"; i_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$OPT" 2>&1)"; i_rc=$?
 if [[ "$i_rc" == 0 ]]; then a16 pass; else a16 fail "install-kit run (rc=$i_rc, out: $i_out)"; fi
 # EGL-121 positive control: on a systemd host (mock systemctl) the reload
 # runs and the new no-systemd warning stays silent.
@@ -242,9 +267,21 @@ grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
 for f in egresslock egresslock-start egresslock-verify VERSION egresslock-setup; do
     [[ -f "$OPT/$f" ]] && a16 pass || a16 fail "kit file deployed: $f"
 done
-# ARC-23: the deployed egresslock-setup is a byte copy of the repo copy.
-cmp -s "$TREE_ROOT/egresslock-setup" "$OPT/egresslock-setup" \
-    && a16 pass || a16 fail "egresslock-setup deployed byte-identical (ARC-23)"
+# EGL-703 D2: the kit deploys one real ELF and three relative applet
+# symlinks (the frozen Bash copies are no longer installed).
+if [[ -f "$OPT/egresslock" && ! -L "$OPT/egresslock" \
+      && "$(head -c4 "$OPT/egresslock" | od -An -tx1 | tr -d ' \n')" == 7f454c46 ]]; then
+    a16 pass
+else
+    a16 fail "kit deploys a real egresslock ELF"
+fi
+for applet in egresslock-start egresslock-verify egresslock-setup; do
+    [[ -L "$OPT/$applet" && "$(readlink "$OPT/$applet")" == egresslock ]] \
+        && a16 pass || a16 fail "$applet deployed as a relative -> egresslock symlink (EGL-703)"
+done
+# The deployed engine is an ELF, never a frozen root Bash script.
+[[ ! -e "$TREE_ROOT/egresslock" ]] \
+    && a16 pass || a16 fail "the frozen root Bash engine is still in HEAD (EGL-704)"
 [[ -d "$OPT/gateway" && -f "$OPT/gateway/Containerfile" ]] \
     && a16 pass || a16 fail "gateway build context deployed (D6)"
 # EGL-69-D2: the prefix ships the pasta AppArmor snippet (root-owned).
@@ -301,13 +338,11 @@ a16_kit549_run() { # <kit tree> <prefix>
         EGRESSLOCK_UNIT_DIR="$TESTROOT/kit549-units" \
         EGRESSLOCK_PATH_BINDIR="$TESTROOT/kit549-wbin" \
         EGRESSLOCK_PATH_SBINDIR="$TESTROOT/kit549-wsbin" \
-        "$1/install-kit.sh" --prefix "$2" 2>&1
+        EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$1/install-kit.sh" --prefix "$2" 2>&1
 }
 rm -rf "$sc" "$scp"
 mkdir -p "$sc" "$TESTROOT/kit549-units" "$TESTROOT/kit549-wbin" "$TESTROOT/kit549-wsbin"
 cp -a "$TREE_ROOT/install-kit.sh" "$TREE_ROOT/VERSION_BASE" \
-      "$TREE_ROOT/egresslock" "$TREE_ROOT/egresslock-start" \
-      "$TREE_ROOT/egresslock-verify" "$TREE_ROOT/egresslock-setup" \
       "$TREE_ROOT/gateway" "$TREE_ROOT/apparmor" "$TREE_ROOT/examples" \
       "$TREE_ROOT/docs" "$TREE_ROOT/systemd" "$sc/"
 # 1. listed-but-missing: the gate names the leaf and writes nothing.
@@ -371,25 +406,25 @@ fi
 grep -qE "enable --now egresslock-verify@" "$STATE/systemctl.log" \
     && a16 fail "install-kit enabled a timer (moved to setup-account)" \
     || a16 pass
-v_out="$("$OPT/egresslock" --version 2>&1)"
+v_out="$(EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock" --version 2>&1)"
 grep -q "^commit: " <<<"$v_out" && a16 pass || a16 fail "--version prints kit stamp (D5): $v_out"
 # ARC-18-D4: --account is no longer an install-kit argument.
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$OPT/wbin" EGRESSLOCK_PATH_SBINDIR="$OPT/wsbin" \
-    "$KIT" --prefix "$OPT" --account root >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$OPT" --account root >/dev/null 2>&1
 [[ $? == 2 ]] && a16 pass || a16 fail "install-kit rejects --account (rc 2)"
 # 2. Wrapper (D2 explicit-only, D4 resolution): deployed copy.
-w_out="$(env -u EGRESSLOCK_PROFILE "$OPT/egresslock-start" daemon 2>&1)"; w_rc=$?
+w_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-start" daemon 2>&1)"; w_rc=$?
 if [[ "$w_rc" == 1 && "$w_out" == *"EGRESSLOCK_PROFILE is required"* ]]; then
     a16 pass
 else
     a16 fail "wrapper fails closed without EGRESSLOCK_PROFILE (rc=$w_rc, out: $w_out)"
 fi
-w_out="$(env EGRESSLOCK_PROFILE=workstation "$OPT/egresslock-start" daemon 2>&1)"; w_rc=$?
+w_out="$(env EGRESSLOCK_PROFILE=workstation EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-start" daemon 2>&1)"; w_rc=$?
 [[ "$w_rc" == 1 && "$w_out" == *"RUNNER_BIN is required"* ]] \
     && a16 pass || a16 fail "wrapper fails closed without RUNNER_BIN (rc=$w_rc, out: $w_out)"
 w_out="$(env EGRESSLOCK_PROFILE=workstation \
-    RUNNER_BIN=echo "$OPT/egresslock-start" daemon -c /tmp/cfg 2>&1)"; w_rc=$?
+    RUNNER_BIN=echo EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-start" daemon -c /tmp/cfg 2>&1)"; w_rc=$?
 if [[ "$w_rc" == 0 && "$w_out" == *"daemon -c /tmp/cfg"* ]]; then
     a16 pass
 else
@@ -397,23 +432,23 @@ else
 fi
 # D4: a broken EGRESSLOCK_DIR wins over the working script dir.
 w_out="$(env EGRESSLOCK_DIR="$STATE/empty-dir" EGRESSLOCK_PROFILE=workstation \
-    RUNNER_BIN=echo "$OPT/egresslock-start" daemon 2>&1)"; w_rc=$?
+    RUNNER_BIN=echo EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-start" daemon 2>&1)"; w_rc=$?
 [[ "$w_rc" == 1 && "$w_out" == *"$STATE/empty-dir/egresslock"* ]] \
     && a16 pass || a16 fail "wrapper honors EGRESSLOCK_DIR first (rc=$w_rc, out: $w_out)"
 
 # 3. egresslock-verify (D3 hybrid), deployed copy.
 # EGL-325: nothing but the engine is required. Sweep mode with no profile
 # and nothing ensured is rc 0 with only the aggregate resolution line.
-egresslock teardown workstation >/dev/null 2>&1 || true
-va_out="$(env -u EGRESSLOCK_PROFILE "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" teardown workstation >/dev/null 2>&1 || true
+va_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
 [[ "$va_rc" == 0 && "$va_out" == "using configs in $HOME/.config/egresslock (1 profiles)"* \
    && "$va_out" != *"verified (ensured)"* ]] \
     && a16 pass || a16 fail "egresslock-verify sweep with nothing ensured (rc=$va_rc, out: $va_out)"
 # EGL-333-D6: a set EGRESSLOCK_PROFILE is ignored silently — the wrapper
 # still runs bare `verify --ensured` (it belongs to egresslock-start).
 # Ensure workstation first so the sweep has something to check.
-egresslock ensure workstation >/dev/null 2>&1
-va_out="$(env EGRESSLOCK_PROFILE=workstation "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure workstation >/dev/null 2>&1
+va_out="$(env EGRESSLOCK_PROFILE=workstation EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
 [[ "$va_rc" == 0 && "$va_out" == *"verified (ensured)"* \
    && "$va_out" != *"EGRESSLOCK_PROFILE"* ]] \
     && a16 pass || a16 fail "egresslock-verify ignores a set EGRESSLOCK_PROFILE (rc=$va_rc, out: $va_out)"
@@ -423,15 +458,15 @@ va_out="$(env EGRESSLOCK_PROFILE=workstation "$OPT/egresslock-verify" 2>&1)"; va
 # anchor the sweep must find.
 # EGL-140-D1: the pin record is a sibling of the RESOLVED conf; re-ensure
 # so the record is present beside the confdir conf the sweep resolves.
-egresslock ensure workstation >/dev/null 2>&1
-va_out="$(env -u EGRESSLOCK_PROFILE "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure workstation >/dev/null 2>&1
+va_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
 [[ "$va_rc" == 0 && "$va_out" == *"verified (ensured)"* ]] \
     && a16 pass || a16 fail "egresslock-verify ensured mode (rc=$va_rc, out: $va_out)"
 # tamper: drift in the ensured profile's chain must fail the timer entry.
 sed -i '/dport 2222/d' "$STATE/nft/egresslock.p_workstation"
-va_out="$(env -u EGRESSLOCK_PROFILE "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
+va_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
 [[ "$va_rc" == 1 ]] && a16 pass || a16 fail "egresslock-verify fails on drift (rc=$va_rc, out: $va_out)"
-egresslock ensure workstation >/dev/null 2>&1
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure workstation >/dev/null 2>&1
 
 section_end arc16
 
@@ -444,16 +479,33 @@ section_end arc16
 section_begin egl85 "EGL-85 verify timeout paths"
 a85() { assert "$@"; }
 
-# 1. timeout(1) absent -> rc 1 + the coreutils message, before any
-#    engine run. Isolated PATH (bin-doctor-none technique): only what
-#    the wrapper needs before the probe gate, deliberately NO timeout.
+# 1. EGL-703: the static verify applet probes the rootless netns
+#    in-process — unlike the frozen Bash wrapper it needs no
+#    timeout(1) on PATH. The mock probe succeeds and the applet execs
+#    the kit engine stub; assert both happened. (The wrapper's
+#    timeout-absent refusal is Bash-only and retires with the script.)
 ntk="$TESTROOT/bin-verify-notimeout"
 rm -rf "$ntk"; mkdir -p "$ntk"
-for t in env bash dirname id cat head; do ln -s "$(command -v "$t")" "$ntk/$t"; done
-v_out="$(env -u EGRESSLOCK_PROFILE PATH="$ntk" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
-[[ "$v_rc" == 1 && "$v_out" == *"timeout(1) (coreutils) is required for the netns probe"* ]] \
-    && a85 pass || a85 fail "verify without timeout(1) fails closed (rc=$v_rc, out: $v_out)"
+cat > "$ntk/podman" <<'EOF'
+#!/bin/sh
+if [ "$1" = unshare ] && [ "$2" = --rootless-netns ] && [ "$3" = true ]; then
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$ntk/podman"
+mkno="$STATE/mockkit-notimeout"; rm -rf "$mkno"; mkdir -p "$mkno"
+cat > "$mkno/egresslock" <<'EOF'
+#!/bin/sh
+echo "mock-engine-ran"
+exit 0
+EOF
+chmod +x "$mkno/egresslock"
+v_out="$(env -u EGRESSLOCK_PROFILE PATH="$ntk" EGRESSLOCK_DIR="$mkno" \
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+[[ "$v_rc" == 0 && "$v_out" == *"mock-engine-ran"* \
+   && "$v_out" != *"timeout(1)"* ]] \
+    && a85 pass || a85 fail "verify probes in-process without timeout(1) on PATH (rc=$v_rc, out: $v_out)"
 
 # 2. probe expiry: podman shim sleeps 60s on the probe command only;
 #    the wrapper must die with the named 5s-timeout message well under
@@ -470,7 +522,7 @@ EOF
 chmod +x "$TESTROOT/bin-verify-hang/podman"
 v_start=$SECONDS
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-hang:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 v_elapsed=$(( SECONDS - v_start ))
 [[ "$v_rc" == 1 && "$v_out" == *"netns probe timed out after 5s"* \
     && "$v_out" != *"ignored TERM"* && "$v_elapsed" -lt 15 ]] \
@@ -496,7 +548,7 @@ EOF
 chmod +x "$TESTROOT/bin-verify-termtrap/podman"
 v_start=$SECONDS
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-termtrap:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 v_elapsed=$(( SECONDS - v_start ))
 [[ "$v_rc" == 1 \
     && "$v_out" == *"netns probe timed out after 5s"* \
@@ -521,7 +573,7 @@ EOF
 chmod +x "$TESTROOT/bin-verify-selfkill/podman"
 v_start=$SECONDS
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-selfkill:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 v_elapsed=$(( SECONDS - v_start ))
 [[ "$v_rc" == 1 \
     && "$v_out" == *"rootless-netns is broken"* \
@@ -546,7 +598,7 @@ EOF
 chmod +x "$TESTROOT/bin-verify-midkill/podman"
 v_start=$SECONDS
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-midkill:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 v_elapsed=$(( SECONDS - v_start ))
 [[ "$v_rc" == 1 \
     && "$v_out" == *"rootless-netns is broken"* \
@@ -569,7 +621,7 @@ EOF
 chmod +x "$TESTROOT/bin-verify-exit124/podman"
 v_start=$SECONDS
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-exit124:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 v_elapsed=$(( SECONDS - v_start ))
 [[ "$v_rc" == 1 \
     && "$v_out" == *"rootless-netns is broken"* \
@@ -592,7 +644,7 @@ exec "$TESTROOT/bin/podman" "\$@"
 EOF
 chmod +x "$TESTROOT/bin-verify-pasta/podman"
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-pasta:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 e556_vpasta="$OPT/docs/troubleshooting/pasta-apparmor.md"
 [[ "$v_rc" == 1 \
     && "$v_out" == *"egresslock-verify: Error: podman rootless-netns is broken"* \
@@ -619,7 +671,7 @@ exec "$TESTROOT/bin/podman" "\$@"
 EOF
 chmod +x "$TESTROOT/bin-verify-cwd/podman"
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-cwd:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 [[ "$v_rc" == 1 \
     && "$v_out" == *"cannot chdir to /home/ben: Permission denied"* \
     && "$v_out" == *"the shared-netns troubleshooting page: $OPT/docs/troubleshooting/netns-inspection.md"* \
@@ -641,7 +693,7 @@ exec "$TESTROOT/bin/podman" "\$@"
 EOF
 chmod +x "$TESTROOT/bin-verify-silent/podman"
 v_out="$(env -u EGRESSLOCK_PROFILE PATH="$TESTROOT/bin-verify-silent:$PATH" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 [[ "$v_rc" == 1 \
     && "$v_out" == *"egresslock-verify:   (probe printed no output)"* \
     && "$v_out" == *"egresslock-setup apparmor check"* \
@@ -655,7 +707,7 @@ e556_vkit="$TESTROOT/verify-egl556-nodocs"; rm -rf "$e556_vkit"; mkdir -p "$e556
 printf '#!/usr/bin/env bash\nexit 0\n' > "$e556_vkit/egresslock"
 chmod +x "$e556_vkit/egresslock"
 v_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_DIR="$e556_vkit" \
-    PATH="$TESTROOT/bin-verify-cwd:$PATH" "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    PATH="$TESTROOT/bin-verify-cwd:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 [[ "$v_rc" == 1 \
     && "$v_out" == *"the shared-netns troubleshooting page"* \
     && "$v_out" != *"the shared-netns troubleshooting page:"* \
@@ -676,7 +728,7 @@ v378cwd="$TESTROOT/verify-cwd378"; mkdir -p "$v378cwd"
 : > "$STATE/podman-cwd-egl378.log"
 ( cd "$v378cwd" && chmod 000 . && env -u EGRESSLOCK_PROFILE \
     EGRESSLOCK_DIR="$mk378" ARCMOCK_PODMAN_CWD_LOG="$STATE/podman-cwd-egl378.log" \
-    "$OPT/egresslock-verify" ) > "$TESTROOT/egl378-verify.out" 2>&1; v378_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" ) > "$TESTROOT/egl378-verify.out" 2>&1; v378_rc=$?
 chmod 755 "$v378cwd"
 v378_log="$(sort -u "$STATE/podman-cwd-egl378.log")"
 if [[ "$v378_rc" == 0 && "$v378_log" == "/" \
@@ -699,7 +751,7 @@ printf '[engine]\n' > "$v378env/podman.conf"
     EGRESSLOCK_DIR="$mk378" ARCMOCK_PODMAN_CONFIG_VARS=CONTAINERS_CONF \
     ARCMOCK_PODMAN_CONFIG_LOG="$STATE/podman-env-egl378.log" \
     CONTAINERS_CONF=./podman.conf \
-    "$OPT/egresslock-verify" ) > "$TESTROOT/egl378-verify-env.out" 2>&1; v378env_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" ) > "$TESTROOT/egl378-verify-env.out" 2>&1; v378env_rc=$?
 v378envlog="$(sort -u "$STATE/podman-env-egl378.log")"
 if [[ "$v378env_rc" == 0 \
       && "$v378envlog" == "CONTAINERS_CONF=$v378env/./podman.conf" \
@@ -716,7 +768,7 @@ fi
     EGRESSLOCK_DIR="$mk378" ARCMOCK_PODMAN_CONFIG_VARS=CONTAINERS_CONF \
     ARCMOCK_PODMAN_CONFIG_LOG="$STATE/podman-env-egl378-abs.log" \
     CONTAINERS_CONF="$v378env/podman.conf" \
-    "$OPT/egresslock-verify" ) > "$TESTROOT/egl378-verify-env-abs.out" 2>&1; v378abs_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" ) > "$TESTROOT/egl378-verify-env-abs.out" 2>&1; v378abs_rc=$?
 v378abslog="$(sort -u "$STATE/podman-env-egl378-abs.log")"
 if [[ "$v378abs_rc" == 0 \
       && "$v378abslog" == "CONTAINERS_CONF=$v378env/podman.conf" \
@@ -758,7 +810,7 @@ chmod +x "$mk115/egresslock"
 : > "$mk115/record"
 v_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_DIR="$mk115" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 \
       && "$(sed -n 1p "$mk115/record")" == "argv: <verify> <--ensured>" \
       && "$(sed -n 2p "$mk115/record")" == "conf-env:<unset>" ]]; then
@@ -773,7 +825,7 @@ fi
 : > "$mk115/record"
 v_out="$(env EGRESSLOCK_PROFILE=workstation EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_DIR="$mk115" \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 \
       && "$(sed -n 1p "$mk115/record")" == "argv: <verify> <--ensured>" \
       && "$(sed -n 2p "$mk115/record")" == "conf-env:<unset>" \
@@ -792,13 +844,13 @@ profile second 10.50.1.0/24
     gateway 10.50.1.2 3128 second-allowlist
 EOF
 : > "$HOME/.config/egresslock/second-allowlist"
-egresslock ensure second >/dev/null 2>&1
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure second >/dev/null 2>&1
 # EGL-140-D1: re-ensure workstation so its pin record is a sibling of the
 # conf the sweep resolves (the tamper drill above expects a green sweep
 # baseline for the tampered half only).
-egresslock ensure workstation >/dev/null 2>&1
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure workstation >/dev/null 2>&1
 v_out="$(env -u EGRESSLOCK_PROFILE \
-    "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 \
       && "$v_out" == *"profile 'workstation' verified (ensured)"* \
       && "$v_out" == *"profile 'second' verified (ensured)"* \
@@ -810,7 +862,7 @@ fi
 
 # Cleanup: restore the harness's fixed-confdir and profile state. The
 # workstation fixture (KITCONF) stays for the rest of the harness.
-egresslock teardown second >/dev/null 2>&1 || true
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" teardown second >/dev/null 2>&1 || true
 rm -f "$HOME/.config/egresslock/second.conf" \
       "$HOME/.config/egresslock/second-allowlist" \
       "$HOME/.config/egresslock/workstation.pins" "$HOME/.config/egresslock/second.pins"
@@ -1235,7 +1287,7 @@ ln -s "$e433d/i/ref" "$e433d/i/link"
 e433_irun() { # <prefix> — install-kit with the mock env
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e433d/i/units" \
         EGRESSLOCK_PATH_BINDIR="$e433d/i/wbin" EGRESSLOCK_PATH_SBINDIR="$e433d/i/wsbin" \
-        "$KIT" --prefix "$1"
+        EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$1"
 }
 for e433_form in "$e433d/i/link" "$e433d/i/link/"; do
     o="$(e433_irun "$e433_form" 2>&1)"; rc=$?
@@ -1398,7 +1450,7 @@ mkdir -p "$e555d/units" "$e555d/home/root/.config/egresslock"
 e555_install() { # <prefix>
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e555d/units" \
         EGRESSLOCK_PATH_BINDIR="$1.bin" EGRESSLOCK_PATH_SBINDIR="$1.sbin" \
-        "$KIT" --prefix "$1"
+        EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$1"
 }
 e555_uninstall() { # <prefix>
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e555d/units" \
@@ -1565,7 +1617,7 @@ unconfirmed121="timer stop not confirmed"
 
 n121="$TESTROOT/bin-kit-nosystemctl"
 rm -rf "$n121"; mkdir -p "$n121"
-for t in env bash dirname id git grep sed awk tr cut getent date install cp rm mv chmod mkdir cat xargs stat find rmdir; do
+for t in env bash dirname id git grep sed awk tr cut getent date install cp rm mv chmod mkdir cat xargs stat find rmdir od ln; do
     _t="$(command -v "$t" 2>/dev/null)" || continue
     ln -s "$_t" "$n121/$t"
 done
@@ -1609,7 +1661,7 @@ i121="$STATE/egl121"; rm -rf "$i121"
 mkdir -p "$i121/units" "$i121/wbin" "$i121/wsbin"
 o121="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$i121/units" \
     EGRESSLOCK_PATH_BINDIR="$i121/wbin" EGRESSLOCK_PATH_SBINDIR="$i121/wsbin" \
-    PATH="$n121" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
+    PATH="$n121" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && a121 pass \
     || a121 fail "install without systemctl exits 0 (rc=$rc, out: $o121)"
 [[ "$o121" == *"$w121_i"* ]] && a121 pass \
@@ -1631,7 +1683,7 @@ grep -q '^  version: ' <<<"$o121" \
 #    guarded call was attempted.
 o121="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$i121/units" \
     EGRESSLOCK_PATH_BINDIR="$i121/wbin" EGRESSLOCK_PATH_SBINDIR="$i121/wsbin" \
-    PATH="$s121:$PATH" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
+    PATH="$s121:$PATH" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && a121 pass \
     || a121 fail "install with a failing systemctl shim exits 0 (rc=$rc, out: $o121)"
 [[ "$o121" == *"$w121_i"* ]] && a121 pass \
@@ -1652,7 +1704,7 @@ grep -q '^systemctl daemon-reload$' "$s121/shim.log" \
 #    no raw systemctl text echoed.
 o121="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$i121/units" \
     EGRESSLOCK_PATH_BINDIR="$i121/wbin" EGRESSLOCK_PATH_SBINDIR="$i121/wsbin" \
-    PATH="$z121:$PATH" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
+    PATH="$z121:$PATH" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && a121 pass \
     || a121 fail "install with a zero-exit chroot shim exits 0 (rc=$rc, out: $o121)"
 [[ "$o121" == *"$w121_i"* ]] && a121 pass \
@@ -1668,7 +1720,7 @@ grep -q '^systemctl daemon-reload$' "$z121/shim.log" \
 #    reload runs cleanly gets no warning.
 o121="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$i121/units" \
     EGRESSLOCK_PATH_BINDIR="$i121/wbin" EGRESSLOCK_PATH_SBINDIR="$i121/wsbin" \
-    PATH="$q121:$PATH" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
+    PATH="$q121:$PATH" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$i121/prefix" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && a121 pass \
     || a121 fail "install with a silent systemctl shim exits 0 (rc=$rc, out: $o121)"
 [[ "$o121" != *"$w121_i"* ]] && a121 pass \
@@ -1810,7 +1862,7 @@ o121="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u121/units" \
 o121out="$STATE/egl121-stream.out"; o121err="$STATE/egl121-stream.err"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$i121/units" \
     EGRESSLOCK_PATH_BINDIR="$i121/wbin" EGRESSLOCK_PATH_SBINDIR="$i121/wsbin" \
-    PATH="$s121:$PATH" "$KIT" --prefix "$i121/prefix" \
+    PATH="$s121:$PATH" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$i121/prefix" \
     > "$o121out" 2> "$o121err"; rc=$?
 [[ "$rc" == 0 ]] && a121 pass \
     || a121 fail "stream-separated install exits 0 (rc=$rc)"
@@ -2268,7 +2320,7 @@ mkdir -p "$p43/units" "$p43/bin" "$p43/sbin" "$p43/opt"
 a43_env() {  # wrapper install with the mock PATH dirs
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
         EGRESSLOCK_PATH_BINDIR="$p43/bin" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
-        "$TREE_ROOT/install-kit.sh" --prefix "$1" 2>&1
+        EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$1" 2>&1
 }
 
 # 1. Fresh install writes wrappers whose exec line names the mock prefix.
@@ -2296,7 +2348,7 @@ mkdir -p "$p43/opt2" "$p43/bin2"
 printf 'not-a-wrapper\n' > "$p43/bin2/egresslock"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin2" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
-    "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt2" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt2" 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$(cat "$p43/bin2/egresslock")" == "not-a-wrapper" ]] \
     && a43 pass || a43 fail "foreign dest refused, file unchanged (rc=$rc, out: $o)"
 
@@ -2306,7 +2358,7 @@ printf '#!/bin/sh\n# egresslock-path-wrapper prefix=/elsewhere\nexec /elsewhere/
 cp "$p43/bin3/egresslock" "$p43/bin3/pre-image"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin3" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
-    "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
 if [[ "$rc" == 1 ]] && cmp -s "$p43/bin3/egresslock" "$p43/bin3/pre-image"; then
     a43 pass
 else
@@ -2320,7 +2372,7 @@ chmod 0755 "$p43/stubbin/dpkg-query"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
     PATH="$p43/stubbin:$PATH" \
-    "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *'apt remove egresslock'* ]] \
     && a43 pass || a43 fail "deb co-install refused (rc=$rc, out: $o)"
 
@@ -2334,7 +2386,7 @@ chmod 0755 "$p43/ub/egresslock"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
     EGRESSLOCK_UB_BIN="$p43/ub/egresslock" \
-    "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"exists and is not an egresslock kit PATH"* ]] \
     && a43 pass || a43 fail "deb-shape /usr/bin guard refused (rc=$rc, out: $o)"
 
@@ -2353,7 +2405,7 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
 #    the prefix kit itself is already deployed).
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="/proc/no-such-writable-dir" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
-    "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"cannot install PATH wrapper"* ]] \
     && a43 pass || a43 fail "unwritable PATH dir warns and continues (rc=$rc, out: $o)"
 
@@ -2371,7 +2423,7 @@ if [[ "$HAVE_BUILD_DEB" == 0 ]]; then
     skip "$PKG_SKIP_TAG" "EGL-420 recipe symlink pins — packaging/build-deb.sh is not on this tree (extracted kit)"
 else
 p420="$STATE/egl420"; rm -rf "$p420"; mkdir -p "$p420/kit"
-(cd "$TREE_ROOT" && tar -cf - --exclude=./.git .) | tar -xf - -C "$p420/kit"
+(cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target .) | tar -xf - -C "$p420/kit"
 # Canary literal is split so this shipped file never contains the bytes
 # the pin searches for. The link resolves in the source tree to a file
 # outside examples/recipes/; it must never be followed into a stage.
@@ -2382,7 +2434,7 @@ ln -s ../../private-canary.md "$p420/kit/examples/recipes/review-only-canary.md"
 ln -s no-such-egl420-target "$p420/kit/examples/recipes/dangling-canary.md"
 
 s420="$p420/stage"; rm -rf "$s420"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$s420" EGRESSLOCK_DEB_OUT="$p420/stage-build.deb" "$DEB420" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s420" EGRESSLOCK_DEB_OUT="$p420/stage-build.deb" "$DEB420" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && e420 pass || e420 fail "recipe symlink staging run rc 0 (rc=$rc, out: $o)"
 [[ ! -L "$s420/usr/share/egresslock/examples/recipes/review-only-canary.md" \
    && ! -e "$s420/usr/share/egresslock/examples/recipes/review-only-canary.md" ]] \
@@ -2403,7 +2455,7 @@ grep -rIlF -- "$e420_canary" "$s420" >/dev/null 2>&1 \
 # referent bytes (stage-only builds skip dpkg-deb by design).
 if command -v dpkg-deb >/dev/null 2>&1; then
     d420="$p420/e420.deb"; rm -f "$d420"
-    o="$(env EGRESSLOCK_DEB_OUT="$d420" "$DEB420" 2>&1)"; rc=$?
+    o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$d420" "$DEB420" 2>&1)"; rc=$?
     if [[ "$rc" == 0 && -f "$d420" ]]; then
         e420 pass
     else
@@ -2429,7 +2481,7 @@ mv "$p420/kit/examples/recipes" "$p420/private-recipes"
 printf '%s\n' "$e420_canary" > "$p420/private-recipes/leaked-recipe.md"
 ln -s ../../private-recipes "$p420/kit/examples/recipes"
 s420d="$p420/stage-dir-symlink"; rm -rf "$s420d"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$s420d" EGRESSLOCK_DEB_OUT="$p420/dir-symlink.deb" "$DEB420" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s420d" EGRESSLOCK_DEB_OUT="$p420/dir-symlink.deb" "$DEB420" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && e420 pass || e420 fail "dir-symlink recipes run rc 0 (rc=$rc, out: $o)"
 grep -qxF 'build-deb: skipping recipe symlink: examples/recipes' <<< "$o" \
     && e420 pass || e420 fail "examples/recipes symlink named on stderr (out: $o)"
@@ -2441,7 +2493,7 @@ grep -rIlF -- "$e420_canary" "$s420d" >/dev/null 2>&1 \
     || e420 pass
 if command -v dpkg-deb >/dev/null 2>&1; then
     d420d="$p420/dir-symlink.deb"; rm -f "$d420d"
-    o="$(env EGRESSLOCK_DEB_OUT="$d420d" "$DEB420" 2>&1)"; rc=$?
+    o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$d420d" "$DEB420" 2>&1)"; rc=$?
     [[ "$rc" == 0 && -f "$d420d" ]] \
         && e420 pass || e420 fail "dir-symlink built .deb run (rc=$rc, out: $o)"
     if [[ -f "$d420d" ]]; then
@@ -2461,13 +2513,13 @@ fi
 # fixed-input checks still pass (they follow the link), so the recipes
 # loop must detect the linked parent and skip the whole input too.
 p420x="$p420/kit-parent-link"; rm -rf "$p420x"; mkdir -p "$p420x"
-(cd "$TREE_ROOT" && tar -cf - --exclude=./.git .) | tar -xf - -C "$p420x"
+(cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target .) | tar -xf - -C "$p420x"
 mv "$p420x/examples" "$p420/private-examples"
 printf '%s\n' "$e420_canary" > "$p420/private-examples/recipes/leaked-parent-recipe.md"
 ln -s ../private-examples "$p420x/examples"
 DEB420X="$p420x/packaging/build-deb.sh"
 s420x="$p420/stage-parent-symlink"; rm -rf "$s420x"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$s420x" EGRESSLOCK_DEB_OUT="$p420/parent-symlink.deb" "$DEB420X" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s420x" EGRESSLOCK_DEB_OUT="$p420/parent-symlink.deb" "$DEB420X" 2>&1)"; rc=$?
 [[ "$rc" == 0 ]] && e420 pass || e420 fail "parent-symlink recipes run rc 0 (rc=$rc, out: $o)"
 grep -qxF 'build-deb: skipping recipe symlink: examples' <<< "$o" \
     && e420 pass || e420 fail "examples symlink named on stderr (out: $o)"
@@ -2479,7 +2531,7 @@ grep -rIlF -- "$e420_canary" "$s420x" >/dev/null 2>&1 \
     || e420 pass
 if command -v dpkg-deb >/dev/null 2>&1; then
     d420x="$p420/parent-symlink.deb"; rm -f "$d420x"
-    o="$(env EGRESSLOCK_DEB_OUT="$d420x" "$DEB420X" 2>&1)"; rc=$?
+    o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$d420x" "$DEB420X" 2>&1)"; rc=$?
     [[ "$rc" == 0 && -f "$d420x" ]] \
         && e420 pass || e420 fail "parent-symlink built .deb run (rc=$rc, out: $o)"
     if [[ -f "$d420x" ]]; then
@@ -2504,7 +2556,7 @@ a49() { assert "$@"; }
 if command -v dpkg-deb >/dev/null 2>&1 && [[ "$HAVE_BUILD_DEB" == 1 ]]; then
     p49="$STATE/egl49"; rm -rf "$p49"; mkdir -p "$p49"
     # Build under umask 077 (the defect shape).
-    o="$(env EGRESSLOCK_DEB_OUT="$p49/e2.deb" bash -c 'umask 077; bash "$1" 2>&1' _ "$TREE_ROOT/packaging/build-deb.sh")"; rc=$?
+    o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$p49/e2.deb" bash -c 'umask 077; bash "$1" 2>&1' _ "$TREE_ROOT/packaging/build-deb.sh")"; rc=$?
     if [[ "$rc" == 0 && -f "$p49/e2.deb" ]]; then
         mode="$(stat -c '%a' "$p49/e2.deb")"
         (( (8#$mode & 4) != 0 )) \
@@ -2525,9 +2577,9 @@ section_begin arc18 "ARC-18 setup-account"
 
 # --- ARC-18: setup-account ---------------------------------------------------
 a18() { assert "$@"; }
-SKIT="$TREE_ROOT/egresslock-setup"
+SKIT="$KIT_BIN_DIR/egresslock-setup"
 
-[[ -x "$SKIT" ]] && a18 pass || a18 fail "egresslock-setup is executable in git"
+[[ -x "$SKIT" ]] && a18 pass || a18 fail "egresslock-setup applet is executable in the staged kit"
 
 a18d="$STATE/a18"
 SKITP="$OPT"
@@ -3114,6 +3166,7 @@ for force in "" "--force"; do
     fi
 done
 
+if (( ! EGL704_RUST_SETUP )); then
 # 6g. EGL-418-D3: the final pre-commit classification sees a destination
 #     that appeared (non-forced, S5b) or became non-regular during
 #     staging (forced, S5a); staging is removed and the destination is
@@ -3336,16 +3389,23 @@ else
     e328 fail "staged-validation temp home is cleaned without recursion (rc=$rc, out: $o)"
 fi
 
-# 6b. Commit-failure restore: fail the install-half renames with an mv
-#     shim. The prior pair must come back byte-identically and no staging
-#     or backup directory may survive; an absent destination must not be
-#     left with a torn half. F1/R-EGL-328-3.
+else
+    skip "static-engine-bash-source" "EGL-418 import race legs inject cp/mv shell shims into the frozen Bash pair writer; the Rust writer's pre-commit rechecks and cleanup are pinned by egl-cli/egl-sys unit tests"
+fi
+
+# Shared by the 6b shim legs and the 6b-rev torn-destination control.
 rb_src="$e328d/rb.conf"
 cat > "$rb_src" <<'EOF'
 profile rbci 10.98.4.0/24
     gateway 10.98.4.2 3128 rbci-allowlist
 EOF
 printf '.new.example.test\n' > "$e328d/rbci-allowlist"
+
+if (( ! EGL704_RUST_SETUP )); then
+# 6b. Commit-failure restore: fail the install-half renames with an mv
+#     shim. The prior pair must come back byte-identically and no staging
+#     or backup directory may survive; an absent destination must not be
+#     left with a torn half. F1/R-EGL-328-3.
 rb_conf="$e328_h/.config/egresslock/rbci.conf"
 rb_al="$e328_h/.config/egresslock/rbci-allowlist"
 printf 'profile rbci 10.98.5.0/24\n' > "$rb_conf"
@@ -3438,6 +3498,10 @@ o="$(PATH="$conf_shim:$PATH" e328_run "$rb_h4" import --account u15 --from "$rb_
 [[ "$(cat "$order_marker" 2>/dev/null)" == "allowlist-installed-before-conf" ]] \
     && e328 pass || e328 fail "commit installs the allowlist before the conf (marker: $(cat "$order_marker" 2>/dev/null || echo missing))"
 
+else
+    skip "static-engine-bash-source" "EGL-328 commit-failure restore/order legs inject mv shell shims into the frozen Bash pair writer; the Rust writer's rollback/order pins live in egl-cli unit tests"
+fi
+
 # 6b-rev. Reverse torn destination (stray allowlist, no conf) is refused
 #     before any dest write; the stray allowlist is untouched. F2/
 #     R-EGL-328-9.
@@ -3455,6 +3519,7 @@ o="$(e328_run "$rb_h5" import --account u16 --from "$rb_src" 2>&1)"; rc=$?
 cmp -s "$e328d/rbci-allowlist.prior" "$rb_h5/.config/egresslock/rbci-allowlist" \
     && e328 pass || e328 fail "reverse torn refusal leaves the stray allowlist untouched"
 
+if (( ! EGL704_RUST_SETUP )); then
 # 6c. init --init-conf rename failure: the starter allowlist is created
 #     first, then the conf rename fails. EGL-433-D5: the published
 #     allowlist is never unlinked (a deny-all starter is reused on
@@ -3486,6 +3551,9 @@ if [[ "$rc" == 1 \
     e328 pass
 else
     e328 fail "failed init-conf rename leaves the published allowlist in place (rc=$rc, out: $o)"
+fi
+else
+    skip "static-engine-bash-source" "EGL-328 init-conf rename-failure leg injects an mv shell shim into the frozen Bash starter writer; the Rust publish path is pinned by egl-sys/egl-cli unit tests"
 fi
 
 # 7. Import usage surface: --from required; no --conf/--profile/--init-conf.
@@ -4164,12 +4232,12 @@ rm -rf "$STATE/a19"; mkdir -p "$a19p" "$a19h"
 # 1. install-kit deploys examples/ into the prefix (D3), root-owned files.
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$a19p/wbin" EGRESSLOCK_PATH_SBINDIR="$a19p/wsbin" \
-    "$KIT" --prefix "$a19p" >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$a19p" >/dev/null 2>&1
 [[ -f "$a19p/examples/main.conf" && -f "$a19p/examples/main-allowlist" ]] \
     && a19 pass || a19 fail "install-kit deploys examples/ (main.conf + main-allowlist)"
 # The example itself must parse under the deployed engine and list 'main'.
 a19_list="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$a19p/examples/main.conf")" \
-    "$a19p/egresslock" list 2>&1)"
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$a19p/egresslock" list 2>&1)"
 [[ "$a19_list" == *"main"* ]] \
     && a19 pass || a19 fail "shipped example conf parses and lists 'main'"
 
@@ -4206,7 +4274,7 @@ cmp -s "$a19p/examples/main.conf" "$a19_conf" \
     && a19 pass || a19 fail "--init-conf conf is byte-identical to the shipped example"
 cmp -s "$a19p/examples/main-allowlist" "$a19_al" \
     && a19 pass || a19 fail "--init-conf allowlist is byte-identical to the shipped example"
-a19_list="$(env ARCMOCK_PASSWD_HOME="$a19h" "$a19p/egresslock" list 2>&1)"
+a19_list="$(env ARCMOCK_PASSWD_HOME="$a19h" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$a19p/egresslock" list 2>&1)"
 [[ "$a19_list" == *"main"* ]] \
     && a19 pass || a19 fail "init'd conf parses and lists 'main'"
 [[ ! -e "$a19h/.config/egresslock/unit.env" ]] \
@@ -4377,6 +4445,7 @@ a19_out="$(e433_init "$e433_okh" 2>&1)"; a19_rc=$?
     && "$(stat -c %a "$e433_okh/.config/egresslock/main-allowlist")" == 600 ]] \
     && a19 pass || a19 fail "empty home still writes a regular 0600 starter pair (rc=$a19_rc, out: $a19_out)"
 
+if (( ! EGL704_RUST_SETUP )); then
 # 3c. EGL-433-D5: mv -T at both starter renames. A directory that races in
 #     at the conf path during the rename is refused, not absorbed; the
 #     published allowlist stays (never unlinked) and no temp file survives.
@@ -5040,6 +5109,9 @@ if [[ "$a19_rc" == 0 \
 else
     a19 fail "non-EEXIST ln falls back to mv -T for both halves (rc=$a19_rc, out: $a19_out)"
 fi
+else
+    skip "static-engine-bash-source" "arc19 starter-rename race/replacement legs inject cp/mv/ln shell shims into the frozen Bash --init-conf writer; the Rust writer's atomic publish/refusal paths are pinned by egl-sys/egl-cli unit tests (EGL-433/EGL-555)"
+fi
 
 # 4. EGL-325: init --from is an install-time copy into the fixed confdir,
 #    not a destination selector. The source is installed as
@@ -5088,8 +5160,12 @@ a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
 #    root-mode runuser call sites must run from the account's own home.
 #    (Static guard: the mock harness runs non-root hook mode and cannot
 #    exercise runuser directly.)
+if (( ! EGL704_RUST_SETUP )); then
 [[ "$(grep -c 'cd "\$home" && runuser' "$SKIT")" == 2 ]] \
     && a19 pass || a19 fail "both runuser calls are home-CWD wrapped (on-host chdir finding)"
+else
+    skip "static-engine-bash-source" "runuser home-CWD source pin applies to the frozen Bash setup; the Rust AccountExec chdirs to the account home (egl-sys process unit tests)"
+fi
 section_end arc19
 
 # --- EGL-38: run map, --doctor, --build-gateway ------------------------------
@@ -5099,7 +5175,7 @@ e38p="$STATE/e38/prefix"   # fresh deployed kit prefix (engine + gateway + examp
 rm -rf "$STATE/e38"; mkdir -p "$e38p"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e38p/wbin" EGRESSLOCK_PATH_SBINDIR="$e38p/wsbin" \
-    "$KIT" --prefix "$e38p" >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e38p" >/dev/null 2>&1
 [[ -f "$e38p/egresslock" && -f "$e38p/gateway/Containerfile" && -f "$e38p/examples/main.conf" ]] \
     && e38 pass || e38 fail "e38 fixture: kit deployed to $e38p"
 e38h="$STATE/e38/home/uctx"
@@ -5339,7 +5415,7 @@ mkdir -p "$e409cd" "$e409p"
 # coupling; a shard may run this section alone).
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e409u" \
     EGRESSLOCK_PATH_BINDIR="$e409p/wbin" EGRESSLOCK_PATH_SBINDIR="$e409p/wsbin" \
-    "$KIT" --prefix "$e409p" >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e409p" >/dev/null 2>&1
 [[ -f "$e409p/egresslock" && -f "$e409u/egresslock-verify@.service" ]] \
     && e409 pass || e409 fail "e409 fixture: kit deployed to $e409p with unit templates in $e409u"
 printf 'profile p1 10.99.9.0/24\n    gateway 10.99.9.2 3128 p1-allowlist\n' > "$e409d/site.conf"
@@ -5572,6 +5648,12 @@ a22() { assert "$@"; }
 DEBSH="$TREE_ROOT/packaging/build-deb.sh"
 TARSH="$TREE_ROOT/packaging/build-tarball.sh"
 p22="$STATE/a22"; rm -rf "$p22"; mkdir -p "$p22"
+# EGL-703: the host package arch the producers default to.
+case "$(uname -m)" in
+    x86_64|amd64)  test_deb_arch=amd64; other_deb_arch=arm64;  other_rust_target=aarch64-unknown-linux-musl; other_e_machine=183 ;;
+    aarch64|arm64) test_deb_arch=arm64; other_deb_arch=amd64;  other_rust_target=x86_64-unknown-linux-musl; other_e_machine=62  ;;
+    *)             test_deb_arch=""; other_deb_arch="" ;;
+esac
 
 # D4: the tarball is the self-contained kit tree (incl. uninstall-kit.sh
 # and the unit templates) + a README fragment.
@@ -5580,12 +5662,12 @@ p22="$STATE/a22"; rm -rf "$p22"; mkdir -p "$p22"
 # its artifacts are packaging/build-tarball.sh's; the f1*/AppArmor parts
 # of this counter (no packaging deps) still run.
 if [[ "$HAVE_BUILD_TARBALL" == 1 ]]; then
-t_out="$(env EGRESSLOCK_TARBALL_OUT="$p22/k.tgz" "$TARSH" 2>&1)"; t_rc=$?
+t_out="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_TARBALL_OUT="$p22/k.tgz" "$TARSH" 2>&1)"; t_rc=$?
 [[ "$t_rc" == 0 && -f "$p22/k.tgz" ]] \
     && a22 pass || a22 fail "tarball build (rc=$t_rc, out: $t_out)"
 mkdir -p "$p22/x"; tar -xzf "$p22/k.tgz" -C "$p22/x"
 for f in README.txt egresslock/install-kit.sh egresslock/uninstall-kit.sh \
-         egresslock/egresslock egresslock/egresslock-setup \
+         "egresslock/bin/$test_deb_arch/egresslock" \
          egresslock/gateway/Containerfile egresslock/gateway/security-floor \
          egresslock/examples/main.conf \
          egresslock/examples/egl-base/Containerfile \
@@ -5597,10 +5679,12 @@ for f in README.txt egresslock/install-kit.sh egresslock/uninstall-kit.sh \
     [[ -e "$p22/x/$f" ]] && a22 pass || a22 fail "tarball contains $f"
 done
 # EGL-1 flatten: the kit root is now the repo root, so the tar sweep
-# must keep shipping kit payload only — no git dir, no process files.
+# must keep shipping kit payload only — no git dir, no process files, no
+# Rust source tree (EGL-703 D2 ships prebuilt bin/<arch>/ engines instead)
+# and no frozen root Bash scripts.
 if tar -tzf "$p22/k.tgz" \
-        | grep -qE '(^|/)\.git(/|$)|egresslock/(AGENTS\.md|\.gitignore|docs/(tickets|BOARD\.md))'; then
-    a22 fail "tarball leaks repo-only process files"
+        | grep -qE '(^|/)\.git(/|$)|(^|/)egresslock/(AGENTS\.md|\.gitignore|docs/(tickets|BOARD\.md)|Cargo\.toml|Cargo\.lock|crates/|\.cargo/|packaging/|internal_docs/|\.forgejo/)|^egresslock/(egresslock|egresslock-(start|verify|setup))$'; then
+    a22 fail "tarball leaks repo-only process/source files or frozen Bash scripts"
 else
     a22 pass
 fi
@@ -5612,10 +5696,22 @@ fi
 u22="$p22/units"
 i_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u22" \
     EGRESSLOCK_PATH_BINDIR="$p22/wbin" EGRESSLOCK_PATH_SBINDIR="$p22/wsbin" \
-    bash "$p22/x/egresslock/install-kit.sh" --prefix "$p22/opt" 2>&1)"; i_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash "$p22/x/egresslock/install-kit.sh" --prefix "$p22/opt" 2>&1)"; i_rc=$?
 for f in egresslock egresslock-start egresslock-verify egresslock-setup VERSION; do
     [[ -f "$p22/opt/$f" ]] && a22 pass || a22 fail "tarball install deployed $f (rc=$i_rc, out: $i_out)"
 done
+# EGL-703 D2: one ELF + three relative applet symlinks in the prefix.
+if [[ -f "$p22/opt/egresslock" && ! -L "$p22/opt/egresslock" ]]; then
+    a22 pass
+else
+    a22 fail "tarball install deployed a real egresslock ELF"
+fi
+for applet in egresslock-start egresslock-verify egresslock-setup; do
+    [[ -L "$p22/opt/$applet" && "$(readlink "$p22/opt/$applet")" == egresslock ]] \
+        && a22 pass || a22 fail "tarball install deployed $applet -> egresslock"
+done
+[[ "$(head -c4 "$p22/opt/egresslock" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == 7f454c46 ]] \
+    && a22 pass || a22 fail "tarball install deployed an ELF engine"
 [[ -d "$p22/opt/gateway" && -f "$p22/opt/examples/main.conf" \
     && -f "$p22/opt/examples/egl-base/Containerfile" \
     && -x "$p22/opt/examples/egl-base/build-egl-base" \
@@ -5646,7 +5742,7 @@ fi
 # EGL-107-D1: staging + every staged-tree assert skip with the producer.
 if [[ "$HAVE_BUILD_DEB" == 1 ]]; then
 s_out="$(env EGRESSLOCK_DEB_KEEP_STAGE="$p22/stage" \
-    EGRESSLOCK_DEB_OUT="$p22/deb" "$DEBSH" 2>&1)"; s_rc=$?
+    EGRESSLOCK_DEB_OUT="$p22/deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 ]] && a22 pass || a22 fail "deb staging run (rc=$s_rc, out: $s_out)"
 for f in DEBIAN/control DEBIAN/postinst DEBIAN/postrm \
          usr/bin/egresslock usr/sbin/egresslock-setup \
@@ -5667,6 +5763,21 @@ for f in DEBIAN/control DEBIAN/postinst DEBIAN/postrm \
          usr/lib/systemd/system/egresslock-verify@.timer; do
     [[ -e "$p22/stage/$f" ]] && a22 pass || a22 fail "deb stage contains $f"
 done
+# EGL-703 D1: one static ELF in the libdir plus three relative applet
+# symlinks (argv[0] dispatch preserves every ExecStart/wrapper path).
+if [[ -f "$p22/stage/usr/lib/egresslock/egresslock" \
+      && ! -L "$p22/stage/usr/lib/egresslock/egresslock" ]]; then
+    a22 pass
+else
+    a22 fail "deb stage ships a real egresslock ELF (not a script/link)"
+fi
+for applet in egresslock-start egresslock-verify egresslock-setup; do
+    [[ -L "$p22/stage/usr/lib/egresslock/$applet" \
+       && "$(readlink "$p22/stage/usr/lib/egresslock/$applet")" == egresslock ]] \
+        && a22 pass || a22 fail "deb stage ships $applet -> egresslock"
+done
+[[ "$(head -c4 "$p22/stage/usr/lib/egresslock/egresslock" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == 7f454c46 ]] \
+    && a22 pass || a22 fail "deb engine has the ELF magic"
 # EGL-1 flatten / EGL-550-D9: the generated ticket board is process
 # material, not shipped; the package doc dir ships manuals only. The
 # build-deb process filters are retired (the ticket flow now lives
@@ -5715,11 +5826,147 @@ if grep -qE 'EGL-|ARC-' "$p22/stage/usr/lib/systemd/system/egresslock-verify@.se
 else
     a22 pass
 fi
+if [[ -n "$test_deb_arch" ]]; then
+    grep -qx 'Architecture: '"$test_deb_arch" "$p22/stage/DEBIAN/control" \
+        && a22 pass || a22 fail "control: Architecture is the host arch ($test_deb_arch)"
+else
+    skip "unsupported-host-arch" "control arch assert (uname -m=$(uname -m))"
+fi
 grep -q '^Package: egresslock$' "$p22/stage/DEBIAN/control" \
-    && grep -q '^Architecture: all$' "$p22/stage/DEBIAN/control" \
     && grep -q '^Depends:.*podman' "$p22/stage/DEBIAN/control" \
+    && grep -q '^Depends:.*netavark' "$p22/stage/DEBIAN/control" \
+    && grep -q '^Depends:.*nftables' "$p22/stage/DEBIAN/control" \
     && grep -q '^Depends:.*conntrack' "$p22/stage/DEBIAN/control" \
-    && a22 pass || a22 fail "control: package/arch/depends (D2; conntrack is the revocation-flush prerequisite)"
+    && a22 pass || a22 fail "control: package/depends (D2; conntrack is the revocation-flush prerequisite)"
+grep -q '^Depends:.*\bbash\b' "$p22/stage/DEBIAN/control" \
+    && a22 fail "control: Depends still carries bash (EGL-703 D1)" \
+    || a22 pass
+# R-EGL-703-2 F1: the tier-0 Multi-arch deb step must normalize dpkg-deb's
+# space-separated Depends field before its comma-adjacency checks; the raw
+# field can only ever match the first token, so a correct package read as
+# missing netavark/nftables/conntrack.
+if [[ -f "$TREE_ROOT/.forgejo/workflows/ci.yml" ]]; then
+    grep -qF 'depends="$(dpkg-deb -f "$pkg" Depends | tr -d' \
+        "$TREE_ROOT/.forgejo/workflows/ci.yml" \
+        && a22 pass || a22 fail "ci.yml multi-arch deb step normalizes Depends before the token checks (F1)"
+else
+    skip "ci-workflow absent" "F1 tier-0 Depends-normalization pin — .forgejo/workflows/ci.yml is not on this tree"
+fi
+# EGL-703 D1/R1 negative gates: a non-ELF file, a dynamically linked
+# ELF, and a wrong-arch ELF are all refused rc 2 and produce no
+# artifact. EGL-704: use a plain shell fixture rather than the retired
+# root Bash script.
+printf '#!/bin/sh\nexit 0\n' > "$p22/not-an-elf"
+chmod 0755 "$p22/not-an-elf"
+o="$(env EGRESSLOCK_BIN="$p22/not-an-elf" EGRESSLOCK_DEB_OUT="$p22/neg-script.deb" \
+    "$DEBSH" 2>&1)"; rc=$?
+[[ "$rc" == 2 && "$o" == *"not an ELF file"* && ! -e "$p22/neg-script.deb" ]] \
+    && a22 pass || a22 fail "EGL-703 build-deb refuses a shell fixture as EGRESSLOCK_BIN (rc=$rc, out: $o)"
+o="$(env EGRESSLOCK_BIN="$(type -P true)" EGRESSLOCK_DEB_OUT="$p22/neg-dynamic.deb" \
+    "$DEBSH" 2>&1)"; rc=$?
+[[ "$rc" == 2 && "$o" == *"PT_INTERP"* && ! -e "$p22/neg-dynamic.deb" ]] \
+    && a22 pass || a22 fail "EGL-703 build-deb refuses a dynamically linked ELF (rc=$rc, out: $o)"
+if [[ -n "$other_deb_arch" ]]; then
+    # Fabricated 64-byte ELF header with the OTHER supported e_machine:
+    # the arch check fires before any program-header read.
+    printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\000\000' > "$p22/wrong-arch.elf"
+    printf "\\$(printf '%03o' "$(( other_e_machine & 255 ))")\\$(printf '%03o' "$(( other_e_machine >> 8 ))")" >> "$p22/wrong-arch.elf"
+    head -c 44 /dev/zero >> "$p22/wrong-arch.elf"
+    chmod 0755 "$p22/wrong-arch.elf"
+    o="$(env EGRESSLOCK_BIN="$p22/wrong-arch.elf" EGRESSLOCK_DEB_OUT="$p22/neg-arch.deb" \
+        "$DEBSH" 2>&1)"; rc=$?
+    [[ "$rc" == 2 && "$o" == *"architecture mismatch"* && ! -e "$p22/neg-arch.deb" ]] \
+        && a22 pass || a22 fail "EGL-703 build-deb refuses a wrong-arch ELF (rc=$rc, out: $o)"
+    # The explicit target arch works: the other prebuilt target (when the
+    # toolchain has it) builds end-to-end with the matching control field.
+    if [[ -x "$TREE_ROOT/target/$other_rust_target/release/egresslock" ]]; then
+        o="$(env EGRESSLOCK_DEB_ARCH="$other_deb_arch" \
+            EGRESSLOCK_BIN="$TREE_ROOT/target/$other_rust_target/release/egresslock" \
+            EGRESSLOCK_DEB_KEEP_STAGE="$p22/stage-$other_deb_arch" \
+            EGRESSLOCK_DEB_OUT="$p22/other-$other_deb_arch.deb" \
+            "$DEBSH" 2>&1)"; rc=$?
+        [[ "$rc" == 0 \
+           && "$(grep -c '^Architecture: '"$other_deb_arch"'$' "$p22/stage-$other_deb_arch/DEBIAN/control")" == 1 \
+           && -L "$p22/stage-$other_deb_arch/usr/lib/egresslock/egresslock-verify" ]] \
+            && a22 pass || a22 fail "EGL-703 cross-arch deb ($other_deb_arch) builds (rc=$rc, out: $o)"
+    else
+        skip "cross-target-absent" "EGL-703 $other_deb_arch deb build (target/$other_rust_target not built)"
+    fi
+fi
+# R-EGL-703-2 F2: cargo honours CARGO_TARGET_DIR, so the producers must
+# read the binary back from the same directory cargo wrote (the tier-0 job
+# sets it; a full build was otherwise discarded and the run failed closed
+# with "no egresslock binary"). A fake cargo stages the fixture ELF at
+# $CARGO_TARGET_DIR/<triple>/release so the read-back path is exercised
+# without a real build.
+if [[ "$HAVE_BUILD_DEB" == 1 && "$HAVE_BUILD_TARBALL" == 1 \
+      && -n "${EGRESSLOCK_BIN:-}" && -f "$EGRESSLOCK_BIN" && -n "$test_deb_arch" ]]; then
+    f2kit="$p22/f2kit"; rm -rf "$f2kit"; mkdir -p "$f2kit"
+    # No .git / target / crates / internal_docs: the fixture must not carry
+    # a prebuilt target binary that could mask the CARGO_TARGET_DIR miss.
+    (cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target \
+        --exclude=./crates --exclude=./internal_docs .) | tar -xf - -C "$f2kit"
+    mkdir -p "$p22/f2bin"
+    cat > "$p22/f2bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+# Fake cargo: stage the fixture ELF where cargo would write it.
+set -euo pipefail
+target=""
+prev=""
+for arg in "$@"; do
+    [[ "$prev" == "--target" ]] && target="$arg"
+    prev="$arg"
+done
+[[ -n "$target" && -n "${CARGO_TARGET_DIR:-}" && -n "${EGL_F2_BIN:-}" ]]
+mkdir -p "$CARGO_TARGET_DIR/$target/release"
+cp "$EGL_F2_BIN" "$CARGO_TARGET_DIR/$target/release/egresslock"
+chmod 0755 "$CARGO_TARGET_DIR/$target/release/egresslock"
+EOF
+    chmod 0755 "$p22/f2bin/cargo"
+    f2_out="$(env -u EGRESSLOCK_BIN PATH="$p22/f2bin:$PATH" \
+        EGL_F2_BIN="$EGRESSLOCK_BIN" CARGO_TARGET_DIR="$p22/f2-target-deb" \
+        EGRESSLOCK_DEB_ARCH="$test_deb_arch" EGRESSLOCK_DEB_OUT="$p22/f2.deb" \
+        bash "$f2kit/packaging/build-deb.sh" 2>&1)"; f2_rc=$?
+    [[ "$f2_rc" == 0 && -f "$p22/f2.deb" ]] \
+        && a22 pass || a22 fail "F2 build-deb reads the CARGO_TARGET_DIR engine (rc=$f2_rc, out: $f2_out)"
+    f2i="$p22/f2-install"; rm -rf "$f2i"; mkdir -p "$f2i/units" "$f2i/wbin" "$f2i/wsbin"
+    f2i_out="$(env -u EGRESSLOCK_BIN PATH="$p22/f2bin:$PATH" \
+        EGL_F2_BIN="$EGRESSLOCK_BIN" CARGO_TARGET_DIR="$p22/f2-target-install" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$f2i/units" \
+        EGRESSLOCK_PATH_BINDIR="$f2i/wbin" EGRESSLOCK_PATH_SBINDIR="$f2i/wsbin" \
+        bash "$f2kit/install-kit.sh" --prefix "$f2i/opt" 2>&1)"; f2i_rc=$?
+    [[ "$f2i_rc" == 0 && -x "$f2i/opt/egresslock" ]] \
+        && a22 pass || a22 fail "F2 install-kit reads the CARGO_TARGET_DIR engine (rc=$f2i_rc, out: $f2i_out)"
+    f2t_out="$(env -u EGRESSLOCK_BIN PATH="$p22/f2bin:$PATH" \
+        EGL_F2_BIN="$EGRESSLOCK_BIN" CARGO_TARGET_DIR="$p22/f2-target-tarball" \
+        EGRESSLOCK_TARBALL_OUT="$p22/f2.tgz" \
+        bash "$f2kit/packaging/build-tarball.sh" 2>&1)"; f2t_rc=$?
+    if [[ "$f2t_rc" == 0 && -f "$p22/f2.tgz" ]] \
+       && tar -tzf "$p22/f2.tgz" | grep -qx "egresslock/bin/$test_deb_arch/egresslock"; then
+        a22 pass
+    else
+        a22 fail "F2 build-tarball reads the CARGO_TARGET_DIR engine (rc=$f2t_rc, out: $f2t_out)"
+    fi
+else
+    skip "f2-fixture-unavailable" "F2 CARGO_TARGET_DIR producer pins need both build scripts, an ELF engine, and a supported host arch"
+fi
+# R-EGL-703-2 F3: a relative EGRESSLOCK_BIN is verified from the caller's
+# cwd but copied after `cd` into the prefix; it must resolve once so both
+# operations read the same file.
+if [[ -n "${EGRESSLOCK_BIN:-}" && -f "$EGRESSLOCK_BIN" ]]; then
+    f3="$p22/f3"; rm -rf "$f3"; mkdir -p "$f3/relbin" "$f3/units" "$f3/wbin" "$f3/wsbin"
+    cp "$EGRESSLOCK_BIN" "$f3/relbin/egresslock"
+    chmod 0755 "$f3/relbin/egresslock"
+    f3_out="$( (cd "$f3" && env EGRESSLOCK_BIN="relbin/egresslock" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$f3/units" \
+        EGRESSLOCK_PATH_BINDIR="$f3/wbin" EGRESSLOCK_PATH_SBINDIR="$f3/wsbin" \
+        bash "$TREE_ROOT/install-kit.sh" --prefix "$f3/opt") 2>&1 )"; f3_rc=$?
+    [[ "$f3_rc" == 0 && -x "$f3/opt/egresslock" \
+       && "$(readlink "$f3/opt/egresslock-verify" 2>/dev/null)" == egresslock ]] \
+        && a22 pass || a22 fail "F3 relative EGRESSLOCK_BIN installs (rc=$f3_rc, out: $f3_out)"
+else
+    skip "f3-fixture-unavailable" "F3 relative-EGRESSLOCK_BIN pin needs an ELF engine"
+fi
 # Verification gate: no site names anywhere in the package.
 if grep -RIl 'home\.arpa' "$p22/stage" >/dev/null 2>&1; then
     a22 fail "deb stage leaks site names (arc22 verification)"
@@ -5750,7 +5997,7 @@ grep -q '/opt/egresslock/egresslock' "$p22/stage/DEBIAN/postinst" \
 # (no <stage>/egresslock nesting), and an absent path is a plain copy.
 k433="$p22/egl433"; rm -rf "$k433"; mkdir -p "$k433"
 mkdir -p "$k433/nonempty"; printf 'thesis\n' > "$k433/nonempty/thesis.txt"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/nonempty" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$k433/nonempty" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE must be absent or an empty real directory: $k433/nonempty"* \
     && "$o" == *"nothing was written to $k433/nonempty"* \
@@ -5758,14 +6005,14 @@ o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/nonempty" EGRESSLOCK_DEB_OUT="$k433/x.
     && ! -e "$k433/nonempty/DEBIAN" && ! -e "$k433/nonempty/usr" ]] \
     && a22 pass || a22 fail "EGL-433 keep-stage refuses a non-empty caller dir, contents intact (rc=$rc, out: $o)"
 printf 'precious\n' > "$k433/regular-file"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/regular-file" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$k433/regular-file" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"must be absent or an empty real directory: $k433/regular-file"* \
     && "$(cat "$k433/regular-file")" == "precious" ]] \
     && a22 pass || a22 fail "EGL-433 keep-stage refuses a regular file, bytes intact (rc=$rc, out: $o)"
 mkdir -p "$k433/empty-target"
 ln -s "$k433/empty-target" "$k433/link"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/link" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$k433/link" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE is a symbolic link: $k433/link"* \
     && "$o" == *"the link points to $k433/empty-target; nothing was written to $k433/link."* \
@@ -5774,10 +6021,10 @@ o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/link" EGRESSLOCK_DEB_OUT="$k433/x.deb"
     && -z "$(ls -A "$k433/empty-target")" ]] \
     && a22 pass || a22 fail "EGL-433 keep-stage refuses a symlink to an empty dir, link intact (rc=$rc, out: $o)"
 mkdir -p "$k433/good"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/good" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$k433/good" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 && -f "$k433/good/DEBIAN/control" && ! -e "$k433/good/egresslock" ]] \
     && a22 pass || a22 fail "EGL-433 keep-stage accepts an empty real dir, stage root not nested (rc=$rc, out: $o)"
-o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$k433/fresh" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$k433/fresh" EGRESSLOCK_DEB_OUT="$k433/x.deb" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 && -f "$k433/fresh/DEBIAN/control" ]] \
     && a22 pass || a22 fail "EGL-433 keep-stage still creates an absent stage (rc=$rc, out: $o)"
 # EGL-433-D4/B1: classify the LEXICAL destination, never the literal
@@ -5790,7 +6037,7 @@ rm -rf "$e433_lex_root"; mkdir -p "$e433_lex_root"
 mkdir -p "$e433_lex_root/protected/egresslock/usr/lib/egresslock"
 printf 'protected sentinel\n' > "$e433_lex_root/protected/egresslock/usr/lib/egresslock/egresslock"
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/missing/../protected" \
-    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE must be absent or an empty real directory: $e433_lex_root/missing/../protected"* \
     && "$o" == *"the value resolves to $e433_lex_root/protected;"* \
@@ -5801,7 +6048,7 @@ o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/missing/../protected" \
 # A `..` alias to a regular file is refused too (never a copy into it).
 printf 'regular sentinel\n' > "$e433_lex_root/prot-file"
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/absent-f/../prot-file" \
-    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"must be absent or an empty real directory: $e433_lex_root/absent-f/../prot-file"* \
     && "$(cat "$e433_lex_root/prot-file")" == "regular sentinel" \
@@ -5813,7 +6060,7 @@ o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/absent-f/../prot-file" \
 mkdir -p "$e433_lex_root/empty-target"
 ln -s "$e433_lex_root/empty-target" "$e433_lex_root/empty-link"
 out_ln="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/missing/../empty-link" \
-    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$out_ln" == *"must be absent or an empty real directory: $e433_lex_root/missing/../empty-link"* \
     && "$out_ln" == *"the value resolves to $e433_lex_root/empty-link;"* \
@@ -5825,7 +6072,7 @@ out_ln="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/missing/../empty-link" \
 # `..` alias to an absent leaf: the tree lands at the lexical path and
 # the literal alias component is never created.
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/missing/../fresh" \
-    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 && -f "$e433_lex_root/fresh/DEBIAN/control" \
     && ! -e "$e433_lex_root/missing" ]] \
     && a22 pass || a22 fail "EGL-433 keep-stage creates only the lexical absent leaf (rc=$rc, out: $o)"
@@ -5845,7 +6092,7 @@ exec "$e433_real_mkdir" "\$@"
 EOF
 chmod +x "$e433_mkshim/mkdir"
 o="$(PATH="$e433_mkshim:$PATH" EGRESSLOCK_DEB_KEEP_STAGE="$e433_lex_root/racer" \
-    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_lex_root/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"must be absent or an empty real directory: $e433_lex_root/racer"* \
     && "$(cat "$e433_lex_root/racer/racing.txt")" == "racing writer" \
@@ -5865,7 +6112,7 @@ printf 'newline stage sentinel\n' > "$e433_nl_stage/thesis.txt"
 chmod 700 "$e433_nl_sib"
 printf -v e433_nl_qstage '%q' "$e433_nl_stage"
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_nl_stage" \
-    EGRESSLOCK_DEB_OUT="$e433_nl/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_nl/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE must be absent or an empty real directory: $e433_nl_qstage"* \
     && "$(cat "$e433_nl_stage/thesis.txt")" == "newline stage sentinel" \
@@ -5881,7 +6128,7 @@ e433_nl_psib="$e433_nl/parent"
 mkdir -p "$e433_nl_psib"
 printf 'parent sibling sentinel\n' > "$e433_nl_psib/keep.txt"
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_nl_parent/fresh" \
-    EGRESSLOCK_DEB_OUT="$e433_nl/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_nl/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 \
     && -f "$e433_nl_parent/fresh/DEBIAN/control" \
     && ! -e "$e433_nl_psib/fresh" && ! -e "$e433_nl_psib/DEBIAN" \
@@ -5904,7 +6151,7 @@ exit 1
 EOF
 chmod +x "$e433_f1pshim/realpath"
 o="$(PATH="$e433_f1pshim:$PATH" EGRESSLOCK_DEB_KEEP_STAGE="$e433_f1p/literal" \
-    EGRESSLOCK_DEB_OUT="$e433_f1p/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_f1p/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE must be absent or an empty real directory: $e433_f1p/literal"* \
     && -z "$(ls -A "$e433_f1p/emitted-empty")" \
@@ -5932,7 +6179,7 @@ exec "$e433_real_dirname" "\$@"
 EOF
 chmod +x "$e433_f1dshim/dirname"
 o="$(PATH="$e433_f1dshim:$PATH" EGRESSLOCK_DEB_KEEP_STAGE="$e433_f1d/base/fresh" \
-    EGRESSLOCK_DEB_OUT="$e433_f1d/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_f1d/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"must be absent or an empty real directory: $e433_f1d/base/fresh"* \
     && "$(cat "$e433_f1d/emitted-parent/sentinel")" == "emitted parent sentinel" \
@@ -5954,7 +6201,7 @@ exit 1
 EOF
 chmod +x "$e433_f1lshim/readlink"
 o="$(PATH="$e433_f1lshim:$PATH" EGRESSLOCK_DEB_KEEP_STAGE="$e433_f1l/link" \
-    EGRESSLOCK_DEB_OUT="$e433_f1l/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_f1l/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE is a symbolic link: $e433_f1l/link"* \
     && "$o" != *"the link points to"* \
@@ -5972,7 +6219,7 @@ printf 'physical sentinel\n' > "$e433_f5/physical/stage/sentinel"
 ln -s "$e433_f5/physical/child" "$e433_f5/lexical/link"
 printf -v e433_f5_qlex '%q' "$e433_f5/lexical/stage"
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_f5/lexical/link/../stage" \
-    EGRESSLOCK_DEB_OUT="$e433_f5/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_f5/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 \
     && -f "$e433_f5/lexical/stage/DEBIAN/control" \
     && "$(cat "$e433_f5/physical/stage/sentinel")" == "physical sentinel" \
@@ -5984,7 +6231,7 @@ e433_f5m="$e433_f5/meta ap'stage"
 mkdir -p "$e433_f5m"
 printf -v e433_f5_qm '%q' "$e433_f5m"
 o="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e433_f5m" \
-    EGRESSLOCK_DEB_OUT="$e433_f5/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e433_f5/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 && -f "$e433_f5m/DEBIAN/control" \
     && "$o" == *"build-deb: staged tree copied to $e433_f5_qm (not built)"* \
     && "$(printf '%s\n' "$o" | grep -c 'staged tree copied to')" == 1 ]] \
@@ -6012,7 +6259,7 @@ EOF
 chmod +x "$e555_ks1/shim/stat"
 printf -v e555_ks1_qstage '%q' "$e555_ks1/stage"
 o="$(PATH="$e555_ks1/shim:$PATH" EGRESSLOCK_DEB_KEEP_STAGE="$e555_ks1/stage" \
-    EGRESSLOCK_DEB_OUT="$e555_ks1/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e555_ks1/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 2 \
     && "$o" == *"build-deb: refusing: EGRESSLOCK_DEB_KEEP_STAGE changed while the staged tree was checked: $e555_ks1_qstage"* \
     && "$o" == *"nothing was copied to $e555_ks1_qstage"* \
@@ -6040,7 +6287,7 @@ EOF
 chmod +x "$e555_ks2/shim/cp"
 printf -v e555_ks2_qstage '%q' "$e555_ks2/stage"
 o="$(PATH="$e555_ks2/shim:$PATH" EGRESSLOCK_DEB_KEEP_STAGE="$e555_ks2/stage" \
-    EGRESSLOCK_DEB_OUT="$e555_ks2/x.deb" "$DEBSH" 2>&1)"; rc=$?
+    EGRESSLOCK_DEB_OUT="$e555_ks2/x.deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; rc=$?
 [[ "$rc" == 0 \
     && "$o" == *"build-deb: staged tree copied to $e555_ks2_qstage (not built)"* \
     && -L "$e555_ks2/stage" \
@@ -6061,7 +6308,7 @@ mkdir -p "$f1/debunits" "$f1/libdir" "$f1/home/uacct/.config"
 sed "s|__EGRESSLOCK_PREFIX__|$f1/libdir|g" \
     "$TREE_ROOT/systemd/egresslock-verify@.service" \
     > "$f1/debunits/egresslock-verify@.service"
-install -m 0755 "$TREE_ROOT/egresslock" "$f1/libdir/egresslock"
+install -m 0755 "$EGRESSLOCK_BIN" "$f1/libdir/egresslock"
 f1_out="$(env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_DEB_UNIT_DIR="$f1/debunits" EGRESSLOCK_ACCOUNT_HOME="$f1/home/uacct" \
     "$SKIT" --account uacct --init-conf 2>&1)"; f1_rc=$?
@@ -6086,7 +6333,7 @@ sed "s|__EGRESSLOCK_PREFIX__|$f1s/opt-dead|g" \
 sed "s|__EGRESSLOCK_PREFIX__|$f1s/libdir|g" \
     "$TREE_ROOT/systemd/egresslock-verify@.service" \
     > "$f1s/debunits/egresslock-verify@.service"
-install -m 0755 "$TREE_ROOT/egresslock" "$f1s/libdir/egresslock"
+install -m 0755 "$EGRESSLOCK_BIN" "$f1s/libdir/egresslock"
 f1s_out="$(env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_DEB_UNIT_DIR="$f1s/debunits" EGRESSLOCK_ACCOUNT_HOME="$f1s/home/uacct" \
     EGRESSLOCK_DEFAULT_UNIT_DIR="$f1s/etcunits" \
@@ -6131,8 +6378,8 @@ sed "s|__EGRESSLOCK_PREFIX__|$f1w/opt-live|g" \
 sed "s|__EGRESSLOCK_PREFIX__|$f1w/libdir|g" \
     "$TREE_ROOT/systemd/egresslock-verify@.service" \
     > "$f1w/debunits/egresslock-verify@.service"
-install -m 0755 "$TREE_ROOT/egresslock" "$f1w/opt-live/egresslock"
-install -m 0755 "$TREE_ROOT/egresslock" "$f1w/libdir/egresslock"
+install -m 0755 "$EGRESSLOCK_BIN" "$f1w/opt-live/egresslock"
+install -m 0755 "$EGRESSLOCK_BIN" "$f1w/libdir/egresslock"
 f1w_out="$(env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_DEB_UNIT_DIR="$f1w/debunits" EGRESSLOCK_ACCOUNT_HOME="$f1w/home/uacct" \
     EGRESSLOCK_DEFAULT_UNIT_DIR="$f1w/etcunits" \
@@ -6148,8 +6395,8 @@ printf 'opt-live\n' > "$f1w/opt-live/.engine-marker"
 # gone — it re-tested dpkg-deb's packaging contract, not product state;
 # the staged-tree asserts + this build smoke own the evidence.
 if command -v dpkg-deb >/dev/null 2>&1 && [[ "$HAVE_BUILD_DEB" == 1 ]]; then
-    d_out="$(env EGRESSLOCK_DEB_OUT="$p22/egresslock_test_all.deb" "$DEBSH" 2>&1)"; d_rc=$?
-    [[ "$d_rc" == 0 && -f "$p22/egresslock_test_all.deb" ]] \
+    d_out="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$p22/egresslock_test_${test_deb_arch:-host}.deb" "$DEBSH" 2>&1)"; d_rc=$?
+    [[ "$d_rc" == 0 && -f "$p22/egresslock_test_${test_deb_arch:-host}.deb" ]] \
         && a22 pass || a22 fail "dpkg-deb build smoke (rc=$d_rc, out: $d_out)"
 elif [[ "$HAVE_BUILD_DEB" == 0 ]]; then
     skip "$PKG_SKIP_TAG" "ARC-22 dpkg-deb smoke — packaging/build-deb.sh is not on this tree (extracted kit)"
@@ -6173,6 +6420,18 @@ printf '/usr/bin/pasta (enforce)\n' > "$aa22/profiles.nopodman"
 # podman profile.
 printf '/usr/bin/pasta (enforce)\npodman//null-/usr/bin/crun (complain)\npodman//null-/usr/bin/podman (complain)\n' > "$aa22/profiles.hats"
 printf '/usr/bin/other (enforce)\n' > "$aa22/profiles.none"
+# EGL-647: the noble shape — podman labeled, no pasta line at all (the
+# noble pasta package ships no AppArmor profile and podman 4 uses
+# slirp4netns). Readable listing -> pasta enforce state 1.
+printf 'podman (unconfined)\n' > "$aa22/profiles.noble"
+# EGL-659: kernel-module fixtures for the presence probe. Every leg that
+# claims state 3 or an unreadable listing pins one of these, so no leg
+# measures the CI host's kernel (module absent / N / Y / present-but-
+# unreadable). module-absent is deliberately never created.
+mkdir -p "$aa22/module-enabled/parameters" "$aa22/module-disabled/parameters" \
+    "$aa22/module-unknown/parameters"
+printf 'Y\n' > "$aa22/module-enabled/parameters/enabled"
+printf 'N\n' > "$aa22/module-disabled/parameters/enabled"
 cat > "$aa22/bin/aa-status" <<'EOF'
 #!/usr/bin/env bash
 [[ "${1:-}" == "--enabled" ]] && exit 0
@@ -6228,6 +6487,7 @@ cp "$TREE_ROOT/apparmor/usr.bin.pasta.local" "$aa22/share/apparmor/"
 printf '/usr/bin/pasta {\n  #include <local/usr.bin.pasta>\n}\n' > "$aa22/aad/usr.bin.pasta"
 run_aa() { env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-enabled" \
     EGRESSLOCK_APPARMOR_PROFILES="${AA_PROFILES:-$aa22/profiles}" "$SKIT" "$@"; }
 : > "$STATE/apparmor.log"
 
@@ -6270,20 +6530,34 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
 [[ "$rc" == 0 && "$o" == *"pasta not enforced; skipping"* ]] \
     && a22 pass || a22 fail "D3 known-not-enforced skip path (rc=$rc, out: $o)"
 
-# 4b. AppArmor not enabled at all: skip rc 0 (no profiles, no aa-status).
-#     EGL-80-L5: pin the profiles path to an absent file and shadow the
-#     host's real aa-status (which may exist and succeed) with the
-#     failing stub, so state 3 is deterministic on any host.
+# 4b. No AppArmor module at all: skip rc 0, named "not installed"
+#     (EGL-659 / D7). Pin the profiles path to an absent file, shadow the
+#     host's real aa-status with the failing stub and point the module
+#     probe at the never-created fixture, so "absent" is deterministic
+#     on any host.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin-noaa:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-absent" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-add 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"AppArmor: not enabled; skipping"* ]] \
-    && a22 pass || a22 fail "D3 apparmor-not-enabled skip path (rc=$rc, out: $o)"
+[[ "$rc" == 0 && "$o" == *"AppArmor: not installed; skipping"* \
+    && "$o" != *"not enabled; skipping"* ]] \
+    && a22 pass || a22 fail "EGL-659 no-module skip path (rc=$rc, out: $o)"
+
+# 4b2. AppArmor module present but disabled (parameters/enabled=N):
+#      skip rc 0, keeping the installed-but-disabled vocabulary.
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin-noaa:$PATH" \
+    EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-disabled" \
+    EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-add 2>&1)"; rc=$?
+[[ "$rc" == 0 && "$o" == *"AppArmor: not enabled; skipping"* \
+    && "$o" != *"not installed; skipping"* ]] \
+    && a22 pass || a22 fail "EGL-659 disabled-module skip path (rc=$rc, out: $o)"
 
 # 4c. EGL-22-D2: enforcement UNKNOWN (unreadable listing, aa-status on):
 #     apply refuses rc 1 — never skip on unknown.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-enabled" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-add 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"cannot determine whether pasta is AppArmor-enforced"* \
     && "$o" == *"($aa22/nosuchprofiles unreadable by this user"* ]] \
@@ -6297,27 +6571,75 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
 mkdir -p "$aa22/profiles-dir"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-enabled" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles-dir" "$SKIT" --apparmor-check 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"pasta enforcement: unknown"* && "$o" != *"NOT enforced"* ]] \
     && a22 pass || a22 fail "D3 grep-read-error -> unknown, not NOT enforced (rc=$rc, out: $o)"
 
-# 4e. R-EGL-22-1 Finding 1 test gap: --apparmor-check on state 3
-#     (AppArmor not enabled) must PRINT `AppArmor: not enabled` and the
-#     rest, rc 1 — not abort silently under set -e.
-#     EGL-80-L5: failing aa-status stub on PATH (the host's real
-#     aa-status may exist and report enabled -> state 2, not 3).
+# 4e. EGL-659: --apparmor-check on a host with NO AppArmor module must
+#     state the fact and exit 0 — not abort under set -e and not report
+#     CHECK UNKNOWN. The absent module fixture + failing aa-status stub
+#     make it deterministic on any host; the empty profile dir proves the
+#     missing-profile detail stays as evidence without setting rc.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin-noaa:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad-empty" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-absent" \
+    EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-check 2>&1)"; rc=$?
+[[ "$rc" == 0 && "$o" == *"AppArmor: not installed (no AppArmor in this kernel)"* \
+    && "$o" == *"pasta enforcement: n/a"* \
+    && "$o" == *"podman label: unlabeled (no AppArmor on this host)"* \
+    && "$o" == *"pasta amendment: not required on this host (no AppArmor on this host)"* \
+    && "$o" == *"pasta profile: missing file"* \
+    && "$o" == *"Summary: CHECK OK (AppArmor patch not needed)"* \
+    && "$o" != *"CHECK UNKNOWN"* ]] \
+    && a22 pass || a22 fail "EGL-659 no-module doctor: fact, rc 0, CHECK OK (rc=$rc, out: $o)"
+
+# 4e2. EGL-659: the module is installed but disabled (parameters/enabled
+#      reads N) — distinct wording, same no-amendment verdict rc 0.
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin-noaa:$PATH" \
+    EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad-empty" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-disabled" \
+    EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-check 2>&1)"; rc=$?
+[[ "$rc" == 0 && "$o" == *"AppArmor: installed, but not enabled"* \
+    && "$o" == *"pasta enforcement: n/a"* \
+    && "$o" == *"podman label: unlabeled (AppArmor not enabled)"* \
+    && "$o" == *"pasta amendment: not required on this host (AppArmor not enabled)"* \
+    && "$o" == *"Summary: CHECK OK (AppArmor patch not needed)"* ]] \
+    && a22 pass || a22 fail "EGL-659 disabled-module doctor: distinct wording, rc 0 (rc=$rc, out: $o)"
+
+# 4e3. EGL-659 failure-mode R1: module directory present but its
+#      parameter unreadable and no aa-status proof must NOT be called
+#      "not installed" or green — state 3/unknown stays CHECK UNKNOWN
+#      rc 1.
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin-noaa:$PATH" \
+    EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad-empty" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-unknown" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-check 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"AppArmor: not enabled"* \
-    && "$o" == *"pasta enforcement: n/a"* \
-    && "$o" == *"pasta profile: missing file"* ]] \
-    && a22 pass || a22 fail "R-EGL-22-1 F1 doctor state 3 prints, rc 1 (rc=$rc, out: $o)"
+    && "$o" != *"not installed"* \
+    && "$o" == *"Summary: CHECK UNKNOWN"* ]] \
+    && a22 pass || a22 fail "EGL-659 unverified kernel state stays CHECK UNKNOWN rc 1 (rc=$rc, out: $o)"
+
+# 4e4. EGL-659 failure-mode R1 (the aa-status fallback): the module
+#      directory is absent because /sys is restricted, but aa-status
+#      reports AppArmor enabled. "absent" requires BOTH the module dir
+#      missing AND aa-status failing, so this stays UNKNOWN rc 1 — never
+#      "not installed", never CHECK OK.
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
+    EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad-empty" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-absent" \
+    EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-check 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"pasta enforcement: unknown"* \
+    && "$o" != *"not installed"* \
+    && "$o" == *"Summary: CHECK UNKNOWN"* \
+    && "$o" != *"CHECK OK"* ]] \
+    && a22 pass || a22 fail "EGL-659 R1 aa-status-enabled fallback stays UNKNOWN rc 1 (rc=$rc, out: $o)"
 
 # 4f. R-EGL-22-1 Finding 1 test gap: --apparmor-check on state 2
 #     (enforcement unknown) must PRINT `enforcement unknown`, rc 1.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-enabled" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/nosuchprofiles" "$SKIT" --apparmor-check 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"pasta enforcement: unknown"* ]] \
     && a22 pass || a22 fail "R-EGL-22-1 F1 doctor state 2 prints, rc 1 (rc=$rc, out: $o)"
@@ -6382,20 +6704,22 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
 #     verdict condition unknown — NEVER a "not needed" claim (D39-3).
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-enabled" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles-dir" "$SKIT" --apparmor-check 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"podman label: unknown"* \
     && "$o" == *"pasta amendment: condition unknown"* \
     && "$o" != *"not needed"* ]] \
     && a22 pass || a22 fail "EGL-39 unknown listing -> no not-needed claim (rc=$rc, out: $o)"
 
-# 4l. Unlabeled-listing doctor on a pasta-NOT-enforced host: verdict
-#     not needed (pasta not enforced), rc 1 — the EGL-29-D1 pair's rc
-#     table is frozen; only the absent-rule rc changed (D39-4).
+# 4l. Doctor on a pasta-NOT-enforced host: verdict not needed (pasta
+#     not enforced), rc 0 and CHECK OK (EGL-647 / D1 — the known
+#     not-required state no longer sets the enforcement pair's rc).
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles.none" "$SKIT" --apparmor-check 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"pasta amendment: not required on this host (pasta not enforced)"* ]] \
-    && a22 pass || a22 fail "EGL-39 pasta-not-enforced verdict, pair rc frozen (rc=$rc, out: $o)"
+[[ "$rc" == 0 && "$o" == *"pasta amendment: not required on this host (pasta not enforced)"* \
+    && "$o" == *"Summary: CHECK OK (AppArmor patch not needed)"* ]] \
+    && a22 pass || a22 fail "EGL-647 pasta-not-enforced verdict -> OK not needed rc 0 (rc=$rc, out: $o)"
 
 # 4m. Apply on a KNOWN-unlabeled host still applies (D39-1) and prints
 #     the no-effect note (EGL-200 M5); the labeled path never does.
@@ -6747,7 +7071,7 @@ elif [[ ! -d "$TREE_ROOT/.git" ]]; then
     skip "git-metadata absent" "EGL-27 tarball stamp assert needs .git metadata (absent in exported/staged trees); build-tarball falls back to 'unknown' by design"
 else
     t27_rc=0
-    env EGRESSLOCK_TARBALL_OUT="$b27/k.tgz" "$TARSH" >"$b27/log" 2>&1 || t27_rc=$?
+    env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_TARBALL_OUT="$b27/k.tgz" "$TARSH" >"$b27/log" 2>&1 || t27_rc=$?
     # EGL-164: the live-base pin derives from VERSION_BASE — a bump
     # needs no test edit here.
     base164="$(tr -d ' \t\n' < "$TREE_ROOT/VERSION_BASE" 2>/dev/null || true)"
@@ -6862,11 +7186,15 @@ o390_neg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 # EGL-491-D7: equal modulo the ignored-hook warnings, which are pinned.
 o390_ctls="$(printf '%s\n' "$o390_ctl" | strip_egl491_warnings)"
 o390_negs="$(printf '%s\n' "$o390_neg" | strip_egl491_warnings)"
+if (( ! EGL704_RUST_SETUP )); then
 [[ "$rc390_neg" == "$rc390_ctl" && "$o390_negs" == "$o390_ctls" \
     && "$o390_neg" == *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
     && "$o390_ctl" == *"EGRESSLOCK_APPARMOR_D is set but ignored"* \
     && "$o390_ctl" != *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored"* ]] \
     && a22 pass || a22 fail "EGL-390 profiles hook ignored on a root check without the test flag (rc=$rc390_neg, out: $o390_neg)"
+else
+    skip "static-engine-bash-source" "EGL-390 fake-root check drives the frozen Bash id -u seam; the Rust applet reads the kernel euid, and its hook-ignore matrix is pinned by egl-cli setup unit tests"
+fi
 # Test mode honors the same fixture (the positive control for the row above).
 o390_pos="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     PATH="$aa390:$aa22/bin:$PATH" EGRESSLOCK_SHARE="$aa22/share" \
@@ -6887,11 +7215,15 @@ o390_aneg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 # EGL-491-D7: equal modulo the ignored-hook warnings, which are pinned.
 o390_actls="$(printf '%s\n' "$o390_actl" | strip_egl491_warnings)"
 o390_anegs="$(printf '%s\n' "$o390_aneg" | strip_egl491_warnings)"
+if (( ! EGL704_RUST_SETUP )); then
 [[ "$rc390_aneg" == "$rc390_actl" && "$o390_anegs" == "$o390_actls" \
     && "$o390_aneg" == *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
     && "$o390_actl" == *"EGRESSLOCK_APPARMOR_D is set but ignored"* \
     && "$o390_actl" != *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored"* ]] \
     && a22 pass || a22 fail "EGL-390 profiles hook does not steer a root add without the test flag (rc=$rc390_aneg, out: $o390_aneg)"
+else
+    skip "static-engine-bash-source" "EGL-390 fake-root add drives the frozen Bash id -u seam; the Rust applet reads the kernel euid, and its hook-ignore matrix is pinned by egl-cli setup unit tests"
+fi
 # R-EGL-390-2 F3: the unknown-listing refuse names the RESOLVED listing,
 # not a fresh env expansion. Fake root plus a grep stub that reproduces
 # the documented EACCES on the kernel listing (the suite's directory
@@ -6924,10 +7256,14 @@ o390_ref="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
     PATH="$aa390p:$aa22/bin:$PATH" \
     EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles-dir" "$SKIT" --apparmor-add 2>&1)"; rc390_ref=$?
+if (( ! EGL704_RUST_SETUP )); then
 [[ "$rc390_ref" == 1 \
     && "$o390_ref" == *"(/sys/kernel/security/apparmor/profiles unreadable by this user"* \
     && "$o390_ref" != *"$aa22/profiles-dir"* ]] \
     && a22 pass || a22 fail "EGL-390 unknown-listing refuse names the resolved kernel path, never the fixture (rc=$rc390_ref, out: $o390_ref)"
+else
+    skip "static-engine-bash-source" "EGL-390 fake-root unknown-listing leg drives the frozen Bash id -u seam; the Rust resolver is pinned by egl-cli setup unit tests"
+fi
 # Root account preamble: same rule (the hint is driven by the listing read).
 o390_pctl="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_APPARMOR_PROFILES \
     PATH="$aa390:$aa22/bin:$PATH" \
@@ -6943,13 +7279,18 @@ o390_pneg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 # PROFILES warning is the one it must add.
 o390_pctls="$(printf '%s\n' "$o390_pctl" | strip_egl491_warnings)"
 o390_pnegs="$(printf '%s\n' "$o390_pneg" | strip_egl491_warnings)"
+if (( ! EGL704_RUST_SETUP )); then
 [[ "$rc390_pneg" == "$rc390_pctl" && "$o390_pnegs" == "$o390_pctls" \
     && "$o390_pneg" == *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
     && "$o390_pctl" != *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored"* ]] \
     && a22 pass || a22 fail "EGL-390 profiles hook does not steer a root account preamble (rc=$rc390_pneg, out: $o390_pneg)"
+else
+    skip "static-engine-bash-source" "EGL-390 fake-root account preamble drives the frozen Bash id -u seam; the Rust preamble is pinned by egl-cli setup unit tests"
+fi
 # Test mode honors the fixture on the preamble (positive control).
 o390_ppos="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     PATH="$aa390:$aa22/bin:$PATH" EGRESSLOCK_SHARE="$aa22/share" \
+    EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
     EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" \
     "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc390_ppos=$?
@@ -6966,25 +7307,25 @@ ik39="$STATE/ik39"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_UNIT_DIR="$ik39/units" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" EGRESSLOCK_PATH_BINDIR="$ik39/wbin" EGRESSLOCK_PATH_SBINDIR="$ik39/wbin" \
-    "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"AppArmor: podman labeled; confirm pasta compatibility: sudo $ik39/opt/egresslock-setup apparmor check"* ]] \
     && a39 pass || a39 fail "EGL-39 install-kit labeled advisory (rc=$rc, out: $o)"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_UNIT_DIR="$ik39/units" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles.nopodman" EGRESSLOCK_PATH_BINDIR="$ik39/wbin" EGRESSLOCK_PATH_SBINDIR="$ik39/wbin" \
-    "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"AppArmor: this host's podman is not confined by AppArmor, so no extra AppArmor rule is needed — no action needed."* ]] \
     && a39 pass || a39 fail "EGL-39 install-kit unlabeled advisory (rc=$rc, out: $o)"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_UNIT_DIR="$ik39/units" \
     EGRESSLOCK_APPARMOR_PROFILES="$ik39/no-such-profiles" EGRESSLOCK_PATH_BINDIR="$ik39/wbin" EGRESSLOCK_PATH_SBINDIR="$ik39/wbin" \
-    "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" != *"AppArmor:"* ]] \
     && a39 pass || a39 fail "EGL-39 install-kit silent on UNKNOWN (rc=$rc, out: $o)"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_UNIT_DIR="$ik39/units" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles.hats" EGRESSLOCK_PATH_BINDIR="$ik39/wbin" EGRESSLOCK_PATH_SBINDIR="$ik39/wbin" \
-    "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$ik39/opt" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"AppArmor: this host's podman is not confined by AppArmor, so no extra AppArmor rule is needed — no action needed."* ]] \
     && a39 pass || a39 fail "EGL-39 install-kit hats do not count as labeled (rc=$rc, out: $o)"
 # EGL-390: the installer's advisory read is test-mode only. That leg —
@@ -7179,7 +7520,7 @@ chmod +x "$e434_fakeroot/id"
 e434_mkprefix() { # <dir>
     local p="$1"
     mkdir -p "$p/gateway"
-    install -m 0755 "$TREE_ROOT/egresslock" "$p/egresslock"
+    install -m 0755 "$EGRESSLOCK_BIN" "$p/egresslock"
     : > "$p/egresslock-verify"
     : > "$p/VERSION"
     : > "$p/gateway/Containerfile"
@@ -7287,7 +7628,7 @@ exec env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 EOF
 chmod +x "$e434i/run.sh"
 if command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
-    e434o="$(unshare -rm bash "$e434i/run.sh" "$e434i" "$KIT" 2>&1)"; e434rc=$?
+    e434o="$(EGRESSLOCK_BIN="$EGRESSLOCK_BIN" unshare -rm bash "$e434i/run.sh" "$e434i" "$KIT" 2>&1)"; e434rc=$?
     [[ "$e434rc" == 0 \
         && "$e434o" == *"successfully installed! kit is at: $e434i/opt"* \
         && -f "$e434i/default-units/egresslock-verify@.service" \
@@ -7309,7 +7650,7 @@ fi
 e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_UNIT_DIR="$e434i/hook-units" \
     EGRESSLOCK_PATH_BINDIR="$e434i/hook-bin" EGRESSLOCK_PATH_SBINDIR="$e434i/hook-sbin" \
-    "$KIT" --prefix "$e434i/opt" 2>&1)"; e434rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434i/opt" 2>&1)"; e434rc=$?
 [[ "$e434rc" == 0 && -f "$e434i/hook-units/egresslock-verify@.service" \
     && -f "$e434i/hook-units/egresslock-verify@.timer" \
     && -f "$e434i/hook-bin/egresslock" && -f "$e434i/hook-sbin/egresslock-setup" ]] \
@@ -7331,7 +7672,7 @@ sed "s|__EGRESSLOCK_PREFIX__|$e434s/libdir|g" \
     > "$e434s/debunits/egresslock-verify@.service"
 : > "$e434s/hookunits/egresslock-verify@.timer"
 : > "$e434s/debunits/egresslock-verify@.timer"
-install -m 0755 "$TREE_ROOT/egresslock" "$e434s/libdir/egresslock"
+install -m 0755 "$EGRESSLOCK_BIN" "$e434s/libdir/egresslock"
 e434o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ACCOUNT_HOME \
     EGRESSLOCK_UNIT_DIR="$e434s/hookunits" \
     EGRESSLOCK_DEFAULT_UNIT_DIR="$e434s/no-etc-units" \
@@ -7385,7 +7726,7 @@ sed "s|__EGRESSLOCK_PREFIX__|$e434rt/hookdead|g" \
 : > "$e434rt/stale-units/egresslock-verify@.timer"
 : > "$e434rt/deb-units/egresslock-verify@.timer"
 : > "$e434rt/hook-units/egresslock-verify@.timer"
-install -m 0755 "$TREE_ROOT/egresslock" "$e434rt/live/egresslock"
+install -m 0755 "$EGRESSLOCK_BIN" "$e434rt/live/egresslock"
 cat > "$e434rt/run.sh" <<'EOF'
 #!/usr/bin/env bash
 # Inside `unshare -rm`: $1 = fixture root, $2 = egresslock-setup, $3 = mode.
@@ -7479,7 +7820,7 @@ EOF
     chmod +x "$root/run.sh"
 }
 e434_sel_ns_run() { # <root> <hook-var> <hook-value> <prefix>
-    e434_sel_out="$(unshare -rm bash "$1/run.sh" "$1" "$KIT" "$2" "$3" "$4" 2>&1)"; e434_sel_rc=$?
+    e434_sel_out="$(EGRESSLOCK_BIN="$EGRESSLOCK_BIN" unshare -rm bash "$1/run.sh" "$1" "$KIT" "$2" "$3" "$4" 2>&1)"; e434_sel_rc=$?
 }
 
 # 4. Install selectors (EGL-456-D4): UNIT_SRC / UB_BIN / DEB_LIBDIR are
@@ -7497,13 +7838,13 @@ mkdir -p "$e434sel/opt-src-neg" "$e434sel/opt-src-pos" \
 : > "$e434sel/decoy-systemd/egresslock-verify@.service"
 e434o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_UNIT_SRC="$e434sel/decoy-systemd" \
-    "$KIT" --prefix "$e434sel/opt-src-neg" 2>&1)"; e434rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-src-neg" 2>&1)"; e434rc=$?
 [[ -f "$e434sel/opt-src-neg/egresslock" && "$e434o" != *"incomplete kit tree"* \
     && "$e434o" != *"$e434sel/decoy-systemd"* ]] \
     && e434 pass || e434 fail "install ignores UNIT_SRC without the flag (rc=$e434rc, out: $e434o)"
 e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_UNIT_SRC="$e434sel/decoy-systemd" \
-    "$KIT" --prefix "$e434sel/opt-src-pos" 2>&1)"; e434rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-src-pos" 2>&1)"; e434rc=$?
 [[ "$e434rc" == 1 && "$e434o" == *"incomplete kit tree"* \
     && "$e434o" == *"(missing: systemd/egresslock-verify@.timer)"* \
     && ! -e "$e434sel/opt-src-pos/egresslock" ]] \
@@ -7526,7 +7867,7 @@ else
 fi
 e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_UB_BIN="$e434sel/ub/egresslock" \
-    "$KIT" --prefix "$e434sel/opt-ub-pos" 2>&1)"; e434rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-ub-pos" 2>&1)"; e434rc=$?
 [[ "$e434rc" == 1 \
     && "$e434o" == *"$e434sel/ub/egresslock exists and is not an egresslock kit PATH"* ]] \
     && e434 pass || e434 fail "install honors UB_BIN with the flag (deb-shape refusal; rc=$e434rc, out: $e434o)"
@@ -7546,7 +7887,7 @@ else
 fi
 e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_DEB_LIBDIR="$e434sel/libdir" \
-    "$KIT" --prefix "$e434sel/opt-deb-pos" 2>&1)"; e434rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-deb-pos" 2>&1)"; e434rc=$?
 [[ "$e434rc" == 1 \
     && "$e434o" == *"an egresslock .deb kit exists at $e434sel/libdir"* ]] \
     && e434 pass || e434 fail "install honors DEB_LIBDIR with the flag (libdir refusal; rc=$e434rc, out: $e434o)"
@@ -8056,6 +8397,7 @@ e50() { assert "$@"; }
 #    (not 2), never a "not needed" claim.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
+    EGRESSLOCK_APPARMOR_MODULE_DIR="$aa22/module-enabled" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles-dir" "$SKIT" --apparmor-check 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"Summary: CHECK UNKNOWN (run as root if apparmor policy not visible to current user)"* \
     && "$o" != *"not needed"* && "$o" != *"not required"* ]] \
@@ -8142,7 +8484,7 @@ fi
 #    EGL-107-D1: packaging files skip per-file on the extracted kit; the
 #    shipped kit scripts always assert (an absent file must not turn
 #    the grep into a vacuous pass).
-for f in "$TREE_ROOT/egresslock-setup" "$TREE_ROOT/install-kit.sh" \
+for f in "$TREE_ROOT/install-kit.sh" \
          "$TREE_ROOT/packaging/build-deb.sh" "$TREE_ROOT/packaging/build-tarball.sh" \
          "$TREE_ROOT/packaging/README.md"; do
     if [[ ! -f "$f" ]]; then
@@ -8542,7 +8884,13 @@ entries59=("egresslock-setup:-h" "egresslock-verify:-h" \
            "egresslock-setup:help")
 for entry in "${entries59[@]}"; do
     f="${entry%%:*}"; flag="${entry##*:}"
-    o="$(bash "$TREE_ROOT/$f" "$flag" 2>&1)"; rc=$?
+    # EGL-704: setup/verify are Rust multicall applets, not Bash scripts.
+    case "$f" in
+        egresslock-setup|egresslock-verify|egresslock-start|egresslock)
+            o="$("$KIT_BIN_DIR/$f" "$flag" 2>&1)"; rc=$? ;;
+        *)
+            o="$(bash "$TREE_ROOT/$f" "$flag" 2>&1)"; rc=$? ;;
+    esac
     if [[ "$rc" == 0 ]] && ! grep -qE "$k59_id_re" <<<"$o"; then
         e59 pass
     else
@@ -8614,11 +8962,11 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     && "$o" == *"CHECK OK (AppArmor patch not needed)"* ]] \
     && e60 pass || e60 fail "D60-1 unlabeled present+present -> OK not needed rc 0 (rc=$rc, out: $o)"
 
-# 4. Out-of-scope guards stay frozen (D60-2): missing pasta profile file
-#    even unlabeled -> rc 1 / FAILED incomplete; pasta-not-enforced
-#    unlabeled verdict -> rc 1 (EGL-29-D1 4l); labeled+MISSING+absent ->
-#    FAILED (patch needed) rc 1 (e50 #4); labeled+MISSING+present rule
-#    -> FAILED incomplete rc 1 (4t).
+# 4. Out-of-scope guards stay frozen (D60-2; EGL-647 amends state 1):
+#    missing pasta profile file with pasta enforced -> rc 1 / FAILED
+#    incomplete (aad60x + profiles.nopodman); labeled+MISSING+absent
+#    -> FAILED (patch needed) rc 1 (e50 #4); labeled+MISSING+present
+#    rule -> FAILED incomplete rc 1 (4t).
 mkdir -p "$aa22/aad60x"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad60x" \
@@ -8629,9 +8977,9 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles.none" "$SKIT" --apparmor-check 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"pasta amendment: not required on this host (pasta not enforced)"* \
-    && "$o" == *"Summary: CHECK FAILED (AppArmor patch incomplete)"* ]] \
-    && e60 pass || e60 fail "D60-2 pasta-not-enforced stays FAILED rc 1 (rc=$rc, out: $o)"
+[[ "$rc" == 0 && "$o" == *"pasta amendment: not required on this host (pasta not enforced)"* \
+    && "$o" == *"Summary: CHECK OK (AppArmor patch not needed)"* ]] \
+    && e60 pass || e60 fail "EGL-647 pasta-not-enforced -> OK not needed rc 0 (rc=$rc, out: $o)"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad39x" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" "$SKIT" --apparmor-check 2>&1)"; rc=$?
@@ -8644,6 +8992,20 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
 [[ "$rc" == 1 && "$o" == *"pasta local extension: MISSING"* \
     && "$o" == *"Summary: CHECK FAILED (AppArmor patch incomplete)"* ]] \
     && e60 pass || e60 fail "D60-2 labeled MISSING+present rule stays FAILED incomplete rc 1 (rc=$rc, out: $o)"
+
+# 5. EGL-647 noble shape (D1.1): empty profile dir (noble ships no pasta
+#    profile), podman labeled, no pasta line -> the missing-profile branch
+#    must NOT set rc 1 on state 1; the detail line stays and the Summary
+#    is OK not needed.
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
+    EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad647n" \
+    EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles.noble" "$SKIT" --apparmor-check 2>&1)"; rc=$?
+[[ "$rc" == 0 \
+    && "$o" == *"pasta enforcement: NOT enforced"* \
+    && "$o" == *"pasta amendment: not required on this host (pasta not enforced)"* \
+    && "$o" == *"pasta profile: missing file"* \
+    && "$o" == *"Summary: CHECK OK (AppArmor patch not needed)"* ]] \
+    && e60 pass || e60 fail "EGL-647 noble missing-profile shape -> OK not needed rc 0 (rc=$rc, out: $o)"
 
 section_end egl60
 
@@ -8659,7 +9021,7 @@ e68p="$STATE/e68/foreign"; rm -rf "$STATE/e68"; mkdir -p "$e68p/gateway"
 printf 'not a kit\n' > "$e68p/gateway/Makefile"
 e68o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68p/wbin" EGRESSLOCK_PATH_SBINDIR="$e68p/wsbin" \
-    "$KIT" --prefix "$e68p" 2>&1)"; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68p" 2>&1)"; e68_rc=$?
 [[ "$e68_rc" == 1 && "$e68o" == *"refusing to delete $e68p/gateway"* ]] \
     && e68 pass || e68 fail "foreign gateway/ refused rc 1 (rc=$e68_rc, out: $e68o)"
 [[ -f "$e68p/gateway/Makefile" && ! -e "$e68p/egresslock" && ! -e "$e68p/VERSION" \
@@ -8670,7 +9032,7 @@ e68r="$STATE/e68/foreign-recipes"; mkdir -p "$e68r/examples/recipes"
 printf 'keep\n' > "$e68r/examples/recipes/keep.txt"
 e68o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68r/wbin" EGRESSLOCK_PATH_SBINDIR="$e68r/wsbin" \
-    "$KIT" --prefix "$e68r" 2>&1)"; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68r" 2>&1)"; e68_rc=$?
 [[ "$e68_rc" == 1 && -f "$e68r/examples/recipes/keep.txt" && ! -e "$e68r/egresslock" ]] \
     && e68 pass || e68 fail "foreign recipes/ refused, untouched (rc=$e68_rc, out: $e68o)"
 # EGL-232: the same guard covers examples/egl-base (foreign tree refused
@@ -8679,7 +9041,7 @@ e68b="$STATE/e68/foreign-egl-base"; mkdir -p "$e68b/examples/egl-base"
 printf 'keep\n' > "$e68b/examples/egl-base/keep.txt"
 e68o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68b/wbin" EGRESSLOCK_PATH_SBINDIR="$e68b/wsbin" \
-    "$KIT" --prefix "$e68b" 2>&1)"; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68b" 2>&1)"; e68_rc=$?
 [[ "$e68_rc" == 1 && -f "$e68b/examples/egl-base/keep.txt" && ! -e "$e68b/egresslock" ]] \
     && e68 pass || e68 fail "foreign egl-base/ refused, untouched (rc=$e68_rc, out: $e68o)"
 # Kit-shaped tree (gateway/Containerfile present, no other markers):
@@ -8688,7 +9050,7 @@ e68k="$STATE/e68/kitshaped"; mkdir -p "$e68k/gateway"
 : > "$e68k/gateway/Containerfile"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68k/wbin" EGRESSLOCK_PATH_SBINDIR="$e68k/wsbin" \
-    "$KIT" --prefix "$e68k" >/dev/null 2>&1; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68k" >/dev/null 2>&1; e68_rc=$?
 [[ "$e68_rc" == 0 && -f "$e68k/egresslock" && -f "$e68k/gateway/Containerfile" ]] \
     && e68 pass || e68 fail "kit-shaped tree (gateway/Containerfile) installs (rc=$e68_rc)"
 # A marked prefix reinstalls and still replaces gateway/ wholesale
@@ -8696,13 +9058,13 @@ env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
 e68m="$STATE/e68/marked"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68m/wbin" EGRESSLOCK_PATH_SBINDIR="$e68m/wsbin" \
-    "$KIT" --prefix "$e68m" >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68m" >/dev/null 2>&1
 [[ -f "$e68m/VERSION" ]] \
     && e68 pass || e68 fail "marked prefix fixture (VERSION present)"
 printf 'stale\n' > "$e68m/gateway/Containerfile.stale"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68m/wbin" EGRESSLOCK_PATH_SBINDIR="$e68m/wsbin" \
-    "$KIT" --prefix "$e68m" >/dev/null 2>&1; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68m" >/dev/null 2>&1; e68_rc=$?
 [[ "$e68_rc" == 0 && -f "$e68m/gateway/Containerfile" \
     && ! -e "$e68m/gateway/Containerfile.stale" ]] \
     && e68 pass || e68 fail "reinstall on marked prefix replaces gateway/ (rc=$e68_rc)"
@@ -8714,7 +9076,7 @@ mkdir -p "$e68t/gateway.tmp/stale" "$e68t/apparmor.tmp/stale" \
     "$e68t/examples/recipes.tmp/stale" "$e68t/examples/egl-base.tmp/stale"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68t/wbin" EGRESSLOCK_PATH_SBINDIR="$e68t/wsbin" \
-    "$KIT" --prefix "$e68t" >/dev/null 2>&1; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68t" >/dev/null 2>&1; e68_rc=$?
 [[ "$e68_rc" == 0 \
     && -f "$e68t/gateway/Containerfile" && ! -e "$e68t/gateway/gateway" \
     && -f "$e68t/apparmor/usr.bin.pasta.local" && ! -e "$e68t/apparmor/apparmor" \
@@ -8727,7 +9089,7 @@ env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
 e68a="$STATE/e68/aaprefix"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e68a/wbin" EGRESSLOCK_PATH_SBINDIR="$e68a/wsbin" \
-    "$KIT" --prefix "$e68a" >/dev/null 2>&1; e68_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e68a" >/dev/null 2>&1; e68_rc=$?
 [[ "$e68_rc" == 0 && -f "$e68a/apparmor/usr.bin.pasta.local" ]] \
     && e68 pass || e68 fail "install-kit prefix ships apparmor/usr.bin.pasta.local (rc=$e68_rc)"
 
@@ -8742,7 +9104,7 @@ e90d="$STATE/e90"; rm -rf "$e90d"; mkdir -p "$e90d/units" "$e90d/wbin" "$e90d/ws
 e90run() {
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e90d/units" \
         EGRESSLOCK_PATH_BINDIR="$e90d/wbin" EGRESSLOCK_PATH_SBINDIR="$e90d/wsbin" \
-        "$KIT" --prefix "$1" 2>&1
+        EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$1" 2>&1
 }
 # 1. (D2.1) '/tmp/eg;id' -> rc 2; NOTHING written: no wrapper, no unit
 #    template, no prefix dir (the check runs at parse).
@@ -8783,7 +9145,7 @@ e90aa="$e90d/foreign-aa"; mkdir -p "$e90aa/apparmor"
 printf 'keep\n' > "$e90aa/apparmor/keep.conf"
 e90o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e90d/units" \
     EGRESSLOCK_PATH_BINDIR="$e90aa/wbin" EGRESSLOCK_PATH_SBINDIR="$e90aa/wsbin" \
-    "$KIT" --prefix "$e90aa" 2>&1)"; e90_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e90aa" 2>&1)"; e90_rc=$?
 [[ "$e90_rc" == 1 && -f "$e90aa/apparmor/keep.conf" \
     && "$e90o" == *"refusing to delete $e90aa/apparmor"* && ! -e "$e90aa/egresslock" ]] \
     && e90 pass || e90 fail "foreign apparmor/ refused rc 1, untouched (rc=$e90_rc, out: $e90o)"
@@ -8802,7 +9164,7 @@ e83="$STATE/e83"; rm -rf "$e83"; mkdir -p "$e83"
 # packaging-independent and still runs.
 if [[ "$HAVE_BUILD_DEB" == 1 ]]; then
 s_out="$(env EGRESSLOCK_DEB_KEEP_STAGE="$e83/stage" \
-    EGRESSLOCK_DEB_OUT="$e83/deb" "$DEBSH" 2>&1)"; s_rc=$?
+    EGRESSLOCK_DEB_OUT="$e83/deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 && -f "$e83/stage/DEBIAN/postinst" ]] \
     && e83 pass || e83 fail "deb staging run (rc=$s_rc, out: $s_out)"
 e83pi="$e83/stage/DEBIAN/postinst"
@@ -8873,7 +9235,7 @@ e83d="$e83/libdir"; mkdir -p "$e83d/libdir" "$e83d/units" "$e83d/wbin" "$e83d/ws
 e83o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e83d/units" \
     EGRESSLOCK_PATH_BINDIR="$e83d/wbin" EGRESSLOCK_PATH_SBINDIR="$e83d/wsbin" \
     EGRESSLOCK_DEB_LIBDIR="$e83d/libdir" \
-    "$KIT" --prefix "$e83d/opt" 2>&1)"; e83_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e83d/opt" 2>&1)"; e83_rc=$?
 [[ "$e83_rc" == 1 && "$e83o" == *'apt remove egresslock'* \
     && "$e83o" == *'rm -r'* \
     && ! -e "$e83d/units/egresslock-verify@.service" \
@@ -8899,7 +9261,7 @@ cp "$TREE_ROOT/install-kit.sh" "$e102d/sparse/"
 printf '0.2.0\n' > "$e102d/sparse/VERSION_BASE"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102d/sparse/install-kit.sh" --prefix "$e102d/dest" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102d/sparse/install-kit.sh" --prefix "$e102d/dest" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102d/sparse"* \
     && "$e102o" == *"missing: "* && "$e102o" == *"restore the full checkout"* \
     && ! -e "$e102d/dest/egresslock" && ! -e "$e102d/units/egresslock-verify@.service" ]] \
@@ -8910,7 +9272,7 @@ e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" 
 # stages the full tree minus its own exclusion instead of three
 # hand-maintained copies that grew one entry per release.
 e102_manifest=(
-    install-kit.sh egresslock egresslock-start egresslock-verify egresslock-setup
+    install-kit.sh
     gateway/Containerfile gateway/entrypoint.sh gateway/squid.conf
     gateway/security-floor
     apparmor/usr.bin.pasta.local apparmor/README.md
@@ -8944,7 +9306,7 @@ e102_stage_tree "$e102p" examples/recipes
 e102d2="$e102d/dest2"; mkdir -p "$e102d2"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102p/install-kit.sh" --prefix "$e102d2" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102p/install-kit.sh" --prefix "$e102d2" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102p"* \
     && "$e102o" == *"(missing: examples/recipes "* \
     && "$e102o" == *"examples/recipes/github.md"* \
@@ -8959,7 +9321,7 @@ e102_stage_tree "$e102b" examples/egl-base/Containerfile
 e102d3="$e102d/dest3"; mkdir -p "$e102d3"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102b/install-kit.sh" --prefix "$e102d3" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102b/install-kit.sh" --prefix "$e102d3" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102b"* \
     && "$e102o" == *"(missing: examples/egl-base/Containerfile)"* \
     && ! -e "$e102d3/egresslock" && ! -e "$e102d3/gateway" && ! -e "$e102d3/examples" ]] \
@@ -8972,7 +9334,7 @@ e102_stage_tree "$e102h" examples/egl-base/build-egl-base
 e102d4="$e102d/dest4"; mkdir -p "$e102d4"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102h/install-kit.sh" --prefix "$e102d4" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102h/install-kit.sh" --prefix "$e102d4" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102h"* \
     && "$e102o" == *"(missing: examples/egl-base/build-egl-base)"* \
     && ! -e "$e102d4/egresslock" && ! -e "$e102d4/gateway" && ! -e "$e102d4/examples" ]] \
@@ -8985,7 +9347,7 @@ e102_stage_tree "$e102rm" examples/egl-base/README.md
 e102d5="$e102d/dest5"; mkdir -p "$e102d5"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102rm/install-kit.sh" --prefix "$e102d5" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102rm/install-kit.sh" --prefix "$e102d5" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102rm"* \
     && "$e102o" == *"(missing: examples/egl-base/README.md)"* \
     && ! -e "$e102d5/egresslock" && ! -e "$e102d5/gateway" && ! -e "$e102d5/examples" ]] \
@@ -8998,7 +9360,7 @@ e102_stage_tree "$e102doc" docs
 e102d6="$e102d/dest6"; mkdir -p "$e102d6"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102doc/install-kit.sh" --prefix "$e102d6" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102doc/install-kit.sh" --prefix "$e102d6" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102doc"* \
     && "$e102o" == *"(missing: docs)"* \
     && ! -e "$e102d6/egresslock" && ! -e "$e102d6/gateway" ]] \
@@ -9009,7 +9371,7 @@ ln -s "$TREE_ROOT/docs" "$e102sym/docs"
 e102d7="$e102d/dest7"; mkdir -p "$e102d7"
 e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" \
     EGRESSLOCK_PATH_BINDIR="$e102d/wbin" EGRESSLOCK_PATH_SBINDIR="$e102d/wsbin" \
-    "$e102sym/install-kit.sh" --prefix "$e102d7" 2>&1)"; e102_rc=$?
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$e102sym/install-kit.sh" --prefix "$e102d7" 2>&1)"; e102_rc=$?
 [[ "$e102_rc" == 1 && "$e102o" == *"incomplete kit tree at $e102sym"* \
     && "$e102o" == *"(missing: docs)"* \
     && ! -e "$e102d7/egresslock" && ! -e "$e102d7/docs" ]] \
@@ -10276,9 +10638,10 @@ for t287 in env "env test"; do
     assert_setup_help_page_no_angles "help $t287" "$("$SKIT" help $t287 2>&1)"
 done
 # EGL-517-D3: the setup/kit non-help emitted text (Error/NOTE/fix/usage) is
-# swept too; the source scan keeps a new site from escaping. install-kit.sh
-# and uninstall-kit.sh are absent from an extracted kit, so scan when present.
-assert_setup_source_clean "$TREE_ROOT/egresslock-setup" "egresslock-setup"
+# swept too; the source scan keeps a new site from escaping. EGL-704
+# retired the frozen Bash setup source, so the scan covers the two host
+# installers (when present) and the live applet output is already swept
+# above.
 for f517 in install-kit.sh uninstall-kit.sh; do
     [[ -f "$TREE_ROOT/$f517" ]] && assert_setup_source_clean "$TREE_ROOT/$f517" "$f517"
 done
@@ -10324,6 +10687,18 @@ o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT "$SKIT" apparmor --help 2>/dev/null)";
 [[ "$rc" == 0 && "$o" == "$("$SKIT" help apparmor 2>/dev/null)" ]] \
     && eg287 pass || eg287 fail "apparmor --help = the apparmor page, rc 0, rootless (rc=$rc)"
 
+# EGL-653: the apparmor page qualifies the unprivileged run — read-only,
+# but root gives the full verdict where the kernel policy listing is
+# root-only; it must not advertise a rootless verdict.
+s653_help="$("$SKIT" help apparmor 2>&1)"; s653_rc=$?
+[[ "$s653_rc" == 0 \
+    && "$s653_help" == *"read-only and safe"* \
+    && "$s653_help" == *"to run unprivileged, but run it as root for the full"* \
+    && "$s653_help" == *"root-only"* \
+    && "$s653_help" == *"CHECK UNKNOWN (rc 1)"* \
+    && "$s653_help" != *"without root"* ]] \
+    && eg287 pass || eg287 fail "EGL-653 apparmor help qualifies the unprivileged run (rc=$s653_rc)"
+
 # EGL-410: `help env test` is the hidden harness-hook census. The default
 # `help env` page carries none of the moved names (and keeps the operator
 # `EGRESSLOCK_APPARMOR_PROFILES` row); the hidden page lists every one.
@@ -10332,7 +10707,8 @@ s287_test="$("$SKIT" help env test 2>/dev/null)"; s287_test_rc=$?
 s287_ok=1
 for s287_v in EGRESSLOCK_SHARE EGRESSLOCK_GW_IMAGE EGRESSLOCK_KIT_ALLOW_NON_ROOT \
              EGRESSLOCK_UNIT_DIR EGRESSLOCK_DEFAULT_UNIT_DIR EGRESSLOCK_ETC_UNIT_DIR \
-             EGRESSLOCK_DEB_UNIT_DIR EGRESSLOCK_APPARMOR_D EGRESSLOCK_SYSTEMCTL \
+             EGRESSLOCK_DEB_UNIT_DIR EGRESSLOCK_APPARMOR_D \
+             EGRESSLOCK_APPARMOR_MODULE_DIR EGRESSLOCK_SYSTEMCTL \
              EGRESSLOCK_ACCOUNT_HOME; do
     [[ "$s287_env" != *"$s287_v"* ]] || s287_ok=0
     [[ "$s287_test" == *"$s287_v"* ]] || s287_ok=0
@@ -10407,7 +10783,7 @@ s287_i="$STATE/egl287/init"; rm -rf "$s287_i"
 mkdir -p "$s287_i/prefix" "$s287_i/home/u287/.config/egresslock"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$s287_i/prefix/wbin" EGRESSLOCK_PATH_SBINDIR="$s287_i/prefix/wsbin" \
-    "$KIT" --prefix "$s287_i/prefix" >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$s287_i/prefix" >/dev/null 2>&1
 s287_legen() { # <legacy|verb> <image-tag>
     local form="$1" tag="$2"
     rm -f "$s287_i/home/u287/.config/egresslock/main.conf" \
@@ -10482,7 +10858,10 @@ s517_before="$(s517_snap)"
 s517_bad=""
 paste517s() { # paste517s <line>
     local rc=0 out after
-    out="$( cd "$s517" && eval "$1" 2>&1 )" || rc=$?
+    # EGL-704: the pasted `egresslock-setup ...` lines must resolve to the
+    # staged Rust applet (the frozen root script is gone), while the cwd
+    # stays the seeded scratch directory the file-op check snapshots.
+    out="$( PATH="$KIT_BIN_DIR:$PATH"; cd "$s517" && eval "$1" 2>&1 )" || rc=$?
     after="$(s517_snap)"
     if [[ "$1" == 'egresslock-setup doctor [ACCOUNT]' ]]; then
         # EGL-581/EGL-600: the account is a real optional operand, so the
@@ -10505,7 +10884,7 @@ paste517s() { # paste517s <line>
 }
 paste517s_any() { # paste517s_any <line> — file-op check only (rc may vary)
     local after
-    ( cd "$s517" && eval "$1" ) >/dev/null 2>&1 || true
+    ( PATH="$KIT_BIN_DIR:$PATH"; cd "$s517" && eval "$1" ) >/dev/null 2>&1 || true
     after="$(s517_snap)"
     if [[ "$after" != "$s517_before" ]]; then
         s517_bad="file change line=$1"
@@ -10538,7 +10917,7 @@ e200p="$STATE/egl200/prefix"
 rm -rf "$STATE/egl200"; mkdir -p "$e200p"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e200p/wbin" EGRESSLOCK_PATH_SBINDIR="$e200p/wsbin" \
-    "$KIT" --prefix "$e200p" >/dev/null 2>&1
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e200p" >/dev/null 2>&1
 [[ -f "$e200p/egresslock" && -f "$e200p/gateway/Containerfile" && -f "$e200p/examples/main.conf" ]] \
     && e200 pass || e200 fail "egl200 fixture: kit deployed to $e200p"
 e200h="$STATE/egl200/home/actx"
@@ -10860,7 +11239,7 @@ e491_named_warning() { # e491_named_warning <out> <prefix> <var>
 #    echoed.
 mkdir -p "$e491d/prefix" "$e491d/hook-units" "$e491d/hook-defunits" \
          "$e491d/hook-debunits" "$e491d/hook-etcunits"
-ln -s "$TREE_ROOT/egresslock" "$e491d/prefix/egresslock"
+ln -s "$EGRESSLOCK_BIN" "$e491d/prefix/egresslock"
 e491_ctl_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_UNIT_DIR \
     -u EGRESSLOCK_DEFAULT_UNIT_DIR -u EGRESSLOCK_DEB_UNIT_DIR \
     -u EGRESSLOCK_ETC_UNIT_DIR -u EGRESSLOCK_GW_IMAGE -u EGRESSLOCK_SYSTEMCTL \
@@ -10934,6 +11313,7 @@ e491_aerr="$(cat "$e491d/acct-hook.err")"
 e491_actlerr="$(cat "$e491d/acct-ctl.err")"
 e491_aerrs="$(printf '%s\n' "$e491_aerr" | strip_egl491_warnings)"
 e491_actls="$(printf '%s\n' "$e491_actlerr" | strip_egl491_warnings)"
+if (( ! EGL704_RUST_SETUP )); then
 [[ "$e491_arc" == "$e491_actl_rc" && "$e491_aout" == "$e491_actl" \
     && "$e491_aout" == *"conf parse:"* \
     && "$e491_aerrs" == "$e491_actls" \
@@ -10943,6 +11323,9 @@ e491_actls="$(printf '%s\n' "$e491_actlerr" | strip_egl491_warnings)"
     && "$e491_aout$e491_aerr" != *"$e491d/decoyhome"* \
     && -e "$e491d/decoyhome/.config/egresslock/e491-keep" ]] \
     && e491 pass || e491 fail "setup account doctor: ACCOUNT_HOME warns once, decoy home never read (control rc=$e491_actl_rc, rc=$e491_arc, out: $e491_aout, err: $e491_aerr)"
+else
+    skip "static-engine-bash-source" "EGL-491 fake-root account doctor drives the frozen Bash id -u/getent seam; the Rust applet reads the kernel euid and its passwd branch is pinned by egl-sys/egl-cli unit tests"
+fi
 
 # 3. D4 on all three kit scripts: a flag set to `true`, `0`, or empty
 #    warns once with the unchanged stdout/rc and never echoes the value.
@@ -11021,7 +11404,7 @@ exec env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 EOF
 chmod +x "$e491i/run.sh"
 if command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
-    e491iout="$(E491_TESTBIN="$TESTROOT/bin" unshare -rm bash "$e491i/run.sh" "$e491i" "$KIT" 2>&1)"; e491irc=$?
+    e491iout="$(EGRESSLOCK_BIN="$EGRESSLOCK_BIN" E491_TESTBIN="$TESTROOT/bin" unshare -rm bash "$e491i/run.sh" "$e491i" "$KIT" 2>&1)"; e491irc=$?
     e491_ok=1
     for e491_v in UNIT_SRC UNIT_DIR PATH_BINDIR PATH_SBINDIR UB_BIN DEB_LIBDIR APPARMOR_PROFILES; do
         e491_named_warning "$e491iout" "install-kit: WARNING - " "EGRESSLOCK_$e491_v" || e491_ok=0
@@ -11107,7 +11490,7 @@ exit 0
 EOF
 chmod +x "$e491v/run.sh"
 if e434_sel_ns_available; then
-    e491vout="$(unshare -rm bash "$e491v/run.sh" "$e491v" "$KIT" \
+    e491vout="$(EGRESSLOCK_BIN="$EGRESSLOCK_BIN" unshare -rm bash "$e491v/run.sh" "$e491v" "$KIT" \
         "$e491v/sel-ub" "$e491v/sel-deb" "$e491v/install-ns" "$TESTROOT/bin" 2>&1)"; e491vrc=$?
     e491v_rc_ub="$(cat "$e491v/rc-ub" 2>/dev/null)"
     e491v_rc_deb="$(cat "$e491v/rc-deb" 2>/dev/null)"
@@ -11297,7 +11680,8 @@ chmod +x "$e558d/tests/test-a.sh" "$e558d/tests/test-b.sh"
 # must be dropped (a decoy file must not appear).
 e558_decoy="$e558d/decoy.result"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_TEST_BATTERY_RESULT="$e558_decoy" \
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
+    EGRESSLOCK_TEST_BATTERY_RESULT="$e558_decoy" \
     bash tests/run.sh --serial ) >"$e558d/green.out" 2>"$e558d/green.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 0 ]] || e558ok=0
@@ -11327,7 +11711,7 @@ results_total
 EOF
 chmod +x "$e558d/tests/test-red.sh"
 e558rc=0
-( cd "$e558d" && bash tests/run.sh --serial ) >"$e558d/red.out" 2>"$e558d/red.err" || e558rc=$?
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/red.out" 2>"$e558d/red.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -qxF 'run.sh: subtotal — test-red.sh: 1 passed, 2 failed, 0 skipped' "$e558d/red.out" || e558ok=0
@@ -11346,7 +11730,7 @@ exit 1
 EOF
 chmod +x "$e558d/tests/test-crash.sh"
 e558rc=0
-( cd "$e558d" && bash tests/run.sh --serial ) >"$e558d/crash.out" 2>"$e558d/crash.err" || e558rc=$?
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/crash.out" 2>"$e558d/crash.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/crash.out" && e558ok=0
@@ -11365,7 +11749,7 @@ exit 0
 EOF
 chmod +x "$e558d/tests/test-norec.sh"
 e558rc=0
-( cd "$e558d" && bash tests/run.sh --serial ) >"$e558d/norec.out" 2>"$e558d/norec.err" || e558rc=$?
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/norec.out" 2>"$e558d/norec.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/norec.out" && e558ok=0
@@ -11388,7 +11772,7 @@ awk 'BEGIN{FS=OFS="\t"} $1=="tree"{$2="tree: git-checkout"} {print}' "$rf" > "$r
 EOF
 chmod +x "$e558d/tests/test-tree.sh"
 e558rc=0
-( cd "$e558d" && bash tests/run.sh --serial ) >"$e558d/tree.out" 2>"$e558d/tree.err" || e558rc=$?
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/tree.out" 2>"$e558d/tree.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/tree.out" && e558ok=0
@@ -11445,14 +11829,14 @@ chmod +x "$e558d/tests/test-engine.sh"
 
 # Probe 6 — partial modes print no battery line and keep their caveat.
 e558rc=0
-( cd "$e558d" && bash tests/run.sh --section s1 ) >"$e558d/section.out" 2>"$e558d/section.err" || e558rc=$?
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --section s1 ) >"$e558d/section.out" 2>"$e558d/section.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 0 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/section.out" && e558ok=0
 grep -q '^run.sh: subtotal — ' "$e558d/section.out" && e558ok=0
 grep -qxF 'run.sh: --section partial TOTAL over: s1 (not the battery total; EGL-464)' "$e558d/section.out" || e558ok=0
 e558rc=0
-( cd "$e558d" && bash tests/run.sh --shard 1/2 ) >"$e558d/shard1.out" 2>"$e558d/shard1.err" || e558rc=$?
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --shard 1/2 ) >"$e558d/shard1.out" 2>"$e558d/shard1.err" || e558rc=$?
 [[ "$e558rc" == 0 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/shard1.out" && e558ok=0
 grep -q '^run.sh: subtotal — ' "$e558d/shard1.out" && e558ok=0
@@ -11464,7 +11848,8 @@ grep -q '^run.sh: harness test-engine.sh shard 1/2 ' "$e558d/shard1.out" || e558
 # the inherited decoy path.
 e558_decoy2="$e558d/decoy2.result"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_TEST_BATTERY_RESULT="$e558_decoy2" \
+( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
+    EGRESSLOCK_TEST_BATTERY_RESULT="$e558_decoy2" \
     bash tests/run.sh --shard 2 ) >"$e558d/shard2.out" 2>"$e558d/shard2.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 0 ]] || e558ok=0
@@ -11486,6 +11871,70 @@ grep -q '^run.sh: subtotal — ' "$e558d/docs.out" && e558ok=0
 (( e558ok )) && e558 pass || e558 fail "real --harness docs tail has no battery line (rc=$e558rc, tail: $(tail -n 3 "$e558d/docs.out" 2>/dev/null | tr '\n' '|'))"
 
 section_end egl558
+
+# --- EGL-704: out-of-git public snapshot proof -------------------------
+# The public tree is a FILE ALLOWLIST stage with no .git and no root
+# Bash scripts. Prove the stage is a complete, standalone Rust
+# workspace: `cargo test --offline --locked` and a .deb build must both
+# succeed inside it (the public tree has no tag to fall back on).
+section_begin egl704 "EGL-704 public snapshot stage"
+e704() { assert "$@"; }
+
+snap704="$TREE_ROOT/internal_docs/publishing/snapshot-public.sh"
+if [[ ! -f "$snap704" ]]; then
+    skip "private-publishing-absent" "EGL-704 stage build — internal_docs/publishing/snapshot-public.sh is not on this tree (public snapshot)"
+else
+    stage704="$STATE/egl704-stage"
+    rm -rf "$stage704"
+    out704="$(bash "$snap704" --dry-run "$stage704" 2>&1)"; rc704=$?
+    [[ "$rc704" == 0 ]] && e704 pass \
+        || e704 fail "snapshot-public.sh --dry-run (rc=$rc704, out: $(tail -3 <<<"$out704" | tr '\n' '|'))"
+
+    # The allowlist ships the Rust workspace and the two host installers;
+    # the frozen Bash scripts and every process/compiled tree stay out.
+    for f704 in Cargo.toml Cargo.lock .cargo/config.toml \
+                 crates/egl-cli/src/main.rs crates/egl-cli/Cargo.toml \
+                 crates/egl-model/src/lib.rs install-kit.sh uninstall-kit.sh; do
+        [[ -e "$stage704/$f704" ]] && e704 pass || e704 fail "stage contains $f704"
+    done
+    for f704 in egresslock egresslock-setup egresslock-start egresslock-verify \
+                 AGENTS.md internal_docs .git .forgejo target packaging/snapshot-public.sh; do
+        [[ ! -e "$stage704/$f704" && ! -L "$stage704/$f704" ]] \
+            && e704 pass || e704 fail "stage excludes $f704"
+    done
+    [[ -z "$(find "$stage704" -type l -print -quit)" ]] \
+        && e704 pass || e704 fail "stage carries no symlink entries"
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        skip "cargo-absent" "EGL-704 staged cargo test/build-deb — cargo is not available"
+    else
+        # Keep the build output off the small /tmp tmpfs: the staged
+        # workspace builds every dependency from scratch. `target` must
+        # stay outside $stage (Gate 2 tripwire).
+        t704="${CARGO_TARGET_DIR:-$TREE_ROOT/target}/egl704-stage-test"
+        rm -rf "$t704"
+        out704="$(cd "$stage704" && CARGO_TARGET_DIR="$t704" \
+            cargo test --workspace --offline --locked 2>&1)"; rc704=$?
+        if [[ "$rc704" == 0 ]]; then
+            e704 pass
+        else
+            e704 fail "staged cargo test (rc=$rc704, tail: $(tail -5 <<<"$out704" | tr '\n' '|'))"
+        fi
+        if ! command -v dpkg-deb >/dev/null 2>&1; then
+            skip "dpkg-deb absent" "EGL-704 staged .deb build — dpkg-deb is not available"
+        else
+            deb704="$STATE/egl704.deb"
+            rm -f "$deb704"
+            out704="$(cd "$stage704" && CARGO_TARGET_DIR="$t704" \
+                EGRESSLOCK_DEB_OUT="$deb704" bash packaging/build-deb.sh 2>&1)"; rc704=$?
+            [[ "$rc704" == 0 && -f "$deb704" ]] && e704 pass \
+                || e704 fail "staged build-deb (rc=$rc704, out: $(tail -5 <<<"$out704" | tr '\n' '|'))"
+        fi
+        rm -rf "$t704"
+    fi
+    rm -rf "$stage704"
+fi
+section_end egl704
 
 echo
 results_emit arc16
@@ -11530,6 +11979,7 @@ results_emit egl200
 results_emit egl581
 results_emit egl491
 results_emit egl558
+results_emit egl704
 # EGL-352: unconditional tail check — a leak books a fail-only counted
 # egl352_guard section and reds TOTAL without moving a green count.
 harness_stderr_guard_check

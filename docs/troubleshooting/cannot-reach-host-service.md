@@ -102,6 +102,12 @@ exist) — only the literal works, and running workloads need a
 recreate to pick up the NO_PROXY change.
 </details>
 
+A host-service pin trusts the **address**, not the **service**:
+`169.254.1.2:<port>` reaches whatever host-side process listens on that
+port on loopback — an explicit `127.0.0.1:<port>` bind or a wildcard
+`0.0.0.0:<port>` bind — so a different process that binds that port
+later inherits the grant, and no kit surface reports it.
+
 Test from the container with the service's own client (a database
 client, ssh, nc) against `169.254.1.2:8000`.
 

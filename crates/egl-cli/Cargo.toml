@@ -1,0 +1,29 @@
+# egl-cli — the multicall binary skeleton (Chunk 1.2a, EGL-671 P3).
+#
+# One static binary, four entrypoints: argv[0] dispatches egresslock,
+# egresslock-setup, egresslock-verify, egresslock-start (D7). The four
+# root Bash scripts were removed from HEAD in Chunk 1.8c (EGL-704); the
+# installers deploy this ELF plus relative applet symlinks.
+[package]
+name = "egl-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egl-model = { path = "../egl-model" }
+egl-sys = { path = "../egl-sys" }
+egl-runtime = { path = "../egl-runtime" }
+
+[dev-dependencies]
+# EGL-699: the lifecycle tests inject stage-cleanup and rename
+# failures through egl-sys's test-only hooks. Features from a
+# dev-dependency apply to test builds only, never the release binary.
+egl-sys = { path = "../egl-sys", features = ["test-hooks"] }
+
+[[bin]]
+name = "egresslock"
+path = "src/main.rs"

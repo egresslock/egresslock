@@ -25,15 +25,15 @@ one bypass — the source-address-keyed gateway exemption — closed on
 [accepted risks](#non-goals--accepted-risks). Neither exercise was a
 pentest.
 
-Last reviewed: 2026-11-19. The claims below are scoped to the dogfood
+Last reviewed: 2026-11-25. The claims below are scoped to the dogfood
 hosts in the [version matrix](#version-matrix), not to "any rootless
 Podman" install.
 
 ## Scope
 
 This threat model is about the workload's egress surface, not complete
-workload security. egresslock reduces the permitted egress surface under its
-documented deployment assumptions; it is not a general container-escape
+workload security. egresslock reduces the permitted IP egress surface under
+its documented deployment assumptions; it is not a general container-escape
 prevention mechanism.
 
 The asset is the **egress of untrusted workloads** running on **one**
@@ -84,7 +84,8 @@ workload container (A1)      sibling container on same profile network (A2)
 
     explicit exceptions (every profile):
       * established / related
-      * DNS -> bridge-ip:53
+      * DNS -> bridge-ip:53 (accept; aardvark-dns answers
+        locally, so no forwarded packet uses it)
       * allow-host destination pins
       * daddr gateway-ip:proxy-port
       * saddr gateway-ip + ether saddr gateway-MAC
@@ -282,7 +283,7 @@ attacks table or an explicit non-goal.
 
 | ID | Invariant | If broken |
 |---|---|---|
-| I1 | Default drop for the profile subnet, except established/related flows, DNS to the bridge gateway `:53`, explicit `allow-host` pins, the gateway's own port, and the gateway's own egress — keyed on the gateway's source address **and** its pinned MAC since 2026-09-21 (the address alone no longer satisfies it). The gateway exemption is unscoped by destination, port, and protocol (live-confirmed 2026-11-06): the gateway's own direct TCP and UDP:53 match it — a min-privilege acceptance, not a workload path (see the gateway-egress bullet below). DNS has two paths by design: (a) workload DNS to the bridge gateway `:53`; (b) the **gateway process's own DNS**, which pasta forwards to `169.254.1.1` — i.e. the **host resolver, for any name** | direct internet or LAN reach from the workload. (b) is not a workload bypass — Squid still allowlists the proxy requests it handles — but its DNS egress is host-resolver-wide by design |
+| I1 | Default drop for the profile subnet, except established/related flows, DNS to the bridge gateway `:53`, explicit `allow-host` pins, the gateway's own port, and the gateway's own egress — keyed on the gateway's source address **and** its pinned MAC since 2026-09-21 (the address alone no longer satisfies it). The gateway exemption is unscoped by destination, port, and protocol (live-confirmed 2026-11-06): the gateway's own direct TCP and UDP:53 match it — a min-privilege acceptance, not a workload path (see the gateway-egress bullet below). DNS has two paths by design: (a) workload DNS is answered **locally** by `aardvark-dns` at the bridge gateway address inside the account rootless netns — the `:53` accept names the permitted destination but is never exercised (live-confirmed 2026-11-25: no UDP/53 packets on the profile bridge, the accept's counter unmoved), so the real surface is whatever answers locally inside the netns, and that answer grants no egress; (b) the **gateway process's own DNS**, which pasta forwards to `169.254.1.1` — i.e. the **host resolver, for any name** | direct internet or LAN reach from the workload. (b) is not a workload bypass — Squid still allowlists the proxy requests it handles — but its DNS egress is host-resolver-wide by design |
 | I2 | The proxy env is not the boundary: nftables is | an operator believes unsetting the proxy stops egress, or setting it grants egress |
 | I3 | On a profile with no direct rules, the gateway being down means no direct internet (nothing else is accepted) | fail-open when Squid dies |
 | I4 | Forwarded IPv6 is dropped (`p_v6deny`, before Netavark) | IPv6 bypass of an IPv4-only policy |
@@ -309,7 +310,10 @@ attacks table or an explicit non-goal.
   `DNS_SET_MAX`; a larger answer truncates with a named stderr note)
   from `ensure` time; if DNS changes (a member address appears or
   disappears), traffic still goes to the old addresses
-  (and `verify` warns) until `ensure` re-pins. An established connection
+  (and `verify` warns) until `ensure` re-pins that pin. An address that
+  another active pin accepts stays reachable throughout — the live
+  authorization is the union of the active pins' accepts, so a re-pin or
+  removal is scoped to the pin it touches. An established connection
   to the old address does not move with the re-pin: it keeps working
   until the connection ends (live-confirmed 2026-10-12; `verify` stays
   green — its `drift:` warning tracks the pinned address set, not live
@@ -319,9 +323,19 @@ attacks table or an explicit non-goal.
   resolver's answer and the confdir). A name that serves one
   rotating A per query (`github.com` SSH) can be pinned to one member
   at a time — never stable (a `drift:` warning whenever a cycle
-  resolves another member; only the pinned member reachable); the
+  resolves another member; with only this pin active, only the pinned
+  member reachable — a second active pin can keep another member
+  reachable, because pins add); the
   literal-pool recipe replaces the pin
-  ([Rotating names](rotating-names.md)).
+  ([Rotating names](rotating-names.md)). `disallow --direct` is the
+  revocation path, not a refresh: it removes the pin's rule, ends the
+  flows it authorized except destinations another active rule still
+  accepts, and proves severance before printing `removed:`. Only
+  addresses accepted by some active pin are accepted: a workload's own
+  resolver answer is not an
+  authorization input, and workload DNS is answered locally by
+  `aardvark-dns` inside the netns (the profile chain's `:53` accept is
+  never exercised; live-confirmed 2026-11-25).
 - **Kit path is distribution, not isolation:** a root-owned install
   prefix protects the tool's integrity, nothing more.
 - **Kit replacement is bound to the directory it checked, not the
@@ -373,15 +387,28 @@ attacks table or an explicit non-goal.
   the rebuild-and-replace steps are in
   [When to rebuild the gateway image](gateway-image.md#when-to-rebuild-the-gateway-image).
 - **Name rebind through the proxy (T17) is open by design:**
-  the allowlist is name-based (dstdomain), names resolve at request
-  time, and the gateway's own egress is exempt from the profile chain —
-  so an allowlisted name that starts resolving to a private address is
-  connected from the gateway's position. Live probes narrow the reach
-  but do not close it: cloud metadata (`169.254.169.254`) is not
-  delivered on this pasta, hosts-file rebind is not injectable from the
-  gateway (non-root gateway, internal DNS), and LAN reach was
-  demonstrated only through an explicit IP-literal `allow-host` pin
-  (operator-intentional, nft-direct). A hostile container on the
+  the allowlist is name-based (dstdomain), the name is checked on every
+  request, and the gateway's own egress is exempt from the profile chain —
+  so an allowlisted name whose destination changes is connected from the
+  gateway's position. The address comes from the gateway's DNS cache (a
+  fresh lookup only when that entry is absent or expired), so a warm
+  gateway can keep an old answer after a resolver change; the cache is
+  not a pin and no expiry bound is promised. The destination is chosen
+  from the gateway's resolver inputs, not from the name alone: the
+  configured resolver(s) (`dns_nameservers`; default the **host
+  resolver**, whose answer includes the host's `/etc/hosts`;
+  `GW_DNS_NAMESERVERS` can name others) and the gateway container's own
+  hosts file (Squid's default `hosts_file`, populated by the container
+  runtime). A rebind in any of these is connected from the gateway's
+  position (resolver live-recorded 2026-11-25, GET and CONNECT; gateway
+  hosts file live-confirmed 2026-11-26). Those inputs are account/root-
+  controlled — the non-root gateway process and the workload cannot
+  write them — so this corrects which source can select an allowlisted
+  name's destination; it is not a workload bypass. Live probes narrow
+  the reach but do not close it: cloud metadata (`169.254.169.254`) is
+  not delivered on this pasta. LAN reach was demonstrated only through
+  an explicit IP-literal `allow-host` pin (operator-intentional,
+  nft-direct). A hostile container on the
   profile network can answer the rebind at L2 (ARP/proxy-MITM,
   demonstrated end-to-end). LAN hosts the operator meant
   to allow directly stay on the direct path; `disallow` closes the hole.
@@ -430,7 +457,9 @@ attacks table or an explicit non-goal.
   queried from the gateway's position (while resolving allowlisted
   dstdomains, for instance) also leave unimpeded, without a profile
   chain in between. Not a workload bypass: Squid still allowlists the
-  proxy requests it handles; the queries themselves are not gated.
+  proxy requests it handles; the queries themselves are not gated. The
+  [authorization bindings](#authorization-bindings--lane--event) table
+  records the resolver path as a DNS-leak surface, not an egress grant.
 - **Gateway egress is unscoped by design (min-privilege acceptance):**
   the gateway's exemption from the profile chain matches its source
   address and pinned MAC on the profile bridge, with no destination,
@@ -441,10 +470,21 @@ attacks table or an explicit non-goal.
   the host's own firewall. This is defense-in-depth, not a workload
   path: the gateway is the trusted enforcement position. Squid
   allowlists the proxy requests it handles; traffic the gateway
-  originates outside Squid is not subject to that allowlist. Narrowing
-  the exemption to the proxy's needs was considered and deferred: a
+  originates outside Squid is not subject to that allowlist. The
+  [authorization bindings](#authorization-bindings--lane--event) table
+  records this as an accepted row. Narrowing the exemption to the
+  proxy's needs was considered and deferred: a
   too-narrow exemption fails the proxy lane closed, and per-ensure
   destination sets churn while the chain is hot.
+- **The enforcer is part of the TCB.** The gateway container and the
+  account's conf/allowlist are trusted by construction (see the
+  [trusted computing base](#trusted-computing-base)). If the gateway
+  process is compromised the name layer is gone: the gateway's
+  unscoped exemption is a free door from the gateway's position (the
+  gateway-egress bullet above), and `verify` cannot see a
+  self-consistent swap of the deployed config. If the conf/allowlist
+  is compromised the attacker's policy is the policy. The kit does not
+  detect a hostile enforcer.
 - **Two paths, one destination, different verdicts (T18 neighbor):**
   an `allow-host` IP is an nft-direct rule, but a
   proxied HTTP(S) request to that same literal IP never reaches it —
@@ -483,8 +523,9 @@ Hang = nft drop, no Squid log line. 403 = Squid policy denial
 (`denied` can list it). A direct-path IPv4 TCP drop is also recorded in
 a bounded, expiring per-profile set that `denied PROFILE --direct`
 lists as IP:port — plain `denied` still reads only the Squid log.
-Other protocols are not permitted for workload egress (DNS `:53` to
-the bridge gateway excepted), so UDP/ICMP are dropped, not merely
+Other protocols are not permitted for workload egress (the `:53`
+accept to the bridge gateway is never exercised — `aardvark-dns`
+answers workload DNS locally), so UDP/ICMP are dropped, not merely
 unlisted; anti-spoof and IPv6 drops are not recorded. 503 = allowed
 but destination dead. CONNECT deny may show as curl `000` with 403 in
 the error line.
@@ -503,11 +544,11 @@ the error line.
 | T10 | Workload reads `~/.config/egresslock/` | not mounted by the kit; the operator's launcher is the only path in | empty of policy files unless the operator bind-mounts `$HOME` or the confdir | code-verified (kit paths) |
 | T11 | `allow 'foo; rm -rf /'` | reject, exit 2, file unchanged | usage / invalid entry | code-verified |
 | T12 | Gateway container stopped | no useful exemption for the workload; default drop | connect fail; `denied` may be empty | design-intent |
-| T13 | `allow-host` then DNS changes | traffic still to the **old** effective A set (first 16 sorted distinct) until `ensure`; `verify` warns `drift:` on a set change | hang to new IP; `verify` rc=0 with warning | lab-verified (drift loop). E2E pin: lab-verified. A rotating single-A name (`github.com` SSH) is pinned to one member at a time — never stable; a warning whenever a cycle resolves another member, only the pinned member reachable; the literal-pool recipe replaces the pin |
+| T13 | `allow-host` then DNS changes | traffic still to the addresses the active pins accept — the **old** effective A set (first 16 sorted distinct) for that pin, plus anything another active pin covers — until `ensure` re-pins it; `verify` warns `drift:` on a set change. A workload's own resolver answer is not an authorization input, and workload DNS is answered locally by `aardvark-dns` inside the netns (the chain's `:53` accept is never exercised) | hang to new IP; `verify` rc=0 with warning | lab-verified (drift loop); binding rows: [lane × event](#authorization-bindings--lane--event). E2E pin: lab-verified. A rotating single-A name (`github.com` SSH) is pinned to one member at a time — never stable; a warning whenever a cycle resolves another member, with only this pin active only the pinned member reachable (a second active pin can keep another member reachable); the literal-pool recipe replaces the pin |
 | T14 | `rule public-only` (drop-set narrower than all special-use ranges) | **retired** as of 0.6.0: the mode is gone, so the risk no longer exists to accept | n/a — see CHANGELOG | retired |
 | T15 | Another account's `podman network ls` | cannot see this account's nets | empty / other store | design-intent |
 | T16 | Engine run as root | refuse by default | error; root's store unused | design-intent |
-| T17 | CONNECT to allowlisted name that now resolves to RFC1918 | **open by design** (A4): name-based dstdomain + request-time DNS + the gateway's own egress exemption — an allowlisted **name** that starts resolving to a private address is connected from the gateway's position. Live facts narrow the reach without closing it: cloud metadata (`169.254.169.254`) is not delivered on this pasta (connection times out), hosts-file rebind is not injectable from the gateway, and LAN reach was demonstrated only via an **explicit IP-literal `allow-host` pin** — operator-intentional, not the name-rebind path (detail in the accepted-risks bullet above). The L2-attacker half is **demonstrated**: a hostile container on the profile network answered a hijacked flow via ARP/proxy-MITM (fresh-overlay re-run, 2026-09-23). LAN IPs the operator meant stay `allow-host`. **Shared-IP co-tenancy (live-confirmed 2026-11-06):** a CONNECT to an allowlisted name on a shared IP completes TLS with a co-tenant SNI, and an HTTP request with a mismatched Host is carried through the same tunnel — Squid's blind CONNECT authorizes the CONNECT name only, so the tunnel bytes choose what the origin sees (the same accepted class as the opaque-body risk, not a way past the name layer). Which vhost the origin serves for that SNI/Host is the origin's choice: the live observation covers the tunnel carrying the co-tenant SNI and mismatched Host, not a distinct tenant-vhost response. The same name-at-request-time semantics cover **gateway-tunneled non-HTTP** (e.g. SSH via a client `ProxyCommand` CONNECT — optional recipe, docs only): the SSH host-key check remains the mitigation for SSH, and `denied` does see **denied** CONNECT-tunneled traffic (an allowed tunnel shows in the gateway access.log as `TCP_TUNNEL/200`). | proxy returns the private service's body; `disallow` restores deny | open-by-design (lab-verified gap) |
+| T17 | CONNECT to allowlisted name that now resolves to RFC1918 | **open by design** (A4): name-based dstdomain checked per request + cached destination resolution + the gateway's own egress exemption — an allowlisted **name** whose destination changes is connected from the gateway's position. Live facts narrow the reach without closing it: cloud metadata (`169.254.169.254`) is not delivered on this pasta (connection times out); the gateway container's hosts file and the configured resolver(s) are resolver inputs, and a rebind in either is connected from the gateway's position (resolver live-recorded 2026-11-25, GET and CONNECT; hosts file live-confirmed 2026-11-26); and LAN reach was demonstrated only via an **explicit IP-literal `allow-host` pin** — operator-intentional, not the name-rebind path (detail in the accepted-risks bullet above). The L2-attacker half is **demonstrated**: a hostile container on the profile network answered a hijacked flow via ARP/proxy-MITM (fresh-overlay re-run, 2026-09-23). LAN IPs the operator meant stay `allow-host`. **Shared-IP co-tenancy (live-confirmed 2026-11-06):** a CONNECT to an allowlisted name on a shared IP completes TLS with a co-tenant SNI, and an HTTP request with a mismatched Host is carried through the same tunnel — Squid's blind CONNECT authorizes the CONNECT name only, so the tunnel bytes choose what the origin sees (the same accepted class as the opaque-body risk, not a way past the name layer). Which vhost the origin serves for that SNI/Host is the origin's choice: the live observation covers the tunnel carrying the co-tenant SNI and mismatched Host, not a distinct tenant-vhost response. The same name-at-request-time semantics cover **gateway-tunneled non-HTTP** (e.g. SSH via a client `ProxyCommand` CONNECT — optional recipe, docs only): the SSH host-key check remains the mitigation for SSH, and `denied` does see **denied** CONNECT-tunneled traffic (an allowed tunnel shows in the gateway access.log as `TCP_TUNNEL/200`). | proxy returns the private service's body; `disallow` restores deny | open-by-design (lab-verified gap); binding rows: [lane × event](#authorization-bindings--lane--event) |
 | T18 | Literal `http://127.0.0.1` (or other IPv4 URL) via proxy | Squid 403 (dstdomain is names). `allow` of an IPv4 literal is rejected. Use `allow <profile> <ip>:<port> --direct` for addresses. | 403; `allow` exit 2 | lab-verified (unlisted literals); grammar: literals rejected. Since 0.5.0: 403 holds **including when the IP's PTR equals an allowlisted name** (generated dstdomain ACLs carry `-n`) |
 
 Rows read as "what should happen", not a pentest report:
@@ -521,13 +562,78 @@ egress-bypass exercise (no undocumented general egress found), and the
 2026-09-19 adversarial VM probe, which live-confirmed the T9 spoof
 bypass — closed on 2026-09-21 (see T9). The probe's T17 cases are now
 live-recorded on both halves: the no-L2-attacker side (cloud metadata
-not delivered on this pasta; hosts-file rebind not injectable; LAN
-reach only via an explicit IP-literal `allow-host` pin —
-operator-intentional, not the name-rebind path) and the L2-attacker
-side (ARP/proxy-MITM demonstrated end-to-end, fresh-overlay re-run
-2026-09-23). The name-rebind path itself — an allowlisted name that
-starts resolving to a private address — was not live-closed; T17
-remains `open-by-design` as recorded.
+not delivered on this pasta; the gateway container's hosts file and the
+configured resolver(s) — including the host resolver's `/etc/hosts` —
+are the rebind resolver inputs; LAN reach only via an explicit
+IP-literal `allow-host` pin — operator-intentional, not the
+name-rebind path) and
+the L2-attacker side (ARP/proxy-MITM demonstrated end-to-end,
+fresh-overlay re-run 2026-09-23). The name-rebind path itself is now
+live-recorded as well: an allowlisted name rebound to a private address
+in the host resolver's files was fetched through both a GET and a
+CONNECT (2026-11-25), and the gateway container's hosts file was
+live-confirmed as a resolver input (2026-11-26), so T17 remains
+`open-by-design` as recorded.
+
+## Authorization bindings — lane × event
+
+The two egress lanes authorize different things at different moments.
+The **direct lane** (`allow ... --direct`) authorizes the IPv4 A set
+the host resolver returned when `ensure` last ran — an address
+snapshot. The **proxy lane** authorizes the request host name at
+request time and lets the gateway resolve it — there is no address pin,
+and no allowlist-name drift signal. This table states, per event, the
+endpoint authorized at that moment, the signal that reports a later
+change, and whether the crossing is accepted as designed. It describes
+the current model; it is not a hardening recipe.
+
+**The live authorization is the union of every active pin's accepts.**
+When a profile has more than one direct pin, an address and port stay
+authorized while *any* active pin's `ip daddr <address> tcp dport <port>`
+rule still covers them. A DNS change or a `disallow` changes only the
+pin(s) it touches; it does not remove access that another active pin
+still grants. The single-pin rows below are the common case; a profile
+with overlapping pins follows the union, not the row in isolation.
+
+| Lane | Event | Authorized endpoint | Drift / change signal | Disposition |
+|---|---|---|---|---|
+| direct | `ensure` installs a pin | the host resolver's IPv4 A set at `ensure` time: deduped, `LC_ALL=C`-sorted, first 16 distinct addresses (`DNS_SET_MAX`), one `ip daddr <address> tcp dport <port>` accept per member per port, scoped to the profile subnet and its bridge. Each pin contributes its own accepts: a destination another active pin already covers stays authorized when this pin changes. A pin is explicit address intent, so co-tenants behind the pinned address and port are reachable. | `refreshed:` when a later `ensure` changes the set; a larger answer truncates with a named stderr note | accepted (T13/T17 bullets; shared-IP live-confirmed 2026-11-17) |
+| direct | DNS changes after `ensure` | the pins' current accepts: the **old** set for this pin plus anything another active pin covers. An address that appeared later is terminal-dropped only while no active pin accepts it, until the next `ensure`. | `verify` warns `drift:` (rc 0); no Squid log line (the direct-drop record can name the destination under `denied --direct`) | accepted (T13) |
+| direct | established flow to a member dropped by a re-pin | the flow's original peer for the life of the flow; the re-pin does not move or kill it | none; `verify` stays green (its `drift:` warning tracks the pinned set, not live flows) | accepted (T13) |
+| direct | `disallow --direct` | the pin's rule is removed and the flows it authorized are ended **when no remaining rule still accepts the same address and port**; new flows are terminal-dropped under the same condition. A destination another active pin still covers keeps serving new and established traffic. | `removed:`; access ends only where the post-removal rules no longer accept the destination | accepted (T13; the kill-switch proves severance for destinations no remaining rule accepts) |
+| direct | poisoned ensure-time answer | whatever the host resolver returned, pinned like any other answer — no range validation, no second DNS source | `refreshed:` only if a later `ensure` changes the set | accepted (the account owns the resolver and confdir; T13) |
+| direct | rotating single-A name | the one member captured at each `ensure`; with only this pin active, only that member is reachable, and rotation without `ensure` leaves the old member authorized. A sibling pin can keep another member reachable (the union rule above). | `drift:` warning whenever a cycle resolves another member | accepted (T13); the literal-pool recipe replaces the pin |
+| direct | workload-side resolution | not an authorization input: the workload's own answer does not widen the pin, and workload DNS is answered locally by `aardvark-dns` inside the account netns — the `:53` accept is never exercised and its counter does not move | none | accepted (the chain hooks the forward path; T13) |
+| proxy | request-time name (GET) | the request host name, checked against the allowlist (`dstdomain -n`) on **every** request; the destination address comes from the gateway's DNS cache (a fresh lookup only when that entry is absent or expired), and the gateway's unscoped egress exemption carries the connection | none for the name — no allowlist-name drift signal; a resolver change is not reported, and the cached address can differ from the current answer | accepted (name layer; T17) |
+| proxy | CONNECT tunnel | the CONNECT host name is checked per request; the tunnel is opened to the gateway's cached resolution; the tunnel bytes choose the SNI/Host the origin sees, so a co-tenant behind a shared IP is reachable | none | accepted (T17; shared-IP live-confirmed 2026-11-06) |
+| proxy | 3xx re-request | each redirect target is a fresh name authorization (the allowlist check runs per request); its address comes from the same DNS cache | 403 plus `denied` for an unlisted target | accepted (name layer; T17) |
+| proxy | allowlisted name rebinds to a private or host address | the name is still checked and allowed per request; the address is whatever the gateway's cache returns — the old answer until the cache entry expires or the gateway restarts, then the new one. The cache is not a security pin and no expiry bound is promised. Live-recorded 2026-11-26: a resolver change alone left a warm gateway on the old address; a SIGHUP reload and a host-resolver cache flush did not change it; a gateway restart did. The gateway connects from its own position under the unscoped exemption. | none; `verify` stays green (it watches direct pin records only) | open by design (T17; closure is a product change that denies private answers after resolution, not an address pin) |
+| proxy | IPv4-literal URL or PTR match | none through the proxy — `dstdomain` matches names, so a literal URL is 403 even when the literal's PTR equals an allowlisted name; an IPv4 literal needs the direct lane's address pin | 403; the address case is the direct lane's pin (with its `removed:` revocation) | accepted (T18) |
+| proxy | gateway's own egress | any destination, port, and protocol the gateway itself originates — the exemption matches the gateway's source address and pinned MAC with no destination predicate; DNS to the host resolver leaves the same way | none | accepted (min-privilege; the gateway is the trusted enforcement position) |
+
+- **No IPv6 binding to record.** Forwarded IPv6 is dropped in
+  `p_v6deny` at priority −160, ahead of the profile chain at −150, so
+  the shared chain gates the gateway's own egress too. There is no
+  AAAA pin and no IPv6 proxy path.
+- **The gateway resolver path is a DNS-leak surface and a destination
+  selector, not an egress grant.** The generated Squid config points
+  `dns_nameservers` at `169.254.1.1` — pasta's forwarder to the host
+  resolver, files first (or at the resolvers `GW_DNS_NAMESERVERS`
+  names). Squid also reads its `hosts_file` (default `/etc/hosts`), the
+  container runtime's per-container file. Both are resolver inputs: an
+  allowlisted name whose answer changes in either is connected from the
+  gateway's position (host resolver live-recorded 2026-11-25, GET and
+  CONNECT; gateway hosts file live-confirmed 2026-11-26). The non-root
+  gateway process and the workload cannot write those files; the query
+  names still leave the netns ungated, which is the leak surface,
+  separate from the connection grant.
+- **A 3xx is the client's re-request, not the gateway's deny-side
+  probe.** The `deny_info 302:http://<domain>/live/<token>` check is
+  verification machinery and egresses nothing.
+- **Squid does not pin.** Every proxy row authorizes the name in the
+  request at that moment; the address is the gateway's cached
+  resolution, not an address pin, and no proxy row has a drift signal.
+  Nothing in the direct lane's pin record covers a proxy name.
 
 ## Version matrix
 
@@ -604,12 +710,15 @@ log before trusting an empty `denied`.
   the fix keys the exemption on the source address *and* the gateway's
   pinned MAC, and the re-run proves the IP-only spoof fails closed
   while the deny baseline holds.
-- T17 live evidence (2026-09-19 through 2026-09-23) — **recorded**:
+- T17 live evidence (2026-09-19 through 2026-11-26) — **recorded**:
   the no-L2-attacker side (cloud metadata not delivered on this pasta;
-  hosts-file rebind not injectable; LAN reach only via an explicit
-  IP-literal `allow-host` pin) and the L2-attacker side (ARP/proxy-MITM
-  demonstrated end-to-end) narrow the T17 reach without closing the
-  name-rebind path; see the T17 row and the accepted-risks bullet.
+  the gateway container's hosts file and the configured resolver(s) —
+  including the host resolver's `/etc/hosts` — are the rebind resolver
+  inputs; LAN reach only via an explicit IP-literal `allow-host` pin)
+  and the L2-attacker side (ARP/proxy-MITM demonstrated end-to-end)
+  narrow the T17 reach; the rebind path itself was live-recorded (GET
+  and CONNECT, plus the gateway hosts file) and T17 stays
+  `open-by-design`; see the T17 row and the accepted-risks bullet.
 - Leftover early forward-hook chains: the
   competing-chain hazard described under
   [Trust boundaries](#trust-boundaries).

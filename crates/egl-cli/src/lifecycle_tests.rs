@@ -1,0 +1,5045 @@
+//! Engine-level §Verification tests for the lifecycle verbs
+//! (EGL-685/686): `ensure`, `verify`, and the conf-less
+//! `teardown` (1.6b), plus the detect-and-allow lanes
+//! `allow`/`disallow` (proxy and `--direct`), `drop-unauthorized`,
+//! and `denied`/`denied --direct` (1.6c) run through the real
+//! `engine_exit` dispatch — the account lock, the scope prefix,
+//! the preflights, and the argv grammar all live — against a
+//! scripted `MockBackend`.
+//!
+//! Two small responders keep the tests declarative:
+//!
+//! * [`Nft`] — the netns seam: the rootless-netns probe and the nft
+//!   reads answered from a chain+set inventory, every mutation argv
+//!   recorded (the call-order surface) and optionally refused.
+//! * [`Rt`] — the runtime data seam: queued `ps`/`network ls` listings
+//!   (first answer pops, later calls repeat the last) and per-name
+//!   `rm`/`network rm` refusals.
+//!
+//! Every assertion pins exact frozen lines, their sink (stdout vs
+//! stderr), and the rc class, per the byte-parity authority of the
+//! frozen Bash engine.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::str::FromStr;
+
+use egl_model::allowlist::scan_allowlist_bytes;
+use egl_model::compiler::{
+    compile_expected_profile_chain, compile_expected_v6deny_chain, compile_squid_bundle,
+};
+use egl_model::diag::ExitCode;
+use egl_model::net::{gw_mac, Port, StrictIpv4};
+use egl_model::pins::PinRecord;
+use egl_model::policy::{DirectHost, DirectRule, GatewayConfig, ProfileConfig, ProfileName};
+use egl_model::sha256::sha256;
+use egl_runtime::backend::{CommandOutput, RuntimeError};
+use egl_runtime::gateway::GW_LIVE_PROBE_DOMAIN;
+use egl_runtime::kit::KitObjectNames;
+use egl_runtime::mock::{MockBackend, MockOp, MockValue};
+use egl_sys::fs::{
+    set_dirsync_fails, set_rename_fails, set_source_not_writable, set_source_uid_override,
+    set_stage_cleanup_fails,
+};
+use egl_sys::lock::try_lock_log_cap;
+use egl_sys::process::AccountIdentity;
+
+use crate::preflight::MapEnv;
+use crate::stdio::{ScriptedStdin, VerbBudgets};
+
+// --- the fixture ---------------------------------------------------
+
+const MAIN_CONF: &str =
+    "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
+
+/// A fresh scratch home per test (the engine-lock isolation: every
+/// test flocks inside its own `<home>`, so the suite parallelizes).
+fn tempdir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("egl685-life-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The kit-test environment: synthetic `testuser` rooted at `home`,
+/// non-root, clean census, with executable `NFT_BIN`/`CONNTRACK_BIN`
+/// overrides under `<home>/bin` — the lifecycle verbs resolve the
+/// netns tools upfront, before any listing or action.
+fn kit_env(home: &Path) -> MapEnv {
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for tool in ["nft", "conntrack"] {
+        let path = bin.join(tool);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+    MapEnv::new(1000)
+        .set("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .set("ARCMOCK_PASSWD_HOME", home.to_str().unwrap())
+        .set("NFT_BIN", bin.join("nft").to_str().unwrap())
+        .set("CONNTRACK_BIN", bin.join("conntrack").to_str().unwrap())
+}
+
+fn confdir(home: &Path) -> PathBuf {
+    home.join(".config/egresslock")
+}
+
+/// The EGL-117 single-conf disclosure every conf-loading verb
+/// prints on stderr first.
+fn using_config(home: &Path) -> String {
+    format!(
+        "using config {}\n",
+        confdir(home).join("main.conf").display()
+    )
+}
+
+/// The EGL-563-D2 aggregate Count-mode disclosure (`verify
+/// --ensured`).
+fn using_configs(home: &Path, n: usize) -> String {
+    format!(
+        "using configs in {} ({n} profiles)\n",
+        confdir(home).display()
+    )
+}
+
+fn write_conf(home: &Path, profile: &str, body: &str) {
+    let dir = confdir(home);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{profile}.conf")), body).unwrap();
+}
+
+fn args(list: &[&str]) -> Vec<std::ffi::OsString> {
+    list.iter().map(std::ffi::OsString::from).collect()
+}
+
+/// Run the engine over one argv and collect both sinks (a non-TTY
+/// stdin and the zero-wait test budgets).
+fn run(list: &[&str], env: &MapEnv, backend: &MockBackend) -> (ExitCode, String, String) {
+    run_stdin(list, env, backend, ScriptedStdin::pipe())
+}
+
+/// [`run`] with a scripted stdin (the `all` confirmation gates).
+fn run_stdin(
+    list: &[&str],
+    env: &MapEnv,
+    backend: &MockBackend,
+    stdin: ScriptedStdin,
+) -> (ExitCode, String, String) {
+    let mut stderr: Vec<u8> = Vec::new();
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stdin = stdin;
+    let code = crate::engine::engine_exit(
+        std::ffi::OsStr::new("/nonexistent/egresslock"),
+        &args(list),
+        env,
+        backend,
+        &mut stdin,
+        &VerbBudgets::instant(),
+        &mut stderr,
+        &mut stdout,
+    )
+    .unwrap();
+    (
+        code,
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    )
+}
+
+/// A stderr adapter for the cross-stream order proofs (EGL-681 F1):
+/// it captures the stream verbatim AND appends one `notice` event to
+/// the shared log the moment the replace notice lands, so the log
+/// holds the true notice-vs-removal interleave.
+struct NoticeStderr {
+    buf: Vec<u8>,
+    events: Rc<RefCell<Vec<String>>>,
+    seen: bool,
+}
+
+impl std::io::Write for NoticeStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        if !self.seen
+            && String::from_utf8_lossy(&self.buf).contains("--replace-gateway — replacing")
+        {
+            self.seen = true;
+            self.events.borrow_mut().push("notice".to_owned());
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`run`] with the notice-capturing stderr adapter: returns the
+/// streams plus the shared event log's snapshot.
+fn run_noticing(
+    list: &[&str],
+    env: &MapEnv,
+    backend: &MockBackend,
+    events: Rc<RefCell<Vec<String>>>,
+) -> (ExitCode, String, String, Vec<String>) {
+    let mut stderr = NoticeStderr {
+        buf: Vec::new(),
+        events: events.clone(),
+        seen: false,
+    };
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stdin = ScriptedStdin::pipe();
+    let code = crate::engine::engine_exit(
+        std::ffi::OsStr::new("/nonexistent/egresslock"),
+        &args(list),
+        env,
+        backend,
+        &mut stdin,
+        &VerbBudgets::instant(),
+        &mut stderr,
+        &mut stdout,
+    )
+    .unwrap();
+    (
+        code,
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr.buf).unwrap(),
+        events.borrow().clone(),
+    )
+}
+
+// --- the scripted seams ---------------------------------------------
+
+fn ok_out(stdout: &str) -> CommandOutput {
+    CommandOutput {
+        status_code: Some(0),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+fn rc1_out(stderr: &str) -> CommandOutput {
+    CommandOutput {
+        status_code: Some(1),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+fn rt_err() -> RuntimeError {
+    RuntimeError::CommandFailed {
+        command: "mock".to_owned(),
+        status_code: Some(1),
+        stderr: "mock refusal".to_owned(),
+    }
+}
+
+/// The netns seam: `podman unshare` argv answered from a fixed
+/// inventory. The rootless-netns probe (`true`) and every nft read
+/// go green unless a `fails` arm or `probe_fails` refuses them; the
+/// table listing renders the chains/sets the test
+/// declares; every mutation argv is recorded and matched against the
+/// `fails` arms (each a joined-argv prefix, e.g. `"delete table"`).
+/// A `list chain` probe answers the chain's declared text (the
+/// canonical v6 chain by default) and, for an unknown chain, rc 1
+/// carrying `No such file or directory` — the stale-unpolicied
+/// window — unless `hard_probe` swaps in a refusal without the
+/// magic string.
+struct Nft {
+    /// `list tables` carries the kit table line.
+    table: bool,
+    chains: Vec<String>,
+    sets: Vec<String>,
+    fails: Vec<&'static str>,
+    /// Explicit `list chain` answers: (chain, bare chain text).
+    chain_text: Vec<(String, String)>,
+    /// A missing-chain probe refuses without the NSR string (the
+    /// hard-probe refusal).
+    hard_probe: bool,
+    /// `list ruleset` fails rc 1.
+    fail_ruleset: bool,
+    /// The ensure-swap mode: the `p_main` chain is absent until the
+    /// `nft -f -` swap, then answers this text (the fresh-install
+    /// seam — a deliberately wrong text opens the post-swap
+    /// readback-failure window).
+    swap_installs: Option<String>,
+    /// Explicit `list set` answers: (set name, bare listing text) —
+    /// the EGL-376 drop-set read (`denied --direct`).
+    set_text: Vec<(String, String)>,
+    /// Whether the `-f -` swap has been seen.
+    swapped: RefCell<bool>,
+    /// The rootless-netns probe (`true`) refuses rc 1.
+    probe_fails: bool,
+    ops: RefCell<Vec<String>>,
+}
+
+impl Nft {
+    /// No kit table: `list tables` succeeds without the table line —
+    /// the frozen `TableRead::Absent`.
+    fn absent() -> Self {
+        Self {
+            table: false,
+            chains: Vec::new(),
+            sets: Vec::new(),
+            fails: Vec::new(),
+            chain_text: Vec::new(),
+            set_text: Vec::new(),
+            hard_probe: false,
+            fail_ruleset: false,
+            swap_installs: None,
+            swapped: RefCell::new(false),
+            probe_fails: false,
+            ops: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The table exists with the declared chains/sets.
+    fn table(chains: &[&str], sets: &[&str]) -> Self {
+        Self {
+            table: true,
+            chains: chains.iter().map(|s| (*s).to_owned()).collect(),
+            sets: sets.iter().map(|s| (*s).to_owned()).collect(),
+            fails: Vec::new(),
+            chain_text: Vec::new(),
+            set_text: Vec::new(),
+            hard_probe: false,
+            fail_ruleset: false,
+            swap_installs: None,
+            swapped: RefCell::new(false),
+            probe_fails: false,
+            ops: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The rootless-netns probe (`true`) refuses rc 1.
+    fn netns_probe_fails(mut self) -> Self {
+        self.probe_fails = true;
+        self
+    }
+
+    /// Force the joined-argv prefix `arm` to fail rc 1.
+    fn fail(mut self, arm: &'static str) -> Self {
+        self.fails.push(arm);
+        self
+    }
+
+    /// Declare one chain's `list chain` text (registered in the
+    /// inventory too).
+    fn chain(mut self, name: &str, text: String) -> Self {
+        let owned = name.to_owned();
+        if !self.chains.contains(&owned) {
+            self.chains.push(owned);
+        }
+        self.chain_text.push((name.to_owned(), text));
+        self
+    }
+
+    /// Missing-chain probes refuse without the NSR string.
+    fn hard_probe(mut self) -> Self {
+        self.hard_probe = true;
+        self
+    }
+
+    /// `list ruleset` fails rc 1.
+    fn fail_ruleset(mut self) -> Self {
+        self.fail_ruleset = true;
+        self
+    }
+
+    /// The ensure-swap seam: `p_main` is absent until the `nft -f -`
+    /// swap, then its `list chain` answers `text` (the readback
+    /// compare), and the table grows the chain.
+    fn swap_installs(mut self, text: String) -> Self {
+        self.swap_installs = Some(text);
+        self
+    }
+
+    /// Declare one set's `list set` text (registered in the table
+    /// inventory too, so the EGL-376 classify probe sees its header).
+    fn set(mut self, name: &str, text: String) -> Self {
+        let owned = name.to_owned();
+        if !self.sets.contains(&owned) {
+            self.sets.push(owned);
+        }
+        self.set_text.push((name.to_owned(), text));
+        self
+    }
+
+    /// Wire the responder onto `mock` (shared, so the test reads
+    /// `ops` after the run).
+    fn install(self: &Rc<Self>, mock: &MockBackend) {
+        let wired = Rc::clone(self);
+        mock.set_responder(Box::new(move |argv, _| wired.answer(argv)));
+    }
+
+    /// The mutation/read log: every unshare argv after the tool
+    /// binary, joined with single spaces.
+    fn ops(&self) -> Vec<String> {
+        self.ops.borrow().clone()
+    }
+
+    fn answer(&self, argv: &[&OsStr]) -> Result<CommandOutput, RuntimeError> {
+        let tail: Vec<String> = argv[1..]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let joined = tail.join(" ");
+        self.ops.borrow_mut().push(joined.clone());
+        // The rootless-netns probe is the bare `true` argv (the
+        // backend supplies `podman unshare`), not an nft exchange.
+        if argv.len() == 1 && argv[0] == OsStr::new("true") {
+            return Ok(if self.probe_fails {
+                rc1_out("mock netns refusal")
+            } else {
+                ok_out("")
+            });
+        }
+        // Any other bare call: green.
+        if tail.is_empty() {
+            return Ok(ok_out(""));
+        }
+        if self.fails.iter().any(|arm| joined.starts_with(arm)) {
+            return Ok(rc1_out("mock nft refusal"));
+        }
+        // The ensure swap (`nft -f -`): the one mutation that flips
+        // the swap-installed world below.
+        if tail[0] == "-f" {
+            if self.swap_installs.is_some() {
+                *self.swapped.borrow_mut() = true;
+            }
+            return Ok(ok_out(""));
+        }
+        let swapped = *self.swapped.borrow();
+        if tail[0] == "list" && tail[1] == "tables" {
+            let present = if self.swap_installs.is_some() {
+                swapped
+            } else {
+                self.table
+            };
+            return Ok(if present {
+                ok_out("table inet egresslock\n")
+            } else {
+                ok_out("")
+            });
+        }
+        if tail[0] == "list" && tail[1] == "table" {
+            let mut chains = self.chains.clone();
+            if self.swap_installs.is_some() && swapped && !chains.iter().any(|c| c == "p_main") {
+                chains.push("p_main".to_owned());
+            }
+            let mut listing = String::from("table inet egresslock {\n");
+            for chain in &chains {
+                listing.push_str(&format!("\tchain {chain} {{\n"));
+                listing.push_str("\t\ttype filter hook forward priority -150; policy accept;\n");
+                listing.push_str("\t}\n");
+            }
+            for set in &self.sets {
+                listing.push_str(&format!("\tset {set} {{\n\t\ttype ipv4_addr;\n\t}}\n"));
+            }
+            listing.push_str("}\n");
+            return Ok(ok_out(&listing));
+        }
+        if tail[0] == "list" && tail[1] == "ruleset" {
+            if self.fail_ruleset {
+                return Ok(rc1_out("mock ruleset refusal"));
+            }
+            // The v6deny-only ruleset, nft-indented (the attribution
+            // parser walks the real listing shape): chain header at
+            // one tab, its rules at two.
+            let v6 = compile_expected_v6deny_chain();
+            let indented = v6
+                .lines()
+                .map(|line| format!("\t\t{line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(ok_out(&format!(
+                "table inet egresslock {{\n\tchain p_v6deny {{\n{indented}\n\t}}\n}}\n"
+            )));
+        }
+        if tail[0] == "list" && tail[1] == "set" {
+            // The EGL-376 drop-set read (`denied --direct`): the
+            // declared text, or an empty read (the empty-record
+            // path) for an undeclared set.
+            let set = &tail[4];
+            if let Some((_, text)) = self.set_text.iter().find(|(name, _)| name == set) {
+                return Ok(ok_out(text));
+            }
+            return Ok(ok_out(""));
+        }
+        if tail[0] == "list" && tail[1] == "chain" {
+            let chain = &tail[4];
+            // The swap-installed profile chain: `chain_text`'s answer
+            // before the `nft -f -` mutation (the converged ruleset
+            // whose pins differ), the swap text after it — absent
+            // pre-swap when no text is declared (the fresh install).
+            if chain == "p_main" && self.swap_installs.is_some() {
+                if swapped {
+                    return Ok(ok_out(self.swap_installs.as_deref().unwrap_or_default()));
+                }
+                if let Some((_, text)) = self.chain_text.iter().find(|(name, _)| name == chain) {
+                    return Ok(ok_out(text));
+                }
+                return Ok(rc1_out("Error: No such file or directory"));
+            }
+            if let Some((_, text)) = self.chain_text.iter().find(|(name, _)| name == chain) {
+                return Ok(ok_out(text));
+            }
+            if chain == "p_v6deny" {
+                return Ok(ok_out(&compile_expected_v6deny_chain()));
+            }
+            if self.chains.iter().any(|c| c == chain) {
+                return Ok(ok_out(
+                    "type filter hook forward priority -150; policy accept;\n",
+                ));
+            }
+            return Ok(if self.hard_probe {
+                rc1_out("mock hard probe refusal")
+            } else {
+                rc1_out("Error: No such file or directory")
+            });
+        }
+        if tail[0] == "-br" && tail[1] == "link" {
+            // The bridge-confirmation link listing (`ip -br link`).
+            return Ok(ok_out("podman9            UP             10.100.0.1/24\n"));
+        }
+        // Mutations (flush/delete) and the catch-all: green.
+        Ok(ok_out(""))
+    }
+}
+
+/// The runtime data seam: queued `ps`/`network ls` listings (each call
+/// pops the next answer; an exhausted queue repeats the last),
+/// per-name `rm`/`network rm` refusals, template-keyed inspect
+/// answers, and (when a green gateway is declared) the deployed-conf
+/// exec answers. Every other op falls through to the mock defaults.
+struct Rt {
+    ps: RefCell<Vec<Vec<String>>>,
+    ps_running: RefCell<Vec<Vec<String>>>,
+    nets: RefCell<Vec<Vec<String>>>,
+    rm_err: Vec<String>,
+    net_rm_err: Vec<String>,
+    /// Every `ps_names` call fails (the blind listing).
+    ps_blind: bool,
+    /// Every `network_ls` call fails (the blind listing).
+    nets_blind: bool,
+    /// Every `network_ls` call at this 0-based index or later fails
+    /// (a listing that goes blind MID-RUN: the sweep's own fresh
+    /// read, EGL-518-D3).
+    nets_blind_from: Option<usize>,
+    /// The `network_ls` calls answered so far.
+    nets_calls: Cell<usize>,
+    /// Network names whose `network_inspect` fails (the missing
+    /// network object).
+    net_inspect_missing: Vec<String>,
+    /// Networks this run created (`network_create`): their inspect
+    /// answers the valid JSON synthesized from the create's own
+    /// subnet/gateway (the post-install liveness proof).
+    created_nets: RefCell<Vec<(String, String, String)>>,
+    /// The green gateway fixture (None = no container execs are
+    /// scripted; the defaults answer).
+    gw: Option<GreenGw>,
+    /// The anchor container whose caps read is scripted.
+    anchor: Option<String>,
+    /// The `{{.State.Running}}` inspect answer for anchor
+    /// containers (the policy-verify liveness seam; default up).
+    anchor_up: bool,
+    /// The anchor's live caps read answers a non-zero CapEff.
+    caps_bad: bool,
+    /// Containers this run started (`run_detached`): they appear in
+    /// every `ps` listing and gate the gateway health answers.
+    started: RefCell<Vec<String>>,
+    /// The valid `network_inspect` JSON answer (the converged
+    /// network's reuse proof).
+    net_json: Option<String>,
+    /// `image_exists` answers true (the local kit images).
+    images_ok: bool,
+    /// The gateway health probe stays red (the failed health wait).
+    gw_unhealthy: bool,
+    /// The deployed-candidate gateway fixture (the ensure green
+    /// path's apply + verify answers).
+    applied: Option<GreenGw>,
+    /// The gateway `access.log` bytes (the `denied` proxy-view
+    /// fixture): `stat -c %s`, `tail -c N`, and `cat` answer from
+    /// them; `None` keeps the mock default (empty output — the
+    /// container-down / empty-log contract).
+    denied_log: Option<Vec<u8>>,
+    /// The shared event log (the cross-stream order proofs): every
+    /// `rm_force` lands in it; the notice-adapter appends its event.
+    events: Option<Rc<RefCell<Vec<String>>>>,
+}
+
+impl Rt {
+    fn new() -> Self {
+        Self {
+            ps: RefCell::new(Vec::new()),
+            ps_running: RefCell::new(Vec::new()),
+            nets: RefCell::new(Vec::new()),
+            rm_err: Vec::new(),
+            net_rm_err: Vec::new(),
+            ps_blind: false,
+            nets_blind: false,
+            nets_blind_from: None,
+            nets_calls: Cell::new(0),
+            net_inspect_missing: Vec::new(),
+            created_nets: RefCell::new(Vec::new()),
+            gw: None,
+            anchor: None,
+            anchor_up: true,
+            caps_bad: false,
+            started: RefCell::new(Vec::new()),
+            net_json: None,
+            images_ok: false,
+            gw_unhealthy: false,
+            applied: None,
+            denied_log: None,
+            events: None,
+        }
+    }
+
+    /// Queue the `ps -a` answers (the include-stopped listing).
+    fn ps(self, answers: &[&[&str]]) -> Self {
+        *self.ps.borrow_mut() = answers
+            .iter()
+            .map(|a| a.iter().map(|s| (*s).to_owned()).collect())
+            .collect();
+        self
+    }
+
+    /// Queue the `ps` (running-only) answers.
+    fn ps_running(self, answers: &[&[&str]]) -> Self {
+        *self.ps_running.borrow_mut() = answers
+            .iter()
+            .map(|a| a.iter().map(|s| (*s).to_owned()).collect())
+            .collect();
+        self
+    }
+
+    /// Queue the `network ls` answers.
+    fn nets(self, answers: &[&[&str]]) -> Self {
+        *self.nets.borrow_mut() = answers
+            .iter()
+            .map(|a| a.iter().map(|s| (*s).to_owned()).collect())
+            .collect();
+        self
+    }
+
+    /// Refuse `rm -f` for these container names.
+    fn rm_err(mut self, names: &[&str]) -> Self {
+        self.rm_err = names.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Refuse `network rm` for these network names.
+    fn net_rm_err(mut self, names: &[&str]) -> Self {
+        self.net_rm_err = names.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Fail every `ps_names` call (the blind container listing).
+    fn blind_ps(mut self) -> Self {
+        self.ps_blind = true;
+        self
+    }
+
+    /// Fail every `network_ls` call (the blind network listing).
+    fn blind_nets(mut self) -> Self {
+        self.nets_blind = true;
+        self
+    }
+
+    /// Fail every `network_ls` call at this 0-based index or later —
+    /// the mid-run blindness window: the caller's first listing
+    /// succeeds, the sweep's FRESH read goes blind (EGL-518-D3).
+    fn nets_blind_from(mut self, from: usize) -> Self {
+        self.nets_blind_from = Some(from);
+        self
+    }
+
+    /// Fail `network_inspect` for these network names (the missing
+    /// network object).
+    fn net_inspect_missing(mut self, names: &[&str]) -> Self {
+        self.net_inspect_missing = names.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// The anchor's live caps read answers a non-zero CapEff.
+    fn caps_bad(mut self) -> Self {
+        self.caps_bad = true;
+        self
+    }
+
+    /// The anchor container whose live caps read is scripted.
+    fn anchor(mut self, name: &str) -> Self {
+        self.anchor = Some(name.to_owned());
+        self
+    }
+
+    /// Drive the `{{.State.Running}}` inspect answer for anchor
+    /// containers (the policy-verify liveness seam; default up).
+    fn anchor_running(mut self, up: bool) -> Self {
+        self.anchor_up = up;
+        self
+    }
+
+    /// Declare the green gateway fixture for `profile` (the synthetic
+    /// deployed conf, its allowlist group, the EGL-393 probe token,
+    /// and the live 302) plus the anchor whose caps read goes green.
+    fn with_green_gateway(mut self, profile: &ProfileConfig) -> Self {
+        self.gw = Some(GreenGw::new(profile));
+        self.anchor = Some(
+            KitObjectNames::for_profile(&profile.name)
+                .anchor_name()
+                .to_owned(),
+        );
+        self
+    }
+
+    /// Declare the deployed-candidate gateway fixture — the conf the
+    /// engine's own compiler emits for `allowlist` (the bundle the
+    /// apply path stages, publishes, and finally verifies) — plus
+    /// the anchor caps read.
+    fn with_applied_gateway(
+        mut self,
+        profile: &ProfileConfig,
+        allowlist_src_display: &str,
+        allowlist: &[u8],
+    ) -> Self {
+        self.applied = Some(GreenGw::deployed_candidate(
+            profile,
+            allowlist_src_display,
+            allowlist,
+        ));
+        self.anchor = Some(
+            KitObjectNames::for_profile(&profile.name)
+                .anchor_name()
+                .to_owned(),
+        );
+        self
+    }
+
+    /// The valid `network_inspect` JSON (the network reuse proof).
+    fn net_json(mut self, json: &str) -> Self {
+        self.net_json = Some(json.to_owned());
+        self
+    }
+
+    /// `image_exists` answers true for every image.
+    fn images_ok(mut self) -> Self {
+        self.images_ok = true;
+        self
+    }
+
+    /// The gateway health probe stays red (the failed health wait).
+    fn gw_unhealthy(mut self) -> Self {
+        self.gw_unhealthy = true;
+        self
+    }
+
+    /// Declare the gateway `access.log` bytes (the `denied`
+    /// proxy-view fixture).
+    fn denied_log(mut self, log: Vec<u8>) -> Self {
+        self.denied_log = Some(log);
+        self
+    }
+
+    /// Attach the shared event log (the cross-stream order proofs).
+    fn events(mut self, events: Rc<RefCell<Vec<String>>>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    fn install(self: &Rc<Self>, mock: &MockBackend) {
+        let wired = Rc::clone(self);
+        mock.set_op_responder(Box::new(move |op| wired.answer(op)));
+    }
+
+    fn pop(queue: &RefCell<Vec<Vec<String>>>) -> Vec<String> {
+        let mut q = queue.borrow_mut();
+        if q.len() > 1 {
+            q.remove(0)
+        } else {
+            q.first().cloned().unwrap_or_default()
+        }
+    }
+
+    fn answer(&self, op: &MockOp) -> Option<MockValue> {
+        match op {
+            MockOp::PsNames {
+                include_stopped, ..
+            } => {
+                if self.ps_blind {
+                    return Some(MockValue::Err(rt_err()));
+                }
+                // Containers this run started are listed from their
+                // `run_detached` on (the running AND the registered
+                // view — the unwind's removal oracle).
+                let queue = if *include_stopped {
+                    &self.ps
+                } else {
+                    &self.ps_running
+                };
+                let mut names = Self::pop(queue);
+                for name in self.started.borrow().iter() {
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.clone());
+                    }
+                }
+                Some(MockValue::StrList(names))
+            }
+            MockOp::NetworkLs { .. } => {
+                let call = self.nets_calls.get();
+                self.nets_calls.set(call + 1);
+                if self.nets_blind || self.nets_blind_from.is_some_and(|from| call >= from) {
+                    return Some(MockValue::Err(rt_err()));
+                }
+                Some(MockValue::StrList(Self::pop(&self.nets)))
+            }
+            MockOp::NetworkInspect { network, format } => {
+                if format.as_deref() == Some("{{.NetworkInterface}}") {
+                    return Some(MockValue::Str("podman9".to_owned()));
+                }
+                if format.is_none() {
+                    // A network this run created answers the valid
+                    // JSON synthesized from its own create argv (the
+                    // post-install liveness proof); the missing knob
+                    // applies only before the create.
+                    if let Some((_, subnet, gateway)) = self
+                        .created_nets
+                        .borrow()
+                        .iter()
+                        .find(|(name, _, _)| name == network)
+                        .cloned()
+                    {
+                        return Some(MockValue::Str(format!(
+                            "[{{\"name\":\"{network}\",\"driver\":\"bridge\",\
+                             \"ipv6_enabled\":false,\"subnets\":[{{\"subnet\":\"{subnet}\",\
+                             \"gateway\":\"{gateway}\"}}]}}]"
+                        )));
+                    }
+                    if let Some(json) = &self.net_json {
+                        return Some(MockValue::Str(json.clone()));
+                    }
+                }
+                if self.net_inspect_missing.iter().any(|n| n == network) {
+                    return Some(MockValue::Err(rt_err()));
+                }
+                None
+            }
+            MockOp::NetworkCreate {
+                network,
+                subnet_cidr,
+                gateway_ip,
+            } => {
+                let mut created = self.created_nets.borrow_mut();
+                if !created.iter().any(|(name, _, _)| name == network) {
+                    created.push((network.clone(), subnet_cidr.clone(), gateway_ip.clone()));
+                }
+                None
+            }
+            MockOp::ImageExists { .. } => self.images_ok.then_some(MockValue::Bool(true)),
+            MockOp::RunDetached { name, .. } => {
+                let mut started = self.started.borrow_mut();
+                if !started.iter().any(|n| n == name) {
+                    started.push(name.clone());
+                }
+                None
+            }
+            MockOp::InspectFormat { container, format } => {
+                if format == "{{.State.Running}}" && container.starts_with("egresslock-anchor-") {
+                    return Some(MockValue::Str(
+                        if self.anchor_up { "true" } else { "false" }.to_owned(),
+                    ));
+                }
+                // The kit-derived MAC pin (EGL-123-D3): only a
+                // gateway this run sees running carries it.
+                if format.starts_with("{{(index .NetworkSettings.Networks") {
+                    if let Some(mac) = self.live_gw_mac(container) {
+                        return Some(MockValue::Str(mac));
+                    }
+                    return Some(MockValue::Str(String::new()));
+                }
+                if format.contains(".NetworkSettings") {
+                    if let Some(gw) = self.gw.as_ref() {
+                        return Some(MockValue::Str(gw.netinfo.clone()));
+                    }
+                    if let Some(gw) = self.applied.as_ref() {
+                        return Some(MockValue::Str(gw.netinfo.clone()));
+                    }
+                }
+                if format == "{{.State.StartedAt}}" {
+                    return Some(MockValue::Str("2026-12-01T00:00:00.000000000Z".to_owned()));
+                }
+                None
+            }
+            MockOp::Exec {
+                container, argv, ..
+            } => self.answer_exec(container, argv),
+            MockOp::RmForce { name } | MockOp::RmForceRetry { name } => {
+                // The shared-order proof: when a log is attached,
+                // every removal lands in it (the EGL-681 F1
+                // notice-vs-removal interleave).
+                if let Some(events) = &self.events {
+                    events.borrow_mut().push(format!("rm_force {name}"));
+                }
+                self.rm_err
+                    .iter()
+                    .any(|n| n == name)
+                    .then(|| MockValue::Err(rt_err()))
+            }
+            MockOp::NetworkRm { network } => self
+                .net_rm_err
+                .iter()
+                .any(|n| n == network)
+                .then(|| MockValue::Err(rt_err())),
+            _ => None,
+        }
+    }
+
+    /// The kit MAC a running gateway carries (the EGL-123-D3 pin) —
+    /// `None` when the container is not a fixture gateway this run
+    /// sees running.
+    fn live_gw_mac(&self, container: &str) -> Option<String> {
+        let fixture_gw = self
+            .gw
+            .as_ref()
+            .or(self.applied.as_ref())
+            .filter(|gw| gw.gwname == container)?;
+        let running = self.gw_running(container);
+        running.then(|| fixture_gw.mac.clone())
+    }
+
+    /// Whether `container` is in this run's running view: scripted
+    /// in the base `ps` listing or started by this run.
+    fn gw_running(&self, container: &str) -> bool {
+        if self.started.borrow().iter().any(|n| n == container) {
+            return true;
+        }
+        self.ps_running
+            .borrow()
+            .first()
+            .map(|list| list.iter().any(|n| n == container))
+            .unwrap_or(false)
+    }
+
+    /// The container exec answers: the kit containers' caps reads
+    /// and, when a gateway fixture is declared, its layout probe,
+    /// parse check, conf read, and every EGL-515 window.
+    fn answer_exec(&self, container: &str, argv: &[String]) -> Option<MockValue> {
+        let head = argv.first().map(String::as_str)?;
+        // The live caps read (`cat /proc/1/status`) on any kit
+        // container: the anchor and the gateway hardening gates.
+        if container.starts_with("egresslock-")
+            && head == "cat"
+            && argv.get(1).map(String::as_str) == Some("/proc/1/status")
+        {
+            let body = if self.caps_bad {
+                "Name: squid\nCapEff: 0000000000000001\nNoNewPrivs: 1\n"
+            } else {
+                "Name: squid\nCapEff: 0000000000000000\nNoNewPrivs: 1\n"
+            };
+            return Some(MockValue::Output(ok_out(body)));
+        }
+        // The loopback health probe (the standalone `exec 3<>`
+        // window — never the batch script, which embeds /dev/tcp in
+        // its own probe op): red only when scripted.
+        if head == "bash"
+            && argv
+                .get(2)
+                .is_some_and(|s| s.starts_with("exec 3<>/dev/tcp/"))
+        {
+            return if self.gw_unhealthy {
+                Some(MockValue::Output(rc_out(1, "")))
+            } else {
+                None
+            };
+        }
+        // The container stage dir (`mktemp -d` under the layout
+        // cfgdir) — a whitespace-free path past the template prefix.
+        if head == "mktemp" {
+            let template = argv.get(2).map(String::as_str).unwrap_or_default();
+            return Some(MockValue::Output(ok_out(&format!(
+                "{}mock685",
+                template.strip_suffix("XXXXXX").unwrap_or(template)
+            ))));
+        }
+        // The `denied` gateway-log fixture (EGL-252): the stat /
+        // tail -c N / cat reads of /var/log/squid/access.log answer
+        // from the declared bytes.
+        if let Some(log) = self.denied_log.as_ref() {
+            if container.starts_with("egresslock-gateway-")
+                && argv.iter().any(|a| a == "/var/log/squid/access.log")
+            {
+                if head == "stat" && argv.get(1).map(String::as_str) == Some("-c") {
+                    return Some(MockValue::Output(ok_out(&format!("{}\n", log.len()))));
+                }
+                if head == "tail" && argv.get(1).map(String::as_str) == Some("-c") {
+                    let n: usize = argv
+                        .get(2)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(usize::MAX);
+                    let start = log.len().saturating_sub(n);
+                    return Some(MockValue::Output(ok_out_bytes(&log[start..])));
+                }
+                if head == "cat" {
+                    return Some(MockValue::Output(ok_out_bytes(log)));
+                }
+            }
+        }
+        let gw = self.gw.as_ref().or(self.applied.as_ref())?;
+        if container != gw.gwname {
+            return None;
+        }
+        if head == "bash" {
+            match argv.get(3).map(String::as_str) {
+                Some("egl515-batch") => return self.answer_batch(argv),
+                // The reload witness window (EGL-394 F2/H2): the
+                // same stream identity before and after, the prefix
+                // empty (a size-0 baseline), the config named.
+                Some("egl515-reload") => {
+                    let mut out = String::new();
+                    for (key, payload) in [
+                        ("s1", "6:7 0"),
+                        ("p", ""),
+                        ("t", ""),
+                        ("w1", ""),
+                        ("w2", ""),
+                        ("s2", "6:7 0"),
+                    ] {
+                        out.push_str(&format!("{key}\t0\t{payload}\n"));
+                    }
+                    return Some(MockValue::Output(ok_out(&out)));
+                }
+                // The post-verify cleanup read: the deployed conf's
+                // exact bytes and an empty directory listing.
+                Some("egl515-cleanup") => {
+                    return Some(MockValue::Output(ok_out(&format!(
+                        "cfg 0 {}\nfind 0 \n",
+                        b64_encode(&gw.conf)
+                    ))));
+                }
+                _ => {}
+            }
+            return None;
+        }
+        match head {
+            "test" => Some(MockValue::Output(rc_out(0, ""))),
+            "squid" => Some(MockValue::Output(rc_out(0, ""))),
+            "cat" if argv.get(1).is_some_and(|s| s.ends_with("/squid.conf")) => {
+                Some(MockValue::Output(ok_out_bytes(&gw.conf)))
+            }
+            _ => None,
+        }
+    }
+
+    /// One EGL-515 batch window (argv: `bash -c … egl515-batch key op
+    /// arg …`), routed by its key set.
+    fn answer_batch(&self, argv: &[String]) -> Option<MockValue> {
+        let gw = self.gw.as_ref().or(self.applied.as_ref())?;
+        let batch_record = |key: &str, rc: i32, payload: &str| format!("{key}\t{rc}\t{payload}\n");
+        let has = |key: &str| argv.iter().any(|a| a == key);
+        // The key/op/arg triples, stepped from the argv tail
+        // (`egl515-batch k1 op1 arg1 k2 op2 arg2 …`).
+        let triples = argv
+            .iter()
+            .skip(4)
+            .step_by(3)
+            .zip(argv.iter().skip(5).step_by(3))
+            .zip(argv.iter().skip(6).step_by(3))
+            .map(|((key, op), arg)| (key.as_str(), op.as_str(), arg.as_str()))
+            .collect::<Vec<_>>();
+        let group_sha = |arg: &str| {
+            arg.rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let mut out = String::new();
+        // The log-cap stat window: every stream absent.
+        if has("access.s") {
+            for key in ["access.s", "cache.s", "access.1", "cache.1"] {
+                out.push_str(&batch_record(key, 1, ""));
+            }
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The converged health window: the loopback probe plus the
+        // live caps — green only for a gateway this run sees
+        // running.
+        if has("probe") && has("caps") {
+            let probe_rc = if self.gw_running(&gw.gwname) && !self.gw_unhealthy {
+                0
+            } else {
+                1
+            };
+            out.push_str(&batch_record("probe", probe_rc, ""));
+            out.push_str(&batch_record("caps", 0, "0000000000000000 1"));
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The warm-reload gate: liveness, PID 1 argv, and the
+        // size-0 cache.log baseline.
+        if has("gate.probe") {
+            out.push_str(&batch_record("gate.probe", 0, ""));
+            out.push_str(&batch_record("gate.argv", 0, ""));
+            out.push_str(&batch_record("pre.b", 0, "6:7 0"));
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The staged/published group probe: the staged copies are
+        // regular files whose hashes are their names; every
+        // published target is absent (the no-clobber link follows).
+        if has("v0.l") || has("p0.l") {
+            for (key, op, arg) in &triples {
+                let payload = match (*key, *op) {
+                    (_, "h") if key.starts_with('v') => group_sha(arg),
+                    _ => String::new(),
+                };
+                let rc = match (*key, *op) {
+                    (_, "L") => 1,
+                    (_, "e") => 1,
+                    _ => 0,
+                };
+                out.push_str(&batch_record(key, rc, &payload));
+            }
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The created-links window: each link is a regular file
+        // whose hash is its content-addressed name.
+        if has("q0.l") {
+            for (key, op, arg) in &triples {
+                let (rc, payload) = match (*key, *op) {
+                    (_, "L") => (1, String::new()),
+                    (_, "h") => (0, group_sha(arg)),
+                    _ => (0, String::new()),
+                };
+                out.push_str(&batch_record(key, rc, &payload));
+            }
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The candidate/target window: the staged candidate is the
+        // generation, the deployed target is still absent.
+        if has("cand.l") {
+            for (key, op, _) in &triples {
+                let (rc, payload) = match (*key, *op) {
+                    ("cand.h", _) => (0, gw.conf_sha.as_str()),
+                    ("tgt.h", _) => (0, gw.conf_sha.as_str()),
+                    ("tgt.e", _) => (1, ""),
+                    (_, "L") => (1, ""),
+                    _ => (0, ""),
+                };
+                out.push_str(&batch_record(key, rc, payload));
+            }
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The publication proof: the deployed generation plus the
+        // stat identity.
+        if has("post.h") {
+            out.push_str(&batch_record("post.h", 0, &gw.conf_sha));
+            out.push_str(&batch_record("post.e", 0, ""));
+            out.push_str(&batch_record("post.l", 1, ""));
+            out.push_str(&batch_record("post.i", 0, GW_STAT_IDENT));
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The post-reload / post-restart deployed-state proof: the
+        // REQUESTED keys only (an unrequested record would fail the
+        // whole batch closed) — argv rc 0, the deployed conf hash,
+        // the proved shapes, and the healthy probe.
+        if has("active.h") {
+            for (key, op, _) in &triples {
+                let (rc, payload) = match (*key, *op) {
+                    ("argv", _) => (0, String::new()),
+                    ("active.h", _) => (0, gw.conf_sha.clone()),
+                    ("active.e", _) => (0, String::new()),
+                    ("active.l", _) => (1, String::new()),
+                    ("active.i", _) => (0, GW_STAT_IDENT.to_owned()),
+                    ("active.probe", _) => (0, String::new()),
+                    _ => (0, String::new()),
+                };
+                out.push_str(&batch_record(key, rc, &payload));
+            }
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The live-token window.
+        if has("live.g") {
+            for (i, hash) in gw.group_hashes.iter().enumerate() {
+                out.push_str(&batch_record(&format!("g{i}.h"), 0, hash));
+            }
+            out.push_str(&batch_record("live.g", 0, &gw.b64_live_http.clone()));
+            out.push_str(&batch_record("live.c", 0, "0000000000000000 1"));
+            return Some(MockValue::Output(ok_out(&out)));
+        }
+        // The deployed-conf identity window.
+        out.push_str(&batch_record("argv", 0, ""));
+        out.push_str(&batch_record("verify.h", 0, &gw.conf_sha));
+        out.push_str(&batch_record("verify.e", 0, ""));
+        out.push_str(&batch_record("verify.l", 1, ""));
+        out.push_str(&batch_record("verify.i", 0, GW_STAT_IDENT));
+        Some(MockValue::Output(ok_out(&out)))
+    }
+}
+
+/// The `%d:%i %s %z` stat identity every deployed-conf window
+/// answers (the publication proof's `post.i`, the active proof, and
+/// the verify identity window must agree).
+const GW_STAT_IDENT: &str = "6:7 1234 2026-11-30 01:02:03.456789000 +0000";
+
+/// The self-consistent green gateway fixture: a synthetic deployed
+/// squid.conf (one content-addressed allowlist group + the EGL-393
+/// probe block whose token the body+manifest hash to), the live 302
+/// carrying that token, and the netinfo row with the deterministic
+/// gateway MAC.
+struct GreenGw {
+    gwname: String,
+    conf: Vec<u8>,
+    conf_sha: String,
+    group_hashes: Vec<String>,
+    b64_live_http: String,
+    netinfo: String,
+    mac: String,
+}
+
+impl GreenGw {
+    /// The hand-consistent deployed conf (the verify-only fixture).
+    fn new(profile: &ProfileConfig) -> Self {
+        let kit = KitObjectNames::for_profile(&profile.name);
+        const CFGDIR: &str = "/etc/squid/egresslock";
+        // One content-addressed allowlist group.
+        let content = "example.org\n";
+        let hash = to_hex(&sha256(content.as_bytes()));
+        let name = format!("allowlist.domains.{hash}");
+        let reference = format!("\"{CFGDIR}/{name}\"");
+        let mut body = format!("acl egl_local src {}\n", profile.subnet);
+        body.push_str(&format!("acl egl_dst dstdomain -n {reference}\n"));
+        body.push_str("http_access allow egl_local\n");
+        // The manifest and the EGL-393 probe token the body+manifest
+        // hash to (the generator's exact placement: strictly before
+        // the first `http_access ` line).
+        let manifest = format!("{hash}  {name}\n");
+        let token_input = format!("EGL-393 live-probe v1\n{body}manifest\n{manifest}");
+        let token = to_hex(&sha256(token_input.as_bytes()));
+        let block = [
+            "# EGL-393-LIVE-PROBE BEGIN v1".to_owned(),
+            format!("acl egl393_probe_dst dstdomain -n {GW_LIVE_PROBE_DOMAIN}"),
+            format!("deny_info 302:http://{GW_LIVE_PROBE_DOMAIN}/live/{token} egl393_probe_dst"),
+            "http_access deny egl393_probe_dst".to_owned(),
+            "# EGL-393-LIVE-PROBE END".to_owned(),
+        ];
+        let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
+        let first_access = lines
+            .iter()
+            .position(|l| l.starts_with("http_access "))
+            .map(|i| i + 1)
+            .unwrap_or(lines.len());
+        for (offset, block_line) in block.iter().enumerate() {
+            lines.insert(first_access - 1 + offset, block_line.clone());
+        }
+        let mut conf = lines.join("\n");
+        conf.push('\n');
+        let live_http = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{GW_LIVE_PROBE_DOMAIN}/live/{token}\r\n\r\n"
+        );
+        let mac = gw_mac(&profile.name, profile.gateway.ip).to_string();
+        Self {
+            gwname: kit.gateway_name().to_owned(),
+            conf_sha: to_hex(&sha256(conf.as_bytes())),
+            conf: conf.into_bytes(),
+            group_hashes: vec![hash],
+            b64_live_http: b64_encode(live_http.as_bytes()),
+            netinfo: format!("{}|{}|{}\n", kit.network_name(), profile.gateway.ip, mac),
+            mac,
+        }
+    }
+
+    /// The deployed-candidate fixture (the ensure green path): the
+    /// exact bundle the engine's own compiler emits for
+    /// `allowlist` — the conf the apply stages, publishes, and
+    /// finally verifies — with its manifest token and live 302.
+    fn deployed_candidate(
+        profile: &ProfileConfig,
+        allowlist_src_display: &str,
+        allowlist: &[u8],
+    ) -> Self {
+        let kit = KitObjectNames::for_profile(&profile.name);
+        const CFGDIR: &str = "/etc/squid/egresslock";
+        let scanned = scan_allowlist_bytes(allowlist).unwrap();
+        let bundle = compile_squid_bundle(
+            profile,
+            allowlist_src_display,
+            CFGDIR,
+            &scanned.folded_entries,
+            &[],
+        )
+        .unwrap();
+        let live_http = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{GW_LIVE_PROBE_DOMAIN}/live/{}\r\n\r\n",
+            bundle.live_probe_token
+        );
+        let mac = gw_mac(&profile.name, profile.gateway.ip).to_string();
+        Self {
+            gwname: kit.gateway_name().to_owned(),
+            conf_sha: to_hex(&sha256(bundle.squid_conf.as_bytes())),
+            conf: bundle.squid_conf.into_bytes(),
+            group_hashes: bundle.groups.iter().map(|g| g.sha256_hex.clone()).collect(),
+            b64_live_http: b64_encode(live_http.as_bytes()),
+            netinfo: format!("{}|{}|{}\n", kit.network_name(), profile.gateway.ip, mac),
+            mac,
+        }
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A tiny standard-alphabet base64 encoder for the `live.g` payload.
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(match chunk.len() {
+            1 => '=',
+            _ => TABLE[(n >> 6) as usize & 63] as char,
+        });
+        out.push(match chunk.len() {
+            3 => TABLE[n as usize & 63] as char,
+            _ => '=',
+        });
+    }
+    out
+}
+
+fn rc_out(rc: i32, stdout: &str) -> CommandOutput {
+    CommandOutput {
+        status_code: Some(rc),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+fn ok_out_bytes(stdout: &[u8]) -> CommandOutput {
+    CommandOutput {
+        status_code: Some(0),
+        stdout: stdout.to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+/// The `main` profile the fixture confs parse to (kept in lockstep
+/// with [`MAIN_CONF`]).
+fn main_profile() -> ProfileConfig {
+    ProfileConfig {
+        name: ProfileName::from_str("main").unwrap(),
+        subnet: "10.100.0.0/24".parse().unwrap(),
+        gateway: GatewayConfig {
+            ip: "10.100.0.2".parse().unwrap(),
+            port: egl_model::net::Port::try_from(3128u16).unwrap(),
+            allowlist_filename: "main-allowlist".to_owned(),
+        },
+        read_timeout_secs: 30,
+        direct_rules: Vec::new(),
+    }
+}
+
+/// The `main` profile with one domain allow-host (the DNS-drift
+/// fixture; kept in lockstep with the drift test's conf).
+fn domain_profile() -> ProfileConfig {
+    ProfileConfig {
+        direct_rules: vec![DirectRule {
+            host: DirectHost::Domain("example.com".parse().unwrap()),
+            port: Port::try_from(443u16).unwrap(),
+        }],
+        ..main_profile()
+    }
+}
+
+/// The full green policy seam for `profile`: the nft answers whose
+/// chain text is the compiled canonical chain (record-basis pins for
+/// a domain-rule profile).
+fn green_nft(
+    profile: &ProfileConfig,
+    pins: &BTreeMap<DirectHost, Vec<egl_model::net::StrictIpv4>>,
+) -> Nft {
+    let chain = compile_expected_profile_chain(profile, "podman9", pins).unwrap();
+    Nft::table(&["p_v6deny", "p_main"], &[]).chain("p_main", chain)
+}
+
+// --- teardown: the named form ---------------------------------------
+
+#[test]
+fn teardown_named_is_an_idempotent_no_op_when_nothing_exists() {
+    let home = tempdir("td-named-noop");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         not present egresslock-main\n\
+         not present nft chain inet egresslock p_main\n\
+         nothing left for profile 'main'\n"
+    );
+    // The sweep read the table once (list tables), never the listing.
+    assert_eq!(nft.ops(), ["list tables"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_sweeps_gateway_anchor_network_chain_then_the_shared_table() {
+    let home = tempdir("td-named-full");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+            .nets(&[&["egresslock-main"], &[]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "removed gateway egresslock-gateway-main\n\
+         removed anchor egresslock-anchor-main\n\
+         removed egresslock-main\n\
+         removed nft chain inet egresslock p_main\n\
+         removed nft table inet egresslock\n"
+    );
+    // EGL-91 order at the netns seam: the read pair, then chain
+    // first (EGL-376: a referenced set is busy), then the set, then
+    // the table.
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "flush chain inet egresslock p_main",
+            "delete chain inet egresslock p_main",
+            "delete set inet egresslock d_main",
+            "delete table inet egresslock",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_keeps_the_chain_of_a_network_still_in_use() {
+    let home = tempdir("td-named-kept");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+            .nets(&[&["egresslock-main"]])
+            .net_rm_err(&["egresslock-main"]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_main"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "removed gateway egresslock-gateway-main\n\
+         removed anchor egresslock-anchor-main\n\
+         kept egresslock-main (in use)\n\
+         kept nft chain inet egresslock p_main (network egresslock-main is still in use; \
+         remove the workload and re-run: egresslock teardown main)\n"
+    );
+    // The attachment oracle: no flush, no delete, no table action.
+    assert_eq!(nft.ops(), ["list tables", "list table inet egresslock"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_names_a_failed_chain_removal_and_stops_before_the_table() {
+    let home = tempdir("td-named-chainfail");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().nets(&[&["egresslock-main"]]));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_main"], &["d_main"]).fail("flush chain"));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         removed egresslock-main\n\
+         note: could not remove nft chain inet egresslock p_main; remove it manually: \
+         podman unshare --rootless-netns nft flush chain inet egresslock p_main && \
+         podman unshare --rootless-netns nft delete chain inet egresslock p_main\n"
+    );
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "flush chain inet egresslock p_main",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_keeps_the_table_when_a_sibling_chain_remains() {
+    let home = tempdir("td-named-sibling");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // F17 pin (a): the FRESH network read after the chain removal is
+    // CLEAN (two answers — `pop` repeats a single-entry queue and
+    // would otherwise keep the table by the network check). Only the
+    // sibling `p_second` chain may keep the shared table here.
+    let rt = Rc::new(Rt::new().nets(&[&["egresslock-main"], &[]]));
+    rt.install(&backend);
+    // `second`'s chain keeps the shared table — silently.
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main", "p_second"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         removed egresslock-main\n\
+         removed nft chain inet egresslock p_main\n"
+    );
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "flush chain inet egresslock p_main",
+            "delete chain inet egresslock p_main",
+            "delete set inet egresslock d_main",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_a_blind_network_listing_never_touches_the_profile_chain() {
+    let home = tempdir("td-named-netblind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-518-D5 / EGL-536 (F14 pin 1): the network listing is blind
+    // while the profile's chain is LIVE in the table — the sweep must
+    // not touch the chain or the table and must end `incomplete` rc 1,
+    // never treat the blind read as absence.
+    let rt = Rc::new(Rt::new().blind_nets());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_main"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "note: could not list Podman networks; no network or firewall chain was removed (check \
+         them: podman network ls; podman unshare --rootless-netns nft list table inet \
+         egresslock)\n\
+         not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         incomplete teardown: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    // No nft call at all: neither the read pair nor any flush/delete.
+    assert!(nft.ops().is_empty());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_keeps_the_table_when_the_fresh_network_read_still_lists_a_kit_network() {
+    let home = tempdir("td-named-freshnet");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-518-D3 (F14 pin 2): the first listing saw no kit network,
+    // but the FRESH read (after the chain removal) lists one — a
+    // sibling workload the first listing missed. The shared table
+    // stays; no `delete table` may run.
+    let rt = Rc::new(Rt::new().nets(&[&[], &["egresslock-other"]]));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         not present egresslock-main\n\
+         removed nft chain inet egresslock p_main\n"
+    );
+    // The chain went, the table did NOT: no `delete table` op.
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "flush chain inet egresslock p_main",
+            "delete chain inet egresslock p_main",
+            "delete set inet egresslock d_main",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_keeps_the_table_incomplete_when_the_fresh_network_read_goes_blind() {
+    let home = tempdir("td-named-freshblind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-518-D3 / EGL-536 (F14 pin 3): the first listing succeeded,
+    // the FRESH read fails — a named keep, never a `delete table`,
+    // and the run ends `incomplete` rc 1.
+    let rt = Rc::new(Rt::new().nets(&[&[]]).nets_blind_from(1));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         not present egresslock-main\n\
+         removed nft chain inet egresslock p_main\n\
+         note: could not list Podman networks; kept nft table inet egresslock (a workload may \
+         still be using a kit network; re-run when the listing succeeds: egresslock teardown \
+         main)\n\
+         incomplete teardown: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    // The chain went, the table did NOT: no `delete table` op.
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "flush chain inet egresslock p_main",
+            "delete chain inet egresslock p_main",
+            "delete set inet egresslock d_main",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_a_blind_nft_read_is_a_named_incomplete_refusal() {
+    let home = tempdir("td-named-nftblind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-536 / F18 pin 1: a failed `list tables` is BLIND, never
+    // absence — the named read-failure note, no firewall change, and
+    // `incomplete teardown` rc 1.
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent().fail("list tables"));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         not present egresslock-main\n\
+         note: could not read nft table inet egresslock; no firewall change was made (check \
+         it: podman unshare --rootless-netns nft list table inet egresslock)\n\
+         incomplete teardown: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    // The failed read only: no `list table`, no flush/delete.
+    assert_eq!(nft.ops(), ["list tables"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_named_a_blind_container_listing_claims_no_object_presence() {
+    let home = tempdir("td-named-psblind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-519-D9 / F18 pin 2: a blind `ps -a` listing prints no
+    // gateway/anchor presence claim; the network and firewall steps
+    // still run, and the run ends `incomplete` rc 1.
+    let rt = Rc::new(Rt::new().blind_ps());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "note: could not list Podman containers; no container was removed (check them: \
+         podman ps -a)\n\
+         not present egresslock-main\n\
+         not present nft chain inet egresslock p_main\n\
+         incomplete teardown: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    assert_eq!(nft.ops(), ["list tables"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-698-D1: an unresolvable `nft` is a BLIND listing in the named
+/// form — the container and network sweeps still run, the firewall
+/// notes are printed, and the run ends `incomplete teardown` rc 1.
+/// The frozen `td_nft` resolution `die` is swallowed by the call
+/// site's `2>/dev/null` (`egresslock:11584`), so no up-front refusal.
+#[test]
+fn teardown_named_missing_nft_still_sweeps_and_is_incomplete() {
+    let home = tempdir("td-named-nft-missing");
+    let missing = home.join("bin/nft-missing");
+    // An absent override path is the deterministic resolution refusal
+    // on every host (the `/usr/sbin` fallback never runs).
+    let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+            .nets(&[&["egresslock-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "removed gateway egresslock-gateway-main\n\
+         removed anchor egresslock-anchor-main\n\
+         removed egresslock-main\n\
+         note: could not read nft table inet egresslock; no firewall change was made (check \
+         it: podman unshare --rootless-netns nft list table inet egresslock)\n\
+         incomplete teardown: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    // No nft argv was ever spawned: the unresolved binary short-
+    // circuits to TableRead::Blind.
+    assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- teardown: --orphans --------------------------------------------
+
+#[test]
+fn teardown_orphans_with_no_kit_objects_reports_no_leftovers() {
+    let home = tempdir("td-orphans-empty");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "no kit leftovers\n");
+    assert_eq!(nft.ops(), ["list tables"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_sweeps_unowned_containers_networks_chains_sets_table() {
+    let home = tempdir("td-orphans-full");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&[
+                "egresslock-gateway-old",
+                "egresslock-anchor-old",
+                "unrelated-app",
+            ]])
+            .nets(&[&["egresslock-old", "bridge-default"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_old"], &["d_old"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "removed container egresslock-gateway-old\n\
+         removed container egresslock-anchor-old\n\
+         removed network egresslock-old\n\
+         removed nft chain inet egresslock p_old\n\
+         removed nft set inet egresslock d_old\n\
+         removed nft table inet egresslock\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_keeps_objects_a_remaining_conf_owns() {
+    let home = tempdir("td-orphans-owned");
+    write_conf(&home, "old", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&[
+                "egresslock-gateway-old",
+                "egresslock-anchor-old",
+                "egresslock-anchor-new",
+            ]])
+            .nets(&[&["egresslock-old", "egresslock-new"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(
+        &["p_v6deny", "p_old", "p_new"],
+        &["d_old", "d_new"],
+    ));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    // Everything `old.conf` owns is kept silently; the orphan `new`
+    // is swept in full; the shared table stays (the remaining conf
+    // keeps it — silently, no line).
+    assert_eq!(
+        stdout,
+        "removed container egresslock-anchor-new\n\
+         removed network egresslock-new\n\
+         removed nft chain inet egresslock p_new\n\
+         removed nft set inet egresslock d_new\n"
+    );
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "flush chain inet egresslock p_new",
+            "delete chain inet egresslock p_new",
+            "delete set inet egresslock d_new",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_keeps_the_table_for_each_named_cause() {
+    // (a) a foreign chain.
+    {
+        let home = tempdir("td-orphans-foreign");
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::table(&["p_v6deny", "user_chain"], &[]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(stderr, "");
+        assert_eq!(
+            stdout,
+            "kept nft table inet egresslock (chain user_chain is not kit-owned; inspect and \
+             remove it, then re-run: egresslock teardown --orphans)\n"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+    // (b) a network still in use.
+    {
+        let home = tempdir("td-orphans-inuse");
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .nets(&[&["egresslock-old"]])
+                .net_rm_err(&["egresslock-old"]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_old"], &["d_old"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(stderr, "");
+        assert_eq!(
+            stdout,
+            "kept network egresslock-old (in use)\n\
+             kept nft chain inet egresslock p_old (network egresslock-old is still in use; \
+             remove the workload and re-run: egresslock teardown --orphans)\n\
+             kept nft table inet egresslock (network egresslock-old is still in use; remove \
+             the workload and re-run: egresslock teardown --orphans)\n"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+    // (c) EGL-631: a container `rm` could not remove.
+    {
+        let home = tempdir("td-orphans-rmfailed");
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-anchor-old"]])
+                .rm_err(&["egresslock-anchor-old"]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_old"], &["d_old"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(stderr, "");
+        assert_eq!(
+            stdout,
+            "note: could not remove container egresslock-anchor-old\n\
+             removed nft chain inet egresslock p_old\n\
+             removed nft set inet egresslock d_old\n\
+             kept nft table inet egresslock (container egresslock-anchor-old could not be \
+             removed; remove it and re-run: podman rm -f egresslock-anchor-old, then \
+             egresslock teardown --orphans)\n"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+#[test]
+fn teardown_orphans_removes_the_table_when_only_the_shared_v6deny_chain_remains() {
+    let home = tempdir("td-orphans-v6only");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "removed nft table inet egresslock\n");
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "delete table inet egresslock"
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_a_blind_listing_is_incomplete_rc1_never_absence() {
+    let home = tempdir("td-orphans-blind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // The ps listing fails; the note must name it, and the sweep must
+    // end `incomplete` rc 1 without claiming the table absent.
+    let rt = Rc::new(Rt::new().blind_ps());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "note: could not list Podman containers; kit-named containers were NOT swept (remove \
+         them manually: podman ps -a, then podman rm -f NAME)\n\
+         incomplete sweep: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_a_blind_network_listing_is_incomplete_rc1_never_absence() {
+    let home = tempdir("td-orphans-netblind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // The network listing fails; the note must name it, no network
+    // may be removed, and the sweep must end `incomplete` rc 1.
+    let rt = Rc::new(Rt::new().blind_nets());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "note: could not list Podman networks; kit-named networks were NOT swept (remove \
+         them manually: podman network rm NAME)\n\
+         incomplete sweep: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_a_blind_network_listing_keeps_kit_chains_and_the_table() {
+    let home = tempdir("td-orphans-netblind-chain");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-518-D5 / EGL-536 (F14 pin 4): the network listing is blind
+    // while an unowned profile chain is LIVE in the table — the
+    // chain is kept (silently, EGL-518-D5) and the table is kept with
+    // the named cause; no flush/delete may run, and the sweep ends
+    // `incomplete` rc 1.
+    let rt = Rc::new(Rt::new().blind_nets());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_main"], &["d_main"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "note: could not list Podman networks; kit-named networks were NOT swept (remove \
+         them manually: podman network rm NAME)\n\
+         kept nft table inet egresslock (could not list networks; re-run when the listing \
+         succeeds: egresslock teardown --orphans)\n\
+         incomplete sweep: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    // The read pair only: no chain flush/delete, no set or table
+    // delete — a blind listing never authorizes a deletion.
+    assert_eq!(nft.ops(), ["list tables", "list table inet egresslock"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_a_blind_nft_read_keeps_the_table_and_is_incomplete() {
+    let home = tempdir("td-orphans-nftblind");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-536 / F18 pin 3: a failed `list tables` is BLIND — the kit
+    // table was NOT swept (named note + named kept-table line) and
+    // the sweep ends `incomplete` rc 1.
+    let nft = Rc::new(Nft::absent().fail("list tables"));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "note: could not list nft tables in the rootless netns; the kit firewall table was \
+         NOT swept (check it: podman unshare --rootless-netns nft list tables; remove the kit \
+         table if listed: podman unshare --rootless-netns nft delete table inet egresslock)\n\
+         kept nft table inet egresslock (could not list nft tables; re-run when the listing \
+         succeeds: egresslock teardown --orphans)\n\
+         incomplete sweep: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    // The failed read only: no `list table`, no flush/delete.
+    assert_eq!(nft.ops(), ["list tables"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-698-D1: with `nft` unresolvable, the orphan sweep still
+/// removes unowned kit containers and networks, reports the firewall
+/// listing as blind (so the shared table is kept), and ends
+/// `incomplete sweep` rc 1 — the frozen `EGL-519` order (containers
+/// → networks → firewall → table → summary).
+#[test]
+fn teardown_orphans_missing_nft_still_sweeps_and_is_incomplete() {
+    let home = tempdir("td-orphans-nft-missing");
+    let missing = home.join("bin/nft-missing");
+    let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&[
+                "egresslock-gateway-old",
+                "egresslock-anchor-old",
+                "unrelated-app",
+            ]])
+            .nets(&[&["egresslock-old", "bridge-default"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_old"], &["d_old"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "removed container egresslock-gateway-old\n\
+         removed container egresslock-anchor-old\n\
+         removed network egresslock-old\n\
+         note: could not list nft tables in the rootless netns; the kit firewall table was \
+         NOT swept (check it: podman unshare --rootless-netns nft list tables; remove the kit \
+         table if listed: podman unshare --rootless-netns nft delete table inet egresslock)\n\
+         kept nft table inet egresslock (could not list nft tables; re-run when the listing \
+         succeeds: egresslock teardown --orphans)\n\
+         incomplete sweep: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_orphans_a_dangling_symlink_conf_still_owns_with_the_unreadable_shape() {
+    let home = tempdir("td-orphans-dangling");
+    let dir = confdir(&home);
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(dir.join("nope"), dir.join("gone.conf")).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().ps(&[&["egresslock-anchor-gone"]]));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    let conf = dir.join("gone.conf");
+    assert_eq!(
+        stdout,
+        format!(
+            "kept container egresslock-anchor-gone (config '{}' exists but is not readable)\n\
+             note: fix the permissions on '{}' or remove it, then re-run: egresslock teardown \
+             --orphans\n",
+            conf.display(),
+            conf.display()
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- teardown: all --------------------------------------------------
+
+#[test]
+fn teardown_all_refuses_an_all_conf_with_rc2() {
+    let home = tempdir("td-all-conflict");
+    write_conf(&home, "main", MAIN_CONF);
+    fs::write(confdir(&home).join("all.conf"), MAIN_CONF).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::Usage);
+    assert_eq!(stdout, "");
+    let all_conf = confdir(&home).join("all.conf");
+    assert_eq!(
+        stderr,
+        format!(
+            "Error: refusing 'teardown all': '{}' exists, and 'all' is a reserved profile \
+             name, so no profile can be selected from it.\n\
+             Rename the profile and its conf file (or remove all.conf), then remove the \
+             objects it left behind: egresslock teardown --orphans\n",
+            all_conf.display()
+        )
+    );
+    // Refused before any listing.
+    assert!(nft.ops().is_empty());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_all_with_zero_confs_refuses_rc2() {
+    let home = tempdir("td-all-zero");
+    fs::create_dir_all(confdir(&home)).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::Usage);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "Error: teardown all found no profile configs in '{}'; nothing was torn down.\n\
+             To remove kit objects whose config is already gone, run: egresslock teardown \
+             --orphans\n",
+            confdir(&home).display()
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_all_skips_invalid_conf_basenames_and_counts_the_valid_ones() {
+    let home = tempdir("td-all-basenames");
+    let dir = confdir(&home);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.conf"), MAIN_CONF).unwrap();
+    // A directory ending .conf is not a conf (F1)…
+    fs::create_dir_all(dir.join("weird.conf")).unwrap();
+    // …and an invalid basename is named on stderr, not selected.
+    fs::write(dir.join("Not_A-Profile.conf"), MAIN_CONF).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    // One valid profile: no gate, straight to the sweep.
+    let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stderr,
+        format!(
+            "note: skipping '{}': its file name is not a valid profile name, so teardown \
+             cannot derive object names from it; rename it to PROFILE.conf to include it\n\
+             teardown all: 1 profile: main\n",
+            dir.join("Not_A-Profile.conf").display()
+        )
+    );
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         not present egresslock-main\n\
+         not present nft chain inet egresslock p_main\n\
+         nothing left for profile 'main'\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_all_leaves_the_shared_v6deny_chain_alone_when_a_v6deny_conf_exists() {
+    let home = tempdir("td-all-v6deny");
+    write_conf(&home, "v6deny", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-519-F5 / F17 pin (b): a loadable profile literally named
+    // `v6deny` derives the SHARED chain — the collision keep must
+    // stop the sweep before any nft read or flush/delete.
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_other"], &["d_other"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "teardown all: 1 profile: v6deny\n");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-v6deny\n\
+         not present anchor egresslock-anchor-v6deny\n\
+         not present egresslock-v6deny\n\
+         note: profile 'v6deny' collides with the shared IPv6-deny chain; the shared chain \
+         and table were left in place (rename the profile)\n"
+    );
+    // The guard returns before the table read: no flush/delete at all.
+    assert!(nft.ops().is_empty());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_all_gates_the_multi_profile_sweep_behind_yes_or_a_tty() {
+    let home = tempdir("td-all-gate");
+    write_conf(&home, "main", MAIN_CONF);
+    write_conf(&home, "second", MAIN_CONF);
+    let env = kit_env(&home);
+    let refusal = |n: usize| {
+        format!(
+            "teardown all: {n} profiles: main, second\n\
+             Error: teardown all refused: nothing was removed; {n} profiles would be torn \
+             down and no confirmation was given. Re-run: egresslock teardown all --yes\n"
+        )
+    };
+    // (a) a non-TTY stdin: refusal rc 1, nothing listed.
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::absent());
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, refusal(2));
+        assert!(nft.ops().is_empty());
+    }
+    // (b) a TTY answered "n": the prompt precedes the same refusal
+    //     (the prompt is an un-newlined stderr write).
+    {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run_stdin(
+            &["teardown", "all"],
+            &env,
+            &backend,
+            ScriptedStdin::tty("n"),
+        );
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            "teardown all: 2 profiles: main, second\n\
+             teardown all will tear down every profile listed above; continue? [y/N] \
+             Error: teardown all refused: nothing was removed; 2 profiles would be torn \
+             down and no confirmation was given. Re-run: egresslock teardown all --yes\n"
+        );
+    }
+    // (c) a TTY answered "y": the sweep runs.
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::absent());
+        nft.install(&backend);
+        let (code, stdout, stderr) = run_stdin(
+            &["teardown", "all"],
+            &env,
+            &backend,
+            ScriptedStdin::tty("y"),
+        );
+        assert_eq!(code, ExitCode::Ok);
+        // The prompt stays as the last stderr text (un-newlined).
+        assert_eq!(
+            stderr,
+            "teardown all: 2 profiles: main, second\n\
+             teardown all will tear down every profile listed above; continue? [y/N] "
+        );
+        assert_eq!(
+            stdout,
+            "not present gateway egresslock-gateway-main\n\
+             not present anchor egresslock-anchor-main\n\
+             not present egresslock-main\n\
+             not present nft chain inet egresslock p_main\n\
+             nothing left for profile 'main'\n\
+             not present gateway egresslock-gateway-second\n\
+             not present anchor egresslock-anchor-second\n\
+             not present egresslock-second\n\
+             not present nft chain inet egresslock p_second\n\
+             nothing left for profile 'second'\n"
+        );
+    }
+    // (d) `--yes` answers the gate without a TTY.
+    {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&["teardown", "all", "--yes"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(stderr, "teardown all: 2 profiles: main, second\n");
+        assert!(stdout.contains("nothing left for profile 'main'\n"));
+        assert!(stdout.contains("nothing left for profile 'second'\n"));
+    }
+    // (e) a TTY that answers EOF (no confirmation): the refusal.
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::absent());
+        nft.install(&backend);
+        let (code, stdout, stderr) = run_stdin(
+            &["teardown", "all"],
+            &env,
+            &backend,
+            ScriptedStdin::tty_eof(),
+        );
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            "teardown all: 2 profiles: main, second\n\
+             teardown all will tear down every profile listed above; continue? [y/N] \
+             Error: teardown all refused: nothing was removed; 2 profiles would be torn \
+             down and no confirmation was given. Re-run: egresslock teardown all --yes\n"
+        );
+        assert!(nft.ops().is_empty());
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn teardown_all_and_orphans_refuse_an_unlistable_confdir_with_their_own_rc() {
+    let home = tempdir("td-all-preflight");
+    // A regular FILE at the confdir path: present but unlistable.
+    let config = home.join(".config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("egresslock"), "").unwrap();
+    let env = kit_env(&home);
+    let line1 = format!(
+        "Error: cannot list the config directory '{}'; cannot tell which profiles still own \
+         kit objects, so nothing was removed.\n",
+        config.join("egresslock").display()
+    );
+    // `all` refuses rc 2 and names the `all --yes` re-run.
+    {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+        assert_eq!(code, ExitCode::Usage);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{line1}Fix the directory permissions and re-run: egresslock teardown all --yes\n"
+            )
+        );
+    }
+    // `--orphans` refuses rc 1 and names `--orphans`.
+    {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{line1}Fix the directory permissions and re-run: egresslock teardown --orphans\n"
+            )
+        );
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-698-D1: `teardown all --yes` keeps the frozen `EGL-519`
+/// order with `nft` unresolvable — the selected profiles' container
+/// and network objects are still swept, the blind firewall listing is
+/// named, and the run ends `incomplete teardown` rc 1.
+#[test]
+fn teardown_all_missing_nft_still_sweeps_and_is_incomplete() {
+    let home = tempdir("td-all-nft-missing");
+    write_conf(&home, "main", MAIN_CONF);
+    let missing = home.join("bin/nft-missing");
+    let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+            .nets(&[&["egresslock-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "all", "--yes"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "teardown all: 1 profile: main\n");
+    assert_eq!(
+        stdout,
+        "removed gateway egresslock-gateway-main\n\
+         removed anchor egresslock-anchor-main\n\
+         removed egresslock-main\n\
+         note: could not read nft table inet egresslock; no firewall change was made (check \
+         it: podman unshare --rootless-netns nft list table inet egresslock)\n\
+         incomplete teardown: could not list every kit container, network, or firewall table; \
+         some objects may remain (see the notes above)\n"
+    );
+    assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- verify: the named form -----------------------------------------
+
+#[test]
+fn verify_named_fails_when_the_network_object_is_missing() {
+    let home = tempdir("vf-net-missing");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().net_inspect_missing(&["egresslock-main"]));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: network egresslock-main missing — run as testuser: egresslock ensure main\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_when_the_stale_unpolicied_window_is_open() {
+    let home = tempdir("vf-stale");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    // The table exists, but `p_main` does not — the torn window
+    // between network creation and policy install.
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: network exists but policy does not — run as testuser: egresslock ensure main\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_when_the_anchor_is_not_running() {
+    let home = tempdir("vf-anchor-down");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().anchor_running(false));
+    rt.install(&backend);
+    // The chain probe answers green; the running listing does not
+    // carry the anchor (the policy-verify step-3 `ps_names` seam,
+    // EGL-702).
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: anchor egresslock-anchor-main not running\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_on_unfinished_revocation_work() {
+    let home = tempdir("vf-unfinished");
+    write_conf(&home, "main", MAIN_CONF);
+    // The witness: one recorded revocation whose conf rule is gone.
+    fs::write(
+        confdir(&home).join("main.revoke-pending"),
+        "203.0.113.7|443 192.0.2.10\n",
+    )
+    .unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // Steps 1-3 pass: the anchor must show in the running listing
+    // (EGL-702: step 3 is the `ps_names` walk, not an inspect).
+    let rt = Rc::new(Rt::new().ps_running(&[&["egresslock-anchor-main"]]));
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: unfinished revocation for profile 'main' — rule 203.0.113.7:443 is \
+             out of the config, but the revocation did not prove its connections ended \
+             (state: conf line removed, ruleset swapped, conntrack unproven); finish it \
+             as testuser: egresslock ensure main\n\
+             if a connection the policy no longer allows is believed to have survived, \
+             end it after that ensure with: run as testuser: egresslock drop-unauthorized \
+             main 443\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_on_a_corrupt_pending_record() {
+    let home = tempdir("vf-corrupt");
+    write_conf(&home, "main", MAIN_CONF);
+    fs::write(
+        confdir(&home).join("main.revoke-pending"),
+        "not-a-wire-line\n",
+    )
+    .unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // Steps 1-3 pass (EGL-702 step 3 is the `ps_names` walk).
+    let rt = Rc::new(Rt::new().ps_running(&[&["egresslock-anchor-main"]]));
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: the pending-revocation record ({}) for profile 'main' is unreadable or \
+             corrupt — refusing to continue (fail closed): a direct revocation may be \
+             unfinished; inspect the record, finish or rule out the listed revocations \
+             (egresslock drop-unauthorized main PORT), then fix or remove the record and \
+             retry as testuser: egresslock ensure main\n",
+            using_config(&home),
+            confdir(&home).join("main.revoke-pending").display()
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_on_bad_anchor_hardening() {
+    let home = tempdir("vf-caps");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .anchor("egresslock-anchor-main")
+            .caps_bad()
+            .ps_running(&[&["egresslock-anchor-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: anchor container 'egresslock-anchor-main' CapEff is \
+             '0000000000000001' (expected all-zero) — the launch-time --cap-drop=all did \
+             not take effect (CVE-2026-94603 flag-discard class); replace the \
+             container/image\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_when_the_gateway_is_not_running() {
+    let home = tempdir("vf-gw-down");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // The anchor is up (and hardened) but the gateway is not in the
+    // running listing.
+    let rt = Rc::new(
+        Rt::new()
+            .anchor("egresslock-anchor-main")
+            .ps_running(&[&["egresslock-anchor-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: gateway egresslock-gateway-main not running\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_green_reports_policy_and_gateway_verified() {
+    let home = tempdir("vf-green");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, using_config(&home));
+    assert_eq!(stdout, "profile 'main' policy and gateway verified\n");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_named_fails_when_the_ruleset_listing_is_unreadable() {
+    let home = tempdir("vf-ruleset");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // Steps 1-3 pass (network present, chain in place, anchor up in
+    // the `ps_names` listing — EGL-702); the step-4 ruleset read
+    // refuses — its own named cut point, never a drift claim.
+    let rt = Rc::new(Rt::new().ps_running(&[&["egresslock-anchor-main"]]));
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()).fail_ruleset());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: cannot read the nft ruleset; the policy could not be checked (exit 1) \
+             — no drift result was determined; retry: egresslock verify main\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-698-D2: ARC-26-D3 wins over a missing `nft` in `verify` too —
+/// the rootless-netns probe and its `Do NOT reinstall the kit`
+/// diagnosis run first, so only that block is printed.
+#[test]
+fn verify_missing_nft_still_reports_the_rootless_netns_diagnosis_first() {
+    let home = tempdir("vf-nft-missing-netns");
+    write_conf(&home, "main", MAIN_CONF);
+    let missing = home.join("bin/nft-missing");
+    let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).netns_probe_fails());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(stderr.starts_with(&using_config(&home)), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Error: podman rootless-netns is broken for this user (probe:"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Do NOT reinstall the kit — nothing is installed wrong."),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("NFT_BIN"), "stderr: {stderr}");
+    // The probe ran; the nft resolution never produced a line.
+    assert_eq!(nft.ops(), [""], "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_green_with_dns_drift_warns_but_exits_zero() {
+    let home = tempdir("vf-drift");
+    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
+                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
+                               30\n";
+    write_conf(&home, "main", DOMAIN_CONF);
+    let profile = domain_profile();
+    // The pin record: the domain pinned to one address at ensure time.
+    let mut resolved: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
+    resolved.insert(
+        profile.direct_rules[0].host.clone(),
+        vec!["192.0.2.10".parse().unwrap()],
+    );
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &resolved).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let record = PinRecord::parse_and_verify(&record_bytes, &profile.direct_rules).unwrap();
+    let mut pins: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
+    for (key, set) in record.entries() {
+        pins.entry(key.host.clone()).or_insert_with(|| set.to_vec());
+    }
+    // The fresh resolve now answers a different address (warn-only,
+    // ARC-12-D1/D3: never a rc change).
+    let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.99");
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &pins));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stderr,
+        format!(
+            "{}drift: host example.com resolved to 192.0.2.99 but the policy pins 192.0.2.10 \
+             — re-run ensure to update\n",
+            using_config(&home)
+        )
+    );
+    assert_eq!(stdout, "profile 'main' policy and gateway verified\n");
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- verify: --ensured ----------------------------------------------
+
+#[test]
+fn verify_ensured_skips_silently_when_no_anchor_and_no_network() {
+    let home = tempdir("ve-idle");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // The anchor is down and the network object is gone — the
+    // never-ensured/teardown'd silent skip (ARC-16-D3).
+    let rt = Rc::new(Rt::new().net_inspect_missing(&["egresslock-main"]));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "--ensured"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, using_configs(&home, 1));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_ensured_signals_the_post_reboot_stale_window() {
+    let home = tempdir("ve-stale");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // The anchor is down, the network object survives, but the
+    // chain is gone — the EGL-98-D2 post-reboot drift signal, the
+    // sweep timer's only one.
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "--ensured"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: network exists but policy does not — run as testuser: egresslock \
+             ensure main\n",
+            using_configs(&home, 1)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_ensured_names_a_hard_probe_failure() {
+    let home = tempdir("ve-hard-probe");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    // The chain probe refuses without the NSR string — a named
+    // hard-probe refusal, never a drift claim.
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).hard_probe());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "--ensured"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}Error: cannot probe the nft policy for profile 'main' in the rootless netns \
+             (rc=1): mock hard probe refusal; check pasta/podman health — run egresslock \
+             ensure main\n",
+            using_configs(&home, 1)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_ensured_green_reports_each_profile_verified() {
+    let home = tempdir("ve-green");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "--ensured"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, using_configs(&home, 1));
+    assert_eq!(stdout, "profile 'main' verified (ensured)\n");
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- verify: all ---------------------------------------------------
+
+const SECOND_CONF: &str =
+    "profile second 10.101.0.0/24\ngateway 10.101.0.2 3128 second-allowlist\nread-timeout 30\n";
+
+#[test]
+fn verify_all_never_reaches_the_named_checks_on_a_blind_listing() {
+    let home = tempdir("va-blind");
+    write_conf(&home, "main", MAIN_CONF);
+    write_conf(&home, "second", SECOND_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // EGL-563-D5: the blindness guard runs before any named check —
+    // each profile gets one could-not-check line, the tally names
+    // the failure.
+    let rt = Rc::new(Rt::new().blind_ps());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    let line = |name: &str| {
+        format!(
+            "verify: profile '{name}' could not be checked: could not list Podman containers \
+             (fail closed); check the Podman runtime, then re-run: egresslock verify all\n"
+        )
+    };
+    let announce = format!(
+        "using configs in {} (2 profiles: main, second)\n",
+        confdir(&home).display()
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{announce}{}{}verify all: 2 of 2 profiles failed\n",
+            line("main"),
+            line("second")
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_all_tallies_one_green_and_one_failed_profile() {
+    let home = tempdir("va-mixed");
+    write_conf(&home, "main", MAIN_CONF);
+    write_conf(&home, "second", SECOND_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]])
+            .net_inspect_missing(&["egresslock-second"]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "profile 'main' policy and gateway verified\n");
+    let announce = format!(
+        "using configs in {} (2 profiles: main, second)\n",
+        confdir(&home).display()
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{announce}verify: network egresslock-second missing — run as testuser: egresslock \
+             ensure second\nverify all: 1 of 2 profiles failed\n"
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn verify_all_green_tallies_verified() {
+    let home = tempdir("va-green");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stderr,
+        format!(
+            "using configs in {} (1 profile: main)\n",
+            confdir(&home).display()
+        )
+    );
+    assert_eq!(
+        stdout,
+        "profile 'main' policy and gateway verified\nverify all: 1 profile verified\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- verify: the gated log cap (EGL-315 D2) -------------------------
+
+#[test]
+fn verify_validates_the_log_cap_env_in_both_gate_states() {
+    let home = tempdir("vl-logcap");
+    write_conf(&home, "main", MAIN_CONF);
+    let account = AccountIdentity {
+        name: "testuser".to_owned(),
+        uid: 1000,
+        gid: 1000,
+        home: home.clone(),
+    };
+    let invalid = "Error: EGRESSLOCK_GW_LOG_MAX_BYTES must be a non-negative integer (bytes; 0 \
+                   = no cap).\n";
+    let announce = using_config(&home);
+    // (a) The gate is won: the cap itself refuses the invalid env.
+    {
+        let env = kit_env(&home).set("EGRESSLOCK_GW_LOG_MAX_BYTES", "10x");
+        let backend = MockBackend::new();
+        let profile = main_profile();
+        let rt = Rc::new(
+            Rt::new()
+                .with_green_gateway(&profile)
+                .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, format!("{announce}{invalid}"));
+    }
+    // (b) The mutex is contended: the skip still validates the env —
+    //     the failure is deterministic either way.
+    {
+        let env = kit_env(&home).set("EGRESSLOCK_GW_LOG_MAX_BYTES", "10x");
+        let backend = MockBackend::new();
+        let profile = main_profile();
+        let rt = Rc::new(
+            Rt::new()
+                .with_green_gateway(&profile)
+                .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+        nft.install(&backend);
+        let held = try_lock_log_cap(&account);
+        assert!(held.is_some(), "the test must win the log-cap mutex first");
+        let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, format!("{announce}{invalid}"));
+        drop(held);
+    }
+    // (c) The mutex is contended and the env is valid: the rotation
+    //     is skipped cleanly, rc unchanged.
+    {
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let profile = main_profile();
+        let rt = Rc::new(
+            Rt::new()
+                .with_green_gateway(&profile)
+                .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+        nft.install(&backend);
+        let held = try_lock_log_cap(&account);
+        assert!(held.is_some(), "the test must win the log-cap mutex first");
+        let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok);
+        assert_eq!(stderr, announce);
+        assert_eq!(stdout, "profile 'main' policy and gateway verified\n");
+        drop(held);
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- ensure (EGL-685 R1: the EGL-91 order document) -------------------
+
+/// The resolved-pins map for one domain host.
+fn pins_for(host: &str, ips: &[&str]) -> BTreeMap<DirectHost, Vec<StrictIpv4>> {
+    let mut pins = BTreeMap::new();
+    pins.insert(
+        DirectHost::Domain(host.parse().unwrap()),
+        ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+    );
+    pins
+}
+
+/// The fresh-ensure nft seam: the profile chain is absent until the
+/// `nft -f -` swap, then its `list chain` answers the compiled
+/// canonical chain (the install readback and the policy-verify
+/// compare both read it).
+fn ensure_nft(profile: &ProfileConfig, pins: &BTreeMap<DirectHost, Vec<StrictIpv4>>) -> Rc<Nft> {
+    let chain = compile_expected_profile_chain(profile, "podman9", pins).unwrap();
+    Rc::new(Nft::table(&["p_v6deny"], &[]).swap_installs(chain))
+}
+
+/// The full fresh-ensure green-path fixture pair: the allowlist
+/// file, the runtime seam (missing network → create, local images,
+/// the anchor caps read, the deployed-candidate gateway whose conf
+/// is the engine's own compiled bundle), and the swap-installing nft
+/// seam. Returns the backend (for the call-order surface).
+fn green_ensure(
+    home: &Path,
+    profile: &ProfileConfig,
+    pins: &BTreeMap<DirectHost, Vec<StrictIpv4>>,
+    allowlist: &[u8],
+) -> MockBackend {
+    let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
+    fs::write(&allowlist_path, allowlist).unwrap();
+    let src_display = allowlist_path.display().to_string();
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .with_applied_gateway(profile, &src_display, allowlist),
+    );
+    rt.install(&backend);
+    let nft = ensure_nft(profile, pins);
+    nft.install(&backend);
+    backend
+}
+
+/// The valid `podman network inspect` JSON for the converged profile
+/// network (the reuse proof: bridge driver, the one profile subnet,
+/// its gateway, IPv6 off).
+const NET_JSON: &str = concat!(
+    "[{\"name\":\"egresslock-main\",\"driver\":\"bridge\",\"ipv6_enabled\":false,",
+    "\"subnets\":[{\"subnet\":\"10.100.0.0/24\",\"gateway\":\"10.100.0.1\"}]}]"
+);
+
+#[test]
+fn ensure_all_gates_the_multi_profile_run_behind_yes_or_a_tty() {
+    let home = tempdir("es-all-gate");
+    write_conf(&home, "main", MAIN_CONF);
+    write_conf(&home, "second", SECOND_CONF);
+    let env = kit_env(&home);
+    let announce = format!(
+        "using configs in {} (2 profiles: main, second)\n",
+        confdir(&home).display()
+    );
+    let refusal = format!(
+        "{announce}\
+         Error: ensure all refused: nothing was changed; 2 profiles would be ensured and no \
+         confirmation was given. Re-run as testuser: egresslock ensure all --yes\n"
+    );
+    // (a) A non-TTY stdin: refusal rc 1, nothing ensured.
+    {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&["ensure", "all"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, refusal);
+        assert!(backend.calls().is_empty());
+    }
+    // (b) A TTY answered "n": the un-newlined prompt precedes the
+    //     same refusal.
+    {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) =
+            run_stdin(&["ensure", "all"], &env, &backend, ScriptedStdin::tty("n"));
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{announce}\
+                 ensure all will ensure every profile listed above; continue? [y/N] \
+                 Error: ensure all refused: nothing was changed; 2 profiles would be \
+                 ensured and no confirmation was given. Re-run as testuser: egresslock \
+                 ensure all --yes\n"
+            )
+        );
+        assert!(backend.calls().is_empty());
+    }
+    // (c) A TTY answered "y": the gate passes and the first profile's
+    //     own failure ends the run (never the refusal). The network
+    //     create and anchor start announce; the gateway image check
+    //     (no local kit image, RequireLocal) fails the run.
+    {
+        let backend = MockBackend::new();
+        let rt = Rc::new(Rt::new().net_inspect_missing(&["egresslock-main"]));
+        rt.install(&backend);
+        let nft = ensure_nft(&main_profile(), &BTreeMap::new());
+        nft.install(&backend);
+        let (code, stdout, stderr) =
+            run_stdin(&["ensure", "all"], &env, &backend, ScriptedStdin::tty("y"));
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(
+            stdout,
+            "created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n"
+        );
+        assert!(stderr.starts_with(&announce));
+        assert!(
+            stderr.contains("ensure all will ensure every profile listed above; continue? [y/N] ")
+        );
+        assert!(!stderr.contains("refused"));
+    }
+    // (d) `--yes` answers the gate without a TTY: no prompt, no
+    //     refusal — the first profile's own failure ends the run.
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::absent());
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["ensure", "all", "--yes"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert!(stderr.starts_with(&announce));
+        assert!(!stderr.contains("continue?"));
+        assert!(!stderr.contains("refused"));
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-698-D2: ARC-26-D3 wins over a missing `nft` in `ensure` —
+/// the rootless-netns probe and its `Do NOT reinstall the kit`
+/// diagnosis run first, so a host missing both binaries gets the
+/// netns report, never the nft one.
+#[test]
+fn ensure_missing_nft_still_reports_the_rootless_netns_diagnosis_first() {
+    let home = tempdir("es-nft-missing-netns");
+    write_conf(&home, "main", MAIN_CONF);
+    let missing = home.join("bin/nft-missing");
+    let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).netns_probe_fails());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(stderr.starts_with(&using_config(&home)), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Error: podman rootless-netns is broken for this user (probe:"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Do NOT reinstall the kit — nothing is installed wrong."),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("NFT_BIN"), "stderr: {stderr}");
+    // The probe ran; the nft resolution never produced a line.
+    assert_eq!(nft.ops(), [""], "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_starts_anchor_then_policy_then_gateway_and_unwinds_on_a_later_failure() {
+    let home = tempdir("es-order");
+    write_conf(&home, "main", MAIN_CONF);
+    // No allowlist file: the run reaches the gateway start, then
+    // fails at the allowlist read — the unwind must remove both
+    // containers this run started.
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok(),
+    );
+    rt.install(&backend);
+    let nft = ensure_nft(&main_profile(), &BTreeMap::new());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: allowlist file missing: {} (check the profile's 'gateway' directive)\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n\
+             removed container 'egresslock-gateway-main' (rm -f)\n",
+            using_config(&home),
+            confdir(&home).join("main-allowlist").display()
+        )
+    );
+    // EGL-91 G-06: the anchor holder starts BEFORE the combined nft
+    // install, the gateway only after the ruleset is swapped in.
+    let calls = backend.calls();
+    let pos = |needle: &str| {
+        calls
+            .iter()
+            .position(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("missing call: {needle}"))
+    };
+    let anchor = pos("run_detached egresslock-anchor-main");
+    let swap = pos("-f - timeout=");
+    let gateway = pos("run_detached egresslock-gateway-main");
+    assert!(anchor < swap, "anchor before the nft swap");
+    assert!(swap < gateway, "gateway after the nft swap");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_converged_reuses_every_object_and_owns_nothing() {
+    let home = tempdir("es-converged");
+    write_conf(&home, "main", MAIN_CONF);
+    // Everything converged: the network inspect answers the valid
+    // JSON, both containers are running with green hardening, the
+    // health batch and the MAC pin match — and the allowlist is
+    // missing, so the run fails holding nothing it must unwind.
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_json(NET_JSON)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]])
+            .with_green_gateway(&main_profile()),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: allowlist file missing: {} (check the profile's 'gateway' directive)\n",
+            using_config(&home),
+            confdir(&home).join("main-allowlist").display()
+        )
+    );
+    // Converged reuse owns nothing: no create, no start, no removal.
+    let calls = backend.calls();
+    assert!(!calls.iter().any(|c| c.contains("network_create")));
+    assert!(!calls.iter().any(|c| c.starts_with("run_detached")));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_refuses_a_corrupt_pending_record_before_any_mutation() {
+    let home = tempdir("es-corrupt");
+    write_conf(&home, "main", MAIN_CONF);
+    // The EGL-480-D2 refusal: a corrupt `.revoke-pending` record
+    // stops the run at step 5 — after the converged network and
+    // anchor (nothing owned), before the policy swap.
+    fs::write(
+        confdir(&home).join("main.revoke-pending"),
+        "not-a-wire-line\n",
+    )
+    .unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_json(NET_JSON)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]])
+            .with_green_gateway(&main_profile()),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: the pending-revocation record ({}) for profile 'main' is unreadable or \
+             corrupt — refusing to continue (fail closed): a direct revocation may be \
+             unfinished; inspect the record, finish or rule out the listed revocations:\n\
+             run as testuser: egresslock drop-unauthorized main PORT\n\
+             then fix or remove the record and retry:\n\
+             run as testuser: egresslock ensure main\n",
+            using_config(&home),
+            confdir(&home).join("main.revoke-pending").display()
+        )
+    );
+    // The refusal precedes the atomic apply: no swap ran.
+    assert!(!backend.calls().iter().any(|c| c.contains("-f - timeout=")));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_discloses_the_uncommitted_pin_state_when_the_readback_fails() {
+    let home = tempdir("es-disclose");
+    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
+                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
+                               30\n";
+    write_conf(&home, "main", DOMAIN_CONF);
+    // The post-swap readback answers an empty listing: the install
+    // fails AFTER the ruleset swap (SwappedPinsUncommitted), the
+    // unwind removes this run's anchor, and the EGL-391 disclosure
+    // states the proved window.
+    let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.10");
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok(),
+    );
+    rt.install(&backend);
+    // The swap text is deliberately empty: the post-swap `list chain`
+    // readback answers nothing, so the install fails AFTER the
+    // ruleset swap (the readback window the disclosure names).
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).swap_installs(String::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: cannot record the installed pins for profile 'main' (the just-installed \
+             firewall rules could not be read back — fail closed)\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n\
+             ensure: this run applied new firewall rules for profile 'main' but did not \
+             update the pin record (the stored list of allowed addresses) — state: \
+             firewall rules are present (holder container running); the pin record may not \
+             match — note: a later \"egresslock verify main\" names a pin-record mismatch if \
+             the stored list differs, and can pass if the stored pins already match or the \
+             profile has no allow-hosts — next action: fix the underlying failure, then \
+             inspect and re-run as testuser: egresslock ensure main\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_replace_gateway_notices_before_the_removal_and_fails_closed_on_health_timeout() {
+    let home = tempdir("es-replace");
+    write_conf(&home, "main", MAIN_CONF);
+    // EGL-681 F1: the replace notice reaches stderr BEFORE the
+    // removal; the health wait then fails and the unwind removes the
+    // gateway this run replaced in.
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_json(NET_JSON)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]])
+            .with_green_gateway(&main_profile())
+            .images_ok()
+            .gw_unhealthy(),
+    );
+    rt.install(&backend);
+    let nft = ensure_nft(&main_profile(), &BTreeMap::new());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main", "--replace-gateway"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             gateway 'egresslock-gateway-main' --replace-gateway — replacing the running \
+             container (profile sessions will drop)\n\
+             Error: gateway container 'egresslock-gateway-main' did not become healthy \
+             (proxy not answering on 3128)\n\
+             removed container 'egresslock-gateway-main' (rm -f)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_green_applies_the_allowlist_and_reports_ready() {
+    let home = tempdir("es-green");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             note: egresslock protects the policy, not the workload's launch settings — \
+             before starting a workload, review the operator obligations checklist\n",
+            using_config(&home)
+        )
+    );
+    // EGL-91 G-06 holds on the green path too.
+    let calls = backend.calls();
+    let pos = |needle: &str| {
+        calls
+            .iter()
+            .position(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("missing call: {needle}"))
+    };
+    assert!(pos("run_detached egresslock-anchor-main") < pos("-f - timeout="));
+    assert!(pos("-f - timeout=") < pos("run_detached egresslock-gateway-main"));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_green_replace_gateway_notices_then_reaches_ready() {
+    let home = tempdir("es-replace-green");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let allowlist: &[u8] = b"example.org\n";
+    let allowlist_path = confdir(&home).join("main-allowlist");
+    fs::write(&allowlist_path, allowlist).unwrap();
+    let src_display = allowlist_path.display().to_string();
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .events(events.clone())
+            .with_applied_gateway(&main_profile(), &src_display, allowlist),
+    );
+    rt.install(&backend);
+    let nft = ensure_nft(&main_profile(), &BTreeMap::new());
+    nft.install(&backend);
+    let (code, stdout, stderr, events) = run_noticing(
+        &["ensure", "main", "--replace-gateway"],
+        &env,
+        &backend,
+        events,
+    );
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             gateway 'egresslock-gateway-main' --replace-gateway — replacing the running \
+             container (profile sessions will drop)\n\
+             note: egresslock protects the policy, not the workload's launch settings — \
+             before starting a workload, review the operator obligations checklist\n",
+            using_config(&home)
+        )
+    );
+    // EGL-681 F1 on the green path: the notice precedes the removal —
+    // the one interleave the streams alone cannot show. (The anchor
+    // pre-start clear precedes both; the gateway is cleared once in
+    // the replace arm and once more in the ordinary start path.)
+    assert_eq!(
+        events,
+        vec![
+            "rm_force egresslock-anchor-main".to_owned(),
+            "notice".to_owned(),
+            "rm_force egresslock-gateway-main".to_owned(),
+            "rm_force egresslock-gateway-main".to_owned(),
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_green_heals_and_confirms_a_pending_revocation() {
+    let home = tempdir("es-heal");
+    write_conf(&home, "main", MAIN_CONF);
+    // EGL-480-D3: a recorded revocation whose rule is out of the
+    // config is flushed on the LIVE basis mid-run and cleared only
+    // after the canon confirmation (the record file is gone).
+    let pending = confdir(&home).join("main.revoke-pending");
+    fs::write(&pending, "203.0.113.7|443 192.0.2.10\n").unwrap();
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             note: egresslock protects the policy, not the workload's launch settings — \
+             before starting a workload, review the operator obligations checklist\n",
+            using_config(&home)
+        )
+    );
+    assert!(!pending.exists(), "the confirmed record must be cleared");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn ensure_green_announces_a_refreshed_dns_pin() {
+    let home = tempdir("es-refresh");
+    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
+                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
+                               30\n";
+    write_conf(&home, "main", DOMAIN_CONF);
+    let profile = domain_profile();
+    // The committed pin record still holds the old address; this
+    // run's resolve answers the new one — the refreshed: line lands
+    // on stdout once the policy is re-installed with it.
+    let mut resolved: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
+    resolved.insert(
+        profile.direct_rules[0].host.clone(),
+        vec!["192.0.2.10".parse().unwrap()],
+    );
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &resolved).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.99");
+    let allowlist: &[u8] = b"example.org\n";
+    let allowlist_path = confdir(&home).join(&profile.gateway.allowlist_filename);
+    fs::write(&allowlist_path, allowlist).unwrap();
+    let src_display = allowlist_path.display().to_string();
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .with_applied_gateway(&profile, &src_display, allowlist),
+    );
+    rt.install(&backend);
+    // The converged ruleset still carries the OLD pins pre-swap (so
+    // the snapshot at step 3 reads the committed record and the
+    // install re-runs); the swap installs the NEW-pins chain.
+    let old_chain = compile_expected_profile_chain(
+        &profile,
+        "podman9",
+        &pins_for("example.com", &["192.0.2.10"]),
+    )
+    .unwrap();
+    let new_chain = compile_expected_profile_chain(
+        &profile,
+        "podman9",
+        &pins_for("example.com", &["192.0.2.99"]),
+    )
+    .unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny", "p_main"], &[])
+            .chain("p_main", old_chain)
+            .swap_installs(new_chain),
+    );
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         refreshed: host example.com 192.0.2.10 to 192.0.2.99 (policy re-installed with the \
+         new address)\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             note: egresslock protects the policy, not the workload's launch settings — \
+             before starting a workload, review the operator obligations checklist\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+// --- the detect-and-allow lanes (Chunk 1.6c, EGL-686) -----------------
+
+/// One conf's IP-literal direct pin (the 1.6c lane fixture).
+const PIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host 10.0.0.5:8443\ngateway \
+                        10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
+
+/// The `main` profile with one IP-literal direct pin (the 1.6c
+/// lane fixture; kept in lockstep with [`PIN_CONF`]).
+fn pinned_profile() -> ProfileConfig {
+    ProfileConfig {
+        direct_rules: vec![DirectRule {
+            host: DirectHost::Ip("10.0.0.5".parse().unwrap()),
+            port: Port::try_from(8443u16).unwrap(),
+        }],
+        ..main_profile()
+    }
+}
+
+/// The resolved-pin map of the one IP-literal pin (itself).
+fn ip_pins() -> BTreeMap<DirectHost, Vec<StrictIpv4>> {
+    let mut pins = BTreeMap::new();
+    pins.insert(
+        DirectHost::Ip("10.0.0.5".parse().unwrap()),
+        vec!["10.0.0.5".parse().unwrap()],
+    );
+    pins
+}
+
+/// chmod a path (the fixtures' explicit modes).
+fn chmod_path(path: &Path, mode: u32) {
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(mode);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+/// The 1.6c green-lane fixture: the allowlist file at `0600` (the
+/// proxy lanes' rewrite contract) as the PRE-mutation `disk`
+/// bytes, the runtime and nft seams for a full green re-ensure of
+/// `profile` (whose chain answers come from `pins`), and the
+/// deployed-candidate bundle compiled from the POST-mutation
+/// `bundle` bytes — the apply reads the file fresh, so the mock
+/// must answer with what the mutation leaves.
+fn green_lane(
+    home: &Path,
+    profile: &ProfileConfig,
+    pins: &BTreeMap<DirectHost, Vec<StrictIpv4>>,
+    disk: &[u8],
+    bundle: &[u8],
+) -> MockBackend {
+    let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
+    fs::write(&allowlist_path, disk).unwrap();
+    chmod_path(&allowlist_path, 0o600);
+    let src_display = allowlist_path.display().to_string();
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .with_applied_gateway(profile, &src_display, bundle),
+    );
+    rt.install(&backend);
+    let chain = compile_expected_profile_chain(profile, "podman9", pins).unwrap();
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).swap_installs(chain));
+    nft.install(&backend);
+    backend
+}
+
+/// The nft seam for an ALREADY-pinned world (the disallow gate:
+/// the chain pre-exists with the pin, then the re-ensure swaps in
+/// the fresh no-pin chain).
+fn pinned_nft(old: &ProfileConfig, new: &ProfileConfig) -> Rc<Nft> {
+    let old_chain = compile_expected_profile_chain(old, "podman9", &ip_pins()).unwrap();
+    let new_chain = compile_expected_profile_chain(new, "podman9", &BTreeMap::new()).unwrap();
+    Rc::new(
+        Nft::table(&["p_v6deny"], &[])
+            .chain("p_main", old_chain)
+            .swap_installs(new_chain),
+    )
+}
+
+/// The EGL-376 drop-set listing fixture.
+const DROP_SET_LISTING: &str = "set d_main {\n\ttype ipv4_addr\n\tsize 4096\n\tflags \
+                                dynamic,timeout\n\telements = { 192.0.2.30 . 443 timeout 1d, \
+                                10.0.0.9 . 0443, 198.51.100.7 . 8443 expires 30m }\n}\n";
+
+#[test]
+fn allow_stages_the_bug002_heal_and_re_ensures_warm() {
+    let home = tempdir("al-heal");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    // 0600 source, one entry, NO trailing newline (BUG-002): the
+    // append must heal exactly one newline in the same transaction.
+    // The bundle fixture carries the POST-append bytes.
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"service.example:443",
+        b"service.example:443\napi.example:8443\n",
+    );
+    let (code, stdout, stderr) = run(&["allow", "main", "api.example:8443"], &env, &backend);
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: proxy — gateway allowlist {src}\n\
+             added: api.example:8443 to {src}\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n",
+            src = src.display()
+        )
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}\
+             note: port 8443 is not the usual HTTP(S) port. If api.example:8443 is a non-HTTP \
+             service, add a direct rule as well (this does not remove the allowlist entry):\n\
+             \x20 egresslock allow main api.example:8443 --direct\n\
+             re-ensuring profile 'main' ...\n",
+            using = using_config(&home)
+        )
+    );
+    // The healed source: exactly one newline, then the entry.
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"service.example:443\napi.example:8443\n"
+    );
+    // EGL-392-D4: a private source stays 0600.
+    let mode = fs::metadata(&src).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // EGL-351/R1: the proxy allow re-ensures WARM — the reload
+    // window runs, and no container restart does.
+    let calls = backend.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("egl515-reload")),
+        "no reload in {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("restart egresslock-gateway-main")),
+        "a cold restart ran: {calls:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn allow_clean_noop_dedupes_and_keeps_the_hint_matrix() {
+    let home = tempdir("al-noop");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    // Every argv shape but the hint-bearing one is silent; the
+    // duplicate argv entry dedupes against the file.
+    let post = b"example.com\napi.example:8443\nsub.example:0443\nbare.example\n";
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\n",
+        post,
+    );
+    let (code, stdout, stderr) = run(
+        &[
+            "allow",
+            "main",
+            "example.com",
+            "api.example:8443",
+            "sub.example:0443",
+            "bare.example",
+        ],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: proxy — gateway allowlist {src}\n\
+             entry already present: example.com\n\
+             added: api.example:8443 to {src}\n\
+             added: sub.example:0443 to {src}\n\
+             added: bare.example to {src}\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n",
+            src = src.display()
+        )
+    );
+    // Only the :8443 entry hints; :0443 folds to 443 (numeric
+    // compare), and the bare entries are silent — the hint block
+    // precedes the re-ensure line.
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}\
+             note: port 8443 is not the usual HTTP(S) port. If api.example:8443 is a non-HTTP \
+             service, add a direct rule as well (this does not remove the allowlist entry):\n\
+             \x20 egresslock allow main api.example:8443 --direct\n\
+             re-ensuring profile 'main' ...\n",
+            using = using_config(&home)
+        )
+    );
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"example.com\napi.example:8443\nsub.example:0443\nbare.example\n"
+    );
+    // The clean no-op path (re-run over the fresh file): no write,
+    // every entry already present — and the converged world is
+    // silent (no create or start announcements). The hint rides
+    // the no-op path too (EGL-365-D8): the `:8443` entry still
+    // names its direct-pin advice.
+    let (code, stdout, stderr) = run(
+        &["allow", "main", "example.com", "api.example:8443"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: proxy — gateway allowlist {src}\n\
+             entry already present: example.com\n\
+             entry already present: api.example:8443\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n",
+            src = src.display()
+        )
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}\
+             note: port 8443 is not the usual HTTP(S) port. If api.example:8443 is a non-HTTP \
+             service, add a direct rule as well (this does not remove the allowlist entry):\n\
+             \x20 egresslock allow main api.example:8443 --direct\n\
+             re-ensuring profile 'main' ...\n",
+            using = using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn disallow_proxy_filters_preserves_mode_and_re_ensures_cold() {
+    let home = tempdir("dl-cold");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: proxy — gateway allowlist {src}\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n\
+             removed: example.com from {src}\n",
+            src = src.display()
+        )
+    );
+    assert_eq!(
+        stderr,
+        format!("{}re-ensuring profile 'main' ...\n", using_config(&home))
+    );
+    // The byte filter: only the matched line is gone, the mode is
+    // the source's own 0600 (EGL-402-D2).
+    assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
+    let mode = fs::metadata(&src).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // EGL-389-D6: the pre-image backup is unlinked on success; no
+    // stage directory is left behind either.
+    let leftovers: Vec<String> = fs::read_dir(confdir(&home))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    // EGL-351/R1: the revocation re-ensures COLD — the container
+    // restart severs the established tunnels; no reload runs.
+    let calls = backend.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("restart egresslock-gateway-main grace=")),
+        "no cold restart in {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("egl515-reload")),
+        "a warm reload ran: {calls:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-700: the ensure preflight runs AFTER the proxy `disallow`
+/// rewrite, so a netns-probe refusal must replay the EXIT trap — put
+/// the hard-link pre-image back onto the allowlist and print the
+/// EGL-389 S-P restore disclosure — instead of leaving a committed
+/// revocation plus an undisclosed hidden backup.
+#[test]
+fn disallow_preflight_refusal_restores_the_pre_image_and_discloses() {
+    let home = tempdir("dl-preflight-restore");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    fs::write(&src, b"example.com\napi.example:8443\n").unwrap();
+    chmod_path(&src, 0o600);
+    let pre_inode = fs::metadata(&src).unwrap().ino();
+    let backend = MockBackend::new();
+    // The rootless-netns probe (`true`) refuses. No other nft argv is
+    // reached: the preflight precedes the ensure body.
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).netns_probe_fails());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!("path: proxy — gateway allowlist {}\n", src.display())
+    );
+    // The pre-removal bytes AND the same inode are back on the
+    // allowlist (the backup hard link was renamed over it), the mode
+    // is preserved, and no hidden backup or stage is left behind.
+    assert_eq!(fs::read(&src).unwrap(), b"example.com\napi.example:8443\n");
+    assert_eq!(fs::metadata(&src).unwrap().ino(), pre_inode);
+    assert_eq!(
+        fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    // The frozen preflight block precedes the full S-P restore line.
+    assert!(
+        stderr.contains("Error: podman rootless-netns is broken for this user (probe:"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "disallow: nothing was revoked — the reinstall failed before the new allowlist was \
+             applied and the allowlist was put back — state: allowlist restored; gateway \
+             container not running — next action: fix the underlying failure, then retry: \
+             egresslock disallow main example.com\n"
+        ),
+        "stderr: {stderr}"
+    );
+    // No later `removed:` claim reaches stdout.
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-700: the missing-`nft` refusal is the other primary preflight
+/// vector — it resolves no nft path at all, so the same lane unwind
+/// must run (the pin-state step is silent pre-swap).
+#[test]
+fn disallow_missing_nft_refusal_also_restores_the_pre_image() {
+    let home = tempdir("dl-preflight-nft-missing");
+    write_conf(&home, "main", MAIN_CONF);
+    // Point the override at an absent file: the resolution refuses
+    // deterministically, before any netns spawn, on every host.
+    let missing = home.join("bin/nft-missing");
+    let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
+    let src = confdir(&home).join("main-allowlist");
+    fs::write(&src, b"example.com\napi.example:8443\n").unwrap();
+    chmod_path(&src, 0o600);
+    let pre_inode = fs::metadata(&src).unwrap().ino();
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!("path: proxy — gateway allowlist {}\n", src.display())
+    );
+    assert_eq!(fs::read(&src).unwrap(), b"example.com\napi.example:8443\n");
+    assert_eq!(fs::metadata(&src).unwrap().ino(), pre_inode);
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("Error: "))
+            .count(),
+        1,
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "Error: NFT_BIN='{}' is not executable\n",
+            missing.display()
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "disallow: nothing was revoked — the reinstall failed before the new allowlist was \
+             applied and the allowlist was put back — state: allowlist restored; gateway \
+             container not running — next action: fix the underlying failure, then retry: \
+             egresslock disallow main example.com\n"
+        ),
+        "stderr: {stderr}"
+    );
+    // EGL-698-D2: the rootless-netns probe runs before the nft
+    // resolution, so the green probe is the only netns spawn.
+    assert_eq!(nft.ops(), [""], "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// The `.egresslock-stage.*` / `.egresslock-disallow-backup.*`
+/// leftovers in the account confdir (EGL-699).
+fn mutation_leftovers(home: &Path) -> Vec<PathBuf> {
+    fs::read_dir(confdir(home))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup")
+        })
+        .collect()
+}
+
+/// Clear both injected-failure flags even when an assertion panics,
+/// so a `--test-threads=1` run cannot leak one into the next test on
+/// the same thread.
+struct ClearInjectedFailures;
+
+impl Drop for ClearInjectedFailures {
+    fn drop(&mut self) {
+        set_rename_fails(false);
+        set_dirsync_fails(false);
+        set_stage_cleanup_fails(false);
+        set_source_not_writable(false);
+        set_source_uid_override(None);
+    }
+}
+
+#[test]
+fn allow_prints_the_replaced_stage_cleanup_warning() {
+    let home = tempdir("al-stage-warn");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\n",
+        b"example.com\napi.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_stage_cleanup_fails(true);
+    let (code, _stdout, stderr) = run(&["allow", "main", "api.example:8443"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    let leftovers = mutation_leftovers(&home);
+    assert_eq!(leftovers.len(), 1, "leftovers: {leftovers:?}");
+    let stage = leftovers[0].display();
+    assert!(
+        stderr.contains(&format!(
+            "warning: the allowlist was replaced, but the private staging directory '{stage}' \
+             could not be removed (it may hold staged copies of the allowlist; deleting it does \
+             not change the live allowlist; delete it by hand)\n"
+        )),
+        "stderr: {stderr}"
+    );
+    // The commit and the apply still ran.
+    assert_eq!(
+        fs::read(confdir(&home).join("main-allowlist")).unwrap(),
+        b"example.com\napi.example:8443\n"
+    );
+    assert!(
+        stderr.contains("re-ensuring profile 'main' ..."),
+        "stderr: {stderr}"
+    );
+    fs::remove_dir_all(&leftovers[0]).unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn disallow_prints_the_inspect_before_retrying_stage_cleanup_warning() {
+    let home = tempdir("dl-stage-warn");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_stage_cleanup_fails(true);
+    let (code, _stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    let leftovers = mutation_leftovers(&home);
+    assert_eq!(leftovers.len(), 1, "leftovers: {leftovers:?}");
+    let stage = leftovers[0].display();
+    assert!(
+        stderr.contains(&format!(
+            "warning: the private staging directory '{stage}' could not be removed (it may hold \
+             staged copies of the allowlist; deleting it does not change the live allowlist; \
+             delete it by hand once no egresslock command is running); inspect the allowlist \
+             before retrying\n"
+        )),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read(confdir(&home).join("main-allowlist")).unwrap(),
+        b"api.example:8443\n"
+    );
+    fs::remove_dir_all(&leftovers[0]).unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn disallow_rename_failure_prints_the_s25_backup_disclosure() {
+    let home = tempdir("dl-rename-fail");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_rename_fails(true);
+    // Also fail the cleanup: the refusal path must surface the
+    // ambiguous stage warning after the S25 error line (EGL-699).
+    set_stage_cleanup_fails(true);
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    let leftovers = mutation_leftovers(&home);
+    let backups: Vec<&PathBuf> = leftovers
+        .iter()
+        .filter(|path| {
+            path.to_string_lossy()
+                .contains("egresslock-disallow-backup")
+        })
+        .collect();
+    let stages: Vec<&PathBuf> = leftovers
+        .iter()
+        .filter(|path| path.to_string_lossy().contains("egresslock-stage"))
+        .collect();
+    assert_eq!(backups.len(), 1, "backups: {backups:?}");
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    let backup = backups[0].display();
+    let src_display = src.display();
+    let expected = format!(
+        "Error: cannot rewrite {src_display}: the rename failed; the allowlist may be unchanged \
+         or already replaced. The previous file is kept at {backup}; inspect {src_display}:\n  if \
+         the revoked entry is still there, retry this command;\n  if it is gone, apply the \
+         removal by replacing the gateway (this drops every proxied session on the profile) as \
+         testuser: egresslock ensure --replace-gateway main\n  A plain \"egresslock ensure main\" \
+         only reloads the running gateway, so established proxied sessions to those destinations \
+         may keep running until they close.\n  delete {backup} when you no longer need it.\n"
+    );
+    assert!(stderr.contains(&expected), "stderr: {stderr}");
+    let stage = stages[0].display();
+    assert!(
+        stderr.contains(&format!(
+            "warning: the private staging directory '{stage}' could not be removed; the source \
+             may or may not have been replaced — inspect it before retrying (it may hold staged \
+             copies of the allowlist; deleting it does not change the live allowlist; delete it \
+             by hand)\n"
+        )),
+        "stderr: {stderr}"
+    );
+    // The pre-image is retained and the source is unchanged.
+    assert_eq!(
+        fs::read(backups[0]).unwrap(),
+        b"example.com\napi.example:8443\n"
+    );
+    assert_eq!(fs::read(&src).unwrap(), b"example.com\napi.example:8443\n");
+    // No commit disclosure and no `removed:` line.
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    assert!(!stderr.contains("re-ensuring profile"), "stderr: {stderr}");
+    fs::remove_file(backups[0]).unwrap();
+    fs::remove_dir_all(stages[0]).unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-715: the disallow pre-staging foreign-unwritable refusal is
+/// the named `EGL-402-D3` message, not a `BackupCreate` `EPERM`; the
+/// source is untouched, nothing is staged, no backup exists, and no
+/// gateway work runs.
+#[test]
+fn disallow_refuses_a_foreign_unwritable_source_before_staging() {
+    let home = tempdir("dl-foreign-unwritable");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    fs::write(&src, b"keep.example.test:443\nrevoke.example.test:8443\n").unwrap();
+    chmod_path(&src, 0o644);
+    let before = fs::read(&src).unwrap();
+    let before_inode = fs::metadata(&src).unwrap().ino();
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let _clear = ClearInjectedFailures;
+    set_source_not_writable(true);
+    set_source_uid_override(Some(12_345));
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "revoke.example.test:8443"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}Error: cannot write {} (the allowlist is not writable by this account)\n",
+            using_config(&home),
+            src.display()
+        )
+    );
+    assert_eq!(fs::read(&src).unwrap(), before);
+    assert_eq!(fs::metadata(&src).unwrap().ino(), before_inode);
+    assert_eq!(
+        fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(mutation_leftovers(&home).is_empty(), "nothing staged");
+    assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-715: the directory-fsync failure is the durability-uncertain
+/// S25 variant — the rename landed, so the source was replaced, and
+/// the retained pre-image backup is named with the restore advice.
+#[test]
+fn disallow_dirsync_failure_prints_the_durability_disclosure_and_retains_the_backup() {
+    let home = tempdir("dl-dirsync-fail");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_dirsync_fails(true);
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    let leftovers = mutation_leftovers(&home);
+    let backups: Vec<&PathBuf> = leftovers
+        .iter()
+        .filter(|path| {
+            path.to_string_lossy()
+                .contains("egresslock-disallow-backup")
+        })
+        .collect();
+    let stages: Vec<&PathBuf> = leftovers
+        .iter()
+        .filter(|path| path.to_string_lossy().contains("egresslock-stage"))
+        .collect();
+    assert_eq!(backups.len(), 1, "backups: {backups:?}");
+    assert!(stages.is_empty(), "stages: {stages:?}");
+    let backup = backups[0].display();
+    let src_display = src.display();
+    let expected = format!(
+        "Error: cannot make the change at {src_display} durable (directory fsync failed with \
+         error 13); the allowlist was replaced, but the replacement may not survive a crash. The \
+         previous file is kept at {backup}; inspect {src_display}:\n  if the revoked entry is \
+         still there, retry this command;\n  if it is gone, apply the removal by replacing the \
+         gateway (this drops every proxied session on the profile) as testuser: egresslock ensure \
+         --replace-gateway main\n  A plain \"egresslock ensure main\" only reloads the running \
+         gateway, so established proxied sessions to those destinations may keep running until \
+         they close.\n  delete {backup} when you no longer need it.\n"
+    );
+    assert!(stderr.contains(&expected), "stderr: {stderr}");
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    assert!(!stdout.contains("path:"), "stdout: {stdout}");
+    assert!(!stderr.contains("re-ensuring profile"), "stderr: {stderr}");
+    // The rename landed (the source is replaced), the pre-image is
+    // retained and byte-exact.
+    assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
+    assert_eq!(
+        fs::read(backups[0]).unwrap(),
+        b"example.com\napi.example:8443\n"
+    );
+    assert_eq!(
+        fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(backups[0]).unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn allow_rename_failure_surfaces_the_ambiguous_stage_cleanup_warning() {
+    let home = tempdir("al-rename-fail");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\n",
+        b"example.com\napi.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_rename_fails(true);
+    set_stage_cleanup_fails(true);
+    let (code, _stdout, stderr) = run(&["allow", "main", "api.example:8443"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Error: cannot replace '{}' with the staged file (the rename failed with error 13; the \
+             original is intact)\n",
+            src.display()
+        )),
+        "stderr: {stderr}"
+    );
+    let stages: Vec<PathBuf> = mutation_leftovers(&home)
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains("egresslock-stage"))
+        .collect();
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    let stage = stages[0].display();
+    assert!(
+        stderr.contains(&format!(
+            "warning: the private staging directory '{stage}' could not be removed; the source \
+             may or may not have been replaced — inspect it before retrying (it may hold staged \
+             copies of the allowlist; deleting it does not change the live allowlist; delete it \
+             by hand)\n"
+        )),
+        "stderr: {stderr}"
+    );
+    // The failed rename left the source untouched and no backup exists
+    // on the allow path.
+    assert_eq!(fs::read(&src).unwrap(), b"example.com\n");
+    assert!(!stderr.contains("re-ensuring profile"), "stderr: {stderr}");
+    fs::remove_dir_all(&stages[0]).unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn disallow_proxy_refuses_a_missing_entry_before_any_backup() {
+    let home = tempdir("dl-missing");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    fs::write(&src, b"example.com\n").unwrap();
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["disallow", "main", "nope.example"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}Error: entry not present: nope.example (proxy path)\n",
+            using_config(&home)
+        )
+    );
+    // Read-only refusal: the source is untouched and no backup or
+    // stage exists.
+    assert_eq!(fs::read(&src).unwrap(), b"example.com\n");
+    let leftovers: Vec<String> = fs::read_dir(confdir(&home))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn lane_argv_refusals_name_the_exact_recoveries() {
+    let home = tempdir("lane-argv");
+    let env = kit_env(&home);
+    // An IPv4 literal on the proxy path names the exact --direct
+    // retry (EGL-365); an unknown option and a duplicate --direct
+    // keep their usage lines — all pre-lock, no conf disclosure.
+    for (list, want) in [
+        (
+            vec!["allow", "main", "1.2.3.4:443"],
+            "Error: allowlist entry '1.2.3.4:443' is an IPv4 literal; the proxy path cannot \
+             carry it — retry with --direct: egresslock allow main 1.2.3.4:443 --direct\n",
+        ),
+        (
+            vec!["allow", "main", "1.2.3.4"],
+            "Error: allowlist entry '1.2.3.4' is an IPv4 literal; the proxy path cannot carry \
+             it — the direct path requires a port, e.g. retry with: egresslock allow main \
+             1.2.3.4:443 --direct\n",
+        ),
+        (
+            vec!["allow-host", "main", "example.com:443", "--direct"],
+            concat!(
+                "Error: the direct path is already selected; drop --direct.\n",
+                "usage: egresslock allow --direct PROFILE HOST:PORT\n"
+            ),
+        ),
+        (
+            vec!["disallow-direct", "main", "example.com:443", "x"],
+            concat!(
+                "Error: disallow takes exactly one host:port.\n",
+                "usage: egresslock disallow --direct PROFILE HOST:PORT\n"
+            ),
+        ),
+    ] {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&list, &env, &backend);
+        assert_eq!(code, ExitCode::Usage, "rc for {list:?}");
+        assert!(stdout.is_empty(), "stdout for {list:?}");
+        assert_eq!(stderr, want, "stderr for {list:?}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn direct_allow_inserts_the_rule_hints_and_re_ensures() {
+    let home = tempdir("da-insert");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    // The post-insert parse carries the pin, so the fixture's chain
+    // and bundle compile for the PINNED profile (the allowlist is
+    // untouched by the direct lane).
+    let backend = green_lane(
+        &home,
+        &pinned_profile(),
+        &ip_pins(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let (code, stdout, stderr) = run(
+        &["allow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    let conf = confdir(&home).join("main.conf");
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {conf} (does not change client proxy settings)\n\
+             added: rule allow-host 10.0.0.5:8443 to {conf}\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n",
+            conf = conf.display()
+        )
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}\
+             note: IPv4 direct pins are included in proxy-env NO_PROXY; recreate running \
+             workloads to pick up the new env.\n\
+             re-ensuring profile 'main' ...\n",
+            using = using_config(&home)
+        )
+    );
+    // The rule landed as the last line of the block (ARC-38-D3), and
+    // the witness record carries the pin.
+    assert_eq!(
+        fs::read(&conf).unwrap(),
+        format!("{MAIN_CONF}    rule allow-host 10.0.0.5:8443\n").as_bytes()
+    );
+    assert!(confdir(&home).join("main.pins").exists());
+    // The idempotent re-run: already present, still hinted
+    // (EGL-18-D2), never re-inserted — and the converged world is
+    // silent (no create or start announcements).
+    let (code, stdout, stderr) = run(&["allow-host", "main", "10.0.0.5:8443"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {conf} (does not change client proxy settings)\n\
+             entry already present: 10.0.0.5:8443\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n",
+            conf = conf.display()
+        )
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}\
+             note: IPv4 direct pins are included in proxy-env NO_PROXY; recreate running \
+             workloads to pick up the new env.\n\
+             re-ensuring profile 'main' ...\n",
+            using = using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn direct_disallow_proves_the_kill_and_clears_the_pending_record() {
+    let home = tempdir("dd-kill");
+    // The pinned world: the conf carries the rule, the witness
+    // record carries its resolved set.
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    let conf = confdir(&home).join("main.conf");
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {conf} (does not change client proxy settings)\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n\
+             gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+             profile 'main' ready (network egresslock-main, policy verified)\n\
+             removed: rule allow-host 10.0.0.5:8443 from {conf}\n",
+            conf = conf.display()
+        )
+    );
+    assert_eq!(
+        stderr,
+        format!("{}re-ensuring profile 'main' ...\n", using_config(&home))
+    );
+    // The rule is gone from the conf, the pending record is
+    // cleared (the run's own key left an empty record → unlink),
+    // and the pin-free ruleset carries no witness record either
+    // (the zero-rule ensure drops it).
+    assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
+    assert!(!confdir(&home).join("main.revoke-pending").exists());
+    assert!(!confdir(&home).join("main.pins").exists());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn direct_disallow_refuses_every_gate_before_any_mutation() {
+    // (a) EGL-539-D1: a symlinked conf is refused by name with its
+    //     fix line, before the probe or any record.
+    {
+        let home = tempdir("dd-symlink");
+        let target = confdir(&home).join("real.conf");
+        fs::create_dir_all(confdir(&home)).unwrap();
+        fs::write(&target, PIN_CONF).unwrap();
+        let link = confdir(&home).join("main.conf");
+        symlink(&target, &link).unwrap();
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::absent());
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(
+            &["disallow", "main", "10.0.0.5:8443", "--direct"],
+            &env,
+            &backend,
+        );
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "{using}Error: cannot rewrite {link}: it is a symbolic link; the --direct conf \
+                 writers replace a regular conf file only. The config was not changed.\n  fix: \
+                 edit the file it points to by hand while no egresslock command is running, \
+                 then run as testuser: egresslock ensure main\n",
+                using = using_config(&home),
+                link = link.display()
+            )
+        );
+        assert_eq!(fs::read(&link).unwrap(), PIN_CONF.as_bytes());
+        assert_eq!(fs::read(&target).unwrap(), PIN_CONF.as_bytes());
+        let _ = fs::remove_dir_all(&home);
+    }
+    // (b) EGL-679 F1: the conntrack probe fails rc 3 — the refusal
+    //     carries the flow-severance line and the install hint,
+    //     nothing is mutated, no record exists.
+    {
+        let home = tempdir("dd-probe");
+        write_conf(&home, "main", PIN_CONF);
+        let profile = pinned_profile();
+        let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+        fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &[]).fail("-C"));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(
+            &["disallow", "main", "10.0.0.5:8443", "--direct"],
+            &env,
+            &backend,
+        );
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "{using}Error: conntrack probe failed in the rootless netns (rc=1): mock nft \
+                 refusal\n  disallow --direct must prove flow severance after the revocation; \
+                 nothing was changed.\n  Install the tool and retry: sudo apt install conntrack\n",
+                using = using_config(&home)
+            )
+        );
+        // EGL-139-D2/R2: the conf is untouched and no pending record
+        // was written.
+        assert_eq!(
+            fs::read(confdir(&home).join("main.conf")).unwrap(),
+            PIN_CONF.as_bytes()
+        );
+        assert!(!confdir(&home).join("main.revoke-pending").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+    // (c) The absent-rule no-op: rc 1, nothing touched.
+    {
+        let home = tempdir("dd-absent");
+        write_conf(&home, "main", MAIN_CONF);
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::absent());
+        nft.install(&backend);
+        let (code, stdout, stderr) =
+            run(&["disallow-host", "main", "10.0.0.5:8443"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "{}Error: rule not present in profile 'main': rule allow-host 10.0.0.5:8443 \
+                 (direct path)\n",
+                using_config(&home)
+            )
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+#[test]
+fn drop_unauthorized_canonicalizes_and_reconciles_the_port() {
+    let home = tempdir("du-canon");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    // The chain read answers the pin-free compiled policy.
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["drop-unauthorized", "main", "0443"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        "drop-unauthorized: no leftover connection on port 443 remains that profile 'main' \
+         does not allow\n"
+    );
+    // A clean reconcile is silent beyond the disclosure, and the
+    // canonicalized port (0443 -> 443) named every -L read.
+    assert_eq!(stderr, using_config(&home));
+    assert!(
+        nft.ops()
+            .iter()
+            .any(|op| op.contains("-L -p tcp --dport 443")),
+        "no canonical -L read in {:?}",
+        nft.ops()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn denied_proxy_view_parses_dedupes_and_filters_by_coverage() {
+    let home = tempdir("dn-proxy");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    // The coverage allowlist: a bare entry (the 443 group) and an
+    // explicit :80.
+    let src = confdir(&home).join("main-allowlist");
+    fs::write(&src, b"example.com\nplain.example:80\n").unwrap();
+    // The window filter compares against the REAL clock (the host
+    // clock the frozen `date +%s` reads), so the fixture derives
+    // its timestamps from it.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let ts = now + 60;
+    let log = format!(
+        "{ts}  1 10.100.0.5 TCP_DENIED/403 123 CONNECT example.com:443 - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 CONNECT example.com:443 - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 CONNECT api.example:8443 - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED_ABORTED/403 123 CONNECT denied.example:443 - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 GET http://plain.example/x - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 GET http://example.com/y - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 CONNECT egresslock-probe.invalid:443 - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 GET http://user@evil.example/x - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 GET http://[::1]/x - DIRECT/-\n\
+         {ts}  1 10.100.0.5 TCP_DENIED/403 123 GET https://192.0.2.9/z - DIRECT/-\n",
+        ts = ts
+    );
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().denied_log(log.clone().into_bytes()));
+    rt.install(&backend);
+    let caveat = "note: this view covers one lane and may be incomplete — a short or empty list \
+                  is not proof nothing was denied. See: egresslock help denied.\n";
+    let (code, stdout, stderr) = run(&["denied", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    // Coverage (ARC-41-D3): `example.com` (443) and `plain.example`
+    // (:80) are covered entries and stay hidden; the CONNECT
+    // `:8443` (emitted bare — ARC-41 keeps CONNECT hostname-only),
+    // the ABORTED denial, the `:80` on an uncovered host, and the
+    // IPv4 literal (EGL-18-D1) survive, deduped first-seen.
+    assert_eq!(
+        stdout,
+        "api.example\ndenied.example\nexample.com:80\n192.0.2.9\n"
+    );
+    assert_eq!(stderr, format!("{}{caveat}", using_config(&home)));
+    // `--all` prints the raw union (the covered pair returns).
+    let (code, stdout, _) = run(&["denied", "main", "--all"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(
+        stdout,
+        "example.com\napi.example\ndenied.example\nplain.example:80\nexample.com:80\n192.0.2.9\n"
+    );
+    // The `--days` window: the 40-day-old entry appears at 0.
+    let old = format!(
+        "{ts}  1 10.100.0.5 TCP_DENIED/403 123 CONNECT old.example:443 - DIRECT/-\n",
+        ts = ts - 40 * 86_400
+    );
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().denied_log((log.clone() + &old).into_bytes()));
+    rt.install(&backend);
+    let (code, stdout, stderr) = run(&["denied", "main", "--days", "30"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        "api.example\ndenied.example\nexample.com:80\n192.0.2.9\n"
+    );
+    assert_eq!(stderr, format!("{}{caveat}", using_config(&home)));
+    let (code, stdout, stderr) = run(&["denied", "main", "--days", "0"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    // First-seen order: the appended old line comes last.
+    assert_eq!(
+        stdout,
+        "api.example\ndenied.example\nexample.com:80\n192.0.2.9\nold.example\n"
+    );
+    // The ARC-42-D3 window note: entries hidden by the window (not
+    // by coverage) are named.
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().denied_log(old.into_bytes()));
+    rt.install(&backend);
+    let (code, stdout, stderr) = run(&["denied", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}{caveat}note: no denials in the last 14 days (older entries exist; denied \
+             PROFILE --days 0)\n",
+            using = using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn denied_proxy_view_reads_the_container_down_and_invalid_cap_cases() {
+    let home = tempdir("dn-edge");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    // No declared log: the exec defaults answer empty — read_bytes 0
+    // is the container-down contract (stdout, rc 0).
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    let caveat = "note: this view covers one lane and may be incomplete — a short or empty list \
+                  is not proof nothing was denied. See: egresslock help denied.\n";
+    let (code, stdout, stderr) = run(&["denied", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        "no gateway log (container down or no denials yet)\n"
+    );
+    assert_eq!(stderr, format!("{}{caveat}", using_config(&home)));
+    // An invalid EGRESSLOCK_DENIED_MAX_BYTES is the rc 2 usage die
+    // (after the --direct early return — the direct view below
+    // never reads it).
+    for bad in ["10x", "-1", " 5"] {
+        let env = kit_env(&home).set("EGRESSLOCK_DENIED_MAX_BYTES", bad);
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&["denied", "main"], &env, &backend);
+        assert_eq!(code, ExitCode::Usage, "rc for {bad:?}");
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "{}Error: EGRESSLOCK_DENIED_MAX_BYTES must be a non-negative integer (bytes; 0 \
+                 = uncapped).\n",
+                using_config(&home)
+            )
+        );
+    }
+    // A probe-only log is NOT a workload denial: no days note rides.
+    let probe_only = b"1800000000  1 10.100.0.5 TCP_DENIED/403 123 CONNECT \
+                       egresslock-probe.invalid:443 - DIRECT/-\n";
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().denied_log(probe_only.to_vec()));
+    rt.install(&backend);
+    let (code, stdout, stderr) = run(&["denied", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, format!("{}{caveat}", using_config(&home)));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn denied_proxy_view_truncates_tail_biased_at_the_cap() {
+    let home = tempdir("dn-cap");
+    write_conf(&home, "main", MAIN_CONF);
+    // The coverage allowlist (the truncation survivor is not
+    // covered by it).
+    let src = confdir(&home).join("main-allowlist");
+    fs::write(&src, b"example.org\n").unwrap();
+    // One full denial line behind a junk line: the cap is sized so
+    // the (max + 1) window starts mid-junk — the partial first
+    // record is dropped, the complete line after it survives.
+    let line = b"1800000000  1 10.100.0.5 TCP_DENIED/403 123 CONNECT api.example:8443 - DIRECT/-\n";
+    let log = [b"0123456789\n".as_slice(), line.as_slice()].concat();
+    let max = line.len() + 3;
+    let env = kit_env(&home).set("EGRESSLOCK_DENIED_MAX_BYTES", &max.to_string());
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().denied_log(log));
+    rt.install(&backend);
+    let (code, stdout, stderr) = run(&["denied", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+    // ARC-41: the CONNECT entry is emitted hostname-only.
+    assert_eq!(stdout, "api.example\n");
+    assert_eq!(
+        stderr,
+        format!(
+            "{using}\
+             note: this view covers one lane and may be incomplete — a short or empty list is \
+             not proof nothing was denied. See: egresslock help denied.\n\
+             note: only the newest {max} bytes of the gateway log were read \
+             (EGRESSLOCK_DENIED_MAX_BYTES); older entries were not listed — set \
+             EGRESSLOCK_DENIED_MAX_BYTES=0 for the full log\n",
+            using = using_config(&home)
+        )
+    );
+    // The tail read asked for max + 1 (the boundary probe).
+    let calls = backend.calls();
+    let want_tail = format!("tail -c {} /var/log/squid/access.log", max + 1);
+    assert!(
+        calls.iter().any(|c| c.contains(&want_tail)),
+        "no boundary-probe tail in {calls:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn denied_direct_lists_sorts_and_classifies() {
+    let home = tempdir("dn-direct");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let caveat = "note: this view covers one lane and may be incomplete — a short or empty list \
+                  is not proof nothing was denied. See: egresslock help denied.\n";
+    // (a) The sorted listing: entries out of order, a leading-zero
+    //     port canonicalized, timeout/expires decorations stripped.
+    {
+        let backend = MockBackend::new();
+        let nft =
+            Rc::new(Nft::table(&["p_v6deny"], &[]).set("d_main", DROP_SET_LISTING.to_owned()));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["denied", "main", "--direct"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+        assert_eq!(stdout, "10.0.0.9:443\n192.0.2.30:443\n198.51.100.7:8443\n");
+        assert_eq!(stderr, format!("{}{caveat}", using_config(&home)));
+    }
+    // (b) The full-record warning (size 2, two entries) precedes the
+    //     caveat; below size it is absent.
+    {
+        let listing = "set d_main {\n\ttype ipv4_addr\n\tsize 2\n\telements = { \
+                       192.0.2.30 . 443, 10.0.0.9 . 443 }\n}\n";
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).set("d_main", listing.to_owned()));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["denied", "main", "--direct"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+        assert_eq!(stdout, "10.0.0.9:443\n192.0.2.30:443\n");
+        assert_eq!(
+            stderr,
+            format!(
+                "{using}\
+                 warning: the direct-path drop record for profile 'main' is full (2 entries); \
+                 destinations denied after it filled were dropped but are not listed.\n{caveat}",
+                using = using_config(&home)
+            )
+        );
+    }
+    // (c) An empty record (no elements block): stdout stays EMPTY,
+    //     the caveat then the empty-record sentence, rc 0.
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["denied", "main", "--direct"], &env, &backend);
+        assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{using}{caveat}no direct-path TCP drops recorded for profile 'main' (the \
+                 list is empty or its entries have expired)\n",
+                using = using_config(&home)
+            )
+        );
+    }
+    // (d) The 3-way classification: a failed `list set` whose table
+    //     probe also fails is the read error (naming the resolved
+    //     nft path); a readable table WITH the set header is the
+    //     same read error; a readable table WITHOUT it names
+    //     `ensure` (rc 1, never a bare nft).
+    let nft_bin = home.join("bin/nft");
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(
+            Nft::table(&["p_v6deny"], &[])
+                .fail("list set")
+                .fail("list table"),
+        );
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["denied", "main", "--direct"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "{}Error: cannot read the direct-path drop record for profile 'main' in the \
+                 rootless network namespace; next action: run: podman unshare --rootless-netns \
+                 {} list table inet egresslock\n",
+                using_config(&home),
+                nft_bin.display()
+            )
+        );
+    }
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::table(&["p_v6deny"], &["d_main"]).fail("list set"));
+        nft.install(&backend);
+        let (code, _, stderr) = run(&["denied", "main", "--direct"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(
+            stderr.contains("cannot read the direct-path drop record"),
+            "the set header routes the read error: {stderr}"
+        );
+    }
+    {
+        let backend = MockBackend::new();
+        let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).fail("list set"));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["denied", "main", "--direct"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "{}Error: the firewall rules installed for profile 'main' do not keep a \
+                 direct-path drop record; next action: run as testuser: egresslock ensure main\n",
+                using_config(&home)
+            )
+        );
+    }
+    let _ = fs::remove_dir_all(&home);
+}

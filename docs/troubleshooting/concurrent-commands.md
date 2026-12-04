@@ -28,7 +28,7 @@ The two failures differ. A missing `flock` fails every command that takes the lo
 
 ## Fix
 
-- Re-run the command when the other one finishes — the line names the holder's `pid` and `started`, so `ps` tells you what it was.
+- Re-run the command when the other one finishes — the line names the holder's `pid` and `started`, so `ps` tells you what it was. If `ps` names a Podman network helper (`slirp4netns` with podman 4, `pasta` with podman 5) instead of an `egresslock` command, that helper inherited the lock from an older release and keeps it until it exits: reboot, or — with no egresslock command running — remove `~/.local/state/egresslock/engine.lock` once and re-run. Current releases close the lock in every Podman child, so this does not recur.
 - If you scripted concurrent `egresslock` calls: run them in sequence. Concurrent use is not supported on one account.
 - The wait is tunable with `EGRESSLOCK_LOCK_WAIT=<seconds>` (`0` fails immediately); the default is 30 s.
 - A wait that looks long is normally a long `ensure` (up to ~60 s of gateway health waiting) or a `disallow --direct` conntrack flush, not a hang.

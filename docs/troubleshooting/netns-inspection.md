@@ -23,9 +23,13 @@ working when the shared netns breaks.
 # The probe: does the shared netns work at all?
 podman unshare --rootless-netns true; echo "rc=$?"
 
-# These files are per-container netns on podman 5.x, not the shared
-# rootless netns (that lives elsewhere, e.g.
-# /tmp/storage-run-<uid>/containers/networks/rootless-netns/):
+# On podman 4.x the shared rootless netns is the rootless-netns-<hash>
+# file in this directory (held by slirp4netns); other netns-<uuid>
+# entries may sit beside it, so do not pick the shared one by name. On
+# podman 5.x these entries are per-container netns: the shared netns
+# lives under the runroot, e.g.
+# /tmp/storage-run-<uid>/containers/networks/rootless-netns/rootless-netns
+# — the path the holder's --netns argument names:
 ls -la /run/user/$(id -u)/netns/
 
 # Live counters and rules (see paths-and-signatures for reading them).
@@ -34,15 +38,29 @@ podman unshare --rootless-netns /usr/sbin/nft list ruleset
 ```
 
 The unprivileged `podman unshare --rootless-netns` form enters the
-shared netns directly — no root step and no PID to find. `pasta` only
-holds that netns open (its `--netns` argument names the file); the
-pasta process itself stays in the host netns, so `nsenter` into one of
-its pids shows the host, not the policy — and `nsenter` takes a PID in
-any case, never the netns file.
+shared netns directly — no root step and no PID to find. `pasta` (or
+`slirp4netns` on podman < 5) only holds that netns open (its `--netns`
+argument names the file); the helper process itself stays in the host
+netns, so `nsenter` into one of its pids shows the host, not the
+policy. Use the `podman unshare --rootless-netns` form; it does not
+need the holder's PID.
 
 A bare `podman unshare` inherits the caller's working directory, so run
 it as the account from a directory the account can traverse; the engine
 and the timer wrapper run their own probes from `/` and are not affected.
+
+> **Live note (2026-11-25, Ubuntu 24.04.5, podman 4.9.3, slirp4netns
+> 1.2.1).** The shared netns was
+> `/run/user/1001/netns/rootless-netns-<hash>` — named in slirp4netns's
+> `--netns-type=path` argument and shown by `podman unshare
+> --rootless-netns ip -brief addr` as `tap0` plus the profile bridge
+> `podman1`; the probe returned rc 0. Podman's runroot was
+> `/tmp/containers-user-1001/containers` (`podman info --format json`,
+> `.store.runRoot`), and
+> `/tmp/storage-run-1001/containers/networks/` did not exist. On this
+> 4.9 host the shared netns is the `rootless-netns-*` file, not the
+> `netns-<uuid>` entries beside it; on podman 5.x the listing holds
+> only per-container namespaces.
 
 ## Symptom: a root run leaked into the account's netns
 

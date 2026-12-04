@@ -41,10 +41,101 @@ mkdir -p "$STATE/nft" "$STATE/networks" "$STATE/running" "$STATE/containers" \
     "$STATE/runargs" "$STATE/ips"
 
 TREE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-EGRESSLOCK_PROFILES="${EGRESSLOCK_PROFILES:-$TREE_ROOT/egresslock}"
 # EGL-395: the mock container filesystem seeds the image bootstrap config
 # and the live (loaded) bytes from the shipped gateway tree.
 export ARCMOCK_TREE_ROOT="$TREE_ROOT"
+
+# EGL-702 P2/D2: the black-box engine under test is the compiled static
+# Rust multicall binary, staged into `$TESTROOT/kit-bin` with the three
+# relative applet symlinks and the kit asset neighbors. The frozen root
+# Bash scripts were removed from HEAD in Chunk 1.8c (EGL-704);
+# `v0.13.0-bash-final` remains the private reference tag.
+#
+# `EGRESSLOCK_USE_FROZEN_BASH=1` keeps the pre-1.8a differential A/B
+# shape for a checkout that still has the frozen scripts: the
+# `./egresslock*` scripts are the engine under test.
+# Unset, `EGRESSLOCK_BIN` wins when supplied (CI passes the musl build);
+# otherwise the host static musl engine is used, and a clean tree is
+# built once via cargo with an explicit musl `--target`. No static musl
+# engine at all is a named refusal unless the frozen Bash was explicitly
+# requested (EGL-708 P1/D1: a dynamic glibc `target/release` binary is
+# never a valid battery input — EGL-703's deb/tarball producers refuse
+# it).
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    if [[ ! -f "$TREE_ROOT/egresslock" ]]; then
+        echo "FAIL: tests/lib.sh: EGRESSLOCK_USE_FROZEN_BASH=1 requires the frozen root Bash scripts, but they were removed from HEAD in Chunk 1.8c (EGL-704); check out or extract v0.13.0-bash-final for the A/B run" >&2
+        exit 2
+    fi
+    KIT_BIN_DIR="$TREE_ROOT"
+    EGRESSLOCK_BIN="$TREE_ROOT/egresslock"
+    EGRESSLOCK_PROFILES="$EGRESSLOCK_BIN"
+    EGRESSLOCK_EXPECTED_VERSION="dev"
+else
+    if [[ -z "${EGRESSLOCK_BIN:-}" ]]; then
+        case "$(uname -m)" in
+            x86_64|amd64) _egl708_triple="x86_64-unknown-linux-musl" ;;
+            aarch64|arm64) _egl708_triple="aarch64-unknown-linux-musl" ;;
+            *)
+                echo "FAIL: tests/lib.sh: unsupported host architecture '$(uname -m)' for the static musl engine — set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1" >&2
+                exit 2
+                ;;
+        esac
+        _egl708_target_dir="${CARGO_TARGET_DIR:-$TREE_ROOT/target}"
+        if [[ "$_egl708_target_dir" != /* ]]; then
+            _egl708_target_dir="$TREE_ROOT/$_egl708_target_dir"
+        fi
+        while [[ "$_egl708_target_dir" == */ && "$_egl708_target_dir" != / ]]; do
+            _egl708_target_dir="${_egl708_target_dir%/}"
+        done
+        _egl708_bin="$_egl708_target_dir/$_egl708_triple/release/egresslock"
+        if [[ ! -x "$_egl708_bin" ]]; then
+            if [[ -d "$TREE_ROOT/crates" ]] && command -v cargo >/dev/null 2>&1; then
+                echo "tests/lib.sh: building the static musl Rust engine for the battery (cargo build --target $_egl708_triple --release)" >&2
+                if ! ( cd "$TREE_ROOT" && cargo build --manifest-path "$TREE_ROOT/Cargo.toml" --target "$_egl708_triple" --release --offline --locked >&2 ); then
+                    echo "FAIL: tests/lib.sh: cargo build for $_egl708_triple failed — no static musl engine to test (set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1)" >&2
+                    exit 2
+                fi
+            else
+                echo "FAIL: tests/lib.sh: no static musl engine at $_egl708_bin and cargo is unavailable (set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1)" >&2
+                exit 2
+            fi
+            if [[ ! -x "$_egl708_bin" ]]; then
+                echo "FAIL: tests/lib.sh: cargo build did not produce $_egl708_bin (set EGRESSLOCK_BIN=<path>)" >&2
+                exit 2
+            fi
+        fi
+        EGRESSLOCK_BIN="$_egl708_bin"
+    fi
+    if [[ ! -x "$EGRESSLOCK_BIN" ]]; then
+        echo "FAIL: tests/lib.sh: EGRESSLOCK_BIN is not executable: $EGRESSLOCK_BIN" >&2
+        exit 2
+    fi
+    # A copy (not a symlink) keeps BOTH `argv[0]` and `/proc/self/exe`
+    # inside the staged kit, so the binary's neighbor resolution sees
+    # the kit assets below without depending on the target tree layout.
+    KIT_BIN_DIR="$TESTROOT/kit-bin"
+    mkdir -p "$KIT_BIN_DIR"
+    cp -f "$EGRESSLOCK_BIN" "$KIT_BIN_DIR/egresslock"
+    chmod 0755 "$KIT_BIN_DIR/egresslock"
+    for applet in egresslock-setup egresslock-verify egresslock-start; do
+        ln -sfn egresslock "$KIT_BIN_DIR/$applet"
+    done
+    for asset in gateway docs examples apparmor systemd VERSION_BASE VERSION; do
+        [[ -e "$TREE_ROOT/$asset" ]] && ln -sfn "$TREE_ROOT/$asset" "$KIT_BIN_DIR/$asset"
+    done
+    EGRESSLOCK_PROFILES="$KIT_BIN_DIR/egresslock"
+    if [[ -f "$TREE_ROOT/VERSION_BASE" ]]; then
+        EGRESSLOCK_EXPECTED_VERSION="$(tr -d '\n' < "$TREE_ROOT/VERSION_BASE")"
+    else
+        EGRESSLOCK_EXPECTED_VERSION="dev"
+    fi
+fi
+# `EGRESSLOCK_BIN` is a harness input, not an engine knob: the engine's
+# EGL-405 census would warn about every unknown `EGRESSLOCK_*` name it
+# inherited. Keep the values as shell variables for the harnesses but
+# drop the export so child engine invocations never see them.
+export KIT_BIN_DIR EGRESSLOCK_PROFILES
+export -n EGRESSLOCK_BIN EGRESSLOCK_EXPECTED_VERSION 2>/dev/null || true
 
 # EGL-325: fixed-confdir helper. The engine no longer accepts --config or
 # EGRESSLOCK_CONF; a profile's conf is always
@@ -243,8 +334,24 @@ render_set() { # render_set <table> <set> -> listing block (no table wrapper)
 case "$cmd" in
     -c) shift 1; exec "$0" -f "$@" ;;  # -c -f file
     -f)
-        file="$1"
-        cp "$file" "$D/last-transaction.nft"
+        # EGL-652-D2: `-f -` is stdin. Spool it ONCE into the existing
+        # last-transaction bookkeeping file and parse from that path —
+        # the arm below reads its source seven times, so reading fd 0 in
+        # place would leave every later read at EOF. last-transaction.nft
+        # is already skipped by the list tables/ruleset scans. Record the
+        # form as `stdin=1`/`stdin=0` so tests can pin the literal `-`.
+        if [[ "$1" == "-" ]]; then
+            stdin_form=1
+            cat - > "$D/last-transaction.nft" \
+                || { echo "mock nft: cannot spool stdin" >&2; exit 1; }
+            file="$D/last-transaction.nft"
+        else
+            stdin_form=0
+            file="$1"
+            # Never copy the bookkeeping file onto itself.
+            [[ "$file" == "$D/last-transaction.nft" ]] \
+                || cp "$file" "$D/last-transaction.nft"
+        fi
         table=""
         while IFS= read -r _fline || [[ -n "$_fline" ]]; do
             if [[ "$_fline" =~ table\ ([a-z]+)\ ([a-z_]+) ]]; then
@@ -304,7 +411,7 @@ case "$cmd" in
             [[ "$_fline" == "flush chain "* ]] && _flush_n=$((_flush_n + 1))
             [[ "$_fline" == *counter* ]] && _rule_n=$((_rule_n + 1))
         done < "$file"
-        echo "nft -f chains=$_chain_csv flush=$_flush_n rules=$_rule_n" \
+        echo "nft -f stdin=$stdin_form chains=$_chain_csv flush=$_flush_n rules=$_rule_n" \
             >> "$ARCMOCK_STATE/callorder.log"
         # EGL-376-D-MOCK: set declarations create the per-table set state;
         # re-declaring updates the definition but keeps the existing
@@ -903,6 +1010,31 @@ fi
 D="${ARCMOCK_STATE:?}"
 [[ -d "$D/nft" && -d "$D/networks" && -d "$D/running" && -d "$D/containers" ]] \
     || mkdir -p "$D/nft" "$D/networks" "$D/running" "$D/containers"
+# EGL-645: the account lock fd (9) is engine-private. Every podman child —
+# not just a container start — must spawn without it, because a rootless
+# helper (slirp4netns, pasta, conmon) inherits open fds and would hold the
+# engine.lock flock after the engine exits (account lockout). Witness every
+# invocation here in the header; the egl227 section asserts the marker
+# absent after a write ensure (podman unshare + network create) and after a
+# shared-lock verify (podman unshare).
+if [[ -e /proc/self/fd/9 ]]; then
+    echo "runtime child inherited fd 9: $*" >> "$D/egl227-fd9-leak"
+fi
+# EGL-645: opt-in control — the invoking engine must still hold its account
+# lock while a runtime child runs. ARCMOCK_LOCKCTL names the lock file; the
+# mock opens it on a fresh fd (append, never truncate: the D11 holder-record
+# pin counts lines) and a non-blocking flock must FAIL. A success means the
+# close landed outside rt_in_root's subshell and the engine dropped its own
+# lock (R2); record it for the egl227 assertion. Release fd 8 before dispatch
+# so the exec'd unshare payload and the contention legs are unaffected. Arm
+# this only where the verb is expected to hold the lock.
+if [[ -n "${ARCMOCK_LOCKCTL:-}" ]]; then
+    exec 8>>"$ARCMOCK_LOCKCTL" || exit 125
+    if flock -n 8; then
+        echo "runtime child saw the account lock free: $*" >> "$D/egl227-lock-lost"
+    fi
+    exec 8>&-
+fi
 # EGL-369-D7: per-container gateway image layout. The current shipped image
 # carries the real /etc/squid/egresslock dir plus /etc/squid/agent as a
 # relative symlink (both answer `test -d`); an un-replaced old image carries
@@ -1696,13 +1828,6 @@ case "$cmd" in
         # EGL-114: opslog mirror (rm/restart/run argv for the
         # converged-ensure pins; opslog has no other consumers).
         echo "podman run $*" >> "$D/opslog"
-        # EGL-227 D10: a container-starting child (run/restart) must
-        # never inherit fd 9 (the account lock) — rt_run/rt_restart
-        # close it in the child. Record any leak; the egl227 section
-        # asserts the marker absent.
-        if [[ -e /proc/self/fd/9 ]]; then
-            echo "container child inherited fd 9: $*" >> "$D/egl227-fd9-leak"
-        fi
         name=""; net=""; ip=""; mac=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -3044,12 +3169,6 @@ case "$cmd" in
         # NO restart of a healthy gateway (and existing pins can keep
         # counting restarts where they already do).
         echo "podman restart $*" >> "$D/opslog"
-        # EGL-227 D10: same fd-9 leak witness as the run arm (a restart
-        # is a stop+start — its fresh monitor must not inherit the
-        # account-lock fd); the egl227 section asserts the marker absent.
-        if [[ -e /proc/self/fd/9 ]]; then
-            echo "container child inherited fd 9: $*" >> "$D/egl227-fd9-leak"
-        fi
         name=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -3717,6 +3836,12 @@ chmod +x "$TESTROOT/bin/loginctl"
 
 export PATH="$TESTROOT/bin:$PATH"
 export HOME="$TESTROOT/home"
+# The engine (like any account command) expects the account home to
+# exist; the frozen Bash `mkdir -p` state path happened to create it,
+# while the Rust per-component create (correct for the security walk)
+# does not invent the account's home. Seed it with the rest of the mock
+# account environment.
+mkdir -p "$HOME"
 # EGL-227 F1: the engine lock is keyed to the account's home from the
 # account database — the mock answers uid queries with the harness home
 # so the lock stays under $TESTROOT (and matches $HOME).

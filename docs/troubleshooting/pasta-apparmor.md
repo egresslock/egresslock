@@ -93,6 +93,20 @@ finding. Verification method: distro package filelists via
 packages.debian.org / packages.ubuntu.com (re-verify if suites
 changed since 2026-09-10).
 
+> **Live note (2026-11-25, Ubuntu 24.04.5 LTS, podman 4.9.3, apparmor
+> 4.0.1; pre-fix output).** The noble row held. `/etc/apparmor.d/` had
+> `podman` and `slirp4netns` label profiles and no pasta profile; the
+> shared netns was held by `slirp4netns` (`pasta` was installed as a
+> podman Recommend but never ran); `podman unshare --rootless-netns true`
+> returned rc 0. As root, `egresslock-setup apparmor check` reported
+> `pasta enforcement: NOT enforced`, `pasta amendment: not required on
+> this host (pasta not enforced)`, and `pasta profile: missing file`;
+> its Summary read `CHECK FAILED (AppArmor patch incomplete)` (rc 1).
+> No amendment was needed or applied, and `ensure`/`verify` stayed green.
+> That false Summary was fixed after the walk: current releases end
+> `CHECK OK (AppArmor patch not needed)` rc 0 on this shape, with the
+> same detail lines.
+
 ## Upstream status — currently the only working workaround
 
 On Ubuntu >= 25.10 the pasta-profile-side amendment is the **only

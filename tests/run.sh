@@ -11,19 +11,21 @@
 # inside the timeout so PASS lines flush before a later hang; without it
 # the harness runs unmodified.
 #
-# EGL-225: the bound is 600s (was 300s). The engine harness is a
-# process-spawn storm (hundreds of invocations, ~80+ mock helpers each,
-# plus deliberate latency budgets) and measured 297-345s vs 300s (runs
-# 486/505/509/510 on the shared CI runner: all PASS, then the bound
-# fired). 600s leaves headroom while a real wedge is named in ~10 min.
+# EGL-225: the bound is 1200s (was 600s, and 300s before that). The
+# engine harness is a process-spawn storm (hundreds of invocations,
+# ~80+ mock helpers each, plus deliberate latency budgets); the full
+# battery's shards measured 307/647/474s on a 16-core host against the
+# static musl ELF (EGL-702 F3), so the old 600s default aborted a shard
+# it would have passed. 1200s leaves headroom while a real wedge is
+# still named in ~20 min.
 #
-# EGL-353: the 600s default is overridable per run with
+# EGL-353: the 1200s default is overridable per run with
 # EGRESSLOCK_HARNESS_TIMEOUT=<seconds> (positive integer; unset/empty
-# keeps 600) so a slow or loaded host can finish the engine battery.
+# keeps 1200) so a slow or loaded host can finish the engine battery.
 # Anything else — including 0, which `timeout 0` would turn into no
 # bound — is refused with rc 2 before any harness starts; CI sets it
 # to 2000 on its two battery jobs (EGL-432), while local and handoff
-# runs keep the 600s default.
+# runs keep the 1200s default.
 #
 # EGL-79-D2: `--help/-h` prints usage and exits 0; `--harness
 # engine|kit|docs|all` selects a subset (default `all` = the `test-*.sh`
@@ -141,8 +143,8 @@ Usage: bash tests/run.sh [options]
 Environment:
   EGRESSLOCK_HARNESS_TIMEOUT=<seconds>
                           Per-harness timeout bound: a positive integer
-                          of seconds (default: 600; unset or empty keeps
-                          600). Raise it on a slow or loaded host so the
+                          of seconds (default: 1200; unset or empty keeps
+                          1200). Raise it on a slow or loaded host so the
                           engine battery can finish (EGL-353).
 
 The battery must run as an unprivileged account (its mocked root-guard
@@ -331,6 +333,58 @@ if [[ -n "${EGL434_ROOT_GUARD_PROBE:-}" ]]; then
     exit 0
 fi
 
+# EGL-702 D2: resolve (and, on a clean tree, build) the compiled Rust
+# engine ONCE here, before any harness or shard starts — otherwise every
+# concurrent shard child would race the same cargo build. Harnesses stage
+# their own kit-bin copy inside their per-run TESTROOT; this only fixes
+# the binary path. `EGRESSLOCK_USE_FROZEN_BASH=1` opts out for the
+# differential A/B run.
+#
+# EGL-708 P1/D1: only the host static musl engine is a valid battery
+# input (EGL-703's deb/tarball producers refuse a dynamic ELF), so
+# auto-discovery never accepts the glibc `target/release` candidate and
+# the clean-tree build always passes an explicit musl `--target`. An
+# explicit `EGRESSLOCK_BIN` override stays untouched.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" && -z "${EGRESSLOCK_BIN:-}" ]]; then
+    case "$(uname -m)" in
+        x86_64|amd64) _egl708_triple="x86_64-unknown-linux-musl" ;;
+        aarch64|arm64) _egl708_triple="aarch64-unknown-linux-musl" ;;
+        *)
+            echo "run.sh: FAIL unsupported host architecture '$(uname -m)' for the static musl engine — set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1" >&2
+            exit 2
+            ;;
+    esac
+    _egl708_root="$(cd "$tests_dir/.." && pwd)"
+    _egl708_target_dir="${CARGO_TARGET_DIR:-$_egl708_root/target}"
+    if [[ "$_egl708_target_dir" != /* ]]; then
+        _egl708_target_dir="$_egl708_root/$_egl708_target_dir"
+    fi
+    while [[ "$_egl708_target_dir" == */ && "$_egl708_target_dir" != / ]]; do
+        _egl708_target_dir="${_egl708_target_dir%/}"
+    done
+    _egl708_bin="$_egl708_target_dir/$_egl708_triple/release/egresslock"
+    if [[ ! -x "$_egl708_bin" ]]; then
+        if [[ -d "$_egl708_root/crates" ]] && command -v cargo >/dev/null 2>&1; then
+            echo "run.sh: building the static musl Rust engine for the battery (cargo build --target $_egl708_triple --release)" >&2
+            if ! ( cd "$_egl708_root" && cargo build --manifest-path "$_egl708_root/Cargo.toml" --target "$_egl708_triple" --release --offline --locked >&2 ); then
+                echo "run.sh: FAIL cargo build for $_egl708_triple failed — no static musl engine to test (set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1)" >&2
+                exit 2
+            fi
+        else
+            echo "run.sh: FAIL no static musl engine at $_egl708_bin and cargo is unavailable (set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1)" >&2
+            exit 2
+        fi
+        if [[ ! -x "$_egl708_bin" ]]; then
+            echo "run.sh: FAIL cargo build did not produce $_egl708_bin (set EGRESSLOCK_BIN=<path>)" >&2
+            exit 2
+        fi
+    fi
+    EGRESSLOCK_BIN="$_egl708_bin"
+fi
+if [[ -n "${EGRESSLOCK_BIN:-}" ]]; then
+    export EGRESSLOCK_BIN
+fi
+
 shopt -s nullglob
 case "$harness_sel" in
     engine)
@@ -386,22 +440,22 @@ if [[ "$harness_sel" == "all" && ${#harnesses[@]} -eq 0 ]]; then
 fi
 
 # EGL-353-D1/D2: one env seam for the per-harness bound. Unset/empty
-# keeps 600; anything else must be a positive integer of seconds and is
+# keeps 1200; anything else must be a positive integer of seconds and is
 # refused here, before any harness starts. `timeout 0` would disable the
 # bound (the EGL-78-D6 wedge class) and timeout(1) exits 125 on values it
 # cannot parse, so neither may reach it.
-HARNESS_TIMEOUT=600
+HARNESS_TIMEOUT=1200
 if [[ -n "${EGRESSLOCK_HARNESS_TIMEOUT:-}" ]]; then
     _bound_raw="$EGRESSLOCK_HARNESS_TIMEOUT"
     if [[ ! "$_bound_raw" =~ ^[0-9]+$ ]]; then
-        echo "run.sh: bad EGRESSLOCK_HARNESS_TIMEOUT value: '$_bound_raw' (expected a positive integer of seconds; default 600)" >&2
+        echo "run.sh: bad EGRESSLOCK_HARNESS_TIMEOUT value: '$_bound_raw' (expected a positive integer of seconds; default 1200)" >&2
         exit 2
     fi
     # Strip leading zeros without arithmetic (a bare `0NN` is octal in
     # `$(( ))`); an all-zero value is `timeout 0`, i.e. unbounded.
     _bound="${_bound_raw#"${_bound_raw%%[!0]*}"}"
     if [[ -z "$_bound" ]]; then
-        echo "run.sh: bad EGRESSLOCK_HARNESS_TIMEOUT value: '$_bound_raw' (0 means no timeout; expected a positive integer of seconds; default 600)" >&2
+        echo "run.sh: bad EGRESSLOCK_HARNESS_TIMEOUT value: '$_bound_raw' (0 means no timeout; expected a positive integer of seconds; default 1200)" >&2
         exit 2
     fi
     HARNESS_TIMEOUT="$_bound"

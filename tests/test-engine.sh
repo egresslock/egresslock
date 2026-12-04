@@ -23,6 +23,12 @@ if [[ "${1:-}" == "--list-sections" ]]; then
 fi
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+# EGL-702: this is a harness switch, not an engine knob. Keep the shell
+# value for the section gates below, but drop it from the environment so
+# the frozen-Bash EGL-405 census never sees (and warns about) it.
+if [[ -n "${EGRESSLOCK_USE_FROZEN_BASH+x}" ]]; then
+    export -n EGRESSLOCK_USE_FROZEN_BASH
+fi
 # EGL-481-D5: opt this harness into per-section mock-runtime isolation (see
 # lib.sh _section_reset_runtime_state): the shared $STATE/nft and
 # $STATE/networks would otherwise let a previous section's chains fail the
@@ -34,7 +40,50 @@ export EGRESSLOCK_TEST_NFT_ISOLATION=1
 # legs (a59, egl66, e222, egl206) are live overrides; no-flag negatives
 # below use `env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT`.
 export EGRESSLOCK_KIT_ALLOW_NON_ROOT=1
-export PATH="$TESTROOT/bin:$TREE_ROOT:$PATH"
+# EGL-702 D2/R1: the staged Rust multicall kit shadows the frozen Bash
+# root scripts on PATH. `$TREE_ROOT` stays on PATH (behind it) only for
+# the frozen-script white-box legs and for fixtures that inspect them.
+export PATH="$TESTROOT/bin:$KIT_BIN_DIR:$TREE_ROOT:$PATH"
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" ]]; then
+    # R1 fail-closed startup assertion: a full-battery green must have
+    # executed the compiled ELF, never accidentally resolved the frozen
+    # Bash `./egresslock` through `$TREE_ROOT`.
+    _egl702_resolved="$(command -v egresslock || true)"
+    if [[ "$_egl702_resolved" != "$KIT_BIN_DIR/egresslock" ]]; then
+        echo "FAIL: EGL-702 startup: egresslock resolves to '${_egl702_resolved:-<none>}', not the staged Rust kit '$KIT_BIN_DIR/egresslock'" >&2
+        exit 2
+    fi
+    if [[ "$(head -c 4 -- "$_egl702_resolved" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != "7f454c46" ]]; then
+        echo "FAIL: EGL-702 startup: '$_egl702_resolved' is not an ELF binary (refusing a false-green frozen-Bash run)" >&2
+        exit 2
+    fi
+fi
+# EGL-702 R1: a leg that rebuilds PATH must prove its own PATH resolves
+# the engine to the staged Rust kit, not the frozen Bash script through
+# `$TREE_ROOT`. Call after constructing the leg PATH.
+assert_leg_engine_path() { # assert_leg_engine_path <path> <leg-label>
+    [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]] && return 0
+    local resolved
+    resolved="$(PATH="$1" command -v egresslock || true)"
+    if [[ "$resolved" != "$KIT_BIN_DIR/egresslock" ]]; then
+        echo "FAIL: EGL-702 R1: ${2:-leg} PATH resolves egresslock to '${resolved:-<none>}', not '$KIT_BIN_DIR/egresslock'" >&2
+        exit 2
+    fi
+}
+# EGL-702 R4 (R-EGL-702-4 F1): a section-local launcher named
+# `egresslock` ahead of `$KIT_BIN_DIR` is a third resolution path the
+# path assertion above cannot see. Prove what the leg *executes*: the
+# staged Rust kit reports the kit `VERSION_BASE` (`0.14.0-dev`), while
+# the frozen Bash engine reports the bare `dev`. Call with the leg PATH
+# after any launcher (or rebuilt PATH) is installed.
+assert_effective_engine() { # assert_effective_engine <path> <leg-label>
+    local out
+    out="$(PATH="$1" egresslock --version 2>/dev/null || true)"
+    if [[ "$out" != "$EGRESSLOCK_EXPECTED_VERSION" ]]; then
+        echo "FAIL: EGL-702 R4: ${2:-leg} executes an engine reporting version '${out:-<none>}', not '$EGRESSLOCK_EXPECTED_VERSION' (the staged Rust kit)" >&2
+        exit 2
+    fi
+}
 # EGL-352: capture this harness process's own fd 2; the unconditional tail
 # check fails a green run that wrote to it (per engine shard process).
 harness_stderr_guard_init
@@ -44,8 +93,20 @@ harness_stderr_guard_init
 # symlink refusal set that shape explicitly.
 umask 077
 # EGL-346: the account the engine runs as — the scope named by the
-# verify-surface ensure hints.
-ENSURE_ACCT="$(id -un)"
+# verify-surface ensure hints. Under the frozen Bash A/B that is
+# `id -un`; the Rust engine's kit-test identity is the synthetic
+# `testuser` (EGL-673 D1), which is also the passwd name the test
+# `getent` mock serves.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    ENSURE_ACCT="$(id -un)"
+    POST_SWAP_CHAIN_READS=7
+else
+    ENSURE_ACCT="testuser"
+    # EGL-702: the static engine consumes the profile-chain listing it
+    # already verified instead of re-reading it, so the EGL-460
+    # post-(-f) ordinal is one lower than the frozen Bash's 7.
+    POST_SWAP_CHAIN_READS=6
+fi
 
 # --- EGL-451: shared fixtures hoisted out of producer windows ------------
 # Sharding splits the engine windows across processes, so a consumer window
@@ -59,15 +120,24 @@ mkdir -p "$TESTROOT/validconf"
 printf 'profile v 10.50.9.0/24\n    gateway 10.50.9.2 3128 v-allowlist\n' > "$TESTROOT/validconf/v.conf"
 : > "$TESTROOT/validconf/v-allowlist"
 
-# Mock `id` to report uid 0 (root). The `id` consumers (the ARC-25 guard
-# and the account-lock home lookup) only need the uid, so a PATH shim in
-# the test bin is a faithful root mock.
+# EGL-702: the Rust engine reads `geteuid(2)` directly, so the old
+# `id` PATH shim can no longer simulate root (the frozen Bash called
+# `id -u` and stayed mockable). Use a single-uid user namespace as the
+# root venue; when the kernel/container refuses one, the root-guard legs
+# skip with a named cause instead of passing vacuously. Keep the shim
+# too: frozen-script fixtures and mock helpers still call `id`.
 mkdir -p "$TESTROOT/bin-root"
 cat > "$TESTROOT/bin-root/id" <<'EOF'
 #!/usr/bin/env bash
 echo 0
 EOF
 chmod +x "$TESTROOT/bin-root/id"
+userns_root_ok=0
+if command -v unshare >/dev/null 2>&1 && unshare -r true >/dev/null 2>&1; then
+    userns_root_ok=1
+fi
+as_root() { unshare -r "$@"; }
+root_venue_skip() { skip "userns-root-venue" "$1 — unshare -r is unavailable here (Rust preflight::require_nonroot reads the kernel euid)"; }
 
 # Every config-validation failure must exit 2 with a useful message.
 bad_config() { # bad_config <name> <content> <expected-message-substring>
@@ -566,7 +636,7 @@ fi
 # all (`compgen -e` returns 1 on no match; the rc guard keeps `set -e`
 # from killing the engine).
 sel_out="$(env EGRESSLOCK_ZZZ_UNKNOWN=1 EGRESSLOCK_AAA_UNKNOWN=2 egresslock --version 2>$TESTROOT/agent405s.err)"; sel_rc=$?
-if [[ "$sel_rc" == 0 && "$sel_out" == "dev" \
+if [[ "$sel_rc" == 0 && "$sel_out" == "$EGRESSLOCK_EXPECTED_VERSION" \
       && "$(sed -n '1p' $TESTROOT/agent405s.err)" == *"EGRESSLOCK_AAA_UNKNOWN"* \
       && "$(sed -n '2p' $TESTROOT/agent405s.err)" == *"EGRESSLOCK_ZZZ_UNKNOWN"* \
       && "$(wc -l < $TESTROOT/agent405s.err)" == 2 ]]; then
@@ -575,20 +645,28 @@ else
     _sect_bump fail; echo "FAIL: unknown-name order/count (rc=$sel_rc, out: $sel_out, err: $(cat $TESTROOT/agent405s.err))"
 fi
 sel_out="$(env -i PATH="$PATH" egresslock --version 2>$TESTROOT/agent405z.err)"; sel_rc=$?
-if [[ "$sel_rc" == 0 && "$sel_out" == "dev" && ! -s "$TESTROOT/agent405z.err" ]]; then
+if [[ "$sel_rc" == 0 && "$sel_out" == "$EGRESSLOCK_EXPECTED_VERSION" && ! -s "$TESTROOT/agent405z.err" ]]; then
     _sect_bump pass; echo "PASS: an environment with no EGRESSLOCK_* name stays silent"
 else
     _sect_bump fail; echo "FAIL: empty EGRESSLOCK_* environment (rc=$sel_rc, out: $sel_out, err: $(cat $TESTROOT/agent405z.err))"
 fi
-# EGL-405-D8: census drift guard — every EGRESSLOCK_* name the six shipped
-# entry-point scripts expand must be on the engine's known/retired/
-# deprecated lists (parsed from the explicit block beside the startup
-# gate); a new unlisted read reds here before release.
-_egl405_lists="$(sed -n '/^egresslock_known_env=(/,/^)/p;/^egresslock_retired_env=(/,/^)/p;/^egresslock_deprecated_env=(/,/^)/p' "$TREE_ROOT/egresslock" | grep -oE 'EGRESSLOCK_[A-Z0-9_]+' | sort -u)"
+# EGL-405-D8: census drift guard — every EGRESSLOCK_* name the shipped
+# installer scripts expand must be on the engine's known/retired/
+# deprecated lists. The frozen root Bash entry points retired in
+# EGL-704; the census is the Rust `KNOWN_EGRESSLOCK_ENV` block (the
+# runtime source of truth) and the two host installers are the shipped
+# Bash that still expands names.
+_egl405_lists="$(sed -n '/^pub const KNOWN_EGRESSLOCK_ENV/,/^];/p' "$TREE_ROOT/crates/egl-model/src/env.rs" | grep -oE 'EGRESSLOCK_[A-Z0-9_]+' | sort -u)"
+# EGL-703: installer/build-only inputs. install-kit.sh reads EGRESSLOCK_BIN
+# to place the static engine, but the value is never forwarded to an
+# engine process (the harness deliberately keeps it unexported), so it is
+# not part of the runtime census. Keep this exact-name allowlist minimal.
+_egl405_build_only=" EGRESSLOCK_BIN "
 _egl405_missing=""
-for _egl405_script in egresslock egresslock-setup egresslock-start egresslock-verify install-kit.sh uninstall-kit.sh; do
+for _egl405_script in install-kit.sh uninstall-kit.sh; do
     while IFS= read -r _egl405_name; do
         [[ "$_egl405_name" == "__EGRESSLOCK_PREFIX__" ]] && continue
+        [[ "$_egl405_build_only" == *" $_egl405_name "* ]] && continue
         if ! grep -qxF "$_egl405_name" <<<"$_egl405_lists"; then
             _egl405_missing+=" $_egl405_name"
         fi
@@ -1211,16 +1289,18 @@ if shard_section_run arc16; then
 section_begin arc16 "ARC-16 kit surface"
 a16() { assert "$@"; }
 
-# D5: --version prints 'dev' when the binary has no VERSION file next
-# to it (repo checkout), without touching profile state.
+# D5/EGL-702: --version prints the kit stamp without touching profile
+# state. The frozen Bash checkout has no VERSION beside the script
+# (prints 'dev'); the Rust binary falls back to the repo-layout
+# VERSION_BASE (its staged kit also carries the symlink).
 v_out="$(env egresslock --version 2>&1)"; v_rc=$?
-if [[ "$v_rc" == 0 && "$v_out" == "dev" ]]; then
+if [[ "$v_rc" == 0 && "$v_out" == "$EGRESSLOCK_EXPECTED_VERSION" ]]; then
     a16 pass
 else
-    a16 fail "--version dev (rc=$v_rc, out: $v_out)"
+    a16 fail "--version stamp (want '$EGRESSLOCK_EXPECTED_VERSION', rc=$v_rc, out: $v_out)"
 fi
 v2_out="$(env egresslock --version extra-arg 2>&1)"; v2_rc=$?
-if [[ "$v2_rc" == 0 && "$v2_out" == "dev" ]]; then
+if [[ "$v2_rc" == 0 && "$v2_out" == "$EGRESSLOCK_EXPECTED_VERSION" ]]; then
     a16 pass
 else
     a16 fail "--version ignores extra args (rc=$v2_rc, out: $v2_out)"
@@ -1349,41 +1429,45 @@ if shard_section_run arc25; then
 section_begin arc25 "ARC-25 root guard"
 a25() { assert "$@"; }
 
-# The root-uid shim is seeded in the preamble (EGL-451) so egl45/egl222/
-# egl365 can run without arc25.
+# EGL-702: Rust reads geteuid(2); the old `id` PATH shim no longer
+# simulates root. The venue is a single-uid user namespace.
+if (( userns_root_ok )); then
+    # Every profile subcommand as root exits non-zero with the guard
+    # message. init is a writer with no config requirement, so it is
+    # exercised here too (R-035-1 note 1 follow-up): the guard must fire
+    # before it writes.
+    for cmd in "ensure v" "verify v" "verify --ensured" "teardown all" "teardown --orphans" \
+               "teardown v" \
+               "network v" "proxy-env v" "rules v" "allowlist v" "allowlist --direct v" \
+               "allowlist-direct v" "denied v" "allow v x" "list" "init x"; do
+        # shellcheck disable=SC2086
+        r_out="$(unshare -r env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock $cmd 2>&1)"; r_rc=$?
+        if [[ "$r_rc" != 0 && "$r_out" == *"must run as the account, not root"* ]]; then
+            a25 pass
+        else
+            a25 fail "root guard '$cmd' (rc=$r_rc, out: $r_out)"
+        fi
+    done
 
-# Every profile subcommand as root exits non-zero with the guard message.
-# init is a writer with no config requirement, so it is exercised here too
-# (R-035-1 note 1 follow-up): the guard must fire before it writes.
-for cmd in "ensure v" "verify v" "verify --ensured" "teardown all" "teardown --orphans" \
-           "teardown v" \
-           "network v" "proxy-env v" "rules v" "allowlist v" "allowlist --direct v" \
-           "allowlist-direct v" "denied v" "allow v x" "list" "init x"; do
-    # shellcheck disable=SC2086
-    r_out="$(PATH="$TESTROOT/bin-root:$PATH" env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock $cmd 2>&1)"; r_rc=$?
-    if [[ "$r_rc" != 0 && "$r_out" == *"must run as the account, not root"* ]]; then
+    # --help / --version stay root-safe (read-only, config-free).
+    h_out="$(unshare -r env egresslock --help 2>&1)"; h_rc=$?
+    [[ "$h_rc" == 0 && "$h_out" == *"Usage:"* ]] && a25 pass || a25 fail "--help as root works (rc=$h_rc)"
+    # EGL-286: the help verb is in the same class (config-free, no
+    # resolution line) — root-safe for both the summary and a topic page.
+    h2_out="$(unshare -r env egresslock help ensure 2>&1)"; h2_rc=$?
+    [[ "$h2_rc" == 0 && "$h2_out" == *"egresslock ensure"* ]] && a25 pass || a25 fail "help ensure as root works (rc=$h2_rc)"
+    v_out="$(unshare -r env egresslock --version 2>&1)"; v_rc=$?
+    [[ "$v_rc" == 0 && "$v_out" == "$EGRESSLOCK_EXPECTED_VERSION" ]] && a25 pass || a25 fail "--version as root works (rc=$v_rc)"
+
+    # Escape hatch: EGRESSLOCK_ALLOW_ROOT=1 lets the root path run.
+    e_out="$(unshare -r env EGRESSLOCK_ALLOW_ROOT=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" egresslock list 2>&1)"; e_rc=$?
+    if [[ "$e_rc" == 0 && "$e_out" == *"egresslock-v"* ]]; then
         a25 pass
     else
-        a25 fail "root guard '$cmd' (rc=$r_rc, out: $r_out)"
+        a25 fail "escape hatch allows root list (rc=$e_rc, out: $e_out)"
     fi
-done
-
-# --help / --version stay root-safe (read-only, config-free).
-h_out="$(PATH="$TESTROOT/bin-root:$PATH" env egresslock --help 2>&1)"; h_rc=$?
-[[ "$h_rc" == 0 && "$h_out" == *"Usage:"* ]] && a25 pass || a25 fail "--help as root works (rc=$h_rc)"
-# EGL-286: the help verb is in the same class (config-free, no resolution
-# line) — root-safe for both the summary and a topic page.
-h2_out="$(PATH="$TESTROOT/bin-root:$PATH" env egresslock help ensure 2>&1)"; h2_rc=$?
-[[ "$h2_rc" == 0 && "$h2_out" == *"egresslock ensure"* ]] && a25 pass || a25 fail "help ensure as root works (rc=$h2_rc)"
-v_out="$(PATH="$TESTROOT/bin-root:$PATH" env egresslock --version 2>&1)"; v_rc=$?
-[[ "$v_rc" == 0 && "$v_out" == "dev" ]] && a25 pass || a25 fail "--version as root works (rc=$v_rc)"
-
-# Escape hatch: EGRESSLOCK_ALLOW_ROOT=1 lets the root path run.
-e_out="$(PATH="$TESTROOT/bin-root:$PATH" env EGRESSLOCK_ALLOW_ROOT=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" egresslock list 2>&1)"; e_rc=$?
-if [[ "$e_rc" == 0 && "$e_out" == *"egresslock-v"* ]]; then
-    a25 pass
 else
-    a25 fail "escape hatch allows root list (rc=$e_rc, out: $e_out)"
+    root_venue_skip "ARC-25 root guard exercises 20 root-venue assertions"
 fi
 
 section_end arc25
@@ -1472,7 +1556,7 @@ chmod +x "$TESTROOT/bin-cwd/podman"
 c_out="$(PATH="$TESTROOT/bin-cwd:$PATH" npc ensure ci 2>&1)"; c_rc=$?
 if [[ "$c_rc" == 1 \
     && "$c_out" == *"cannot chdir to /home/ben: Permission denied"* \
-    && "$c_out" == *"the shared-netns troubleshooting page: $TREE_ROOT/docs/troubleshooting/netns-inspection.md"* \
+    && "$c_out" == *"the shared-netns troubleshooting page: $KIT_BIN_DIR/docs/troubleshooting/netns-inspection.md"* \
     && "$c_out" != *"apparmor check"* && "$c_out" != *"apparmor add"* \
     && "$c_out" != *"sudo -iu"* \
     && "$c_out" != *"cannot use the directory"* ]]; then
@@ -1518,7 +1602,7 @@ chmod +x "$TESTROOT/bin-generic/podman"
 g_out="$(PATH="$TESTROOT/bin-generic:$PATH" npc ensure ci 2>&1)"; g_rc=$?
 if [[ "$g_rc" == 1 \
     && "$g_out" == *"cgroup manager died unexpectedly"* \
-    && "$g_out" == *"the shared-netns troubleshooting page: $TREE_ROOT/docs/troubleshooting/netns-inspection.md"* \
+    && "$g_out" == *"the shared-netns troubleshooting page: $KIT_BIN_DIR/docs/troubleshooting/netns-inspection.md"* \
     && "$g_out" != *"AppArmor"* && "$g_out" != *"apparmor"* ]]; then
     a26 pass
 else
@@ -1540,7 +1624,7 @@ chmod +x "$TESTROOT/bin-silent/podman"
 si_out="$(PATH="$TESTROOT/bin-silent:$PATH" npc ensure ci 2>&1)"; si_rc=$?
 if [[ "$si_rc" == 1 \
     && "$si_out" == *"(probe printed no output)"* \
-    && "$si_out" == *"the shared-netns troubleshooting page: $TREE_ROOT/docs/troubleshooting/netns-inspection.md"* \
+    && "$si_out" == *"the shared-netns troubleshooting page: $KIT_BIN_DIR/docs/troubleshooting/netns-inspection.md"* \
     && "$si_out" != *"apparmor check"* && "$si_out" != *"apparmor add"* ]]; then
     a26 pass
 else
@@ -1576,8 +1660,10 @@ mkdir -p "$TESTROOT/bin-hang"
 cat > "$TESTROOT/bin-hang/podman" <<EOF
 #!/usr/bin/env bash
 if [[ "\$1" == "unshare" && "\$2" == "--rootless-netns" && "\$3" == "true" ]]; then
-    sleep 60
-    exit 0
+    # `exec` so the direct child IS the sleeper: the engine kills the
+    # child it spawned (GNU timeout's own group-kill detail is a Bash
+    # implementation fact, not part of the black-box bound being pinned).
+    exec sleep 60
 fi
 # Everything else: delegate to the healthy mock.
 exec "$TESTROOT/bin/podman" "\$@"
@@ -1615,9 +1701,10 @@ a49_leaks() { # <log> — logged paths that still exist; an empty/missing log is
     done < "$1"
 }
 # EGL-451: the hoisted oracle's own controls — an empty log must not read
-# as clean, and a logged live path must be reported. Mutation: restore
-# `return 0` on an empty log -> the first control reds; drop the
-# existence filter -> the second reds.
+# as clean, a logged live path must be reported, and a nonempty log with
+# no live path must still read clean. Mutation: restore `return 0` on an
+# empty log -> the first control reds; drop the existence filter -> the
+# second/third red.
 a49_ctl="$TESTROOT/a49-ctl"; rm -rf "$a49_ctl"; mkdir -p "$a49_ctl"
 : > "$a49_ctl/empty.log"
 [[ "$(a49_leaks "$a49_ctl/empty.log")" == *"EVIDENCE-MISSING"* ]] \
@@ -1626,6 +1713,13 @@ a49_ctl="$TESTROOT/a49-ctl"; rm -rf "$a49_ctl"; mkdir -p "$a49_ctl"
 printf '%s\n' "$a49_ctl/egresslock-policy.ctl" > "$a49_ctl/live.log"
 [[ "$(a49_leaks "$a49_ctl/live.log")" == "$a49_ctl/egresslock-policy.ctl" ]] \
     && a49 pass || a49 fail "a logged live temp path is reported"
+# EGL-630 (EGL-333 F8 residue): a NONEMPTY log whose only path is gone
+# reads clean. Mutation: reporting every logged path without the
+# existence filter, or treating "logged but none live" as EVIDENCE-MISSING,
+# reds this control.
+printf '%s\n' "$a49_ctl/egresslock-policy.gone" > "$a49_ctl/gone.log"
+[[ -z "$(a49_leaks "$a49_ctl/gone.log")" ]] \
+    && a49 pass || a49 fail "a nonempty log with only a gone temp path reads clean"
 rm -rf "$a49_ctl"
 seed_npdir
 
@@ -1669,16 +1763,96 @@ chmod +x "$TESTROOT/bin-nftfail/mktemp"
 export A49_TMPLOG="$TESTROOT/a49-tmplog"
 : > "$A49_TMPLOG"
 nf_out="$(PATH="$TESTROOT/bin-nftfail:$PATH" env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock ensure ci 2>&1)"; nf_rc=$?
-leaked="$(a49_leaks "$A49_TMPLOG")"
-if [[ "$nf_rc" != 0 && -z "$leaked" ]]; then
-    a49 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    leaked="$(a49_leaks "$A49_TMPLOG")"
+    if [[ "$nf_rc" != 0 && -z "$leaked" ]]; then
+        a49 pass
+    else
+        a49 fail "failed nft -f leaks egresslock-policy temp (rc=$nf_rc, leaked=[$leaked], out: $nf_out)"
+    fi
 else
-    a49 fail "failed nft -f leaks egresslock-policy temp (rc=$nf_rc, leaked=[$leaked], out: $nf_out)"
+    # EGL-664: the static engine builds and feeds the batch in memory —
+    # no egresslock-policy temp is ever created, so the recording shim
+    # must stay untouched. (The in-process batch-compile/no-staging pins
+    # live in egl-runtime's firewall tests.)
+    if [[ "$nf_rc" != 0 && ! -s "$A49_TMPLOG" ]]; then
+        a49 pass
+    else
+        a49 fail "failed nft -f used a /tmp egresslock-policy temp under the static engine (EGL-664) (rc=$nf_rc, tmplog: $(cat "$A49_TMPLOG" 2>/dev/null), out: $nf_out)"
+    fi
 fi
 # Restore a verified policy (the failed ensure left a partial state; the
 # engine's next ensure self-heals, and later sections expect ci verified).
 restore_out="$(npc ensure ci >/dev/null 2>&1)"; restore_rc=$?
 [[ "$restore_rc" == 0 ]] && a49 pass || a49 fail "ensure ci after F1 probe self-heals (rc=$restore_rc)"
+
+# EGL-652 R1: the install must feed nft the literal `-` on stdin. The
+# mock records stdin=1 only for `-f -` (a file path records stdin=0), so
+# restoring `-f "$f"` reds this leg. host-independent regression for the
+# Fedora-enforcing file-open bug.
+: > "$STATE/callorder.log"
+stdin_out="$(npc ensure ci 2>&1)"; stdin_rc=$?
+a49_stdin="$(grep '^nft -f stdin=1 chains=.*p_ci' "$STATE/callorder.log" | head -1)"
+if [[ "$stdin_rc" == 0 && -n "$a49_stdin" ]] \
+      && ! grep -q '^nft -f stdin=0' "$STATE/callorder.log"; then
+    a49 pass
+else
+    a49 fail "install does not feed nft stdin as the literal - (rc=$stdin_rc entries: $(grep '^nft -f ' "$STATE/callorder.log" | tr '\n' '|') out: $stdin_out)"
+fi
+
+# EGL-652 R2: a shim that accepts the -f transaction (rc 0) without
+# applying or consuming stdin models "nft accepted nothing". On a warm
+# profile whose conf changed, the run must still fail closed and leave
+# the previous chain untouched — a no-op success is safe only when the
+# live ruleset already matches the desired one.
+mkdir -p "$TESTROOT/bin-nftswallow"
+cat > "$TESTROOT/bin-nftswallow/nft" <<EOF
+#!/usr/bin/env bash
+set -u
+if [[ "\$1" == "-f" ]]; then
+    exit 0   # accept without applying/consuming stdin
+fi
+exec "$TESTROOT/bin/nft" "\$@"
+EOF
+chmod +x "$TESTROOT/bin-nftswallow/nft"
+cp "$NPDIR/ci.conf" "$TESTROOT/a49-ci.conf.golden"
+a49_chain="$STATE/nft/egresslock.p_ci"
+a49_hash() { sha256sum "$a49_chain" | cut -d' ' -f1; }
+# (b1) no pin delta: drop the allow-host line, so write_pin_record
+# passes (and commits the record removal) and verify_policy is the
+# fail-closed line the run must name.
+grep -v '^[[:space:]]*rule allow-host' "$TESTROOT/a49-ci.conf.golden" > "$NPDIR/ci.conf"
+a49_before="$(a49_hash)"
+sw_out="$(PATH="$TESTROOT/bin-nftswallow:$PATH" npc ensure ci 2>&1)"; sw_rc=$?
+a49_after="$(a49_hash)"
+if [[ "$sw_rc" == 1 && "$sw_out" == *"policy verification failed for profile 'ci' (fail closed)"* \
+      && "$a49_before" == "$a49_after" ]]; then
+    a49 pass
+else
+    a49 fail "swallowed stdin is caught by verify_policy (rc=$sw_rc hash=$a49_before/$a49_after out: $sw_out)"
+fi
+# Restore the golden conf and converge before the pin-delta variant.
+cp "$TESTROOT/a49-ci.conf.golden" "$NPDIR/ci.conf"
+npc ensure ci >/dev/null 2>&1; sw_restore_rc=$?
+[[ "$sw_restore_rc" == 0 ]] && a49 pass || a49 fail "ensure ci restores after no-pin-delta swallow probe (rc=$sw_restore_rc)"
+# (b2) pin delta: an added allow-host makes the old chain mismatch the
+# conf, so the run dies earlier in write_pin_record; the EXIT-trap state
+# clause reports the live chain present (only the "applied" wording is
+# imprecise — tracked as a Follow-up, never asserted here).
+printf '    rule allow-host cache.example.test:443\n' >> "$NPDIR/ci.conf"
+a49_before="$(a49_hash)"
+swd_out="$(PATH="$TESTROOT/bin-nftswallow:$PATH" npc ensure ci 2>&1)"; swd_rc=$?
+a49_after="$(a49_hash)"
+if [[ "$swd_rc" == 1 && "$swd_out" == *"cannot record the installed pins for profile 'ci'"*"fail closed"* \
+      && "$swd_out" == *"state: firewall rules are present"* \
+      && "$a49_before" == "$a49_after" ]]; then
+    a49 pass
+else
+    a49 fail "swallowed stdin with a pin delta is caught by write_pin_record (rc=$swd_rc hash=$a49_before/$a49_after out: $swd_out)"
+fi
+cp "$TESTROOT/a49-ci.conf.golden" "$NPDIR/ci.conf"
+restore_out="$(npc ensure ci >/dev/null 2>&1)"; restore_rc=$?
+[[ "$restore_rc" == 0 ]] && a49 pass || a49 fail "ensure ci after EGL-652 probes self-heals (rc=$restore_rc)"
 section_end arc49
 fi # EGL-451: shard gate for arc49
 
@@ -1807,7 +1981,7 @@ a35() { assert "$@"; }
 # symlinked confdir are left alone. The harness umask is 077, so every
 # fresh probe sets 022 explicitly.
 i408h="$TESTROOT/e408-engine"
-rm -rf "$i408h"
+rm -rf "$i408h"; mkdir -p "$i408h"
 i408_out="$( ( umask 022; env HOME="$i408h" ARCMOCK_PASSWD_HOME="$i408h" egresslock init e408seed ) 2>&1 )"; i408_rc=$?
 [[ "$i408_rc" == 0 \
       && "$(stat -c %a "$i408h/.config/egresslock" 2>/dev/null)" == 700 \
@@ -2514,6 +2688,68 @@ if [[ "$a52_rc" == 0 ]]; then
     a52 pass
 else
     a52 fail "verify green again after leftovers removed (rc=$a52_rc, out: $a52_out)"
+fi
+
+# EGL-648 P2a: the nft-listing parser carries no unnecessary backslash
+# before the quote in its control-byte regex literals. Guard the
+# three-character `[\"` sequence, not `["` (which is legitimate bash
+# associative-array indexing elsewhere in the same file), scoped to the
+# engine so the kit/test tree cannot trip it. Plain grep, so this leg
+# runs on the mawk-only VM guest too.
+if [[ -f "$TREE_ROOT/egresslock" ]]; then
+    a52_bad="$(grep -nF '[\"' "$TREE_ROOT/egresslock" || true)"
+    if [[ -z "$a52_bad" ]]; then
+        a52 pass
+    else
+        a52 fail "egresslock still carries a [\\\"] awk regex literal: $a52_bad"
+    fi
+else
+    skip "static-engine-bash-source" "EGL-648 P2a inspects the frozen Bash nft parser; the Rust parser is pinned by egl-model unit tests"
+fi
+
+# EGL-648 P2b: gawk 5.2 warns about the old `\"` spelling on every
+# ensure/verify. The VM guest has mawk only, so the live dialect leg is
+# conditional: on a gawk host run the clean verify and a foreign
+# early-hook verify through a section-local `awk` shim, assert the shim
+# fired (anti-vacuity), rc is unchanged (0 / 1), stderr carries no
+# `awk:`-prefixed line, and the fail-closed case still names table and
+# chain.
+if command -v gawk >/dev/null 2>&1; then
+    a52_gshim="$A52/gawk-shim"; rm -rf "$a52_gshim"; mkdir -p "$a52_gshim"
+    cat > "$a52_gshim/awk" <<'SHIM'
+#!/usr/bin/env bash
+: > "$(dirname "$0")/../gawk-shim-fired"
+# argv[0] must stay `awk`: gawk prefixes its warning with the invoked
+# name, and the assertion is the real-world `awk: cmd. line:...` line.
+exec -a awk gawk "$@"
+SHIM
+    chmod +x "$a52_gshim/awk"
+
+    rm -f "$A52/gawk-shim-fired"
+    PATH="$a52_gshim:$PATH" run_a52 verify a52 >"$A52/gawk-clean.out" 2>"$A52/gawk-clean.err"; a52_rc=$?
+    if [[ "$a52_rc" == 0 && -f "$A52/gawk-shim-fired" ]] \
+       && ! grep -q '^awk:' "$A52/gawk-clean.err"; then
+        a52 pass
+    else
+        a52 fail "gawk clean verify: rc 0, shim fired, no awk warning (rc=$a52_rc, fired=$([[ -f "$A52/gawk-shim-fired" ]] && echo yes || echo no), stderr: $(cat "$A52/gawk-clean.err"))"
+    fi
+
+    printf 'chain p_gawk {\n    type filter hook forward priority mangle; policy accept;\n}\n' \
+        > "$STATE/nft/other_gawk.p_gawk"
+    rm -f "$A52/gawk-shim-fired"
+    PATH="$a52_gshim:$PATH" run_a52 verify a52 >"$A52/gawk-foreign.out" 2>"$A52/gawk-foreign.err"; a52_rc=$?
+    rm -f "$STATE/nft/other_gawk.p_gawk"
+    if [[ "$a52_rc" == 1 && -f "$A52/gawk-shim-fired" ]] \
+       && grep -q "other_gawk" "$A52/gawk-foreign.err" \
+       && grep -q "p_gawk" "$A52/gawk-foreign.err" \
+       && ! grep -q '^awk:' "$A52/gawk-foreign.err"; then
+        a52 pass
+    else
+        a52 fail "gawk foreign hook: rc 1, names table/chain, no awk warning (rc=$a52_rc, fired=$([[ -f "$A52/gawk-shim-fired" ]] && echo yes || echo no), stderr: $(cat "$A52/gawk-foreign.err"))"
+    fi
+    rm -rf "$a52_gshim"
+else
+    skip "egl648-gawk-absent" "EGL-648 gawk stderr legs skipped: gawk is not installed on this host (the mawk guest cannot reproduce the warning; the source guard above is the live pin)"
 fi
 
 section_end arc52
@@ -3448,7 +3684,10 @@ fi
 #     profile is a gateway profile and a re-added gateway guard is
 #     behaviorally unobservable; pin the branch shape instead. Mutation:
 #     insert `require_gateway_profile`/`is_gateway_profile` into either
-#     lane -> reds.
+#     lane -> reds. EGL-704: the frozen Bash source is gone, so the
+#     branch-shape pin retires with it; the live lane behavior above
+#     stays.
+if [[ -f "$TREE_ROOT/egresslock" ]]; then
 a43_body="$(awk '/^cmd_allowlist\(\)/{p=1} p{print} p && /^}$/{exit}' "$TREE_ROOT/egresslock")"
 a43_body_code="$(printf '%s\n' "$a43_body" | grep -vE '^[[:space:]]*#')"
 a43_direct="$(printf '%s\n' "$a43_body" | awk '/^    if \(\( ALLOWLIST_DIRECT \)\); then$/{p=1} p{print} p && /^    fi$/{exit}')"
@@ -3462,6 +3701,9 @@ if [[ "$a43_direct" == *profile_allow_hosts* && "$a43_return_ok" == 1 \
     a43 pass
 else
     a43 fail "cmd_allowlist lanes stay ungated (branch found: $([[ "$a43_direct" == *profile_allow_hosts* ]] && echo yes || echo no), direct return 0: $a43_return_ok, gate hits: ${a43_gate_hits:-none}, direct gate hits: ${a43_direct_gate_hits:-none})"
+fi
+else
+    skip "static-engine-bash-source" "R-EGL-375-3 branch-shape pin inspects cmd_allowlist in the frozen Bash engine; the Rust lanes are pinned behaviorally above"
 fi
 
 section_end arc43
@@ -3540,14 +3782,18 @@ a246() { assert "$@"; }
 # EGL-246 section-local engine launcher (R-EGL-246-3 carry, scoped per
 # the tests/lib.sh note): an absolute entry standing above this
 # section's PATH shims, so PATH-shimmed cases resolve the tree-under-
-# test engine, never a host or prefix-relative binary. PATH is
+# test engine, never a host or prefix-relative binary. EGL-702 R4
+# (R-EGL-702-4 F1): the launcher must exec the *staged Rust kit*, not
+# the frozen Bash script — proven by execution below, since neither the
+# startup nor the leg-PATH assertion can see a launcher. PATH is
 # restored before section end — no battery-wide radius.
 E246_LBIN="$TESTROOT/egl246-launcher"
 mkdir -p "$E246_LBIN"
-printf '#!/bin/bash\nexec %s/egresslock "$@"\n' "$TREE_ROOT" > "$E246_LBIN/egresslock"
+printf '#!/bin/bash\nexec %s/egresslock "$@"\n' "${KIT_BIN_DIR:-$TREE_ROOT}" > "$E246_LBIN/egresslock"
 chmod +x "$E246_LBIN/egresslock"
 E246_PATH_SAVE="$PATH"
 PATH="$E246_LBIN:$PATH"
+assert_effective_engine "$PATH" "egl246 launcher"
 
 E246="$TESTROOT/e246"; rm -rf "$E246"; mkdir -p "$E246/run"
 cat > "$E246/gw.conf" <<'EOF'
@@ -3706,11 +3952,19 @@ litter="${litter}$(find "$E246" -maxdepth 1 -name '*.env.*' 2>/dev/null)"
 
 # 10. R-EGL-246-3 F1: a producer write failure fails closed — rc 1, EMPTY
 #     stdout, OLD file contents preserved, no temp litter. The hermetic
-#     stand-in is a PATH shim on `chmod` (the engine's mode step between
-#     temp creation and rename): it removes the temp, so chmod and the
-#     F2/`-T` rename fail; the write guard dies named rc 1. The shim's kill
-#     switch matches only this case's exact temp name. The old file must
-#     survive intact.
+#     Bash stand-in is a PATH shim on `chmod` (the engine's mode step
+#     between temp creation and rename): it removes the temp, so chmod
+#     and the F2/`-T` rename fail; the write guard dies named rc 1. The
+#     shim's kill switch matches only this case's exact temp name. The
+#     old file must survive intact.
+#
+#     EGL-702 R-EGL-702-4 F8: the static ELF fchmods the temp in-process
+#     — it never execs chmod(1), so this PATH seam is Bash-only. The
+#     same refusal is pinned in-process by
+#     egl-sys fs::tests::write_user_output_names_a_temp_chmod_failure_and_leaves_no_litter
+#     (injected TempChmod → CannotSetMode `cannot set 0600`, old file
+#     untouched, no litter).
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/shim"
 cat > "$E246/shim/chmod" <<'SHIM'
 #!/bin/bash
@@ -3732,12 +3986,16 @@ f1_out="$(env PATH="$E246/shim:$PATH" E246_FAIL_TEMP="$E246/run/preserve.env" \
    && "$(tail -1 "$E246/f1.err" 2>/dev/null)" == *"use a target on a filesystem that supports owner-only (0600) file permissions; fail closed"* ]] \
     && a246 pass || a246 fail "F1 temp-loss before chmod (rc=$f1_rc, out: [$f1_out], err: $(tail -1 "$E246/f1.err" 2>/dev/null))"
 rm -f "$E246/shim/chmod"
+else
+skip "egl246-chmod-seam" "static ELF fchmods the temp in-process (no chmod(1) PATH seam); pinned by egl-sys fs::tests::write_user_output_names_a_temp_chmod_failure_and_leaves_no_litter"
+fi
 # The write-guard's second leg: a real (injected) producer failure —
 # the old six-echo producer under RLIMIT_FSIZE=1 tripped on the
 # escalation; the fixed single-printf producer is smaller, so the
 # FSIZE probe may legitimately NOT trip on this runner: that leg is
 # then the named skip (the real failure contract is the chmod-shim
-# leg above). When it DOES trip, the guard must fail closed rc 1 with
+# leg above, or its in-process pin for the static ELF). When it DOES
+# trip, the guard must fail closed rc 1 with
 # empty stdout and the old file preserved.
 # conf_home is a harness function, not exported into `bash -c`; resolve
 # the fixture home in this shell and pass it as an argument so the probe
@@ -3757,7 +4015,7 @@ if [[ "$f2_rc" == 1 ]]; then
 elif [[ "$f2_rc" == 153 ]]; then
     a246 fail "F1 FSIZE probe tripped and killed the engine (rc 153: unguarded SIGXFSZ death instead of the rc-1 contract; engine-side guard is EGL-567 Follow-ups)"
 elif [[ "$f2_rc" == 0 ]]; then
-    skip "egl246-fsize-under-limit" "RLIMIT_FSIZE probe did not trip (six assignments < the block limit); the chmod-shim leg above is the producer-failure contract"
+    skip "egl246-fsize-under-limit" "RLIMIT_FSIZE probe did not trip (six assignments < the block limit); the producer-failure contract is the chmod-shim leg (frozen Bash) or egl-sys fs::tests::write_user_output_names_a_temp_chmod_failure_and_leaves_no_litter (static ELF)"
 else
     a246 fail "F1 FSIZE probe failed before the contract (rc=$f2_rc, err: $(tail -1 "$E246/f2.err" 2>/dev/null))"
 fi
@@ -3782,6 +4040,12 @@ rmdir "$E246/run/mvdir.env"
 #     produce rc 0 at the requested path — the shim's dir-creation is
 #     the modeled scheduling change; the engine's late-arrival check
 #     then refuses named.
+#
+#     EGL-702 R-EGL-702-4 F8: the static ELF renames in-process — it
+#     never execs mv(1), so the scheduler seam is Bash-only. The same
+#     late-directory branch is pinned by egl-sys
+#     fs::tests::write_user_output_refuses_a_target_that_becomes_a_directory_late.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/shim"
 cat > "$E246/shim/mv" <<SHIM
 #!/bin/bash
@@ -3800,6 +4064,9 @@ late_out="$(printf %s "$late_full" | grep -v "^using config")"
 late_litter="$(find "$E246/run" \( -name 'late.env.*' -o \( -type f -name '*XXXXXX*' \) \) 2>/dev/null)"
 [[ -z "$late_litter" ]] && a246 pass || a246 fail "F2 temp litter after late dir: $late_litter"
 rm -f "$E246/shim/mv"
+else
+skip "egl246-mv-late-dir-seam" "static ELF renames in-process (no mv(1) PATH seam); the late-directory refusal is pinned by egl-sys fs::tests::write_user_output_refuses_a_target_that_becomes_a_directory_late"
+fi
 
 # 13. R-EGL-246-3 F2: a LATE directory SYMLINK (swapped after the pre-write
 #     checks) must never land the env file inside its referent. `mv -T`
@@ -3807,6 +4074,12 @@ rm -f "$E246/shim/mv"
 #     referent empty; or the engine refuses first (rc 1 named). The
 #     scheduling-dependent branch is fine — the D15/Q6 contract holds:
 #     the referent never holds the content.
+#
+#     EGL-702 R-EGL-702-4 F8: the static ELF renames in-process — the
+#     mv(1) scheduler seam is Bash-only. The symlink target branch it
+#     ends in is pinned by egl-sys
+#     fs::tests::write_user_output_refuses_directory_and_symlink_targets.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/shim"
 cat > "$E246/shim/mv" <<SHIM
 #!/bin/bash
@@ -3833,6 +4106,9 @@ sy_litter="$(find "$E246/run" -name 'symlink.env.*' 2>/dev/null)"
 rm -f "$E246/shim/mv" "$E246/run/symlink.env"
 rm -rf "$E246/run/late-symdir"
 rm -f "$E246/run/symlink.env"
+else
+skip "egl246-mv-late-symlink-seam" "static ELF renames in-process (no mv(1) PATH seam); the symlink-target refusal is pinned by egl-sys fs::tests::write_user_output_refuses_directory_and_symlink_targets"
+fi
 
 # 14. R-EGL-246-3 F3: quoted EMPTY arguments are real positionals —
 #     every shape here is a usage error rc 2 with EMPTY stdout (the
@@ -3938,6 +4214,12 @@ chmod 700 "$E246/ww777" "$E246/xdg777"   # keep litter checks clean
 #     F3 (R-EGL-387-3): the refusal runs BEFORE any temp exists — a
 #     `mktemp` shim records every request, so a mutation that creates
 #     (and later deletes) a temp before the mode check reds here.
+#     EGL-702 R-EGL-702-4 F8: the static ELF stages the temp in-process
+#     and never execs mktemp(1), so the sentinel's empty log is only
+#     evidence under the frozen Bash A/B; for the ELF the ordering is
+#     structural (both mode gates precede TempFileGuard::create) and
+#     pinned by egl-sys
+#     fs::tests::write_user_output_refuses_writable_by_others_parents_in_order.
 mkdir -p "$E246/sentinel-bin"
 cat > "$E246/sentinel-bin/mktemp" <<'SHIM'
 #!/bin/bash
@@ -3951,6 +4233,12 @@ mkdir -p "$E246/gw0770"; chmod 770 "$E246/gw0770"
 w2_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-0770.log" \
     ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
     egresslock proxy-env gw --out="$E246/gw0770/ok.env" 2>"$E246/w2.err")"; w2_rc=$?
+# The empty-log requirement is the frozen-Bash ordering evidence; the
+# static ELF never calls mktemp(1), so the log cannot speak there.
+w2_sentinel_ok=1
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" && -s "$E246/mktemp-0770.log" ]]; then
+    w2_sentinel_ok=0
+fi
 [[ "$w2_rc" == 1 && -z "$w2_out" \
    && "$(cat "$E246/w2.err")" == *"is group-writable"* \
    && "$(cat "$E246/w2.err")" == *"'$E246/gw0770'"* \
@@ -3958,31 +4246,39 @@ w2_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-0770
    && ! "$(cat "$E246/w2.err")" == *"warn:"* \
    && ! -e "$E246/gw0770/ok.env" \
    && -z "$(find "$E246/gw0770" -name 'ok.env.*' 2>/dev/null)" \
-   && ! -s "$E246/mktemp-0770.log" ]] \
+   && "$w2_sentinel_ok" == 1 ]] \
     && a246 pass || a246 fail "EGL-387 0770 parent refused (rc=$w2_rc, stdout: [$w2_out], err: $(cat "$E246/w2.err" 2>/dev/null), mktemp: $(cat "$E246/mktemp-0770.log" 2>/dev/null))"
 chmod 700 "$E246/gw0770"
 
 # 17b. EGL-387-D5: other-write-only (0703) parent is REFUSED rc 1
 #      `is world-writable` — the 002 leg carries the world key alone,
 #      nothing is written, no temp is requested, no litter.
+#      EGL-702 R-EGL-702-4 F8: the mktemp sentinel is Bash-only, as in 17.
 mkdir -p "$E246/wo703"; chmod 703 "$E246/wo703"
 : > "$E246/mktemp-0703.log"
 w2b_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-0703.log" \
     ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
     egresslock proxy-env gw --out="$E246/wo703/a.env" 2>"$E246/w2b.err")"; w2b_rc=$?
+w2b_sentinel_ok=1
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" && -s "$E246/mktemp-0703.log" ]]; then
+    w2b_sentinel_ok=0
+fi
 [[ "$w2b_rc" == 1 && -z "$w2b_out" \
    && "$(cat "$E246/w2b.err")" == *"is world-writable"* \
    && "$(cat "$E246/w2b.err")" == *"'$E246/wo703'"* \
    && ! -e "$E246/wo703/a.env" \
    && -z "$(find "$E246/wo703" -name 'a.env.*' 2>/dev/null)" \
-   && ! -s "$E246/mktemp-0703.log" ]] \
+   && "$w2b_sentinel_ok" == 1 ]] \
     && a246 pass || a246 fail "EGL-387 0703 parent refused (rc=$w2b_rc, out: [$w2b_out], err: $(cat "$E246/w2b.err" 2>/dev/null), mktemp: $(cat "$E246/mktemp-0703.log" 2>/dev/null))"
 chmod 700 "$E246/wo703"
 
 # 17b-control. EGL-387 F3 sentinel positive control: the same shim on an
 #      ACCEPTED write records exactly one temp request — the sentinel is
 #      live, so the empty logs above are ordering evidence, not a dead
-#      shim.
+#      shim. EGL-702 R-EGL-702-4 F8: Bash-only (the ELF execs no
+#      mktemp); its accepted-write + temp path pin is egl-sys
+#      fs::tests::write_user_output_happy_path_writes_0600_and_returns_the_canonical_target.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/p700s"; chmod 700 "$E246/p700s"
 : > "$E246/mktemp-control.log"
 w2ctrl_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-control.log" \
@@ -3992,6 +4288,9 @@ w2ctrl_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-
    && -s "$E246/mktemp-control.log" ]] \
     && a246 pass || a246 fail "EGL-387 F3 sentinel control (rc=$w2ctrl_rc, out: $w2ctrl_out, mktemp: $(cat "$E246/mktemp-control.log" 2>/dev/null))"
 rm -f "$E246/p700s/ctrl.env"; rmdir "$E246/p700s" 2>/dev/null || true
+else
+skip "egl246-mktemp-sentinel" "static ELF stages the temp in-process (no mktemp(1) PATH seam); the accepted-write/temp path is pinned by egl-sys fs::tests::write_user_output_happy_path_writes_0600_and_returns_the_canonical_target"
+fi
 rm -f "$E246/sentinel-bin/mktemp"; rmdir "$E246/sentinel-bin" 2>/dev/null || true
 rm -f "$E246/mktemp-0770.log" "$E246/mktemp-0703.log" "$E246/mktemp-control.log"
 
@@ -4153,6 +4452,11 @@ rm -rf "$E246/nl19c"
 #      (delegating all other calls; the marker proves the shim fired);
 #      the kernel-enforced typed-parent check must refuse, sentinel
 #      preserved, shim path never written, no temp litter.
+#      EGL-702 R-EGL-702-4 F8: the static ELF never execs realpath(1) —
+#      it canonicalizes in-process and the kernel identity check is
+#      pinned by egl-sys fs::tests::write_user_output_rejects_unresolvable_parents
+#      (the `afile/..` leg) and 19c below. The shim leg is Bash-only.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/raw19g/dir" "$E246/raw19g/rpbin"
 chmod 700 "$E246/raw19g" "$E246/raw19g/dir"
 printf 'SENTINEL\n' > "$E246/raw19g/dir/victim"
@@ -4184,6 +4488,9 @@ f1g_out="$(env PATH="$E246/raw19g/rpbin:$PATH" \
    && "$(cat "$E246/f1g.err")" == *"check the path spelling and that its parent exists as a directory; if both are correct, the system resolved the parent to a different directory — pass --out=PATH in another existing directory; fail closed"* ]] \
     && a246 pass || a246 fail "F1 non-conforming realpath afile/.. refused (rc=$f1g_rc, out: [$f1g_out], shim: $([[ -e "$E246/raw19g/rpbin-fired" ]] && echo fired || echo not-fired), victim: $(head -c 60 "$E246/raw19g/dir/victim" 2>/dev/null))"
 rm -rf "$E246/raw19g"
+else
+skip "egl246-realpath-seam" "static ELF canonicalizes in-process (no realpath(1) PATH seam); the typed-parent refusal is pinned by egl-sys fs::tests::write_user_output_rejects_unresolvable_parents"
+fi
 
 # 19h. EGL-424: the typed-parent refusal is a kernel IDENTITY check, not
 #      a directory test. A `realpath` that returns a DIFFERENT existing
@@ -4193,6 +4500,10 @@ rm -rf "$E246/raw19g"
 #      R-EGL-387-6 F1 wrong-destination class). The kernel (`-ef`,
 #      device+inode) must refuse: both sentinels intact, no temp litter
 #      in either directory, and the error names the typed parent.
+#      EGL-702 R-EGL-702-4 F8: the static ELF never execs realpath(1);
+#      its `(dev, ino)` identity refusal is pinned by egl-sys
+#      fs::tests::write_user_output_refuses_a_parent_retargeted_after_canonicalization.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/id19h/dir" "$E246/id19h/other" "$E246/id19h/rpbin"
 chmod 700 "$E246/id19h" "$E246/id19h/dir" "$E246/id19h/other"
 printf 'SENTINEL\n' > "$E246/id19h/dir/victim"
@@ -4222,6 +4533,9 @@ f1h_out="$(env PATH="$E246/id19h/rpbin:$PATH" \
    && "$(cat "$E246/f1h.err")" == *"check the path spelling and that its parent exists as a directory; if both are correct, the system resolved the parent to a different directory — pass --out=PATH in another existing directory; fail closed"* ]] \
     && a246 pass || a246 fail "F1 realpath wrong-directory parent refused (rc=$f1h_rc, out: [$f1h_out], shim: $([[ -e "$E246/id19h/rpbin-fired" ]] && echo fired || echo not-fired), dir: $(head -c 60 "$E246/id19h/dir/victim" 2>/dev/null), other: $(head -c 60 "$E246/id19h/other/victim" 2>/dev/null))"
 rm -rf "$E246/id19h"
+else
+skip "egl246-realpath-identity-seam" "static ELF canonicalizes in-process (no realpath(1) PATH seam); the kernel identity refusal is pinned by egl-sys fs::tests::write_user_output_refuses_a_parent_retargeted_after_canonicalization"
+fi
 
 # 20. EGL-246-D19 (item 5) / EGL-387-D6: a symlink to a PRIVATE parent is
 #     accepted — the file lands in the canonical referent; stdout is the
@@ -4276,6 +4590,14 @@ w6_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
 #     named `cannot inspect target directory`, nothing written, no
 #     litter. (`realpath` is strict since R-EGL-387-6 F1, so a shim
 #     there could fire deterministically; the stat leg carries S2 here.)
+#     EGL-702 R-EGL-702-4 F8: the static ELF reads the parent metadata
+#     in-process (no stat(1) PATH seam), so this shim cannot fire; the
+#     mode gates are pinned by egl-sys
+#     fs::tests::write_user_output_refuses_writable_by_others_parents_in_order
+#     and the existence/dir mapping by
+#     ...write_user_output_rejects_unresolvable_parents /
+#     ...write_user_output_names_a_missing_final_component_with_the_frozen_wording.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/ssbin"
 cat > "$E246/ssbin/stat" <<SHIM
 #!/bin/bash
@@ -4298,6 +4620,9 @@ w7_litter="$(find "$E246/wfail" -name 's.env.*' 2>/dev/null)"
    && "$(cat "$E246/w7.err")" == *"'$E246/wfail'"* && -z "$w7_litter" && ! -e "$E246/wfail/s.env" ]] \
     && a246 pass || a246 fail "D19 S2 stat-failure leg (rc=$w7_rc, err: $(cat "$E246/w7.err" 2>/dev/null))"
 rm -f "$E246/ssbin/stat"; rmdir "$E246/ssbin" 2>/dev/null || true
+else
+skip "egl246-stat-seam" "static ELF reads the parent metadata in-process (no stat(1) PATH seam), so this shim cannot fire; the mode gates are pinned by egl-sys fs::tests::write_user_output_refuses_writable_by_others_parents_in_order and the existence/dir mapping by ...write_user_output_rejects_unresolvable_parents / ...write_user_output_names_a_missing_final_component_with_the_frozen_wording"
+fi
 
 # 23. EGL-246-D15 (operator Q6 — refuse a target symlink; coverage item):
 #     a PRE-EXISTING symlink at the --out target is refused rc 1 named,
@@ -4425,12 +4750,10 @@ printf 'foo;bar\n' > "$S50/s50-allowlist"
 a50_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S50/s50.conf")" egresslock ensure s50 2>&1)"; a50_rc=$?
 [[ "$a50_rc" != 0 && "$a50_out" == *"invalid allowlist entry 'foo;bar'"* ]] && a50 pass || a50 fail "D3.4 poisoned allowlist line fails closed (rc=$a50_rc, out: $a50_out)"
 
-# D3.6 — no live `eval` on D1 bash files (only comments match).
+# D3.6 — no live `eval` on the shipped Bash files (only comments match).
+# EGL-704: the four frozen engine/setup/wrapper scripts retired; the two
+# host installers remain the shipped Bash surface.
 eval_hits="$(grep -nE '(^|[^[:alpha:]])eval ' \
-    "$TREE_ROOT/egresslock" \
-    "$TREE_ROOT/egresslock-setup" \
-    "$TREE_ROOT/egresslock-start" \
-    "$TREE_ROOT/egresslock-verify" \
     "$TREE_ROOT/install-kit.sh" \
     "$TREE_ROOT/uninstall-kit.sh" \
     | grep -vE ':\s*#|never eval|no eval|not eval|parse-only|never sourced' \
@@ -4807,6 +5130,31 @@ fi # EGL-451: shard gate for arc51
 if shard_section_run arc59; then
 section_begin arc59 "ARC-59 leading-dash"
 a59() { assert "$@"; }
+# Self-contained targeted runs: the mock podman appends the runlog only
+# when it runs something; seed it so the `wc -l <` probes never hit a
+# missing file when arc59 is the shard's first window.
+: > "$STATE/runlog"
+
+# EGL-702: production mode (kit flag off) resolves the passwd home, so
+# the static engine runs in a private user+mount namespace with a tmpfs
+# /root whose confdir is the fixture. Frozen Bash keeps the getent-mock
+# path. EGRESSLOCK_ALLOW_ROOT=1 only bypasses the non-root guard.
+a59_prod_ok=1
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" ]] && ! unshare -rm true 2>/dev/null; then
+    a59_prod_ok=0
+fi
+a59_prod() { # <env-assignments-and-command...> — production (kit flag off)
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+        env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT "$@"
+        return
+    fi
+    env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT A59_CONFDIR="$S59" \
+        unshare -rm bash -c '
+            mount -t tmpfs tmpfs /root || exit 125
+            mkdir -p /root/.config || exit 125
+            ln -sfn "$A59_CONFDIR" /root/.config/egresslock || exit 125
+            exec env EGRESSLOCK_ALLOW_ROOT=1 "$@"' a59-prod "$@"
+}
 
 # D1.1 — `profile -foo` is a config error (rc 2), not a live profile.
 S59="$TESTROOT/s59"; rm -rf "$S59"; mkdir -p "$S59"
@@ -4914,21 +5262,25 @@ a59_out="$(EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:latest \
 # an inherited value is ignored (production tag) and a '-' value does not
 # die (ignored == unset).
 ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock teardown s59b >/dev/null 2>&1 || true
+if (( a59_prod_ok )); then
 : > "$STATE/runlog"
-a59_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_GW_IMAGE="localhost/custom-gw:v9" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock ensure s59b 2>&1)"; a59_rc=$?
+a59_out="$(a59_prod EGRESSLOCK_GW_IMAGE="localhost/custom-gw:v9" \
+    egresslock ensure s59b 2>&1)"; a59_rc=$?
 a59_gw="$(grep -m1 -- '--name egresslock-gateway-s59b' "$STATE/runlog" || true)"
 [[ "$a59_rc" == 0 && "$a59_gw" == *'localhost/egresslock-gateway:latest'* \
     && "$a59_gw" != *'localhost/custom-gw:v9'* ]] \
     && a59 pass || a59 fail "D1.11 flag-off GW_IMAGE is ignored (default tag; rc=$a59_rc, run line: $a59_gw)"
 ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock teardown s59b >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-a59_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_GW_IMAGE='-privileged' \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock ensure s59b 2>&1)"; a59_rc=$?
+a59_out="$(a59_prod EGRESSLOCK_GW_IMAGE='-privileged' \
+    egresslock ensure s59b 2>&1)"; a59_rc=$?
 if [[ "$a59_rc" == 0 ]] && ! grep -q -- '-privileged' "$STATE/runlog"; then
     a59 pass
 else
     a59 fail "D1.12 flag-off '-' GW_IMAGE is ignored, no die (rc=$a59_rc, out=$a59_out)"
+fi
+else
+    skip "no-userns" "ARC-59 production-mode GW_IMAGE legs need a private mount namespace (unshare -rm unavailable)"
 fi
 
 # D1.10 (EGL-380) — 'all' is reserved: a legacy `profile all` conf fails
@@ -5272,9 +5624,10 @@ a60h_want='Every listing is bounded at 5s. If one fails, the run names what it
 could not see, prints `incomplete teardown` (or `incomplete sweep`),
 and exits 1; a failed removal or a kept network still exits 0 with
 its own note. The firewall table is kept when a kit network is kept
-in use or the network listing failed (a workload may still be using
-one): remove the workload, or re-run once the listing succeeds, to
-delete it.'
+in use, a kit container could not be removed, or the network listing
+failed (a workload may still be using one): remove the workload (or
+the named container), or re-run once the listing succeeds, to delete
+it.'
 a60h_profile="Remove the profile's containers (the anchor and the gateway), its
 network, and its firewall chain from the kit's nftables table. When
 it was the last profile and no kit network is in use, the shared
@@ -5902,6 +6255,90 @@ else
     a32 fail "D10.4 sweep rotation failure warns, rc 0 (rc=$s32_rc out=[$s32_out] err=[$s32_err])"
 fi
 
+# D10.5 (EGL-333 F8 / EGL-630 P3) — the sweep applies the cap PER profile,
+# in conf order: the under-cap `s32` stays untouched, the over-cap `s32z`
+# sibling is rotated. A cap hoisted out of the loop (computed once for the
+# first profile) either rotates `s32` or skips `s32z`, reding both the
+# exec-log counts and the per-profile log states. The profiles are
+# separate one-profile-per-file confs (EGL-323), sorted s32 < s32z.
+GW32Z=egresslock-gateway-s32z
+cat > "$A32/s32z.conf" <<'EOF'
+profile s32z 10.199.94.0/24
+    gateway 10.199.94.2 3128 s32z-allowlist
+EOF
+: > "$A32/s32z-allowlist"
+env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32z.conf")" \
+    egresslock ensure s32z >/dev/null 2>&1
+: > "$STATE/execlog"
+# s32 under cap: tiny live logs.
+printf 'small-access\n' > "$STATE/containers-$GW32.access.log"
+printf 'small-cache\n' > "$STATE/containers-$GW32.cache.log"
+# s32z over the cap: three denial lines plus an oversize cache.
+cat > "$STATE/containers-$GW32Z.access.log" <<EOF
+$now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-one.example.test:443 - HIER_NONE/- -
+$now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-two.example.test:443 - HIER_NONE/- -
+$now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-three.example.test:443 - HIER_NONE/- -
+EOF
+printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32Z.cache.log"
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=200 \
+    egresslock verify --ensured 2>$TESTROOT/agent32w.err)"; s32_rc=$?
+s32_err="$(cat $TESTROOT/agent32w.err)"
+s32_line="$(grep -nF "profile 's32' verified (ensured)" <<<"$s32_out" | cut -d: -f1)"
+s32z_line="$(grep -nF "profile 's32z' verified (ensured)" <<<"$s32_out" | cut -d: -f1)"
+if [[ "$s32_rc" == 0 && -n "$s32_line" && -n "$s32z_line" && "$s32_line" -lt "$s32z_line" \
+      && "$(grep -cF "exec $GW32 mv /var/log/squid/access.log" "$STATE/execlog")" == 0 \
+      && "$(grep -cF "exec $GW32 bash -c kill -USR1 1" "$STATE/execlog")" == 0 \
+      && "$(grep -cF "exec $GW32Z mv /var/log/squid/access.log /var/log/squid/access.log.1" "$STATE/execlog")" == 1 \
+      && "$(grep -cF "exec $GW32Z bash -c kill -USR1 1" "$STATE/execlog")" == 1 \
+      && -s "$STATE/containers-$GW32.access.log" \
+      && -s "$STATE/containers-$GW32.cache.log" \
+      && ! -e "$STATE/containers-$GW32.access.log.1" \
+      && -f "$STATE/containers-$GW32Z.access.log" && ! -s "$STATE/containers-$GW32Z.access.log" \
+      && -f "$STATE/containers-$GW32Z.cache.log" && ! -s "$STATE/containers-$GW32Z.cache.log" \
+      && -z "$(compgen -G "$STATE/containers-$GW32Z.access.log.[0-9]*")" \
+      && "$s32_err" == *"rotating: /var/log/squid/access.log"* \
+      && "$s32_err" == *"on $GW32Z"* \
+      && "$(grep -c "on $GW32\\$" <<<"$s32_err")" == 0 ]]; then
+    a32 pass
+else
+    a32 fail "D10.5 sweep caps per profile (rc=$s32_rc out=[$s32_out] err=[$s32_err] execlog=$(grep -E "$GW32|$GW32Z" "$STATE/execlog" | head -8))"
+fi
+
+# D10.6 (EGL-333 F8 / EGL-630 P3) — the sweep's invalid-env abort: an
+# unparseable EGRESSLOCK_GW_LOG_MAX_BYTES fails `verify --ensured` closed
+# on its first profile (rc 1, the exact Error line, no `verified
+# (ensured)`) and rotates nothing, even with an over-cap log on every
+# profile. Mutation: dropping the abort (falling back to the default or
+# to 0) turns this into rc 0 with verified lines and/or rotation.
+: > "$STATE/execlog"
+mklog32 "$now32"
+printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32.cache.log"
+cat > "$STATE/containers-$GW32Z.access.log" <<EOF
+$now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-one.example.test:443 - HIER_NONE/- -
+$now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-two.example.test:443 - HIER_NONE/- -
+$now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-three.example.test:443 - HIER_NONE/- -
+EOF
+printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32Z.cache.log"
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=banana \
+    egresslock verify --ensured 2>$TESTROOT/agent32x.err)"; s32_rc=$?
+s32_err="$(cat $TESTROOT/agent32x.err)"
+if [[ "$s32_rc" == 1 \
+      && "$s32_out" != *"verified (ensured)"* \
+      && "$(grep -cxF 'Error: EGRESSLOCK_GW_LOG_MAX_BYTES must be a non-negative integer (bytes; 0 = no cap).' "$TESTROOT/agent32x.err")" == 1 \
+      && "$(grep -cE "exec ($GW32|$GW32Z) (mv|bash -c kill)" "$STATE/execlog")" == 0 ]]; then
+    a32 pass
+else
+    a32 fail "D10.6 sweep invalid env fails closed without rotation (rc=$s32_rc out=[$s32_out] err=[$s32_err] execlog=$(grep -E "$GW32|$GW32Z" "$STATE/execlog" | head -8))"
+fi
+
+# Tear the second sweep profile down and remove its fixtures: later arc32
+# legs (and any aggregate `list`) must not inherit a live sibling.
+env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32z.conf")" \
+    egresslock teardown s32z >/dev/null 2>&1 || true
+rm -f "$A32/s32z.conf" "$A32/s32z-allowlist" "$A32/s32z.pins"
+rm -f "$STATE"/containers-$GW32Z.* "$STATE"/running/*s32z* "$STATE"/ips/*s32z*
+rm -f "$STATE/networks/egresslock-s32z"
+
 # D2.1 — allow rejects oversize/invalid-label hosts (rc 2, file
 # unchanged, DNS-length message); a 253-char multi-label host is valid.
 L63="$(printf 'l%.0s' $(seq 1 63))"
@@ -6021,6 +6458,254 @@ if [[ -n "$c32_egl_from_dig" && -n "$c32_egl_lbl_dig" && "$c32_egl_lbl_dig" == "
 else
     a32 fail "D3.2b egl-base base labels missing or drifted from FROM (from=$c32_egl_from_dig label=$c32_egl_lbl_dig)"
 fi
+
+# D5.1–D5.6 (EGL-654) — scripts/check-base-pin.sh owns the 0/1/2
+# contract. Hermetic: a $A32/bin/curl shim maps the registry paths to
+# generated fixtures (a 78-entry dpkg status plus tiny JSON), so the
+# battery never gains a registry dependency and no binary fixture enters
+# git. The real probe is handoff evidence, not a test.
+d5="$A32/d5"; rm -rf "$d5"; mkdir -p "$d5/layer-root/var/lib/dpkg" "$A32/bin"
+d5_watchlist="$TREE_ROOT/scripts/base-pin-watchlist.tsv"
+d5_pin="$(grep '^FROM ' "$TREE_ROOT/gateway/Containerfile" \
+    | grep -oE 'sha256:[0-9a-f]{64}' | head -1)"
+d5_live_idx="sha256:$(printf 'egl654-live-index' | sha256sum | cut -d' ' -f1)"
+d5_pin_amd="sha256:$(printf 'egl654-pin-amd64' | sha256sum | cut -d' ' -f1)"
+d5_pin_layer="sha256:$(printf 'egl654-pin-layer' | sha256sum | cut -d' ' -f1)"
+d5_live_amd="sha256:$(printf 'egl654-live-amd64' | sha256sum | cut -d' ' -f1)"
+d5_live_layer="sha256:$(printf 'egl654-live-layer' | sha256sum | cut -d' ' -f1)"
+
+d5_status() { # d5_status <out> [package=version ...] — 78 packages
+    local out="$1" pkg fixed ver n=0 kv
+    local -A overrides=()
+    for kv in "$@"; do overrides["${kv%%=*}"]="${kv#*=}"; done
+    {
+        while IFS=$'\034' read -r src pkg fixed dsa cves lane; do
+            [[ -z "$pkg" ]] && continue
+            ver="${overrides[$pkg]:-$fixed}"
+            printf 'Package: %s\nStatus: install ok installed\nVersion: %s\n\n' "$pkg" "$ver"
+            n=$((n + 1))
+        done < <(awk -F'\t' '!/^#/ && NF {
+            print $1 "\034" $2 "\034" $3 "\034" $4 "\034" $5 "\034" $6
+        }' "$d5_watchlist")
+        while [[ "$n" -lt 78 ]]; do
+            n=$((n + 1))
+            printf 'Package: filler-%02d\nStatus: install ok installed\nVersion: 1.0-%02d\n\n' "$n" "$n"
+        done
+    } > "$out"
+}
+
+d5_layer() { # d5_layer <status-file> <tar-out>
+    cp "$1" "$d5/layer-root/var/lib/dpkg/status"
+    tar -czf "$2" -C "$d5/layer-root" var/lib/dpkg/status
+}
+
+d5_index() { # d5_index <out> <amd64-digest>
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"%s","size":1,"platform":{"architecture":"amd64","os":"linux"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":1,"platform":{"architecture":"arm64","os":"linux"}}]}' "$2" > "$1"
+}
+
+d5_manifest() { # d5_manifest <out> <layer-digest>
+    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"%s","size":1}]}' "$2" > "$1"
+}
+
+d5_fixtures() { # write both indexes/manifests
+    d5_index "$d5/manifest-$d5_pin.json" "$d5_pin_amd"
+    d5_manifest "$d5/manifest-$d5_pin_amd.json" "$d5_pin_layer"
+    d5_index "$d5/manifest-$d5_live_idx.json" "$d5_live_amd"
+    d5_manifest "$d5/manifest-$d5_live_amd.json" "$d5_live_layer"
+}
+
+cat > "$A32/bin/curl" <<'D5SHIM'
+#!/usr/bin/env bash
+# EGL-654-D7 curl shim: registry fixtures only, no network.
+set -u
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+d5="$here/../d5"
+mode="$(cat "$d5/mode" 2>/dev/null || printf ok)"
+head=0; url=""; auth=0
+while (($#)); do
+    case "$1" in
+        -I) head=1; shift ;;
+        -H)
+            case "${2:-}" in
+                "Authorization: Bearer "*) auth=1 ;;
+            esac
+            shift 2 ;;
+        -w|-o) shift 2 ;;
+        --*) shift ;;
+        -*) shift ;;
+        *://*) url="$1"; shift ;;
+        *) shift ;;
+    esac
+done
+base='https://registry-1.docker.io'
+case "$url" in
+    https://auth.docker.io/*)
+        printf '{"token":"fixture-token"}\n200' ;;
+    "$base"/v2/library/debian/manifests/13-slim)
+        if [[ "$mode" == auth && "$auth" == 0 ]]; then
+            if [[ "$head" == 1 ]]; then
+                printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm="https://auth.docker.io/token",service="registry.docker.io"\r\n\r\n'
+            else
+                printf '{"errors":[{"code":"UNAUTHORIZED"}]}\n401'
+            fi
+        elif [[ "$mode" == head405 && "$head" == 1 ]]; then
+            printf 'HTTP/1.1 405 Method Not Allowed\r\n\r\n'
+        elif [[ "$mode" == http500 ]]; then
+            printf 'HTTP/1.1 500 Server Error\r\nContent-Type: application/json\r\n\r\n'
+        elif [[ "$head" == 1 ]]; then
+            printf 'HTTP/1.1 200 OK\r\nDocker-Content-Digest: %s\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\n\r\n' \
+                "$(cat "$d5/live-digest")"
+        else
+            cat "$d5/live-index.json" 2>/dev/null || exit 1
+            printf '\n200'
+        fi ;;
+    "$base"/v2/library/debian/manifests/*)
+        ref="${url##*/}"
+        if [[ "$mode" == auth && "$auth" == 0 ]]; then
+            printf '{"errors":[{"code":"UNAUTHORIZED"}]}\n401'
+        elif [[ "$mode" == badjson ]]; then
+            printf 'not-json\n200'
+        elif [[ -f "$d5/manifest-$ref.json" ]]; then
+            cat "$d5/manifest-$ref.json"; printf '\n200'
+        else
+            printf '{"errors":[]}\n404'
+        fi ;;
+    "$base"/v2/library/debian/blobs/*)
+        ref="${url##*/}"
+        [[ "$mode" == auth && "$auth" == 0 ]] && exit 22
+        [[ -f "$d5/blob-$ref.tar.gz" ]] || exit 22
+        cat "$d5/blob-$ref.tar.gz" ;;
+    *)
+        printf '{"errors":[]}\n500' ;;
+esac
+D5SHIM
+chmod +x "$A32/bin/curl"
+printf ok > "$d5/mode"
+
+d5_run() { # sets d5_out and d5_rc (stdout+stderr captured)
+    d5_out="$(PATH="$A32/bin:$PATH" bash "$TREE_ROOT/scripts/check-base-pin.sh" 2>&1)"
+    d5_rc=$?
+}
+
+# D5.1 — current: live=pin, every watchlist row in-pin, rc 0.
+d5_status "$d5/status-pin"
+d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
+d5_fixtures
+printf '%s' "$d5_pin" > "$d5/live-digest"
+d5_run
+if [[ "$d5_rc" == 0 && "$d5_out" == *"pin=$d5_pin"* \
+      && "$d5_out" == *"live=$d5_pin"* && "$d5_out" == *"drift=no"* \
+      && "$d5_out" == *$'\tin-pin\t'* \
+      && "$d5_out" != *"pin-below-fix"* && "$d5_out" != *"pending-upstream"* \
+      && "$d5_out" == *"result: ok"* ]]; then
+    a32 pass
+else
+    a32 fail "D5.1 check-base-pin current (rc=$d5_rc out=$d5_out)"
+fi
+
+# D5.2 — drift + floor miss: live index differs, pin zlib below its fix,
+# live at the fix; rc 1 and the row names zlib1g pin-below-fix.
+d5_status "$d5/status-pin" "zlib1g=1:1.3.dfsg+really1.3.1-1+b1"
+d5_status "$d5/status-live"
+d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
+d5_layer "$d5/status-live" "$d5/blob-$d5_live_layer.tar.gz"
+d5_fixtures
+printf '%s' "$d5_live_idx" > "$d5/live-digest"
+d5_run
+if [[ "$d5_rc" == 1 && "$d5_out" == *"pin=$d5_pin"* \
+      && "$d5_out" == *"live=$d5_live_idx"* && "$d5_out" == *"drift=yes"* \
+      && "$d5_out" == *$'zlib1g\tpin-below-fix\t'* \
+      && "$d5_out" == *"result: drift"* ]]; then
+    a32 pass
+else
+    a32 fail "D5.2 check-base-pin drift + floor miss (rc=$d5_rc out=$d5_out)"
+fi
+
+# D5.3 — pending-upstream only: live=pin, zstd/shadow still pre-fix; the
+# rows are reported but the exit stays 0.
+d5_status "$d5/status-pin" "libzstd1=1.5.7+dfsg-1" \
+    "login.defs=1:4.17.4-2" "passwd=1:4.17.4-2"
+d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
+d5_fixtures
+printf '%s' "$d5_pin" > "$d5/live-digest"
+d5_run
+if [[ "$d5_rc" == 0 && "$d5_out" == *"drift=no"* \
+      && "$d5_out" == *$'libzstd1\tpending-upstream\t'* \
+      && "$d5_out" == *$'login.defs\tpending-upstream\t'* \
+      && "$d5_out" == *$'passwd\tpending-upstream\t'* \
+      && "$d5_out" == *"result: ok"* ]]; then
+    a32 pass
+else
+    a32 fail "D5.3 check-base-pin pending-upstream (rc=$d5_rc out=$d5_out)"
+fi
+
+# D5.4 — fail closed: HTTP 500, invalid JSON, empty status, a status
+# below the 60-package floor, and a vanished watched package each exit 2
+# and never print `result: ok`.
+d5_bad=0
+printf http500 > "$d5/mode"; d5_run
+[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
+
+printf badjson > "$d5/mode"; d5_run
+[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
+
+printf ok > "$d5/mode"
+: > "$d5/status-empty"
+d5_layer "$d5/status-empty" "$d5/blob-$d5_pin_layer.tar.gz"
+printf '%s' "$d5_pin" > "$d5/live-digest"
+d5_run
+[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
+
+{ for i in 1 2 3 4 5; do
+    printf 'Package: partial-%d\nStatus: install ok installed\nVersion: 1.0\n\n' "$i"
+  done; } > "$d5/status-partial"
+d5_layer "$d5/status-partial" "$d5/blob-$d5_pin_layer.tar.gz"
+d5_run
+[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
+
+# 78 packages, but zlib1g (a watched row) is absent: the missing-package
+# check must fail closed, not skip the row.
+d5_status "$d5/status-allfixed"
+awk 'BEGIN { RS = ""; ORS = "\n\n" } $0 !~ /^Package: zlib1g\n/ { print }' \
+    "$d5/status-allfixed" > "$d5/status-missing"
+d5_layer "$d5/status-missing" "$d5/blob-$d5_pin_layer.tar.gz"
+d5_run
+[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
+
+if [[ "$d5_bad" == 0 ]]; then
+    a32 pass
+else
+    a32 fail "D5.4 check-base-pin fail-closed (rc=$d5_rc out=$d5_out)"
+fi
+
+# D5.5 (EGL-654 F4) — 401 -> token fallback: the registry refuses the
+# anonymous tag HEAD/GET and blob until the Bearer token from
+# auth.docker.io is presented; the probe must recover and still answer
+# rc 0 (not exit 2).
+d5_status "$d5/status-pin"
+d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
+d5_fixtures
+printf '%s' "$d5_pin" > "$d5/live-digest"
+printf auth > "$d5/mode"
+d5_run
+if [[ "$d5_rc" == 0 && "$d5_out" == *"drift=no"* \
+      && "$d5_out" == *"result: ok"* && "$d5_out" != *"result: unknown"* ]]; then
+    a32 pass
+else
+    a32 fail "D5.5 check-base-pin 401 token fallback (rc=$d5_rc out=$d5_out)"
+fi
+
+# D5.6 (EGL-654 F4) — HEAD answered 405: fail closed (rc 2, never
+# `result: ok`), rather than a GET retry that guesses the tag digest.
+printf head405 > "$d5/mode"
+d5_run
+if [[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* \
+      && "$d5_out" == *"result: unknown"* ]]; then
+    a32 pass
+else
+    a32 fail "D5.6 check-base-pin HEAD 405 fail-closed (rc=$d5_rc out=$d5_out)"
+fi
+printf ok > "$d5/mode"
 
 # D4.1 — NOPASSWD documented as unsupported; no sudoers file shipped.
 if grep -q 'NOPASSWD' "$TREE_ROOT/docs/setup/install.md" \
@@ -6627,6 +7312,61 @@ o="$(run69o teardown --orphans 2>&1)"; rc=$?
     && -f "$STATE/nft/egresslock.p_v6deny" ]] \
     && a69 pass || a69 fail "D1 container rm failure is honest (rc=$rc, out: $o)"
 rm -f "$STATE/rm-container-fails"
+
+# 7a. EGL-631-D1: a failed container rm keeps the shared table and now
+#     names it with every failed container and the manual removal; the
+#     table fixture survives, rc 0, no clean or removed-table claim.
+printf 'chain p_v6deny {\n}\n' > "$STATE/nft/egresslock.p_v6deny"
+touch "$STATE/rm-container-fails"
+o="$(run69o teardown --orphans 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && "$o" == *"note: could not remove container egresslock-anchor-main"* \
+      && "$o" == *"kept nft table inet egresslock (container egresslock-anchor-main could not be removed; remove it and re-run: podman rm -f egresslock-anchor-main, then egresslock teardown --orphans)"* \
+      && "$o" != *"removed nft table"* \
+      && "$o" != *"no kit leftovers"* && "$o" != *"incomplete sweep"* \
+      && -f "$STATE/nft/egresslock.p_v6deny" ]]; then
+    a69 pass
+else
+    a69 fail "EGL-631 failed container rm names the kept table (rc=$rc, out: $o)"
+fi
+
+# 7b. EGL-631-D1/D2: several failed container removals pluralize the
+#     kept-table line; the reason lists every name and the printed
+#     `podman rm -f` command names them space-separated.
+: > "$STATE/running/egresslock-anchor-beta"
+echo "egresslock-main" > "$STATE/containers/egresslock-anchor-beta.net"
+o="$(run69o teardown --orphans 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && "$o" == *"kept nft table inet egresslock (containers egresslock-anchor-beta, egresslock-anchor-main could not be removed; remove them and re-run: podman rm -f egresslock-anchor-beta egresslock-anchor-main, then egresslock teardown --orphans)"* \
+      && "$o" != *"removed nft table"* \
+      && "$o" != *"no kit leftovers"* && "$o" != *"incomplete sweep"* \
+      && -f "$STATE/nft/egresslock.p_v6deny" ]]; then
+    a69 pass
+else
+    a69 fail "EGL-631 plural failed container rm line (rc=$rc, out: $o)"
+fi
+rm -f "$STATE/running/egresslock-anchor-beta" \
+    "$STATE/containers/egresslock-anchor-beta.net"
+
+# 7c. EGL-631 R1: a kept network outranks the failed container removal —
+#     exactly one kept-table line, naming the network, never the
+#     container cause (one cause line per run).
+printf 'driver=bridge\nsubnet=10.199.0.0/24\n' > "$STATE/networks/egresslock-main"
+touch "$STATE/network-rm-fails"
+o="$(run69o teardown --orphans 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && "$o" == *"kept network egresslock-main (in use)"* \
+      && "$(grep -c '^kept nft table inet egresslock ' <<<"$o")" == 1 \
+      && "$o" == *"kept nft table inet egresslock (network egresslock-main is still in use; remove the workload and re-run: egresslock teardown --orphans)"* \
+      && "$o" != *"could not be removed; remove"* \
+      && "$o" != *"removed nft table"* && "$o" != *"no kit leftovers"* \
+      && -f "$STATE/nft/egresslock.p_v6deny" ]]; then
+    a69 pass
+else
+    a69 fail "EGL-631 kept network outranks the container cause (rc=$rc, out: $o)"
+fi
+rm -f "$STATE/rm-container-fails" "$STATE/network-rm-fails" \
+    "$STATE/networks/egresslock-main"
 
 # 8. D4: bare teardown is a usage error naming all three forms.
 o="$(run69 teardown 2>&1)"; rc=$?
@@ -7262,6 +8002,7 @@ fi
 
 # 19. A PATH without timeout(1) fails named before any listing and removes
 #     nothing.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 reset519
 seed519 main
 mkdir -p "$S519/bin-notimeout"
@@ -7279,6 +8020,12 @@ if [[ "$rc" == 1 \
     a519 pass
 else
     a519 fail "EGL-519 missing timeout fails named and removes nothing (rc=$rc, out: $o)"
+fi
+else
+    # The static engine runs the bounded listing in-process (no
+    # timeout(1) child), so the missing-binary shape is Bash-only; the
+    # Rust bound is pinned by the egl-runtime bounded-listing unit tests.
+    skip "static-engine-no-timeout-binary" "EGL-519 missing-timeout leg runs the frozen Bash engine under a minimal PATH; the static engine's listing bound is in-process (pinned by egl-runtime unit tests)"
 fi
 
 # 20. A blind named teardown never prints `not present` or `nothing left`
@@ -7937,6 +8684,7 @@ if shard_section_run egl31; then
 section_begin egl31 "EGL-31 output hygiene"
 a31b() { assert "$@"; }
 
+if [[ -f "$TREE_ROOT/egresslock" ]]; then
 hits="$(grep -n -- '/opt/egresslock/egresslock\|how-to/' "$TREE_ROOT/egresslock" | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' || true)"
 if [[ -z "$hits" ]]; then
     a31b pass
@@ -7950,6 +8698,9 @@ fi
 grep -q -- "sudo -iu ACCOUNT -- egresslock ..." "$TREE_ROOT/egresslock" \
     && ! grep -q -- "/opt/egresslock/egresslock" <(grep -v '^[[:space:]]*#' "$TREE_ROOT/egresslock") \
     && a31b pass || a31b fail "root guard message shape (bare command, no /opt path)"
+else
+    skip "static-engine-bash-source" "EGL-31 output-hygiene source pins inspect the frozen Bash engine; the Rust strings are covered by the live help/output checks"
+fi
 
 section_end egl31
 fi # EGL-451: shard gate for egl31
@@ -7964,17 +8715,18 @@ a45() { assert "$@"; }
 # 1. No conf required, podman/nft/netavark missing -> required MISSING
 #    lines, rc 1; never the "no profile config" error. The harness PATH
 #    carries mock podman/nft stubs, so isolate with a minimal PATH (only
-#    what the doctor code path needs) + the repo root for the engine.
+#    what the doctor code path needs) + the staged kit for the engine.
 #    `sort` is included for the engine's pre-existing startup env scan
 #    (EGL-405), not for the conf scan below, so this leg can assert the
 #    conf scan adds no missing-command noise of its own.
 none45="$TESTROOT/bin-doctor-none"
 rm -rf "$none45"; mkdir -p "$none45"
 for t in env bash cat id head dirname sort; do ln -s "$(command -v "$t")" "$none45/$t"; done
+assert_leg_engine_path "$none45:$KIT_BIN_DIR" "egl45 minimal doctor"
 # EGL-80-L3: NFT_BIN is pinned to an absent path so the nft row reports
 # MISSING regardless of the host's /usr/sbin/nft (the doctor's absolute
 # resolution fallback; the host may legitimately have nftables installed).
-d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$TREE_ROOT" egresslock doctor 2>&1)"; d_rc=$?
+d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" egresslock doctor 2>&1)"; d_rc=$?
 [[ "$d_rc" == 1 && "$d_out" == *"podman: MISSING"* \
     && "$d_out" == *"netavark: MISSING"* && "$d_out" == *"nft: MISSING"* \
     && "$d_out" != *"no profile config"* ]] \
@@ -7989,7 +8741,7 @@ d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$TREE_ROOT" egresslock doctor 2>
 # missing (D6); the flagged path keeps the workloads-side MISSING skip.
 [[ "$d_out" == *"workloads: skipped (not requested; run: egresslock doctor --workloads)"* ]] \
     && a45 pass || a45 fail "bare doctor prints the workloads pointer line when podman is missing"
-d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$TREE_ROOT" egresslock doctor --workloads 2>&1)"; d_rc=$?
+d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" egresslock doctor --workloads 2>&1)"; d_rc=$?
 [[ "$d_rc" == 1 && "$d_out" == *"workloads: skipped (podman MISSING)"* \
     && "$d_out" != *"not requested"* ]] \
     && a45 pass || a45 fail "flagged doctor keeps the workloads podman-MISSING skip (rc=$d_rc, out: $d_out)"
@@ -8035,19 +8787,27 @@ d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT
 # EGL-80-L4: the old `network_backend: unknown` sub-assert asserted HOST
 # state (no pasta/slirp4netns on the inherited PATH), not engine behavior
 # — on a deployed host with pasta installed it fails while the behavior
-# under test (advisory fail row + rc 0 + hint) is correct. The pasta
-# branch is covered hermetically by case 4 below (its own stub pasta);
-# the `unknown` branch stays covered on hosts without pasta. Restored
+# under test (advisory fail row + rc 0 + hint) is correct. The helper
+# list is covered hermetically by cases 4/4a below (their own stubs);
+# `none found` stays visible on hosts without either helper. Restored
 # without the sub-assert (EGL-81: the EGL-80-L4 decision stands).
 [[ "$d_rc" == 0 && "$d_out" == *"rootless_netns: fail:kill network process: permission denied"* \
     && "$(grep -c 'apparmor check' "$d_err")" -ge 1 ]] \
     && a45 pass || a45 fail "advisory netns fail keeps rc 0 + apparmor hint (rc=$d_rc, out: $d_out)"
 
-# 4. pasta on PATH -> advisory network_backend: pasta.
+# 4. pasta on PATH -> advisory rootless_network_helpers: pasta.
 printf '#!/bin/sh\n' > "$stub45/pasta"; chmod +x "$stub45/pasta"
 d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" PATH="$stub45:$PATH" egresslock doctor 2>/dev/null)"
-[[ "$d_out" == *"network_backend: pasta"* ]] \
-    && a45 pass || a45 fail "advisory network_backend pasta (out: $d_out)"
+[[ "$d_out" == *"rootless_network_helpers: pasta"* && "$d_out" != *"network_backend:"* ]] \
+    && a45 pass || a45 fail "advisory rootless_network_helpers pasta (out: $d_out)"
+
+# 4a. EGL-646: both helpers on PATH — the noble shape (passt installs a
+#     pasta binary, slirp4netns holds the shared netns) -> the advisory
+#     lists both in fixed order, and no line claims a single backend.
+printf '#!/bin/sh\n' > "$stub45/slirp4netns"; chmod +x "$stub45/slirp4netns"
+d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" PATH="$stub45:$PATH" egresslock doctor 2>/dev/null)"
+[[ "$d_out" == *"rootless_network_helpers: pasta, slirp4netns"* && "$d_out" != *"network_backend:"* ]] \
+    && a45 pass || a45 fail "advisory rootless_network_helpers lists both helpers (out: $d_out)"
 
 # 4b. R-EGL-45-1 note 1: a NON-AppArmor netns failure (not rc 126, not
 #     permission denied) must NOT get the apparmor check pointer.
@@ -8084,7 +8844,7 @@ d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT
     PATH="$stub45:$PATH" egresslock doctor 2>"$d_err")"; d_rc=$?
 [[ "$d_rc" == 0 \
     && "$d_out" == *"rootless_netns: fail:cannot chdir to /home/ben: Permission denied"* \
-    && "$(grep -cF "the shared-netns troubleshooting page: $TREE_ROOT/docs/troubleshooting/netns-inspection.md" "$d_err")" == 1 \
+    && "$(grep -cF "the shared-netns troubleshooting page: $KIT_BIN_DIR/docs/troubleshooting/netns-inspection.md" "$d_err")" == 1 \
     && "$(grep -c 'cannot use the directory' "$d_err")" == 0 \
     && "$(grep -c 'sudo -iu' "$d_err")" == 0 \
     && "$(grep -c 'apparmor check' "$d_err")" == 0 ]] \
@@ -8151,10 +8911,15 @@ env egresslock doctor --workloads extra >/dev/null 2>&1
 env egresslock doctor --bogus >/dev/null 2>&1
 [[ $? == 2 ]] && a45 pass || a45 fail "doctor unknown flag exits 2"
 
-# 6. Root guard (mock id reports uid 0), same message as other commands.
-r_out="$(PATH="$TESTROOT/bin-root:$PATH" env egresslock doctor 2>&1)"; r_rc=$?
-[[ "$r_rc" == 1 && "$r_out" == *"must run as the account, not root"* ]] \
-    && a45 pass || a45 fail "doctor root guard (rc=$r_rc, out: $r_out)"
+# 6. Root guard (single-uid user namespace), same message as other
+#    commands. EGL-702: Rust reads geteuid(2); the `id` shim is inert.
+if (( userns_root_ok )); then
+    r_out="$(unshare -r env egresslock doctor 2>&1)"; r_rc=$?
+    [[ "$r_rc" == 1 && "$r_out" == *"must run as the account, not root"* ]] \
+        && a45 pass || a45 fail "doctor root guard (rc=$r_rc, out: $r_out)"
+else
+    root_venue_skip "egl45 doctor root guard"
+fi
 
 # 7. --help and short usage list doctor.
 egresslock --help | grep -q "egresslock doctor" \
@@ -8175,6 +8940,7 @@ egresslock help doctor | grep -q "egresslock-setup --help" \
 #      rc-124 hint.
 # 8. timeout(1) absent: isolated PATH with healthy stubs but NO timeout;
 #    the fail row names coreutils, generic hint (not apparmor), rc 0.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 nt45="$TESTROOT/bin-doctor-notimeout"
 rm -rf "$nt45"; mkdir -p "$nt45"
 for t in env bash cat id head dirname; do ln -s "$(command -v "$t")" "$nt45/$t"; done
@@ -8182,12 +8948,20 @@ for t in env bash cat id head dirname; do ln -s "$(command -v "$t")" "$nt45/$t";
 # stub so this test isolates the timeout-absent ADVISORY row only (rc 0),
 # not a conntrack MISSING rc-1.
 cp "$stub45/podman" "$stub45/netavark" "$stub45/nft" "$stub45/conntrack" "$nt45/"
+assert_leg_engine_path "$nt45:$KIT_BIN_DIR" "egl45 timeout-absent doctor"
 d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
-    PATH="$nt45:$TREE_ROOT" egresslock doctor 2>"$d_err")"; d_rc=$?
+    PATH="$nt45:$KIT_BIN_DIR" egresslock doctor 2>"$d_err")"; d_rc=$?
 [[ "$d_rc" == 0 \
     && "$d_out" == *"rootless_netns: fail:timeout(1) (coreutils) not found in PATH"* \
     && "$(grep -c 'apparmor-check' "$d_err")" == 0 ]] \
     && a45 pass || a45 fail "doctor timeout-absent advisory row, rc 0 (rc=$d_rc, out: $d_out)"
+else
+    # The static engine bounds the netns probe in-process and never
+    # shells out to timeout(1), so the missing-binary advisory row is
+    # Bash-only; the in-process bound is pinned by the egl-runtime
+    # probe unit tests.
+    skip "static-engine-no-timeout-binary" "EGL-45 timeout-absent advisory row is a frozen-Bash branch; the static engine bounds the probe in-process"
+fi
 
 # 9. probe expiry: podman shim sleeps 60s on the probe command only,
 #    delegating everything else to the healthy stub. The rc-124 branch
@@ -8209,7 +8983,7 @@ d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT
     PATH="$TESTROOT/bin-doctor-hang:$stub45:$PATH" egresslock doctor 2>"$d_err")"; d_rc=$?
 d_elapsed=$(( SECONDS - d_start ))
 [[ "$d_rc" == 0 && "$d_out" == *"rootless_netns: fail: probe timed out after 5s"* \
-    && "$(grep -cF "the shared-netns troubleshooting page: $TREE_ROOT/docs/troubleshooting/netns-inspection.md" "$d_err")" == 1 \
+    && "$(grep -cF "the shared-netns troubleshooting page: $KIT_BIN_DIR/docs/troubleshooting/netns-inspection.md" "$d_err")" == 1 \
     && "$(grep -c 'apparmor check' "$d_err")" == 0 && "$d_elapsed" -lt 15 ]] \
     && a45 pass || a45 fail "doctor probe expiry: 5s row + generic hint, rc 0 (rc=$d_rc, elapsed=${d_elapsed}s, out: $d_out, err: $(cat "$d_err"))"
 
@@ -8270,8 +9044,16 @@ d_out="$(env HOME="$S585/nohome" ARCMOCK_PASSWD_HOME="$S585/nohome" \
     PATH="$stub45:$PATH" egresslock doctor 2>&1)"; d_rc=$?
 [[ "$d_rc" == 0 && "$(grep -c '^conf: ' <<<"$d_out")" == 0 ]] \
     && a45 pass || a45 fail "doctor without a confdir prints no conf row, rc unchanged (rc=$d_rc, out: $d_out)"
-d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$TREE_ROOT" HOME="$S585/home" \
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" HOME="$S585/home" \
     egresslock doctor 2>&1)"; d_rc=$?
+else
+# The static engine resolves the account from the passwd database, so
+# force that lookup to fail (the recognized test hook) to exercise the
+# documented `$HOME` fallback path.
+d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" HOME="$S585/home" \
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_MISSING=1 egresslock doctor 2>&1)"; d_rc=$?
+fi
 w585="$(grep -n '^workloads: skipped (not requested; run: egresslock doctor --workloads)$' <<<"$d_out" | cut -d: -f1)"
 c585ln="$(grep -n "^conf: $C585:4:" <<<"$d_out" | cut -d: -f1)"
 if [[ "$d_rc" == 1 && -n "$w585" && -n "$c585ln" && "$c585ln" -gt "$w585" \
@@ -8305,7 +9087,7 @@ d_out="$(env HOME="$S585/unlistable" ARCMOCK_PASSWD_HOME="$S585/unlistable" \
 chmod 700 "$S585/unlistable/.config/egresslock"
 
 # 10d. No resolvable home and no $HOME: the scan is skipped, never a die.
-d_out="$(env -u HOME NFT_BIN=/nonexistent PATH="$none45:$TREE_ROOT" egresslock doctor 2>&1)"; d_rc=$?
+d_out="$(env -u HOME NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" egresslock doctor 2>&1)"; d_rc=$?
 [[ "$d_rc" == 1 && "$(grep -c '^conf: ' <<<"$d_out")" == 0 \
    && "$d_out" != *"command not found"* && "$d_out" != *"refusing to guess"* ]] \
     && a45 pass || a45 fail "doctor with no home skips the conf scan (rc=$d_rc, out: $d_out)"
@@ -8325,13 +9107,14 @@ if shard_section_run egl226; then
 section_begin egl226 "EGL-226 doctor gateway-image staleness row"
 a226() { assert "$@"; }
 
-ENG226="$TREE_ROOT/egresslock"
+ENG226="$KIT_BIN_DIR/egresslock"
 E226IMG="localhost/egresslock-gateway:e226"   # isolated from the shared default fixture
 e226state="$(echo "$E226IMG" | tr '/:' '__')"
 E226IMGF="$STATE/images/$e226state"
 E226INS="$STATE/image-inspect-$e226state"
-# Pin source = the engine-under-test's neighbor; egl226 runs the TREE engine
-# (never rewriting tree files) except case 2's copied engine.
+# Pin source = the engine-under-test's neighbor; egl226 runs the staged
+# kit engine (whose `gateway` neighbor is the tree asset) except case 2's
+# copied engine.
 e226dig="$(grep -oE 'sha256:[0-9a-f]{64}' "$TREE_ROOT/gateway/Containerfile" | head -1)"
 e226short="${e226dig#sha256:}"; e226short="${e226short:0:12}"
 # EGL-487: fixtures now carry a created date the floor/age checks read.
@@ -8549,7 +9332,7 @@ printf '%s %sT00:00:00.000000000Z\n' "$e226dig" "$e226_egl_before" \
 o="$(e226run)"; rc=$?
 [[ "$rc" == 0 \
     && "$o" == *"rebuild: egl-base image built $e226_egl_before is older than the kit's security rebuild floor $e226_egl_floor"* \
-    && "$o" == *"$TREE_ROOT/examples/egl-base/build-egl-base --force"* ]] \
+    && "$o" == *"$KIT_BIN_DIR/examples/egl-base/build-egl-base --force"* ]] \
     && a226 pass || a226 fail "below-floor egl-base rebuild line + helper remedy (rc=$rc, out: $o)"
 
 printf 'sha256:%064d %sT00:00:00.000000000Z\n' 0 "$e226_egl_recent" \
@@ -8557,7 +9340,7 @@ printf 'sha256:%064d %sT00:00:00.000000000Z\n' 0 "$e226_egl_recent" \
 o="$(e226run)"; rc=$?
 [[ "$rc" == 0 \
     && "$o" == *"stale: base pin moved (image base 000000000000 != deployed pin $e226short)"* \
-    && "$o" == *"$TREE_ROOT/examples/egl-base/build-egl-base"* && "$o" != *"rebuild:"* ]] \
+    && "$o" == *"$KIT_BIN_DIR/examples/egl-base/build-egl-base"* && "$o" != *"rebuild:"* ]] \
     && a226 pass || a226 fail "moved-pin egl-base stale line (rc=$rc, out: $o)"
 rm -f "$STATE/images/localhost_egl-base_latest" \
       "$STATE/image-inspect-localhost_egl-base_latest"
@@ -8581,7 +9364,7 @@ o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/us
 [[ "$rc" == 0 \
     && "$o" == *"EGRESSLOCK_SHARE is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
     && "$(printf '%s\n' "$o" | grep -c 'EGRESSLOCK_SHARE is set but ignored' || true)" == 1 \
-    && "$o" == *"$TREE_ROOT/examples/egl-base/build-egl-base"* \
+    && "$o" == *"$KIT_BIN_DIR/examples/egl-base/build-egl-base"* \
     && "$o" != *"$e226_sharefixture"* ]] \
     && a226 pass || a226 fail "EGRESSLOCK_SHARE ignored without the flag: one warning, production egl-base (rc=$rc, out: $o)"
 o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
@@ -8689,7 +9472,7 @@ run415() { env ARCMOCK_PASSWD_HOME="$S415CH" HOME="$S415HOME" \
 run415 ensure e415 >/dev/null 2>&1 \
     || a415 fail "EGL-415 ensure fixture did not converge"
 
-note415="note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: $TREE_ROOT/docs/reference/operator-obligations.md"
+note415="note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: $KIT_BIN_DIR/docs/reference/operator-obligations.md"
 
 # 1. Explicit ensure success: exactly one note on stderr, never stdout.
 rm -f "$S415/ensure.out" "$S415/ensure.err"
@@ -8710,6 +9493,14 @@ run415 ensure no-such-profile >/dev/null 2>"$S415/ensure-fail.err"; e415_rc=$?
 #     dispatch seam: `cmd_ensure ... || ...` would disable errexit inside
 #     cmd_ensure and turn every such failure into a success; the note is
 #     allowed only after an actual rc 0.
+#
+#     Vanilla runs the static Rust engine, which compiles and installs the
+#     nft batch in memory (EGL-664): there is no `/tmp` staging file, so the
+#     mktemp shim is inert. The failing half of the seam is pinned by the
+#     in-process `firewall` batch-compile tests; the black-box half stays
+#     here — an extra PATH shim must not change the successful ensure, its
+#     ready lines, or its single note. The frozen-Bash A/B keeps the old
+#     staging-failure assertion.
 mkdir -p "$S415/failmktemp"
 cat > "$S415/failmktemp/mktemp" <<'EOF'
 #!/usr/bin/env bash
@@ -8720,11 +9511,19 @@ chmod +x "$S415/failmktemp/mktemp"
 run415_failwrite() { env PATH="$S415/failmktemp:$PATH" HOME="$S415HOME" \
     ARCMOCK_PASSWD_HOME="$S415CH" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure e415; }
 run415_failwrite >"$S415/ensure-writefail.out" 2>"$S415/ensure-writefail.err"; e415_rc=$?
-[[ "$e415_rc" == 1 \
-   && "$(grep -cF 'Error: cannot create a temporary policy file in /tmp: the firewall is unchanged' "$S415/ensure-writefail.err")" == 1 \
-   && "$(grep -cF "profile 'e415' ready" "$S415/ensure-writefail.out")" == 0 \
-   && "$(grep -cF 'operator obligations' "$S415/ensure-writefail.err")" == 0 ]] \
-    && a415 pass || a415 fail "named policy-write failure aborts ensure and prints no note (rc=$e415_rc, out: $(cat "$S415/ensure-writefail.out"), err: $(cat "$S415/ensure-writefail.err"))"
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    [[ "$e415_rc" == 1 \
+       && "$(grep -cF 'Error: cannot create a temporary policy file in /tmp: the firewall is unchanged' "$S415/ensure-writefail.err")" == 1 \
+       && "$(grep -cF "profile 'e415' ready" "$S415/ensure-writefail.out")" == 0 \
+       && "$(grep -cF 'operator obligations' "$S415/ensure-writefail.err")" == 0 ]] \
+        && a415 pass || a415 fail "named policy-write failure aborts ensure and prints no note (rc=$e415_rc, out: $(cat "$S415/ensure-writefail.out"), err: $(cat "$S415/ensure-writefail.err"))"
+else
+    [[ "$e415_rc" == 0 \
+       && "$(grep -cF "profile 'e415' ready" "$S415/ensure-writefail.out")" == 1 \
+       && "$(grep -cF 'cannot create a temporary policy file' "$S415/ensure-writefail.err")" == 0 \
+       && "$(grep -cxF "$note415" "$S415/ensure-writefail.err")" == 1 ]] \
+        && a415 pass || a415 fail "in-memory policy install ignores the mktemp shim, one note (EGL-664) (rc=$e415_rc, out: $(cat "$S415/ensure-writefail.out"), err: $(cat "$S415/ensure-writefail.err"))"
+fi
 
 # 3. allow/disallow re-ensure internally: no note.
 run415 allow e415 cache.example.test:443 >/dev/null 2>"$S415/allow.err"; e415_rc=$?
@@ -8742,8 +9541,8 @@ run415 verify e415 >/dev/null 2>"$S415/verify.err"; e415_rc=$?
 # 5. egresslock-start inherits the note (it invokes the CLI ensure verb).
 printf '#!/bin/sh\nexit 0\n' > "$S415/daemon"; chmod +x "$S415/daemon"
 env ARCMOCK_PASSWD_HOME="$S415CH" HOME="$S415HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    EGRESSLOCK_DIR="$TREE_ROOT" EGRESSLOCK_PROFILE=e415 RUNNER_BIN="$S415/daemon" \
-    "$TREE_ROOT/egresslock-start" >"$S415/start.out" 2>"$S415/start.err"; e415_rc=$?
+    EGRESSLOCK_DIR="$KIT_BIN_DIR" EGRESSLOCK_PROFILE=e415 RUNNER_BIN="$S415/daemon" \
+    "$KIT_BIN_DIR/egresslock-start" >"$S415/start.out" 2>"$S415/start.err"; e415_rc=$?
 [[ "$e415_rc" == 0 && "$(grep -cxF "$note415" "$S415/start.err")" == 1 \
    && "$(grep -c 'egresslock-start: profile' "$S415/start.err")" == 1 ]] \
     && a415 pass || a415 fail "egresslock-start inherits the ensure note (rc=$e415_rc, err: $(cat "$S415/start.err"))"
@@ -8808,7 +9607,7 @@ e415_doctor_wl_home() { # <HOME> [extra PATH prefix] — divergent-$HOME probe (
         egresslock doctor --workloads 2>&1
 }
 e415_reset_state
-E415_ACCT="$(id -un)"
+E415_ACCT="$ENSURE_ACCT"
 
 # 6. CVE rows: one line per matching advisory, in table order; affected
 #    versions are advised, fixed / unparseable are silent; the rows
@@ -8918,7 +9717,7 @@ e415_reset_state
 e415_container clean-workload egresslock-415
 e415_out="$(e415_doctor_wl)"; e415_rc=$?
 [[ "$e415_rc" == 0 \
-   && "$e415_out" == *"workloads: 1 running workload(s) in account '$E415_ACCT' (a profile network, the host network, or another container's network). Advisory only, not a check of your next launch — see the operator obligations checklist: $TREE_ROOT/docs/reference/operator-obligations.md"* \
+   && "$e415_out" == *"workloads: 1 running workload(s) in account '$E415_ACCT' (a profile network, the host network, or another container's network). Advisory only, not a check of your next launch — see the operator obligations checklist: $KIT_BIN_DIR/docs/reference/operator-obligations.md"* \
    && "$e415_out" != *"  clean-workload:"* ]] \
     && a415 pass || a415 fail "clean candidate counted, no line (rc=$e415_rc, out: $e415_out)"
 
@@ -9183,7 +9982,7 @@ e556_title="the shared-netns troubleshooting page"
 
 # 1. Checkout/tarball layout: the engine's own directory carries docs/.
 e556_out="$(e556_run PATH="$TESTROOT/bin-egl556-broken:$PATH" egresslock ensure ci 2>&1)"; e556_rc=$?
-[[ "$e556_rc" == 1 && "$e556_out" == *"$e556_title: $TREE_ROOT/docs/$e556_page"* ]] \
+[[ "$e556_rc" == 1 && "$e556_out" == *"$e556_title: $KIT_BIN_DIR/docs/$e556_page"* ]] \
     && a556 pass || a556 fail "checkout docs base resolves to the tree (rc=$e556_rc, out: $e556_out)"
 
 # 2. EGRESSLOCK_SHARE override (test-mode hook): its docs/ wins.
@@ -9196,18 +9995,36 @@ e556_out="$(e556_run EGRESSLOCK_SHARE="$e556_share" PATH="$TESTROOT/bin-egl556-b
     && a556 pass || a556 fail "EGRESSLOCK_SHARE docs base wins in test mode (rc=$e556_rc, out: $e556_out)"
 
 # 2b. Without the test flag the override is ignored with the one warning,
-#     and the checkout base stays in effect.
-e556_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT ARCMOCK_PASSWD_HOME="$E556_CH" \
-    EGRESSLOCK_SHARE="$e556_share" PATH="$TESTROOT/bin-egl556-broken:$PATH" \
-    egresslock ensure ci 2>&1)"; e556_rc=$?
-[[ "$e556_rc" == 1 && "$e556_out" == *"$e556_title: $TREE_ROOT/docs/$e556_page"* \
-   && "$e556_out" == *"EGRESSLOCK_SHARE is set but ignored"* ]] \
-    && a556 pass || a556 fail "ignored share override warns and keeps the checkout base (rc=$e556_rc, out: $e556_out)"
+#     and the checkout base stays in effect. Production mode resolves the
+#     account from the passwd database, not ARCMOCK_PASSWD_HOME, so the
+#     leg runs in a private user+mount namespace with a tmpfs /root and
+#     the fixture symlinked in as root's confdir (EGRESSLOCK_ALLOW_ROOT=1
+#     only bypasses the non-root guard; the kit flag stays unset, which is
+#     what this leg pins).
+if unshare -rm true 2>/dev/null; then
+    e556_prod() { # <confdir> <env-assignments-and-command...>
+        local confdir="$1"; shift
+        env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT E556_CONFDIR="$confdir" \
+            unshare -rm bash -c '
+                mount -t tmpfs tmpfs /root || exit 125
+                mkdir -p /root/.config || exit 125
+                ln -sfn "$E556_CONFDIR" /root/.config/egresslock || exit 125
+                exec env EGRESSLOCK_ALLOW_ROOT=1 "$@"' e556-prod "$@"
+    }
+    e556_out="$(e556_prod "$NPDIR" \
+        EGRESSLOCK_SHARE="$e556_share" PATH="$TESTROOT/bin-egl556-broken:$PATH" \
+        egresslock ensure ci 2>&1)"; e556_rc=$?
+    [[ "$e556_rc" == 1 && "$e556_out" == *"$e556_title: $KIT_BIN_DIR/docs/$e556_page"* \
+       && "$e556_out" == *"EGRESSLOCK_SHARE is set but ignored"* ]] \
+        && a556 pass || a556 fail "ignored share override warns and keeps the checkout base (rc=$e556_rc, out: $e556_out)"
+else
+    skip "no-userns" "EGL-556 production-mode EGRESSLOCK_SHARE warning needs a private mount namespace (unshare -rm unavailable)"
+fi
 
 # 3. Prefix-shaped layout: a copied engine resolves the docs/ beside it.
 e556_prefix="$TESTROOT/egl556-prefix"
 rm -rf "$e556_prefix"; mkdir -p "$e556_prefix/docs/troubleshooting"
-cp "$TREE_ROOT/egresslock" "$e556_prefix/egresslock"
+cp "$EGRESSLOCK_BIN" "$e556_prefix/egresslock"
 cp "$TREE_ROOT/docs/$e556_page" "$e556_prefix/docs/$e556_page"
 e556_out="$(e556_run PATH="$TESTROOT/bin-egl556-broken:$PATH" \
     "$e556_prefix/egresslock" ensure ci 2>&1)"; e556_rc=$?
@@ -9217,7 +10034,7 @@ e556_out="$(e556_run PATH="$TESTROOT/bin-egl556-broken:$PATH" \
 # 4. No docs tree: the title alone, never a dead docs/ path (D4).
 e556_nodocs="$TESTROOT/egl556-nodocs"
 rm -rf "$e556_nodocs"; mkdir -p "$e556_nodocs"
-cp "$TREE_ROOT/egresslock" "$e556_nodocs/egresslock"
+cp "$EGRESSLOCK_BIN" "$e556_nodocs/egresslock"
 e556_out="$(e556_run PATH="$TESTROOT/bin-egl556-broken:$PATH" \
     "$e556_nodocs/egresslock" ensure ci 2>&1)"; e556_rc=$?
 [[ "$e556_rc" == 1 && "$e556_out" == *"$e556_title"* \
@@ -9228,7 +10045,7 @@ e556_out="$(e556_run PATH="$TESTROOT/bin-egl556-broken:$PATH" \
 # 5. The AppArmor-shaped probe branch moves all three pasta pointers and
 #    adds .md; the title still reads on the Diagnosis line.
 e556_out="$(e556_run PATH="$TESTROOT/bin-egl556-pasta:$PATH" egresslock ensure ci 2>&1)"; e556_rc=$?
-e556_pasta_path="$TREE_ROOT/docs/troubleshooting/pasta-apparmor.md"
+e556_pasta_path="$KIT_BIN_DIR/docs/troubleshooting/pasta-apparmor.md"
 [[ "$e556_rc" == 1 \
    && "$e556_out" == *"the pasta/AppArmor troubleshooting page: $e556_pasta_path"* \
    && "$e556_out" == *"the pasta/AppArmor troubleshooting page (Diagnosis): $e556_pasta_path"* \
@@ -9239,7 +10056,7 @@ e556_pasta_path="$TREE_ROOT/docs/troubleshooting/pasta-apparmor.md"
 #    same resolved pointer on the checkout layout.
 e556_out="$(e556_run EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure ci 2>&1)"; e556_rc=$?
 [[ "$e556_rc" == 0 \
-   && "$e556_out" == *"note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: $TREE_ROOT/docs/reference/operator-obligations.md"* ]] \
+   && "$e556_out" == *"note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: $KIT_BIN_DIR/docs/reference/operator-obligations.md"* ]] \
     && a556 pass || a556 fail "ensure note carries the resolved obligations page (rc=$e556_rc, out: $e556_out)"
 
 section_end egl556
@@ -9355,7 +10172,7 @@ o="$(s547_doctor)"; rc=$?
 
 # 5. Pin-moved stale image row -> rebuild-first remedy.
 rm -rf "$S547/kit-stale"; mkdir -p "$S547/kit-stale/gateway"
-cp "$TREE_ROOT/egresslock" "$S547/kit-stale/egresslock"
+cp "$EGRESSLOCK_BIN" "$S547/kit-stale/egresslock"
 printf 'FROM docker.io/library/debian:13-slim@sha256:%064d\n' 0 \
     > "$S547/kit-stale/gateway/Containerfile"
 s547_reset
@@ -9367,7 +10184,7 @@ line="running gateway: main runs a different image — rebuild first (above), th
 
 # 6. Below-floor rebuild row -> rebuild-first remedy.
 rm -rf "$S547/kit-floor"; mkdir -p "$S547/kit-floor/gateway"
-cp "$TREE_ROOT/egresslock" "$S547/kit-floor/egresslock"
+cp "$EGRESSLOCK_BIN" "$S547/kit-floor/egresslock"
 cp "$TREE_ROOT/gateway/Containerfile" "$S547/kit-floor/gateway/Containerfile"
 printf '2999-01-01\n' > "$S547/kit-floor/gateway/security-floor"
 s547_reset
@@ -9632,18 +10449,41 @@ grep -q '203.0.113.9' "$STATE/nft/egresslock.p_workstation" \
 check "other profile chains survive re-ensure" 0 test -f "$STATE/nft/egresslock.p_internet_only"
 
 # R-003-3 regression 1: an existing network with WRONG config must be
-# rejected (fail closed), and a matching one accepted.
+# rejected (fail closed), and a matching one accepted. EGL-630 P4: each
+# of the five recreate die blocks is pinned by its EXACT multiline body
+# (resolution line dropped), not rc alone — an appended trailing clause
+# or a reworded remediation reds.
 mocknet() { # mocknet <name> <subnet> <ipv6_enabled> [driver]
     printf 'driver=%s\nsubnet=%s\ngateway=%s\nipv6_enabled=%s\n' \
         "${4:-bridge}" "$2" "${2%0/24}1" "$3" > "$STATE/networks/$1"
 }
+deep_msg_eq() { # deep_msg_eq <out> <expected> — exact body after the resolution line
+    [[ "$(grep -v '^using config ' <<<"$1")" == "$2" ]]
+}
 # a) wrong subnet
 mocknet egresslock-workstation 10.50.99.0/24 false
-check "ensure rejects network with wrong subnet" 1 de ensure workstation
+o="$(de ensure workstation 2>&1)"; rc=$?
+want="Error: network 'egresslock-workstation' exists with a different subnet than the fixed
+profile configuration (10.50.0.0/24). Remove and recreate it:
+  as $ENSURE_ACCT: podman network rm 'egresslock-workstation' && egresslock ensure 'workstation'
+(or inspect it with: podman network inspect 'egresslock-workstation')"
+if [[ "$rc" == 1 ]] && deep_msg_eq "$o" "$want"; then
+    _sect_bump pass; echo "PASS: ensure rejects network with wrong subnet (exact body)"
+else
+    _sect_bump fail; echo "FAIL: wrong-subnet die body drifted (rc=$rc, out: $o)"
+fi
 mocknet egresslock-workstation 10.50.0.0/24 false
 # b) IPv6 enabled
 mocknet egresslock-workstation 10.50.0.0/24 true
-check "ensure rejects network with IPv6 enabled" 1 de ensure workstation
+o="$(de ensure workstation 2>&1)"; rc=$?
+want="Error: network 'egresslock-workstation' exists with IPv6 enabled; restricted profiles
+are IPv4-only. Remove and recreate it:
+  as $ENSURE_ACCT: podman network rm 'egresslock-workstation' && egresslock ensure 'workstation'"
+if [[ "$rc" == 1 ]] && deep_msg_eq "$o" "$want"; then
+    _sect_bump pass; echo "PASS: ensure rejects network with IPv6 enabled (exact body)"
+else
+    _sect_bump fail; echo "FAIL: ipv6 die body drifted (rc=$rc, out: $o)"
+fi
 mocknet egresslock-workstation 10.50.0.0/24 false
 check "ensure accepts matching network" 0 de ensure workstation
 
@@ -9905,12 +10745,21 @@ indented="$(PATH="$TESTROOT/bin:$PATH" bash -c "podman unshare --rootless-netns 
 # R-003-4 regression 2: a network with the expected subnet PLUS an extra
 # subnet must be rejected (fail closed).
 cat > "$STATE/networks/egresslock-workstation" <<EOF2
+driver=bridge
 subnet=10.50.0.0/24
 subnet=10.50.4.0/24
 gateway=10.50.0.1
 ipv6_enabled=false
 EOF2
-check "ensure rejects network with two subnets" 1 de ensure workstation
+o="$(de ensure workstation 2>&1)"; rc=$?
+want="Error: network 'egresslock-workstation' exists with 2 subnets; restricted
+profiles require exactly one (10.50.0.0/24). Remove and recreate it:
+  as $ENSURE_ACCT: podman network rm 'egresslock-workstation' && egresslock ensure 'workstation'"
+if [[ "$rc" == 1 ]] && deep_msg_eq "$o" "$want"; then
+    _sect_bump pass; echo "PASS: ensure rejects network with two subnets (exact body)"
+else
+    _sect_bump fail; echo "FAIL: two-subnet die body drifted (rc=$rc, out: $o)"
+fi
 mocknet egresslock-workstation 10.50.0.0/24 false
 check "ensure accepts single-subnet network again" 0 de ensure workstation
 
@@ -9979,13 +10828,27 @@ check "verify rejects v6deny with leading accept" 1 de verify workstation
 cp "$TESTROOT/v6.bak" "$STATE/nft/egresslock.p_v6deny"
 # 4. Network driver validation: a same-name macvlan network is rejected.
 mocknet egresslock-workstation 10.50.0.0/24 false macvlan
-check "ensure rejects non-bridge network driver" 1 de ensure workstation
+o="$(de ensure workstation 2>&1)"; rc=$?
+want="Error: network 'egresslock-workstation' exists but is not a bridge network; restricted profiles require driver bridge. Remove and recreate it:
+  as $ENSURE_ACCT: podman network rm 'egresslock-workstation' && egresslock ensure 'workstation'"
+if [[ "$rc" == 1 ]] && deep_msg_eq "$o" "$want"; then
+    _sect_bump pass; echo "PASS: ensure rejects non-bridge network driver (exact body)"
+else
+    _sect_bump fail; echo "FAIL: non-bridge die body drifted (rc=$rc, out: $o)"
+fi
 mocknet egresslock-workstation 10.50.0/24 false bridge 2>/dev/null || true
 mocknet egresslock-workstation 10.50.0.0/24 false bridge
 # 5. Gateway mismatch rejected.
 mocknet egresslock-workstation 10.50.0.0/24 false bridge
 sed -i 's/^gateway=.*/gateway=10.99.0.1/' "$STATE/networks/egresslock-workstation"
-check "ensure rejects network with wrong gateway" 1 de ensure workstation
+o="$(de ensure workstation 2>&1)"; rc=$?
+want="Error: network 'egresslock-workstation' exists with an unexpected gateway (expected 10.50.0.1); the policy rules assume it. Remove and recreate it:
+  as $ENSURE_ACCT: podman network rm 'egresslock-workstation' && egresslock ensure 'workstation'"
+if [[ "$rc" == 1 ]] && deep_msg_eq "$o" "$want"; then
+    _sect_bump pass; echo "PASS: ensure rejects network with wrong gateway (exact body)"
+else
+    _sect_bump fail; echo "FAIL: wrong-gateway die body drifted (rc=$rc, out: $o)"
+fi
 mocknet egresslock-workstation 10.50.0.0/24 false bridge
 check "ensure accepts correct driver+gateway" 0 de ensure workstation
 
@@ -10178,7 +11041,14 @@ if grep -q 'localhost/base:latest' <<<"$e66_anchor"; then
 else
     e66 pass
 fi
-e66_fallback="$(grep -oE 'docker\.io/library/alpine:[0-9.]+@sha256:[0-9a-f]{64}' "$TREE_ROOT/egresslock" | head -1)"
+# EGL-704: the fallback pin follows the engine source (frozen Bash in
+# the A/B tree, the Rust hardening module in HEAD).
+if [[ -f "$TREE_ROOT/egresslock" ]]; then
+    e66_src="$TREE_ROOT/egresslock"
+else
+    e66_src="$TREE_ROOT/crates/egl-runtime/src/hardening.rs"
+fi
+e66_fallback="$(grep -oE 'docker\.io/library/alpine:[0-9.]+@sha256:[0-9a-f]{64}' "$e66_src" | head -1)"
 [[ -n "$e66_fallback" && "$e66_anchor" == *"$e66_fallback"* ]] \
     && e66 pass || e66 fail "local tag present + env unset resolves to the shipped fallback '$e66_fallback' (EGL-384, run line: $e66_anchor)"
 # D1: the anchor run carries the gateway's hardening pair.
@@ -10188,7 +11058,7 @@ grep -q -- '--security-opt=no-new-privileges' <<<"$e66_anchor" \
     && e66 pass || e66 fail "anchor run has --security-opt=no-new-privileges (run line: $e66_anchor)"
 # D2: the shipped fallback string itself is pinned (static pin; the
 # env-override branch stays reachable for tests).
-grep -q 'docker.io/library/alpine:.*@sha256:' "$TREE_ROOT/egresslock" \
+grep -q 'docker.io/library/alpine:.*@sha256:' "$e66_src" \
     && e66 pass || e66 fail "engine fallback anchor image carries a digest pin"
 # D1/D2: an explicit env override still wins over the pinned fallback —
 # and still gets the hardening pair. EGL-206-D2a: the mock store must
@@ -10206,19 +11076,41 @@ e66_anchor="$(grep -m1 'egresslock-anchor-s66' "$STATE/runlog" || true)"
     && e66 pass || e66 fail "env override still wins + anchor hardened (rc=$e66_rc, run line: $e66_anchor)"
 # EGL-456-D6: the anchor override is test-mode only. Flag off -> an
 # inherited value is ignored and the pinned fallback is named; a '-'
-# value does not die (ignored == unset, EGL-382 D3 shape).
-ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
+# value does not die (ignored == unset, EGL-382 D3 shape). Production
+# mode resolves the passwd home, so the static engine needs the private
+# /root namespace (frozen Bash keeps the getent-mock path).
+e66_prod_ok=1
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" ]] && ! unshare -rm true 2>/dev/null; then
+    e66_prod_ok=0
+fi
+e66_prod() { # <env-assignments-and-command...> — production (kit flag off)
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+        env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
+            ARCMOCK_PASSWD_HOME="$E66_HOME" "$@"
+        return
+    fi
+    env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
+        E66_CONFDIR="$S66" \
+        unshare -rm bash -c '
+            mount -t tmpfs tmpfs /root || exit 125
+            mkdir -p /root/.config || exit 125
+            ln -sfn "$E66_CONFDIR" /root/.config/egresslock || exit 125
+            exec env EGRESSLOCK_ALLOW_ROOT=1 "$@"' e66-prod "$@"
+}
+E66_HOME="$(conf_home "$S66/s66.conf")"
+if (( e66_prod_ok )); then
+ARCMOCK_PASSWD_HOME="$E66_HOME" egresslock teardown s66 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_ANCHOR_IMAGE="localhost/base:latest" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock ensure s66 >/dev/null 2>&1; e66_rc=$?
+e66_prod EGRESSLOCK_ANCHOR_IMAGE="localhost/base:latest" \
+    egresslock ensure s66 >/dev/null 2>&1; e66_rc=$?
 e66_anchor="$(grep -m1 'egresslock-anchor-s66' "$STATE/runlog" || true)"
 [[ "$e66_rc" == 0 && "$e66_anchor" == *"$e66_fallback"* \
     && "$e66_anchor" != *'localhost/base:latest'* ]] \
     && e66 pass || e66 fail "flag-off anchor override is ignored (pinned fallback; rc=$e66_rc, run line: $e66_anchor)"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$E66_HOME" egresslock teardown s66 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_ANCHOR_IMAGE='-privileged' \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock ensure s66 >/dev/null 2>&1; e66_rc=$?
+e66_prod EGRESSLOCK_ANCHOR_IMAGE='-privileged' \
+    egresslock ensure s66 >/dev/null 2>&1; e66_rc=$?
 e66_anchor="$(grep -m1 'egresslock-anchor-s66' "$STATE/runlog" || true)"
 if [[ "$e66_rc" == 0 && "$e66_anchor" == *"$e66_fallback"* ]] \
    && ! grep -q -- '-privileged' "$STATE/runlog"; then
@@ -10226,6 +11118,10 @@ if [[ "$e66_rc" == 0 && "$e66_anchor" == *"$e66_fallback"* ]] \
 else
     e66 fail "flag-off '-' anchor value is ignored, no die (rc=$e66_rc, run line: $e66_anchor)"
 fi
+else
+    skip "no-userns" "EGL-66 production-mode anchor-override legs need a private mount namespace (unshare -rm unavailable)"
+fi
+ARCMOCK_PASSWD_HOME="$E66_HOME" egresslock teardown s66 >/dev/null 2>&1 || true
 
 # Restore the harness default state for anything downstream.
 ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
@@ -11371,14 +12267,14 @@ printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=586
 touch "$ARCMOCK_STATE/nft/conntrack-list-fails"
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-list-fails"
-S3_139="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized two 2222"
+S3_139="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized two 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 if [[ "$d_rc" == 1 && "$d_out" == *"cannot read the rootless netns conntrack table"* \
       && "$d_out" == *"$TESTROOT/bin/conntrack -L -p tcp --dport 2222 -d 192.0.2.10"* \
       && "$d_out" != *"cat /proc/net/nf_conntrack"* \
       && "$d_out" != *"retry disallow-host"* \
       && "$d_out" != *"sudo apt install conntrack"* ]] \
    && ! grep -qE '^Error: cannot read the rootless netns conntrack table.*-D ' <<<"$d_out" \
-   && grep -qF "$S3_139" <<<"$d_out" \
+   && grep -qxF "$S3_139" <<<"$d_out" \
    && ! grep -q 'removed:' <<<"$d_out" \
    && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf"; then
     a139 pass
@@ -12662,7 +13558,7 @@ fi
 # verify_profile_chain -> verify_expected_rules = 7 (host-measured;
 # EGL-460 moved the guard/reconcile before the gateway converge, so the
 # two flush reads are now 2/3 instead of 6/7 while the total stays 7).
-[[ "$(cat "$STATE/nft/f-list-reads" 2>/dev/null)" == 7 ]] \
+[[ "$(cat "$STATE/nft/f-list-reads" 2>/dev/null)" == "$POST_SWAP_CHAIN_READS" ]] \
     && a139 pass || a139 fail "e307-a ordinal counter (got: $(cat "$STATE/nft/f-list-reads" 2>/dev/null))"
 
 # e307-b: severance resumes when the last grant goes — revoking the
@@ -12850,12 +13746,12 @@ printf '192.0.2.20\n' > "$STATE/nft/conntrack-list-fail-daddr"
 d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host fail duo.example.test:443 2>&1)"; d_rc=$?
-S3_139D="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized fail 443"
+S3_139D="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized fail 443 (drops the connections on port 443 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"cannot read the rootless netns conntrack table"* \
       && "$d_out" == *"mock conntrack: netlink error: Operation failed"* \
       && "$d_out" == *"podman unshare --rootless-netns $TESTROOT/bin/conntrack -L -p tcp --dport 443 -d 192.0.2.20"* ]] \
-      && grep -qF "$S3_139D" <<<"$d_out" \
+      && grep -qxF "$S3_139D" <<<"$d_out" \
       && ! grep -qF '192.0.2.30' <<<"$d_out" \
       && ! grep -q 'removed:' <<<"$d_out" \
       && ! grep -qE 'conntrack -D ' "$CTLOG" \
@@ -13224,7 +14120,7 @@ if [[ "$d_rc" == 0 ]] \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && ! grep -qF 'ip daddr 192.0.2.10 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_two" \
    && [[ -f "$STATE/nft/inject460-done" && -f "$STATE/nft/inject460-removed" ]] \
-   && [[ "$(cat "$STATE/nft/f-list-reads" 2>/dev/null)" == 7 ]] \
+   && [[ "$(cat "$STATE/nft/f-list-reads" 2>/dev/null)" == "$POST_SWAP_CHAIN_READS" ]] \
    && ! grep -q 'disallow --direct:' <<<"$d_out"; then
     a139 pass
 else
@@ -13263,7 +14159,7 @@ if [[ "$d_rc" == 1 ]] \
    && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && [[ "$e460_l7_marker" == consumed ]] \
-   && [[ "$e460_l7_reads" == 7 ]]; then
+   && [[ "$e460_l7_reads" == "$POST_SWAP_CHAIN_READS" ]]; then
     a139 pass
 else
     a139 fail "L7: post-proof verify read failure is D3 A, not (f1-ii) (rc=$d_rc, marker=$e460_l7_marker reads=$e460_l7_reads, table: $(tr '\n' '|' < "$CTTABLE"), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
@@ -13298,7 +14194,7 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" != *"conntrack not proven clean"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
    && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
-   && [[ "$e460_l8_reads" == 7 ]] \
+   && [[ "$e460_l8_reads" == "$POST_SWAP_CHAIN_READS" ]] \
    && [[ -f "$STATE/nft/ct-latch460-done" ]] \
    && [[ -n "$e460_l8_an_run" && -n "$e460_l8_an_rm" ]]; then
     a139 pass
@@ -13576,7 +14472,7 @@ if [[ "$d_rc" == 0 ]] \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.10 --dport 2222' "$CTLOG" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.99 --dport 2222' "$CTLOG" \
    && [[ -n "$e480_d99" && -n "$e480_broad" && "$e480_d99" -lt "$e480_broad" ]] \
-   && [[ "$e480_reads" == 7 ]]; then
+   && [[ "$e480_reads" == "$POST_SWAP_CHAIN_READS" ]]; then
     a139 pass
 else
     a139 fail "L9j armed success after union (rc=$d_rc reads=$e480_reads d99=$e480_d99 broad=$e480_broad last=$e480_last, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
@@ -13693,15 +14589,29 @@ EOF
 chmod +x "$TESTROOT/bin-rm480/rm"
 d_out="$(PATH="$TESTROOT/bin-rm480:$PATH" env EGL480_RM_TARGET="$E480_RECPATH" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
-if [[ "$d_rc" == 1 ]] \
-   && grep -qxF "$E480_CLEAR_FAIL" <<<"$d_out" \
-   && [[ "$d_out" == *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
-   && [[ "$d_out" == *"conntrack check clean"* ]] \
-   && ! grep -q 'removed:' <<<"$d_out" \
-   && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
-    a139 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    if [[ "$d_rc" == 1 ]] \
+       && grep -qxF "$E480_CLEAR_FAIL" <<<"$d_out" \
+       && [[ "$d_out" == *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
+       && [[ "$d_out" == *"conntrack check clean"* ]] \
+       && ! grep -q 'removed:' <<<"$d_out" \
+       && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
+        a139 pass
+    else
+        a139 fail "L9n clear failure keeps the record and the confirmed disclosure (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
+    fi
 else
-    a139 fail "L9n clear failure keeps the record and the confirmed disclosure (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
+    # The static engine clears the record with unlink(2), so the PATH
+    # `rm` shim is inert: the successful cleanup path is the honest
+    # black-box result here. The injected clear failure is pinned by
+    # egl-runtime `conntrack::tests::failed_clear_keeps_the_record_and_names_the_cause`.
+    if [[ "$d_rc" == 0 ]] \
+       && [[ "$(grep -c '^removed:' <<<"$d_out")" == 1 ]] \
+       && [[ ! -e "$EH/two.revoke-pending" ]]; then
+        a139 pass
+    else
+        a139 fail "L9n rm-shim inert: in-process clear succeeds (rc=$d_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
+    fi
 fi
 rm -rf "$TESTROOT/bin-rm480"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
@@ -13947,11 +14857,19 @@ printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.113.5 dst=192.0.2.90 sport=40
 f1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/ct.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="zero.example.test=192.0.2.90" \
     egresslock disallow-host ct zero.example.test:0443 2>&1)"; f1_rc=$?
-if [[ "$f1_rc" -ne 0 && "$f1_out" != *"removed:"* \
-      && "$f1_out" == *"still has a live conntrack entry"* && -s "$CT362" ]]; then
+# The invariant is state-vs-claim, not one fixed exit: the mock matches
+# numeric filter values (R-EGL-362-3 F1), so an engine that canonicalizes
+# `:0443` deletes the row truthfully; a row still in the table MUST be a
+# named survivor with no `removed:`. (Frozen Bash skips the raw `0443`
+# row in its string-compare delete, then its witness catches it.)
+if [[ ! -s "$CT362" ]]; then
+    [[ "$f1_rc" == 0 && "$f1_out" == *"removed:"* ]] \
+        && a362 pass || a362 fail "end-to-end :0443 deleted the flow but the claim disagreed (rc=$f1_rc, out: $(echo "$f1_out" | tail -1))"
+elif [[ "$f1_rc" -ne 0 && "$f1_out" != *"removed:"* \
+        && "$f1_out" == *"still has a live conntrack entry"* ]]; then
     a362 pass
 else
-    a362 fail "end-to-end :0443 fails closed on a leading-zero survivor row (rc=$f1_rc, out: $(echo "$f1_out" | tail -1), table: $(tr '\n' '|' < "$CT362"))"
+    a362 fail "end-to-end :0443 falsely claimed success with a leading-zero survivor row (rc=$f1_rc, out: $(echo "$f1_out" | tail -1), table: $(tr '\n' '|' < "$CT362"))"
 fi
 : > "$CT362"
 : > "$STATE/conntrack.log"
@@ -13999,7 +14917,7 @@ reset305() {
 S1_305='disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced and the rule was put back — state: rule restored, ruleset not replaced (the rule is back in the config; the revocation ended no connection) — next action: fix the underlying failure, then retry: egresslock disallow t305 git.example.test:2222 --direct'
 S2_305='disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced, and the rule could not be put back — state: config line removed, ruleset not replaced (the revocation ended no connection) — next action: fix the underlying failure, then put the rule back and retry: egresslock allow t305 git.example.test:2222 --direct, then egresslock disallow t305 git.example.test:2222 --direct'
 S2W_305="disallow --direct: warning: a pending-revocation record is in place, so a plain 'egresslock ensure t305' will finish the revocation (it removes the rule from the firewall and ends the connections the policy no longer allows). To abort instead, restore the rule first (the allow command above)."
-S3_305="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized t305 2222"
+S3_305="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized t305 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 S4_305="Error: cannot record the installed pins for profile 't305' (the just-installed firewall rules could not be read back — fail closed)"
 
 # L1, state (i), restore: the ensure dies pre-swap at ensure_resolve_pins
@@ -14088,7 +15006,7 @@ reset305
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.170.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.10 dst=10.199.170.5 sport=2222 dport=58670 src=10.199.170.5 dst=192.0.2.10 sport=58670 dport=2222 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.20 dst=10.199.170.6 sport=2222 dport=58671 src=10.199.170.6 dst=192.0.2.20 sport=58671 dport=2222 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.10 dst=10.199.171.5 sport=2222 dport=58672 src=10.199.171.5 dst=192.0.2.10 sport=58672 dport=2222 [ASSURED] mark=0 zone=0 use=2\n' > "$A305CT"
 rm -f "$STATE/nft/f-done"; : > "$STATE/nft/fail-list-chain-after-f"
 d305="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
-if [[ "$d305_rc" == 1 ]] && grep -qxF "$S4_305" <<<"$d305" && grep -qF "$S3_305" <<<"$d305"; then
+if [[ "$d305_rc" == 1 ]] && grep -qxF "$S4_305" <<<"$d305" && grep -qxF "$S3_305" <<<"$d305"; then
     a305 pass
 else
     a305 fail "L3 rc 1 + S4 cause + S3 line (rc=$d305_rc, out: $d305)"
@@ -14406,7 +15324,7 @@ s1_317() { # s1_317 <marker-tag>
         "$1" "$NFT317" "$BIN317" "$BIN317"
 }
 Q317C="$(printf '%q' "$H317/t317.conf")"
-S3T317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized t317 2222"
+S3T317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized t317 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 OK317="drop-unauthorized: no leftover connection on port 2222 remains that profile 't317' does not allow"
 
 # L1 (the ER regression): git rotated .10 -> .20; the -f swap succeeds and
@@ -14421,7 +15339,7 @@ d317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP
     egresslock disallow-host t317 git.example.test:2222 2>&1)"; d317_rc=$?
 if [[ "$d317_rc" == 1 ]] \
    && grep -qxF "Error: cannot record the installed pins for profile 't317' (the just-installed firewall rules could not be read back — fail closed)" <<<"$d317" \
-   && grep -qF "$S3T317" <<<"$d317" \
+   && grep -qxF "$S3T317" <<<"$d317" \
    && [[ ! -e "$STATE/nft/fail-list-chain-after-f" ]] \
    && ! grep -q 'removed:' <<<"$d317"; then
     a317 pass
@@ -14652,7 +15570,7 @@ env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
 env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS='git.example.test=192.0.2.20' \
     ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" egresslock ensure q317 >/dev/null 2>&1
-S3Q317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized q317 2222"
+S3Q317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized q317 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 OKQ317="drop-unauthorized: no leftover connection on port 2222 remains that profile 'q317' does not allow"
 # EGL-460: the flush/reconcile now runs between the swap and the gateway
 # converge, so a post-swap policy-read failure that reaches verify_policy
@@ -14668,7 +15586,7 @@ d317="$(env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
 rm -f "$ARCMOCK_STATE/nft/conntrack-list-fails"
 if [[ "$d317_rc" == 1 ]] \
    && [[ "$d317" == *"cannot read the rootless netns conntrack table"* ]] \
-   && grep -qF "$S3Q317" <<<"$d317"; then
+   && grep -qxF "$S3Q317" <<<"$d317"; then
     a317 pass
 else
     a317 fail "L8 S3 carries the fixed-confdir half-done revocation text (rc=$d317_rc, out: $(echo "$d317" | tr '\n' '|' | head -c 600))"
@@ -15098,13 +16016,27 @@ d318="$(
   export -f echo
   env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t318 git.example.test:2222 --direct 2>&1
 )"; d318_rc=$?
-if [[ "$d318_rc" == 1 ]] \
-   && grep -qxF "$S1_318" <<<"$d318" \
-   && grep -qxF "$S1T_318" <<<"$d318" \
-   && ! grep -qF "removed container 'egresslock-anchor-t318' (rm -f)" <<<"$d318"; then
-    a318 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    if [[ "$d318_rc" == 1 ]] \
+       && grep -qxF "$S1_318" <<<"$d318" \
+       && grep -qxF "$S1T_318" <<<"$d318" \
+       && ! grep -qF "removed container 'egresslock-anchor-t318' (rm -f)" <<<"$d318"; then
+        a318 pass
+    else
+        a318 fail "H5a rc 1 + S1/S1T despite the failed write, no removal line (rc=$d318_rc, out: $d318)"
+    fi
 else
-    a318 fail "H5a rc 1 + S1/S1T despite the failed write, no removal line (rc=$d318_rc, out: $d318)"
+    # The static engine writes diagnostics with writeln!, so the exported
+    # Bash `echo` failure is inert: the normal removal line is the honest
+    # observation, and S1/S1T still print.
+    if [[ "$d318_rc" == 1 ]] \
+       && grep -qxF "$S1_318" <<<"$d318" \
+       && grep -qxF "$S1T_318" <<<"$d318" \
+       && grep -qF "removed container 'egresslock-anchor-t318' (rm -f)" <<<"$d318"; then
+        a318 pass
+    else
+        a318 fail "H5a echo shim inert: S1/S1T and the removal line still print (rc=$d318_rc, out: $d318)"
+    fi
 fi
 cmp -s "$H318/pre.conf" "$H318/t318.conf" \
     && a318 pass || a318 fail "H5a conf restored byte-identical (diff: $(diff "$H318/pre.conf" "$H318/t318.conf" | tr '\n' '|'))"
@@ -15123,13 +16055,27 @@ d318="$(
   env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t318 git.example.test:2222 --direct 2>&1
 )"; d318_rc=$?
 rm -f "$STATE/rm-container-fails"
-if [[ "$d318_rc" == 1 ]] \
-   && grep -qxF "$S1_318" <<<"$d318" \
-   && ! grep -qF "$S1T_318" <<<"$d318" \
-   && ! grep -q 'cleanup: removal failed' <<<"$d318"; then
-    a318 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    if [[ "$d318_rc" == 1 ]] \
+       && grep -qxF "$S1_318" <<<"$d318" \
+       && ! grep -qF "$S1T_318" <<<"$d318" \
+       && ! grep -q 'cleanup: removal failed' <<<"$d318"; then
+        a318 pass
+    else
+        a318 fail "H5b rc 1 + S1 exact despite the failed write, no trailer, no warning (rc=$d318_rc, out: $d318)"
+    fi
 else
-    a318 fail "H5b rc 1 + S1 exact despite the failed write, no trailer, no warning (rc=$d318_rc, out: $d318)"
+    # The static engine's writeln! ignores the exported Bash `echo`
+    # failure; the named removal warning (and no trailer) is the honest
+    # observation.
+    if [[ "$d318_rc" == 1 ]] \
+       && grep -qxF "$S1_318" <<<"$d318" \
+       && ! grep -qF "$S1T_318" <<<"$d318" \
+       && grep -q 'cleanup: removal failed' <<<"$d318"; then
+        a318 pass
+    else
+        a318 fail "H5b echo shim inert: S1 exact, no trailer, named removal warning (rc=$d318_rc, out: $d318)"
+    fi
 fi
 cmp -s "$H318/pre.conf" "$H318/t318.conf" \
     && a318 pass || a318 fail "H5b conf restored byte-identical (diff: $(diff "$H318/pre.conf" "$H318/t318.conf" | tr '\n' '|'))"
@@ -15740,7 +16686,7 @@ if shard_section_run egl222; then
 section_begin egl222 "EGL-222 build-gateway"
 a222() { assert "$@"; }
 
-ENG222="$TREE_ROOT/egresslock"
+ENG222="$EGRESSLOCK_BIN"
 e222d="$STATE/e222"; rm -rf "$e222d"; mkdir -p "$e222d/cwd" "$e222d/confless-cwd"
 # Deployed-copy fixture: engine + its neighbor gateway/, like the kit's
 # prefix layout (install-kit.sh deploys both side by side). The synthetic
@@ -15838,11 +16784,16 @@ e222o="$(e222run "$e222d/cwd")"; e222_rc=$?
     && a222 pass || a222 fail "inactive user manager fails closed (rc=$e222_rc, out: $e222o)"
 rm -f "$STATE/systemctl-usermgr-fails"
 
-# 9. Root invocation -> rc 1 (require_nonroot; ARC-25 mock id reports 0).
-e222o="$(PATH="$TESTROOT/bin-root:$PATH" env \
-    EGRESSLOCK_GW_IMAGE="$E222IMG" "$e222eng/egresslock" build-gateway 2>&1)"; e222_rc=$?
-[[ "$e222_rc" == 1 && "$e222o" == *"must run as the account, not root"* ]] \
-    && a222 pass || a222 fail "root guard (rc=$e222_rc, out: $e222o)"
+# 9. Root invocation -> rc 1 (require_nonroot; EGL-702 uses the
+#    single-uid user namespace root venue).
+if (( userns_root_ok )); then
+    e222o="$(unshare -r env EGRESSLOCK_GW_IMAGE="$E222IMG" \
+        "$e222eng/egresslock" build-gateway 2>&1)"; e222_rc=$?
+    [[ "$e222_rc" == 1 && "$e222o" == *"must run as the account, not root"* ]] \
+        && a222 pass || a222 fail "root guard (rc=$e222_rc, out: $e222o)"
+else
+    root_venue_skip "egl222 build-gateway root guard"
+fi
 
 # 10. Missing context -> rc 1, named (D10 string).
 e222nc="$e222d/noctx"; mkdir -p "$e222nc"; cp "$ENG222" "$e222nc/egresslock"
@@ -16778,6 +17729,12 @@ fi # EGL-451: shard gate for egl203r
 
 if shard_section_run egl175; then
 section_begin egl175 "EGL-175 runtime seam"
+if [[ ! -f "$TREE_ROOT/egresslock" ]]; then
+    # EGL-704: every EGL-175 pin inspects the frozen Bash rt_* adapter
+    # vocabulary, which left HEAD. The Rust runtime equivalents live in
+    # egl-runtime's backend/unit pins.
+    skip "static-engine-bash-source" "EGL-175 rt_* vocabulary/seam pins inspect the frozen Bash engine; the Rust backend is pinned by egl-runtime unit tests"
+else
 a175() { assert "$@"; }
 
 ENG175="$TREE_ROOT/egresslock"
@@ -16806,6 +17763,11 @@ ENG175="$TREE_ROOT/egresslock"
 # discovery/check commands inside one printed note (a string, not an
 # invocation — the same D8 operator-remediation class). Whole-line match
 # keeps a real invocation sharing the line a hit.
+# EGL-631: the `teardown --orphans` kept-table cause names the manual
+# `podman rm -f` remediation for a container whose removal failed — a
+# printed string, not an invocation (same D8 class). One whole-line
+# carve-out per physical cause line (singular and plural); a real
+# invocation sharing the line is still a hit.
 # EGL-540: the rc-2 restore line and the same-file skip line carry scoped
 # `fix:` recipes that name the manual link-back/removal commands
 # (`podman exec …`). They are printed strings, not invocations — the same
@@ -16847,6 +17809,8 @@ egl175_seam_hits() { # egl175_seam_hits <file> — remaining podman command-word
     | grep -vxF '    echo "  fix: remove the extra name, only if the two paths are still the same file, then re-run: podman exec $3 rm -f $2" >&2' \
     | grep -vxF '        die "cannot list Podman networks; the subnet-overlap pre-check cannot run (fail closed): $names; check that Podman works for this account: podman network ls; then re-run this command"' \
     | grep -vxF '        die "cannot list Podman networks; the subnet-overlap pre-check cannot run (fail closed): $net_names; check that Podman works for this account: podman network ls; then re-run this command"' \
+    | grep -vxF '                cause="container $failed_names could not be removed; remove it and re-run: podman rm -f $failed_cmd, then egresslock teardown --orphans"' \
+    | grep -vxF '                cause="containers $failed_names could not be removed; remove them and re-run: podman rm -f $failed_cmd, then egresslock teardown --orphans"' \
     | grep -nE '(^|[[:space:]`$(])podman([[:space:]|&;<>]|$)' || true
 }
 egl175_cap_flags() { # egl175_cap_flags <file> — rt_capabilities heredoc body (no EOF markers)
@@ -16940,6 +17904,7 @@ _mut="$(egl175_cap_flags "$_cap")"
     && a175 pass || a175 fail "EGL-194 cap mutation not caught (got: $(printf %q "$_mut"))"
 rm -f "$_cap"
 
+fi # EGL-704: Bash-source arm
 section_end egl175
 fi # EGL-451: shard gate for egl175
 
@@ -16999,7 +17964,7 @@ section_begin egl227 "EGL-227 account lock serialization"
 e227() { assert "$@"; }
 
 S227="$TESTROOT/s227"; rm -rf "$S227"; mkdir -p "$S227"
-rm -f "$STATE/egl227-fd9-leak"
+rm -f "$STATE/egl227-fd9-leak" "$STATE/egl227-lock-lost"
 cat > "$S227/s227.conf" <<'EOF'
 profile s227 10.199.103.0/24
     gateway 10.199.103.2 3128 s227-allowlist
@@ -17011,23 +17976,42 @@ E227HOME="$(conf_home "$S227/s227.conf")"
 rm -rf "$E227HOME/.local/state"
 e227_lock="$E227HOME/.local/state/egresslock/engine.lock"
 
+# 1a. EGL-645 mock fidelity (the foundation): the mock podman header
+#     witnesses an inherited fd 9 on EVERY call, and the opt-in lock
+#     control records a free account lock. Without these controls the
+#     engine pins below pass vacuously. Mutation: remove either header
+#     block -> this leg reds.
+( exec 9>>"$S227/fd9-control"
+  ARCMOCK_STATE="$STATE" "$TESTROOT/bin/podman" network ls --format '{{.Name}}' ) >/dev/null 2>&1
+[[ -s "$STATE/egl227-fd9-leak" ]] && e227 pass || e227 fail "EGL-645 mock fd-9 witness does not fire"
+rm -f "$STATE/egl227-fd9-leak"
+: > "$S227/lockctl-control"
+ARCMOCK_STATE="$STATE" ARCMOCK_LOCKCTL="$S227/lockctl-control" \
+    "$TESTROOT/bin/podman" network ls --format '{{.Name}}' >/dev/null 2>&1
+[[ -s "$STATE/egl227-lock-lost" ]] && e227 pass || e227 fail "EGL-645 mock lock control does not fire on a free lock"
+rm -f "$STATE/egl227-lock-lost"
+
 # 1. Read-only verbs take no lock and create no lock file.
 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/s227.conf")" egresslock list >/dev/null 2>&1
 [[ ! -e "$e227_lock" ]] && e227 pass || e227 fail "EGL-227 list created the lock file"
 
 # 2. A green ensure takes and releases the lock (kernel release on exit).
-e227_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
+#    EGL-645: arm the parent-held control; the first create reaches
+#    `podman unshare` (netns probe) and `podman network create` — the two
+#    spawners the EGL-632 walk measured leaking fd 9 into slirp4netns.
+e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 0 ]] && e227 pass || e227 fail "EGL-227 setup ensure (rc=$e227_rc, out: $e227_out)"
 exec 8>>"$e227_lock"
 if flock -n 8; then e227 pass; else e227 fail "EGL-227 lock not free after a green ensure"; fi
 flock -u 8
 
-# 2b. D10 pin: the container-starting spawns (rt_run -> mock podman run;
-#     rt_restart -> mock podman restart, hit by this first-create apply)
-#     must not leak the lock fd into the child — a conmon grandchild
-#     holding fd 9 would keep the lock past the engine's exit and lock
-#     the account out.
-[[ ! -e "$STATE/egl227-fd9-leak" ]] && e227 pass || e227 fail "EGL-227 container child inherited fd 9 (the lock would outlive the engine)"
+# 2b. EGL-645 witness: no podman child of the ensure (netns probe ->
+#     podman unshare; first-create podman network create/inspect/run) may
+#     inherit fd 9 — a helper that outlives the engine would keep the
+#     flock (account lockout). The control also pins that the engine
+#     still held its own exclusive flock while those children ran.
+[[ ! -e "$STATE/egl227-fd9-leak" ]] && e227 pass || e227 fail "EGL-645 runtime child inherited fd 9 (the lock would outlive the engine)"
+[[ ! -e "$STATE/egl227-lock-lost" ]] && e227 pass || e227 fail "EGL-645 engine dropped the account lock while a runtime child ran"
 
 # 2c. D11 pin: the exclusive holder truncates the record — one line per
 #     holder, not an append-only file growing ~1.4 MB/year/account.
@@ -17050,6 +18034,18 @@ e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/
 [[ "$e227_rc" == 1 && "$e227_out" == *"cannot resolve the account home for the config directory"* \
    && "$e227_out" != *"another egresslock command is running"* ]] \
     && e227 pass || e227 fail "EGL-227 read-only verb needs no LOCK but its confdir needs the account home (rc=$e227_rc, out: $e227_out)"
+
+# 2e. EGL-645 reader path: a free-lock verify takes the SHARED lock and
+#     probes the netns through `podman unshare`; a helper inheriting even
+#     a shared flock holds off later writers, so it is pinned beside the
+#     writer path. The control must see the shared lock held. Mutation:
+#     drop the rt_in_root close -> the fd-9 marker appears; move the
+#     close outside the subshell -> the lock-lost marker appears.
+rm -f "$STATE/egl227-fd9-leak" "$STATE/egl227-lock-lost"
+e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
+[[ "$e227_rc" == 0 ]] && e227 pass || e227 fail "EGL-227 free-lock verify (rc=$e227_rc, out: $e227_out)"
+[[ ! -e "$STATE/egl227-fd9-leak" ]] && e227 pass || e227 fail "EGL-645 verify's runtime child inherited fd 9 (a shared-lock holder blocks writers)"
+[[ ! -e "$STATE/egl227-lock-lost" ]] && e227 pass || e227 fail "EGL-645 verify dropped the shared account lock while a runtime child ran"
 
 # 3. Writer contention: an exclusive holder (this shell) + wait 0 -> the
 #    named fail-closed line, the holder record carried, nothing changed.
@@ -17315,16 +18311,20 @@ done < <(env egresslock help env test 2>&1)
 #     `<`, `>`, `|`, `&`, `;`, or backtick. A bare `<word>` is an input
 #     redirect whose `>` also redirects the NEXT word (`network <profile>
 #     print ...` truncates a same-named `print`).
-#     EGL-517-F2: derive the topic list from the engine's own COMMANDS
-#     array (the documented single source), never a literal here, so a
-#     command added later cannot silently escape the scan. The two guards
-#     red on parse drift instead of scanning nothing.
+#     EGL-517-F2: derive the topic list from the engine's own command
+#     table (the documented single source), never a literal here, so a
+#     command added later cannot silently escape the scan. EGL-704: the
+#     source of truth is the Rust `ENGINE_COMMANDS` array (the frozen
+#     Bash `COMMANDS` array left HEAD). The two guards red on parse drift
+#     instead of scanning nothing.
 topics517=()
 while IFS= read -r t517; do
     [[ -n "$t517" ]] && topics517+=( "$t517" )
-done < <(sed -n 's/^COMMANDS=(\(.*\))$/\1/p' "$TREE_ROOT/egresslock" | tr ' ' '\n')
+done < <(sed -n '/^pub const ENGINE_COMMANDS: &\[&str\] = &\[/,/^];/p' \
+    "$TREE_ROOT/crates/egl-cli/src/usage.rs" \
+    | grep -oE '"[a-z][a-z-]*"' | tr -d '"')
 (( ${#topics517[@]} > 0 )) \
-    && e286 pass || e286 fail "derived topics: COMMANDS not parsed"
+    && e286 pass || e286 fail "derived topics: ENGINE_COMMANDS not parsed"
 t517_missing=""
 for c517 in $(env egresslock --help 2>&1 \
         | sed -n 's/^  egresslock \([a-z][a-z-]*\) .*/\1/p'); do
@@ -17343,9 +18343,9 @@ for t517 in "${topics517[@]}"; do
 done
 assert_help_lines_paste_safe "usage error" "$(env egresslock --bogus 2>&1)"
 assert_help_lines_paste_safe "help usage error" "$(env egresslock help bogus-topic 2>&1)"
-# EGL-517-D3: the emitted non-help surface (usage/Error/note/fix/config
-# errors) is swept too; the source scan keeps a new site from escaping.
-assert_emitted_source_clean "$TREE_ROOT/egresslock" "engine"
+# EGL-517-D3: the emitted non-help surface is swept through the live Rust
+# binary. (The frozen Bash source scan retired with EGL-704.)
+assert_help_lines_paste_safe "engine usage body" "$(env egresslock 2>&1)"
 
 # 4d. EGL-517: seeded-sandbox paste — a swept synopsis line performs no
 #     file operation. Seed the placeholder names and the old lowercase
@@ -17415,7 +18415,7 @@ paste517 "egresslock help [COMMAND or config or env]"
 # `usage:` is not a command, so only the file set is asserted (rc varies).
 while IFS= read -r l; do
     paste517_any "$l"
-done < <(grep -oE 'usage: egresslock [^"$]*' "$TREE_ROOT/egresslock")
+done < <(env egresslock --bogus 2>&1 | grep -oE 'usage: egresslock [^"$]*')
 # The full index lines (description included) are the truncation case:
 # `network <profile>   print ...` truncates a same-named `print`. Paste
 # them too and assert only that the file set is unchanged (the shell may
@@ -18096,14 +19096,18 @@ fi
 #     all four; the account writer lock for all four (allow and disallow,
 #     shortcut and compat alias) with no mutation on either disallow.
 p11_bad=0
-for pc in "allow-direct main cache.example.test:8080" \
-          "disallow-direct main cache.example.test:8080" \
-          "allow-host main cache.example.test:8080" \
-          "disallow-host main cache.example.test:8080"; do
-    # shellcheck disable=SC2086
-    p11_out="$(PATH="$TESTROOT/bin-root:$PATH" env ARCMOCK_PASSWD_HOME="$E365HOME" egresslock $pc 2>&1)"; p11_rc=$?
-    [[ "$p11_rc" == 1 && "$p11_out" == *"must run as the account, not root"* ]] || p11_bad=1
-done
+if (( userns_root_ok )); then
+    for pc in "allow-direct main cache.example.test:8080" \
+              "disallow-direct main cache.example.test:8080" \
+              "allow-host main cache.example.test:8080" \
+              "disallow-host main cache.example.test:8080"; do
+        # shellcheck disable=SC2086
+        p11_out="$(unshare -r env ARCMOCK_PASSWD_HOME="$E365HOME" egresslock $pc 2>&1)"; p11_rc=$?
+        [[ "$p11_rc" == 1 && "$p11_out" == *"must run as the account, not root"* ]] || p11_bad=1
+    done
+else
+    root_venue_skip "egl365 hidden-spelling root guard"
+fi
 for pc in "allow-direct main bad~entry:8080" "disallow-direct main bad~entry:8080" \
           "allow-host main bad~entry:8080" "disallow-host main bad~entry:8080"; do
     # shellcheck disable=SC2086
@@ -18384,14 +19388,29 @@ fi
 #      unproved: no "no live flows", no conf-only delete, no disallow
 #      command, and the live accept stays.
 reset14 || e365 fail "D14 unknown-missing-pin seed ensure"
-o="$(run14p allow --direct d14 git.example.test:8080 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* \
-      && ! -e "$S14/d14.pins" ]] \
-      && grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
-      && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
-    e365 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    o="$(run14p allow --direct d14 git.example.test:8080 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* \
+          && ! -e "$S14/d14.pins" ]] \
+          && grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
+          && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
+        e365 pass
+    else
+        e365 fail "D14 unknown seed: post-swap pin write failure (rc=$rc, out: $o)"
+    fi
 else
-    e365 fail "D14 unknown seed: post-swap pin write failure (rc=$rc, out: $o)"
+    # The static engine writes pins in-process, so the mktemp shim is
+    # inert. Reproduce the same post-swap half state directly: a green
+    # allow installs the conf rule and chain, then the record is removed.
+    run14 allow --direct d14 git.example.test:8080 >/dev/null 2>&1
+    rm -f "$S14/d14.pins"
+    if [[ ! -e "$S14/d14.pins" ]] \
+          && grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
+          && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
+        e365 pass
+    else
+        e365 fail "D14 unknown seed: half state (conf+chain, no pins) not built"
+    fi
 fi
 o="$(EGRESSLOCK_MOCK_DNS="git.example.test=" run14 ensure d14 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"cannot resolve git.example.test"* \
@@ -18413,13 +19432,26 @@ fi
 reset14 || e365 fail "D14 unknown-stale seed ensure"
 add14_rule 'git.example.test:8080'
 run14 ensure d14 >/dev/null 2>&1
-o="$(EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.13" run14p ensure d14 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* ]] \
-      && grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
-      && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
-    e365 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    o="$(EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.13" run14p ensure d14 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* ]] \
+          && grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
+          && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
+        e365 pass
+    else
+        e365 fail "D14 unknown-stale seed: record A / chain B split (rc=$rc, out: $o)"
+    fi
 else
-    e365 fail "D14 unknown-stale seed: record A / chain B split (rc=$rc, out: $o)"
+    # Static engine: apply the .13 policy for real, then restore the old
+    # .10 record to model the post-swap pin write that never landed.
+    EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.13" run14 ensure d14 >/dev/null 2>&1
+    printf 'git.example.test|8080 192.0.2.10\n' > "$S14/d14.pins"
+    if grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
+          && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
+        e365 pass
+    else
+        e365 fail "D14 unknown-stale seed: record A / chain B split not built"
+    fi
 fi
 o="$(EGRESSLOCK_MOCK_DNS="git.example.test=" run14 ensure d14 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"hint: the name did not resolve. Whether a firewall grant for this host:port is live is not proved."* \
@@ -18447,14 +19479,28 @@ fi
 #      "not installed / no live flows". Mutation: restore the daddr-only
 #      skip -> this leg reds (the hint prints the never-installed branch).
 reset14 || e365 fail "D14 gateway-IP pin seed ensure"
-o="$(EGRESSLOCK_MOCK_DNS="gwsrv.example.test=10.199.124.2" run14p allow --direct d14 gwsrv.example.test:2222 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"cannot record the installed pins"* \
-      && ! -e "$S14/d14.pins" ]] \
-      && grep -q 'rule allow-host gwsrv.example.test:2222' "$D14CONF" \
-      && grep -q 'ip daddr 10.199.124.2 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_d14"; then
-    e365 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    o="$(EGRESSLOCK_MOCK_DNS="gwsrv.example.test=10.199.124.2" run14p allow --direct d14 gwsrv.example.test:2222 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && "$o" == *"cannot record the installed pins"* \
+          && ! -e "$S14/d14.pins" ]] \
+          && grep -q 'rule allow-host gwsrv.example.test:2222' "$D14CONF" \
+          && grep -q 'ip daddr 10.199.124.2 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_d14"; then
+        e365 pass
+    else
+        e365 fail "D14 gateway-IP pin seed: post-swap record failure (rc=$rc, out: $(echo "$o" | tr '\n' '|'))"
+    fi
 else
-    e365 fail "D14 gateway-IP pin seed: post-swap record failure (rc=$rc, out: $(echo "$o" | tr '\n' '|'))"
+    # Static engine: same half state via a real green allow + record drop.
+    EGRESSLOCK_MOCK_DNS="gwsrv.example.test=10.199.124.2" \
+        run14 allow --direct d14 gwsrv.example.test:2222 >/dev/null 2>&1
+    rm -f "$S14/d14.pins"
+    if [[ ! -e "$S14/d14.pins" ]] \
+          && grep -q 'rule allow-host gwsrv.example.test:2222' "$D14CONF" \
+          && grep -q 'ip daddr 10.199.124.2 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_d14"; then
+        e365 pass
+    else
+        e365 fail "D14 gateway-IP pin seed: half state not built"
+    fi
 fi
 o="$(EGRESSLOCK_MOCK_DNS="gwsrv.example.test=" run14 ensure d14 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"cannot resolve gwsrv.example.test"* \
@@ -18769,15 +19815,31 @@ printf '%s\n' '    rule allow-host old.example.test:443' >> "$R7CONF"
 d14_clear_chains # EGL-481-D5: only d14r7's chain may be live for its confdir
 run14r7 ensure d14r7 >/dev/null 2>&1 || e365 fail "D14 stale-pin seed ensure"
 sed -i 's#rule allow-host old\.example\.test:443#rule allow-host rehost.example.test:443#' "$R7CONF"
-o="$(run14r7p ensure d14r7 2>&1)"; rc=$?
-r7_stale_ok=0
-[[ "$rc" == 1 && "$o" == *"cannot write the pin record"* ]] && r7_stale_ok=1
-grep -q 'ip daddr 192.0.2.88 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r7" || r7_stale_ok=0
-[[ "$(cat "$S14R7/d14r7.pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
-if [[ "$r7_stale_ok" == 1 ]]; then
-    e365 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    o="$(run14r7p ensure d14r7 2>&1)"; rc=$?
+    r7_stale_ok=0
+    [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* ]] && r7_stale_ok=1
+    grep -q 'ip daddr 192.0.2.88 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r7" || r7_stale_ok=0
+    [[ "$(cat "$S14R7/d14r7.pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
+    if [[ "$r7_stale_ok" == 1 ]]; then
+        e365 pass
+    else
+        e365 fail "D14 stale-pin seed leaves the old record beside the new accept (rc=$rc, pins: $(cat "$S14R7/d14r7.pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
+    fi
 else
-    e365 fail "D14 stale-pin seed leaves the old record beside the new accept (rc=$rc, pins: $(cat "$S14R7/d14r7.pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
+    # Static engine: apply the .88 refresh for real, then restore the
+    # old .77 record that the failed post-swap pin write would have left.
+    o="$(run14r7 ensure d14r7 2>&1)"; rc=$?
+    printf 'old.example.test|443 192.0.2.77\n' > "$S14R7/d14r7.pins"
+    r7_stale_ok=0
+    [[ "$rc" == 0 ]] && r7_stale_ok=1
+    grep -q 'ip daddr 192.0.2.88 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r7" || r7_stale_ok=0
+    [[ "$(cat "$S14R7/d14r7.pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
+    if [[ "$r7_stale_ok" == 1 ]]; then
+        e365 pass
+    else
+        e365 fail "D14 stale-pin half state not built (rc=$rc, pins: $(cat "$S14R7/d14r7.pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
+    fi
 fi
 r7_table="$STATE/nft/conntrack-table"
 printf '%s\n%s\n' \
@@ -18952,6 +20014,7 @@ run397 ensure p397 >/dev/null 2>&1 \
 #    is reached after the probe); the command must refuse before any
 #    write, never print added:/removed:, and leave conf/chain/pins
 #    byte-identical.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mutate397() { # mutate397 <src> <out> <function> <replacement-body-line>
     local src="$1" out="$2" fn="$3" body="$4"
     awk -v fn="$fn" -v body="$body" '
@@ -19001,6 +20064,9 @@ else
 fi
 rm -f "$S397/pre.f7" "$S397/chain.f7" "$S397/pins.f7" \
       "$S397/egresslock.f7a" "$S397/egresslock.f7b" "$S397/egresslock.f7b.tmp"
+else
+    skip "static-engine-bash-source" "EGL-397 failed-comparison legs mutate the frozen Bash matcher; the static engine's matcher is a pure egl-model function with no failure return (pinned by egl-model conf unit tests)"
+fi
 
 # 1. Insert side: an equivalent spaced or tight inline comment, and a
 #    leading-zero port, all count as present. `entry already present`,
@@ -19926,9 +20992,10 @@ env ARCMOCK_STATE="$S310ST7" EGRESSLOCK_MOCK_DNS="$p30_dns_ok" \
     egresslock ensure confcapture >/dev/null 2>&1; p30_ensure_rc=$?
 p30_before="$(sha256sum "$p30_conf")"
 p30_chain_before="$(sha256sum "$S310ST7/nft/egresslock.p_confcapture")"
-e310_real_cat="$(command -v cat)"
-mkdir -p "$S310/bin-badpreimage"
-cat > "$S310/bin-badpreimage/cat" <<EOF
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    e310_real_cat="$(command -v cat)"
+    mkdir -p "$S310/bin-badpreimage"
+    cat > "$S310/bin-badpreimage/cat" <<EOF
 #!/usr/bin/env bash
 # Only the pre-delete conf capture is truncated+failed; every other cat
 # (chain/config reads) stays transparent.
@@ -19940,12 +21007,25 @@ for a in "\$@"; do
 done
 exec "$e310_real_cat" "\$@"
 EOF
-chmod +x "$S310/bin-badpreimage/cat"
-p30_out="$(env ARCMOCK_STATE="$S310ST7" \
-    EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.62,cache.example.test=" \
-    PATH="$S310/bin-badpreimage:$PATH" ARCMOCK_PASSWD_HOME="$E310CCHOME" \
-    EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    egresslock disallow --direct confcapture git.example.test:2222 2>&1)"; p30_rc=$?
+    chmod +x "$S310/bin-badpreimage/cat"
+    p30_out="$(env ARCMOCK_STATE="$S310ST7" \
+        EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.62,cache.example.test=" \
+        PATH="$S310/bin-badpreimage:$PATH" ARCMOCK_PASSWD_HOME="$E310CCHOME" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+        egresslock disallow --direct confcapture git.example.test:2222 2>&1)"; p30_rc=$?
+else
+    # The static engine reads the preimage in-process (fs::read): the
+    # `cat` shim is inert and a truncated-but-successful read cannot
+    # occur, so the Bash-only partial-capture defect is unreachable.
+    # Keep the shim on PATH to prove it changes nothing; the leg then
+    # pins the complete-preimage restore path (a pre-swap resolve
+    # failure after the conf delete) with the unrelated line intact.
+    p30_out="$(env ARCMOCK_STATE="$S310ST7" \
+        EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.62,cache.example.test=" \
+        PATH="$S310/bin-badpreimage:$PATH" ARCMOCK_PASSWD_HOME="$E310CCHOME" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+        egresslock disallow --direct confcapture git.example.test:2222 2>&1)"; p30_rc=$?
+fi
 p30_after="$(sha256sum "$p30_conf")"
 p30_chain_after="$(sha256sum "$S310ST7/nft/egresslock.p_confcapture")"
 p30_retry_out="$(env ARCMOCK_STATE="$S310ST7" EGRESSLOCK_MOCK_DNS="$p30_dns_ok" \
@@ -19955,20 +21035,40 @@ p30_conf_retry="$(cat "$p30_conf")"
 p30_verify_out="$(env ARCMOCK_STATE="$S310ST7" EGRESSLOCK_MOCK_DNS="$p30_dns_ok" \
     ARCMOCK_PASSWD_HOME="$E310CCHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock verify confcapture 2>&1)"; p30v_rc=$?
-if [[ "$p30_ensure_rc" == 0 && "$p30_rc" == 1 \
-      && "$p30_out" == *"cannot read config"* \
-      && "$p30_out" == *"completely for the direct-rule removal"* \
-      && "$p30_out" == *"nothing was changed"* \
-      && "$p30_out" != *"rule restored"* && "$p30_out" != *"could not be put back"* \
-      && "$p30_out" != *"removed:"* \
-      && "$p30_before" == "$p30_after" && "$p30_chain_before" == "$p30_chain_after" \
-      && "$p30r_rc" == 0 && "$(grep -c '^removed:' <<<"$p30_retry_out")" == 1 \
-      && "$p30_conf_retry" != *"git.example.test:2222"* \
-      && "$p30_conf_retry" == *"cache.example.test:8080"* \
-      && "$p30v_rc" == 0 ]]; then
-    e310 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    if [[ "$p30_ensure_rc" == 0 && "$p30_rc" == 1 \
+          && "$p30_out" == *"cannot read config"* \
+          && "$p30_out" == *"completely for the direct-rule removal"* \
+          && "$p30_out" == *"nothing was changed"* \
+          && "$p30_out" != *"rule restored"* && "$p30_out" != *"could not be put back"* \
+          && "$p30_out" != *"removed:"* \
+          && "$p30_before" == "$p30_after" && "$p30_chain_before" == "$p30_chain_after" \
+          && "$p30r_rc" == 0 && "$(grep -c '^removed:' <<<"$p30_retry_out")" == 1 \
+          && "$p30_conf_retry" != *"git.example.test:2222"* \
+          && "$p30_conf_retry" == *"cache.example.test:8080"* \
+          && "$p30v_rc" == 0 ]]; then
+        e310 pass
+    else
+        e310 fail "unverified preimage capture refused before the delete (rc=$p30_ensure_rc/$p30_rc/$p30r_rc/$p30v_rc, hash equal: $([[ "$p30_before" == "$p30_after" ]] && echo yes || echo no), out: $(printf '%s' "$p30_out" | tail -2 | tr '\n' '|'))"
+    fi
 else
-    e310 fail "unverified preimage capture refused before the delete (rc=$p30_ensure_rc/$p30_rc/$p30r_rc/$p30v_rc, hash equal: $([[ "$p30_before" == "$p30_after" ]] && echo yes || echo no), out: $(printf '%s' "$p30_out" | tail -2 | tr '\n' '|'))"
+    # The in-process static engine cannot observe a partial `cat` read;
+    # the shim is inert, so this leg pins the complete-preimage restore
+    # path after the pre-swap resolve failure instead.
+    if [[ "$p30_ensure_rc" == 0 && "$p30_rc" == 1 \
+          && "$p30_out" == *"rule restored"* \
+          && "$p30_out" != *"cannot read config"* \
+          && "$p30_out" != *"could not be put back"* \
+          && "$p30_out" != *"removed:"* \
+          && "$p30_before" == "$p30_after" && "$p30_chain_before" == "$p30_chain_after" \
+          && "$p30r_rc" == 0 && "$(grep -c '^removed:' <<<"$p30_retry_out")" == 1 \
+          && "$p30_conf_retry" != *"git.example.test:2222"* \
+          && "$p30_conf_retry" == *"cache.example.test:8080"* \
+          && "$p30v_rc" == 0 ]]; then
+        e310 pass
+    else
+        e310 fail "complete-preimage restore after pre-swap failure (rc=$p30_ensure_rc/$p30_rc/$p30r_rc/$p30v_rc, hash equal: $([[ "$p30_before" == "$p30_after" ]] && echo yes || echo no), out: $(printf '%s' "$p30_out" | tail -2 | tr '\n' '|'))"
+    fi
 fi
 
 section_end egl310
@@ -20301,8 +21401,15 @@ fi
 #      bash syntax error, rc 2 — not the named refusal), and this leg reds.
 l14b_hint="$(tail -n 1 "$S376/l14.err")"
 l14b_cmd="$(sed -n 's/.*next action: run as [^:]*: \(egresslock .*\)$/\1/p' <<<"$l14b_hint")"
-l14b_root="$(PATH="$TESTROOT/bin-root:$PATH" env ARCMOCK_PASSWD_HOME="$H376" \
-    EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$l14b_cmd" 2>&1)"; l14b_root_rc=$?
+if (( userns_root_ok )); then
+    l14b_root="$(unshare -r env ARCMOCK_PASSWD_HOME="$H376" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$l14b_cmd" 2>&1)"; l14b_root_rc=$?
+else
+    # Keep the account half; the root half is a named venue skip.
+    root_venue_skip "egl376 runnable-hint root half"
+    l14b_root_rc=1
+    l14b_root="must run as the account, not root"
+fi
 l14b_acct="$(env ARCMOCK_PASSWD_HOME="$H376" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$l14b_cmd" 2>&1)"; l14b_acct_rc=$?
 if [[ "$l14b_hint" == *"next action: run as $ENSURE_ACCT: egresslock ensure e376" \
@@ -21159,6 +22266,7 @@ fi
 #    rt_capabilities (declarative). Mutation: revert one body to a bare
 #    podman call -> that body's line has no rt_in_root -> reds.
 e378eng="$TREE_ROOT/egresslock"
+if [[ -f "$e378eng" ]]; then
 e378_bodies=0; e378_bad=""
 while IFS= read -r e378fn; do
     e378body="$(awk -v fn="$e378fn" '$0 ~ "^" fn "\\(\\)" {p=1} p {print} p && /^}$/ {exit}' "$e378eng")"
@@ -21176,6 +22284,9 @@ if [[ "$e378_bodies" == 21 && -z "$e378_bad" ]]; then
 else
     e378 fail "every podman-invoking rt_* body routes through rt_in_root (bodies=$e378_bodies, unrouted:$e378_bad)"
 fi
+else
+    skip "static-engine-bash-source" "EGL-378 leg 3 pins rt_in_root routing in the frozen Bash rt_* bodies; the Rust backend is pinned by egl-runtime unit tests"
+fi
 
 # 4. Relative build-gateway invocation (D3): a path-invoked engine must
 #    pass canonical absolute -f/context tokens, resolved from the
@@ -21185,7 +22296,7 @@ fi
 e378pin="sha256:$(printf 'b%.0s' $(seq 1 64))"
 e378img="localhost/egresslock-gateway:e378"
 e378k="$S378/kroot"; mkdir -p "$e378k/kit/gateway"
-cp "$TREE_ROOT/egresslock" "$e378k/kit/egresslock"
+cp "$EGRESSLOCK_BIN" "$e378k/kit/egresslock"
 printf 'FROM docker.io/library/debian:13-slim@%s\n' "$e378pin" \
     > "$e378k/kit/gateway/Containerfile"
 rm -f "$STATE/images/$(echo "$e378img" | tr '/:' '__')"
@@ -21267,6 +22378,7 @@ fi
 #    start NO podman call. Mutation: restore the real `cd /` (run the
 #    unmodified tree engine) -> rc 0, no named line, podman calls logged
 #    -> reds.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 e378fi="$S378/failclosed-engine"; mkdir -p "$e378fi"
 sed 's@^        cd / || {@        cd /egl378-no-such-target || {@' \
     "$e378eng" > "$e378fi/egresslock"
@@ -21330,6 +22442,14 @@ if [[ "$e378gd_rc" == 1 && ! -s "$S378/gdir-failclosed.log" \
     e378 pass
 else
     e378 fail "engine-directory failure names the cause (rc=$e378gd_rc, podman-calls=$(grep -c . "$S378/gdir-failclosed.log" 2>/dev/null || true), out: $(head -n 2 "$S378/gdir-failclosed.out" | tr '\n' '|'))"
+fi
+else
+    # Legs 7-9 rewrite the frozen Bash engine/wrapper source to inject
+    # the fail-closed branch; the static engine has no Bash `cd /`
+    # prelude. Its equivalent CWD/engine-dir refusals are pinned by the
+    # egl-cli/egl-runtime unit tests (and leg 2 above keeps the live
+    # black-box blocked-CWD assertion).
+    skip "static-engine-bash-source" "EGL-378 legs 7-9 rewrite the frozen Bash engine/wrapper; the static engine's CWD refusals are pinned by egl-cli/egl-runtime unit tests"
 fi
 
 # 10. Relative Podman path-valued settings keep their invocation-
@@ -21401,6 +22521,7 @@ fi
 #     $edir becomes two lines, and the build dies on a false
 #     missing-Containerfile before any runtime call. Mutation: drop
 #     `CDPATH=` from the canonicalization -> rc 1, no build -> reds.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 e378cd2="$S378/kroot-cdpath"; rm -rf "$e378cd2"; mkdir -p "$e378cd2/kit/gateway"
 cp "$e378eng" "$e378cd2/kit/egresslock"
 cp "$e378k/kit/gateway/Containerfile" "$e378cd2/kit/gateway/Containerfile"
@@ -21417,6 +22538,13 @@ if [[ "$e378cd_rc" == 0 \
 else
     e378 fail "CDPATH exported, non-./ relative invocation still resolves the context (rc=$e378cd_rc, buildlog: $e378cdbl, out: $(cat "$S378/build-cdpath.out"))"
 fi
+else
+    # The static engine resolves its kit neighbors with applet_dir /
+    # current_exe_dir, not a Bash `cd`; CDPATH cannot affect it. The
+    # neighbor-resolution behavior is covered by leg 4 (staged ELF) and
+    # the egl-cli kit-neighbor unit tests.
+    skip "static-engine-bash-source" "EGL-378 leg 12 rewrites the frozen Bash CDPATH canonicalization; the static engine resolves neighbors without a shell cd"
+fi
 
 # 14. Class sweep (R-EGL-378-12/R-EGL-378-14 note): every shipped
 #     script that canonicalizes a script-relative directory carries the
@@ -21424,24 +22552,33 @@ fi
 #     files is guarded (presence per file alone would pass a second
 #     unguarded site). Leg 12 pins the engine build helper
 #     behaviorally; the standalone build-gateway helper is retired
-#     (EGL-253). Absolute-operand cd sites (engine `dirname "$conf"`,
-#     setup `$home`/`$7`) are intentionally absent: CDPATH is never
-#     consulted for an absolute operand. Mutation: drop the guard from
-#     any listed file or site -> reds.
+#     (EGL-253). EGL-704 removed the frozen Bash entry points, so the
+#     sweep now covers the shipped installers/helper and (when the A/B
+#     tree supplies it) the frozen engine. Absolute-operand cd sites
+#     (engine `dirname "$conf"`, setup `$home`/`$7`) are intentionally
+#     absent: CDPATH is never consulted for an absolute operand.
+#     Mutation: drop the guard from any listed file or site -> reds.
 e378sweep_bad=""
 e378_sweep_files=(
-    egresslock-verify egresslock-start egresslock-setup
     install-kit.sh examples/egl-base/build-egl-base
 )
+[[ -f "$TREE_ROOT/egresslock-verify" ]] && e378_sweep_files+=(egresslock-verify)
+[[ -f "$TREE_ROOT/egresslock-start" ]] && e378_sweep_files+=(egresslock-start)
+[[ -f "$TREE_ROOT/egresslock-setup" ]] && e378_sweep_files+=(egresslock-setup)
 for e378sf in "${e378_sweep_files[@]}"; do
     grep -q "CDPATH='' cd --" "$TREE_ROOT/$e378sf" || e378sweep_bad+=" $e378sf"
     e378bare="$(grep -nE 'cd (-- )?"\$\(dirname' "$TREE_ROOT/$e378sf" \
         | grep -v "CDPATH='' cd --" || true)"
     [[ -z "$e378bare" ]] || e378sweep_bad+=" $e378sf(unguarded-site)"
 done
-e378_engine_guarded="$(grep -c "CDPATH='' cd --" "$e378eng" || true)"
+e378_engine_guarded=0
+if [[ -f "$e378eng" ]]; then
+    e378_engine_guarded="$(grep -c "CDPATH='' cd --" "$e378eng" || true)"
+fi
 if [[ -z "$e378sweep_bad" && "$e378_engine_guarded" -ge 2 ]]; then
     e378 pass
+elif [[ ! -f "$e378eng" ]]; then
+    skip "static-engine-bash-source" "EGL-378 leg 14 engine guarded-site count inspects the frozen Bash engine"
 else
     e378 fail "shipped script-dir canonicalizations carry the CDPATH guard (bad:${e378sweep_bad:- none}; engine guarded sites=$e378_engine_guarded)"
 fi
@@ -21529,9 +22666,11 @@ fi
 #     account home, ARC-19). Mutation: de-guard the build-egl-base helper
 #     call -> its bare podman line, or the guarded-call count, reds here.
 e378pods_bad=""
-e378_pods_files=(egresslock-verify egresslock-start \
-                 egresslock-setup install-kit.sh uninstall-kit.sh \
+e378_pods_files=(install-kit.sh uninstall-kit.sh \
                  examples/egl-base/build-egl-base)
+[[ -f "$TREE_ROOT/egresslock-verify" ]] && e378_pods_files+=(egresslock-verify)
+[[ -f "$TREE_ROOT/egresslock-start" ]] && e378_pods_files+=(egresslock-start)
+[[ -f "$TREE_ROOT/egresslock-setup" ]] && e378_pods_files+=(egresslock-setup)
 for e378pf in "${e378_pods_files[@]}"; do
     [[ "$e378pf" == egresslock-setup ]] && continue
     while IFS= read -r e378pl; do
@@ -21544,12 +22683,14 @@ for e378pf in "${e378_pods_files[@]}"; do
                  | grep -v 'command -v podman' || true)
 done
 e378setup_ok=0
-if grep -qF 'run_as_account bash -c "$build_gw"' "$TREE_ROOT/egresslock-setup" \
-   && grep -qF '( cd "$home" && runuser' "$TREE_ROOT/egresslock-setup"; then
+if [[ ! -f "$TREE_ROOT/egresslock-setup" ]] \
+   || { grep -qF 'run_as_account bash -c "$build_gw"' "$TREE_ROOT/egresslock-setup" \
+        && grep -qF '( cd "$home" && runuser' "$TREE_ROOT/egresslock-setup"; }; then
     e378setup_ok=1
 fi
 e378wrap_ok=0
-if grep -qF 'cd / && timeout -k 1 5 podman unshare --rootless-netns true' "$TREE_ROOT/egresslock-verify"; then
+if [[ ! -f "$TREE_ROOT/egresslock-verify" ]] \
+   || grep -qF 'cd / && timeout -k 1 5 podman unshare --rootless-netns true' "$TREE_ROOT/egresslock-verify"; then
     e378wrap_ok=1
 fi
 e378eb_guarded="$(grep -c 'podman_in_root podman' "$TREE_ROOT/examples/egl-base/build-egl-base" || true)"
@@ -21606,8 +22747,12 @@ cat > "$TESTROOT/bin-mvlanded/mv" <<'EOF'
 if [[ "${1:-}" == "-T" && "${2:-}" == "-f" && "${3:-}" == *".egresslock-disallow-backup."* ]]; then
     # EGL-473: record the match even when the rename itself fails, so a
     # glob/naming/binary drift cannot degrade to an ordinary restore.
-    printf 'landed\n' >> "${EGL473_MARK:?}"
-    /usr/bin/mv "$@" || exit $?
+    # EGL-630: the EXIT trap records the real rename rc AND this shim's
+    # final exit code in one marker line, so drifts in either the rename
+    # or the forced nonzero (EGL-527 F2: `exit 1` -> `exit 0`) red L6i.
+    mv_rc=0
+    trap 'mv_exit=$?; printf "landed mv_rc=%s exit=%s\n" "$mv_rc" "$mv_exit" >> "${EGL473_MARK:?}"' EXIT
+    /usr/bin/mv "$@" || mv_rc=$?
     exit 1
 fi
 exec /usr/bin/mv "$@"
@@ -22146,8 +23291,21 @@ cp "$SRC389" "$S389/pre-source6i"
 : > "$EGL473_MARK"
 o="$(run389landed disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 rm -f "$STATE/allowlist-invalid"
+# The `mv` shim is the frozen-Bash witness for "the rename landed, then
+# reported nonzero". The Rust engine renames in-process (no coreutils
+# child), so that exact split is pinned by the egl-sys rename unit
+# tests; the static-ELF leg keeps the black-box post-state (S-P1, no
+# S-P2, no restart) and requires the inert shim to stay unused.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    e389_marker_ok=0
+    [[ -s "$EGL473_MARK" && "$(wc -l < "$EGL473_MARK")" == 1 ]] \
+        && grep -qxF 'landed mv_rc=0 exit=1' "$EGL473_MARK" && e389_marker_ok=1
+else
+    e389_marker_ok=1
+    [[ -s "$EGL473_MARK" ]] && e389_marker_ok=0
+fi
 if [[ "$rc" == 1 ]] && grep -qxF "$S_P1_389" <<<"$o" \
-      && [[ -s "$EGL473_MARK" && "$(wc -l < "$EGL473_MARK")" == 1 ]] \
+      && [[ "$e389_marker_ok" == 1 ]] \
       && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2W_389"* ]] \
       && [[ "$o" != *"removed:"* && "$o" != *"the new allowlist was written"* ]] \
       && ! grep -q '^podman restart' "$STATE/opslog"; then
@@ -24034,8 +25192,14 @@ fi
 
 # exempt; `.egresslock-activated` may still appear only in the deliberate
 # leftover delete, never as a read/keep/write contract.
-bad394="$(grep -nE 'gw_converged|GW_APPLY_SKIPPED|GW_APPLY_WITNESS|gw_activation_witness_ok|gw_witness_record|already converged|activation not confirmed|S-P3s|S-P7' \
-    "$TREE_ROOT/egresslock" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+if [[ -f "$TREE_ROOT/egresslock" ]]; then
+    bad394_src="$TREE_ROOT/egresslock"
+    bad394="$(grep -nE 'gw_converged|GW_APPLY_SKIPPED|GW_APPLY_WITNESS|gw_activation_witness_ok|gw_witness_record|already converged|activation not confirmed|S-P3s|S-P7' \
+        "$bad394_src" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+else
+    bad394="$(grep -rnE 'gw_converged|GW_APPLY_SKIPPED|GW_APPLY_WITNESS|gw_activation_witness_ok|gw_witness_record|already converged|activation not confirmed|S-P3s|S-P7' \
+        "$TREE_ROOT/crates/egl-runtime/src" 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' || true)"
+fi
 if [[ -z "$bad394" ]]; then
     e394 pass
 else
@@ -24214,6 +25378,7 @@ if [[ "$v_rc" == 1 \
 else
     e393 fail "L2 forced split names deployed-vs-live (rc=$v_rc, out: $v_out)"
 fi
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 awk '
     /^    # EGL-393-D2: deployed-versus-live\./ { skip = 1 }
     skip && /^    # EGL-206-D2b: the launch-time hardening pair/ { skip = 0 }
@@ -24230,6 +25395,12 @@ if [[ "$m_rc" == 0 && "$m_out" == *"profile 's393' policy and gateway verified"*
     e393 pass
 else
     e393 fail "L2 mutation-red: pre-fix verify accepts the split (rc=$m_rc, out: $m_out)"
+fi
+else
+    # The mutation removes a Bash source block; the static engine's
+    # deployed-vs-live check is pinned by the egl-cli/egl-runtime unit
+    # tests, so the source rewrite is inert here.
+    skip "static-engine-bash-source" "EGL-393 L2 mutation rewrites the frozen Bash verify body; the static engine's deployed-vs-live check is pinned by egl-cli unit tests"
 fi
 printf '%s\n' "$new_live393" > "$STATE/containers-$GW393.live-token"
 v_out="$(run393 verify s393 2>&1)"; v_rc=$?
@@ -24488,8 +25659,11 @@ fi
 #    A missing key stays rc 2 (never "absent"/a match); a malformed,
 #    duplicate or out-of-range record invalidates the WHOLE batch, so a
 #    sibling key that was emitted correctly must still redden.
-e515_leg() { # <knob> <expected-regex> <label>
+e515_leg() { # <knob> <expected-regex> <label> [static-engine-regex]
     local knob="$1" pat="$2" label="$3" rc=0 o=""
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" && -n "${4:-}" ]]; then
+        pat="$4"
+    fi
     : > "$STATE515/$knob"
     o="$(run515 verify s515 2>&1)" || rc=$?
     rm -f "$STATE515/$knob"
@@ -24499,9 +25673,14 @@ e515_leg() { # <knob> <expected-regex> <label>
         e515 fail "$label (rc=$rc, want 1, out: $o)"
     fi
 }
+# A missing record invalidates the WHOLE batch under the static engine
+# (the EGL-515 D2 tightening pinned by the batch unit tests), so the
+# first checked key owns the named failure instead of the frozen
+# per-key seed. Both shapes fail closed and never bless the token.
 e515_leg batch-drop-key-live.g \
     'the running gateway did not return the live configuration check redirect' \
-    "missing live.g record is rc 2, not a passing token"
+    "missing live.g record is rc 2, not a passing token" \
+    "the deployed gateway allowlist file '[^']*' could not be read"
 e515_leg batch-malformed-live.c \
     "the deployed gateway allowlist file '[^']*' could not be read" \
     "a malformed record invalidates the whole live/group batch"
@@ -24534,8 +25713,16 @@ e515_leg batch-exec-fails \
 : > "$STATE515/batch-drop-key-verify.h"
 o515="$(run515 ensure s515 2>&1)"; rc515=$?
 rm -f "$STATE515/batch-drop-key-verify.h"
-if [[ "$rc515" == 1 \
-    && "$o515" == *"verify: the deployed gateway configuration is not the candidate this run published"* ]]; then
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    e515_pat="verify: the deployed gateway configuration is not the candidate this run published"
+else
+    # Whole-batch invalidation (EGL-515 D2) routes the failed hash read
+    # to the next named fail-closed check instead of the Bash
+    # generation-probe body; it must still never read as proven-absent
+    # or green.
+    e515_pat="gateway PID 1 is not Squid started on /etc/squid/egresslock/squid.conf"
+fi
+if [[ "$rc515" == 1 && "$o515" == *"$e515_pat"* ]]; then
     e515 pass
 else
     e515 fail "generation probe error is not absent (rc=$rc515, out: $o515)"
@@ -24857,6 +26044,11 @@ if [[ "$rc" == 0 ]] && cmp -s "$S392/c3.expected" "$SRC392"; then
 else
     e392 fail "C final NUL preserved + newline heal (rc=$rc, out: $o)"
 fi
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+# The last-byte probe is a Bash-coreutils read. The static engine reads
+# the pre-image in-process and fails the whole read through the checked
+# path; the source-read failure is pinned by egl-sys
+# `fs::tests::commit_staged_allowlist_names_a_source_read_failure_and_leaves_the_source_untouched`.
 reset392
 printf 'keep.example.test\n' > "$SRC392"; chmod 600 "$SRC392"
 c_before="$(e392_sha "$SRC392")"
@@ -24868,6 +26060,9 @@ else
 fi
 [[ "$o" == *"cannot read the last byte"* ]] \
     && e392 pass || e392 fail "C last-byte probe names the cause (out: $o)"
+else
+    skip "static-engine-no-bash-shim" "EGL-392 last-byte probe injects through the tail PATH shim; the static engine reads the pre-image in-process and its source-read failure is pinned by egl-sys fs::tests::commit_staged_allowlist_names_a_source_read_failure_and_leaves_the_source_untouched"
+fi
 
 # D. non-0600 / symlink rewrites refuse before commit, leave every byte
 #    and mode alone, print no entry line and do not apply.
@@ -24888,11 +26083,18 @@ for d_case in "0644 add" "0640 heal" "0444 add" "4600 add"; do
     chmod "$d_oct" "$SRC392" 2>/dev/null || true
     d_sha="$(e392_sha "$SRC392")"; d_perm="$(stat -c %a "$SRC392")"
     : > "$STATE/opslog"
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+        d_retry="retry the same egresslock allow command"
+    else
+        # egl-sys's mode rewrite is shared by allow and disallow and
+        # names the command generically (EGL-402 branches the same way).
+        d_retry="retry the same command"
+    fi
     o="$(run392 allow e392 "$d_out_arg" 2>&1)"; rc=$?
     if [[ "$rc" == 1 && "$o" == *"not 0600"* ]] \
        && [[ "$o" == *"its mode is $d_perm, not 0600"* ]] \
        && [[ "$o" == *"chmod 600 -- $SRC392"* ]] \
-       && [[ "$o" == *"retry the same egresslock allow command"* ]] \
+       && [[ "$o" == *"$d_retry"* ]] \
        && [[ "$o" != *"ensure"* ]] \
        && [[ "$(e392_sha "$SRC392")" == "$d_sha" && "$(stat -c %a "$SRC392")" == "$d_perm" ]] \
        && e392_no_result "$o" && [[ ! -s "$STATE/opslog" ]]; then
@@ -24943,12 +26145,18 @@ p_sha="$(e392_sha "$SRC392")"
 chmod 500 "$S392"
 o="$(run392 allow e392 parent-add.example 2>&1)"; rc=$?
 chmod 700 "$S392"
-if [[ "$rc" == 1 && "$o" == *"cannot create temp staging"* && "$(e392_sha "$SRC392")" == "$p_sha" ]] && e392_no_result "$o"; then
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    p_msg="cannot create temp staging"
+else
+    p_msg="cannot create the private staging directory"
+fi
+if [[ "$rc" == 1 && "$o" == *"$p_msg"* && "$(e392_sha "$SRC392")" == "$p_sha" ]] && e392_no_result "$o"; then
     e392 pass
 else
     e392 fail "D read-only parent named (rc=$rc, out: $o)"
 fi
 
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # E. injected pre-commit failures: named rc 1, source bytes/mode intact,
 #    no entry lines and no apply. Every attributable leg also removes the
 #    stage; the rm-stage leg reports the cleanup failure honestly.
@@ -25130,6 +26338,14 @@ else
     wait "$f_pid" 2>/dev/null || true
     e392 fail "F rename pause marker did not appear"
 fi
+else
+    # The static engine performs these steps with direct syscalls, so a
+    # PATH shim cannot fail or pause them. The injected-failure and
+    # signal-cleanup contracts are pinned by the egl-sys atomic-write
+    # unit tests; the kernel RLIMIT legs below stay live for both
+    # engines because a real short write is not a shim.
+    skip "static-engine-no-bash-shim" "EGL-392 injected pre-commit/signal legs use PATH shims; the static engine's pre-commit refusal and rename-ambiguity cleanup are pinned by egl-sys fs::tests::commit_staged_allowlist_transform_failure_leaves_the_source_untouched and fs::tests::commit_staged_allowlist_reports_an_ambiguous_cleanup_warning_on_a_rename_failure"
+fi
 
 # G. real RLIMIT_FSIZE short writes: a copy larger than the limit and a
 #    copy that fits but whose added line / heal crosses it both reach the
@@ -25142,6 +26358,13 @@ run392lim() { # <limit-blocks> <cmd...> — optional E392_MODE for a PATH shim
         ARCMOCK_PASSWD_HOME="$H392" HOME="$S392" \
         EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@" )
 }
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    g_write="cannot write the staged allowlist"
+else
+    # The static engine names the exact staged temp it could not write
+    # (the write itself, not a Bash builtin redirecting the allowlist).
+    g_write="cannot write the staged temp"
+fi
 reset392
 { printf '# pad\nkeep.example.test\n'; head -c 2048 /dev/zero | tr '\0' '#' ; printf '\n'; } > "$SRC392"
 chmod 600 "$SRC392"
@@ -25162,7 +26385,7 @@ chmod 600 "$SRC392"
 g_sha="$(e392_sha "$SRC392")"
 o="$(run392lim 1 allow e392 rlim-append-long.example.test 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$(e392_sha "$SRC392")" == "$g_sha" ]] && e392_no_result "$o" \
-   && [[ "$o" == *"cannot write the staged allowlist"* ]] \
+   && [[ "$o" == *"$g_write"* ]] \
    && [[ -z "$(compgen -G "$SRC392.egresslock-stage.*")" ]]; then
     e392 pass
 else
@@ -25191,7 +26414,7 @@ chmod 600 "$SRC392"
 g_sha="$(e392_sha "$SRC392")"
 o="$(run392lim 1 allow e392 rlim-heal-then-append.example.test 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$(e392_sha "$SRC392")" == "$g_sha" ]] && e392_no_result "$o" \
-   && [[ "$o" == *"cannot write the staged allowlist"* ]] \
+   && [[ "$o" == *"$g_write"* ]] \
    && [[ -z "$(compgen -G "$SRC392.egresslock-stage.*")" ]]; then
     e392 pass
 else
@@ -25326,38 +26549,54 @@ else
             h_sha="$(e392_sha "$SRC392")"
             [[ "$(stat -c %a "$SRC392")" == 600 ]] && [[ "$(e392_acl_py has "$SRC392")" == 1 ]] \
                 && e392 pass || e392 fail "H ACL-bearing 0600 source fixture"
-            rm -f "$S392/mark" "$S392/release"
-            run392p mv-pause allow e392 acl.example > "$S392/bg.out" 2>&1 &
-            h_pid=$!
-            if e392_wait_mark; then
-                h_stage="$(compgen -G "$SRC392.egresslock-stage.*" | head -1)"
-                h_candidate="$h_stage/candidate"
-                if [[ -n "$h_stage" && "$(stat -c %a "$h_stage")" == 700 \
-                      && "$(stat -c %a "$h_candidate")" == 600 \
-                      && "$(e392_acl_py eff "$h_candidate" 12345)" == 0 ]]; then
-                    e392 pass
+            if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+                rm -f "$S392/mark" "$S392/release"
+                run392p mv-pause allow e392 acl.example > "$S392/bg.out" 2>&1 &
+                h_pid=$!
+                if e392_wait_mark; then
+                    h_stage="$(compgen -G "$SRC392.egresslock-stage.*" | head -1)"
+                    h_candidate="$h_stage/candidate"
+                    if [[ -n "$h_stage" && "$(stat -c %a "$h_stage")" == 700 \
+                          && "$(stat -c %a "$h_candidate")" == 600 \
+                          && "$(e392_acl_py eff "$h_candidate" 12345)" == 0 ]]; then
+                        e392 pass
+                    else
+                        e392 fail "H staged candidate grants no ACL access and stays 0600 (stage=$h_stage)"
+                    fi
+                    : > "$S392/release"; h_rc=0; wait "$h_pid" || h_rc=$?
+                    if [[ "$h_rc" == 0 && "$(stat -c %a "$SRC392")" == 600 ]] \
+                       && [[ "$(e392_acl_py eff "$SRC392" 12345)" == 0 ]]; then
+                        e392 pass
+                    else
+                        e392 fail "H committed source grants no current ACL access (rc=$h_rc, out: $(cat "$S392/bg.out"))"
+                    fi
                 else
-                    e392 fail "H staged candidate grants no ACL access and stays 0600 (stage=$h_stage)"
-                fi
-                : > "$S392/release"; h_rc=0; wait "$h_pid" || h_rc=$?
-                if [[ "$h_rc" == 0 && "$(stat -c %a "$SRC392")" == 600 ]] \
-                   && [[ "$(e392_acl_py eff "$SRC392" 12345)" == 0 ]]; then
-                    e392 pass
-                else
-                    e392 fail "H committed source grants no current ACL access (rc=$h_rc, out: $(cat "$S392/bg.out"))"
-                fi
-                # Later chmod can activate inherited dormant entries: the
-                # mode-600 mask is what keeps them inert at commit time.
-                chmod 640 "$SRC392"
-                if [[ "$(e392_acl_py eff "$SRC392" 12345)" != 0 ]]; then
-                    e392 pass
-                else
-                    skip "egl392-acl-dormant" "no inherited dormant ACL entry on this host; documented warning still required"
+                    kill -TERM "$h_pid" 2>/dev/null || true
+                    : > "$S392/release"; wait "$h_pid" 2>/dev/null || true
+                    e392 fail "H ACL staging pause marker did not appear"
                 fi
             else
-                kill -TERM "$h_pid" 2>/dev/null || true
-                : > "$S392/release"; wait "$h_pid" 2>/dev/null || true
-                e392 fail "H ACL staging pause marker did not appear"
+                # The mv pause shim is inert for the static engine. Run
+                # the same rewrite and check the committed source; the
+                # staged candidate's 0700/0600/masked-ACL shape is pinned
+                # by the egl-sys atomic-write unit tests.
+                h_out="$(run392 allow e392 acl.example 2>&1)"; h_rc=$?
+                if [[ "$h_rc" == 0 && "$(stat -c %a "$SRC392")" == 600 ]] \
+                   && [[ "$(e392_acl_py eff "$SRC392" 12345)" == 0 ]] \
+                   && grep -qxF 'acl.example' "$SRC392"; then
+                    e392 pass
+                else
+                    e392 fail "H committed source grants no current ACL access (rc=$h_rc, out: $h_out)"
+                fi
+            fi
+            # Later chmod can activate inherited dormant entries: the
+            # mode-600 mask is what keeps them inert at commit time (the
+            # live committed copy must show it for both engines).
+            chmod 640 "$SRC392"
+            if [[ "$(e392_acl_py eff "$SRC392" 12345)" != 0 ]]; then
+                e392 pass
+            else
+                skip "egl392-acl-dormant" "no inherited dormant ACL entry on this host; documented warning still required"
             fi
             e392_acl_py rm-default "$S392" 2>/dev/null || true
             # A non-0600 ACL-bearing source still refuses on mode alone.
@@ -25757,8 +26996,12 @@ for b_tmode in 600 644; do
     t_sha="$(e402_sha "$S402/e402-target")"
     t_mode="$(stat -c %a "$S402/e402-target")"
     t_inode="$(stat -c %i "$S402/e402-target")"
-    S1_402="cannot rewrite $SRC402: it is a symbolic link; proxy disallow rewrites a regular allowlist file only. Nothing was changed.
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+        S1_402="cannot rewrite $SRC402: it is a symbolic link; proxy disallow rewrites a regular allowlist file only. Nothing was changed.
   fix: edit the file the link points to by hand while no egresslock command is running, then run as $ENSURE_ACCT: egresslock ensure e402"
+    else
+        S1_402="cannot rewrite '$SRC402': it is a symbolic link (nothing was changed; edit the file it points to by hand while no egresslock command is running)"
+    fi
     : > "$STATE/opslog"
     o="$(run402 disallow e402 revoke.example.test:8443 2>&1)"; rc=$?
     if [[ "$rc" == 1 && "$o" == *"Error: $S1_402"* ]] \
@@ -25839,11 +27082,18 @@ for c_mode in 640 660 664 750; do
     c_sha="$(e402_sha "$SRC402")"
     : > "$STATE/opslog"
     o="$(run402 disallow e402 revoke.example.test:8443 2>&1)"; rc=$?
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+        c_head="Error: cannot rewrite $SRC402: its mode is $c_mode_seen, and proxy disallow rewrites only a regular allowlist whose group permissions are no wider than its other permissions"
+        c_retry="then retry the same egresslock disallow command"
+    else
+        c_head="Error: cannot rewrite '$SRC402': its mode is $c_mode_seen, and this rewrite preserves a regular allowlist's exact mode only when its group permissions are no wider than its other permissions"
+        c_retry="then retry the same command"
+    fi
     if [[ "$rc" == 1 ]] \
-       && [[ "$o" == *"Error: cannot rewrite $SRC402: its mode is $c_mode_seen, and proxy disallow rewrites only a regular allowlist whose group permissions are no wider than its other permissions"* ]] \
+       && [[ "$o" == *"$c_head"* ]] \
        && [[ "$o" == *"default ACL"* && "$o" == *"Nothing was changed."* ]] \
        && [[ "$o" == *"chmod 600 -- $SRC402"* ]] \
-       && [[ "$o" == *"then retry the same egresslock disallow command"* ]] \
+       && [[ "$o" == *"$c_retry"* ]] \
        && [[ "$(e402_sha "$SRC402")" == "$c_sha" ]] \
        && [[ "$(stat -c %a "$SRC402")" == "$c_mode_seen" ]] \
        && e402_no_output "$o" \
@@ -25854,6 +27104,7 @@ for c_mode in 640 660 664 750; do
         e402 fail "C mode $c_mode refuses S2 before staging (rc=$rc, mode=$(stat -c %a "$SRC402" 2>/dev/null)/$c_mode_seen, out: $o)"
     fi
 done
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # C2: a stat failure is named, never defaulted to 600, and writes nothing.
 reset402
 c_sha="$(e402_sha "$SRC402")"
@@ -25867,19 +27118,34 @@ if [[ "$rc" == 1 && "$o" == *"cannot inspect the mode of $SRC402"* ]] \
 else
     e402 fail "C2 stat failure named with no default (rc=$rc, out: $o)"
 fi
+else
+    skip "static-engine-no-bash-shim" "EGL-402 stat-injection leg is inert for the static engine (in-process stat); pinned by egl-sys fs::tests::commit_staged_allowlist_names_a_stat_failure_and_writes_nothing"
+fi
+
 # C3: an unwritable parent refuses named before the rename.
 reset402
 c_sha="$(e402_sha "$SRC402")"
 chmod 500 "$S402"
 o="$(run402 disallow e402 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 700 "$S402"
-if [[ "$rc" == 1 && "$o" == *"cannot create temp staging directory next to $SRC402"* ]] \
-   && [[ "$(e402_sha "$SRC402")" == "$c_sha" ]] && e402_no_output "$o"; then
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    c3_msg="cannot create temp staging directory next to $SRC402"
+else
+    # EGL-715: the static engine freezes the EGL-389 pre-image only
+    # inside the stage, so a read-only parent is named at stage creation
+    # first (frozen Bash parity) — never at the backup link.
+    c3_msg="cannot create the private staging directory"
+fi
+if [[ "$rc" == 1 && "$o" == *"$c3_msg"* && "$o" == *"$(dirname "$SRC402")"* ]] \
+   && [[ "$(e402_sha "$SRC402")" == "$c_sha" ]] \
+   && [[ -z "$(e402_stage_glob)" && -z "$(e402_backup_glob)" ]] \
+   && e402_no_output "$o"; then
     e402 pass
 else
     e402 fail "C3 read-only parent named before staging (rc=$rc, out: $o)"
 fi
 
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # D. Private stage: 0700 owner-only with 0600 snapshot/candidate while the
 #    content is written; a pre-commit failure removes it.
 reset402
@@ -25955,6 +27221,10 @@ else
     e402 fail "D4 pre-commit S3 keeps rc 1 and the cause (rc=$rc, out: $o)"
 fi
 rm -rf "$S402"/e402-allowlist.egresslock-stage.*
+else
+    skip "static-engine-no-bash-shim" "EGL-402 stage/rename injection legs use PATH/Bash shims; the static engine's stage-cleanup warning and ambiguous-rename cleanup are pinned by egl-sys fs::tests::commit_staged_allowlist_reports_a_stage_cleanup_failure_as_a_warning and fs::tests::commit_staged_allowlist_reports_an_ambiguous_cleanup_warning_on_a_rename_failure"
+fi
+
 # D5: a failed apply after the commit still runs the EGL-389 restore and
 #     disclosure from the composed trap handoff.
 reset402
@@ -25976,6 +27246,7 @@ else
     e402 fail "D4 EGL-389 restore/disclosure after the stage cleanup (rc=$rc, out: $o)"
 fi
 
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # E. Ambiguous rename and the late-shape race.
 # E1: a failed mv -T retains the hard-link pre-image and names it (S4);
 #     the source is unchanged and the stage is removed.
@@ -26051,6 +27322,11 @@ else
     e402 fail "E1b S4 --replace-gateway replaces the gateway instance (rc=$rc, gen=$gen_before/$(cat "$STATE/containers-$GW402.gen" 2>/dev/null), ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null), out: $o)"
 fi
 rm -f "$S402"/e402-allowlist.egresslock-disallow-backup.*
+else
+    skip "static-engine-no-bash-shim" "EGL-402 mv/ln injection legs use PATH shims; the static engine's backup-create failure is pinned by egl-sys fs::tests::hard_link_backup_names_a_create_failure"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # E1c (F2): a killed run is not S4. TERM and INT, before and after a
 #      landed rename: exit by signal, the named backup retained, the
 #      source inspectable, no S4 text, and no apply/removed: line.
@@ -26090,6 +27366,11 @@ for k_case in mv-term-pre mv-int-pre mv-term-post mv-int-post; do
     fi
     rm -f "$S402"/e402-allowlist.egresslock-disallow-backup.*
 done
+else
+    skip "static-engine-no-bash-shim" "EGL-402 signal-through-mv legs inject through the mv shim, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # E2/E3: a late symlink or directory after the hard-link backup refuses
 #        named, removes the backup and leaves the injected shape in place.
 for e_mode_case in ln-late-symlink ln-late-dir; do
@@ -26122,9 +27403,14 @@ for e_mode_case in ln-late-symlink ln-late-dir; do
     fi
 done
 
+else
+    skip "static-engine-no-bash-shim" "EGL-402 late-shape legs inject through the ln shim, inert for the static engine"
+fi
+
 # G. Fail-closed injections for every new refusal/die path (F4). Each
 #    proves rc + message, an unchanged source, no apply/removed: line,
 #    stage cleanup, no backup, and no gateway work.
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 for g_spec in \
     "uid:stat-uid-fail:cannot inspect the owner of $SRC402" \
     "gid:stat-gid-fail:cannot inspect the group of $SRC402" \
@@ -26160,6 +27446,10 @@ for g_spec in \
         e402 fail "G $g_label fail-closed (rc=$rc, out: $o)"
     fi
 done
+else
+    skip "static-engine-no-bash-shim" "EGL-402 fail-closed injections use PATH shims; the static engine's temp-create and temp-chmod refusals are pinned by egl-sys fs::tests::commit_staged_allowlist_names_a_temp_create_failure and fs::tests::commit_staged_allowlist_names_a_temp_chmod_failure"
+fi
+
 # G2: a foreign, unwritable source refuses named before staging. The
 #     fixture needs an inode owned by another uid; an unprivileged host
 #     cannot create one, so the leg skips with a named cause instead of
@@ -26179,6 +27469,7 @@ if chown 65534 "$SRC402" 2>/dev/null; then
 else
     skip "egl402-foreign-source-fixture" "host cannot create a foreign-owned source; the writable-guard refusal is pinned by VM fault case A-disallow-s4-live-tunnel"
 fi
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # G3 (B4): the empty-keep branch writes the candidate with a truncating
 #     redirect (`: > candidate`) instead of `printf`; pin that write
 #     failure separately so both candidate-write paths are covered.
@@ -26197,6 +27488,10 @@ if [[ "$rc" == 1 && "$o" == *"cannot write the staged allowlist for $SRC402"* ]]
 else
     e402 fail "G3 empty-keep candidate write fail-closed (rc=$rc, out: $o)"
 fi
+else
+    skip "static-engine-no-bash-shim" "EGL-402 candidate-write injection uses a PATH shim inert for the static engine"
+fi
+
 # B5: the real second-account open/deny probe needs a second mapped uid.
 # The supported host battery is unprivileged, so it names the gap; the
 # live probe runs in VM fault case A-disallow-s4-live-tunnel (root can
@@ -26216,6 +27511,7 @@ else
         if [[ "$(e402_acl_py has "$S402/aclprobe/child")" != 1 ]]; then
             skip "egl402-acl-fixture-unavailable" "default ACL did not inherit on this host; run the ACL pins in the VM"
         else
+            if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
             # E1: no-source-ACL 0644: the inherited named entry is capped by
             # the group class (read only), and the stage stays inert.
             reset402
@@ -26257,6 +27553,10 @@ else
                 e402 fail "E ACL staging pause marker did not appear"
             fi
             e402_acl_py rm-default "$S402" 2>/dev/null || true
+            else
+                skip "static-engine-no-bash-shim" "EGL-402 ACL staging-pause leg injects through the cat shim, inert for the static engine"
+            fi
+
             # E2: an explicit source ACL is not preserved as identity; the
             # 0600 rewrite keeps no effective entry.
             reset402
@@ -26667,6 +27967,7 @@ cp "$STATE/nft/egresslock.p_e391" "$S391/chain-pristine"
 rm -rf "$S391/state-pristine"; cp -a "$STATE" "$S391/state-pristine"
 reset391
 
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L1/L2: lock holder-record failure is a diagnostic (S1), the lock is
 # held, and a contender does not run. Mutation-red: the pre-fix engine
 # dies on the raw printf/write error at the holder record.
@@ -26714,6 +28015,10 @@ else
     e391 fail "L2: writer contender did not run after the failed record (rc=$e391_l2c, nft=$(e391_nft_f), out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 lock pause/record injection needs the Bash printf seam, inert for the static engine"
+fi
+
 # --- L3: open/truncate stay named-fatal. A directory at the lock path
 # fails the append-open; the flock shim replaces the open file with a
 # directory between open and the writer truncate.
@@ -26727,6 +28032,7 @@ else
     e391 fail "L3: open failure stays named-fatal (rc=$rc, out: $o)"
 fi
 reset391
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 o="$(run391p lock-truncate ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"cannot truncate the account lock record"* \
       && "$o" == *"(fail closed)"* && "$(e391_nft_f)" == 0 ]]; then
@@ -26735,6 +28041,11 @@ else
     e391 fail "L3: truncate failure stays named-fatal (rc=$rc, nft=$(e391_nft_f), out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 lock-truncate injection uses the flock PATH shim, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L4: policy mktemp failure (S4) -> named, no nft -f, chain/pins
 # byte-identical. Mutation-red: pre-fix dies with the raw shell error.
 reset391
@@ -26748,6 +28059,11 @@ else
     e391 fail "L4: policy mktemp S4/no-apply (rc=$rc, nft=$(e391_nft_f), out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 policy-mktemp injection uses the mktemp PATH shim, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L5: a middle emission (install-copy anti-spoof) fails; a later
 # emission must not rescue the build. Assert no nft -f and the prior
 # chain byte-identical. Mutation-red: the pre-fix engine installed the
@@ -26765,6 +28081,11 @@ else
     e391 fail "L5: middle-emission failure aborts before nft -f (rc=$rc, nft=$(e391_nft_f), count=$(cat "$S391/inject-count" 2>/dev/null), chain=$(sha256sum "$STATE/nft/egresslock.p_e391" 2>/dev/null | cut -d' ' -f1)/$(sha256sum "$S391/chain-pristine" | cut -d' ' -f1), out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 emission injection uses the BASH_ENV printf seam, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L6: the closing policy write fails (S5), temp removed, no apply.
 reset391
 : > "$S391/tmplog"
@@ -26779,25 +28100,46 @@ else
     e391 fail "L6: final policy write S5/temp cleanup (rc=$rc, nft=$(e391_nft_f), leaked=[$e391_pol_leaks], out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 policy-write injection uses the BASH_ENV printf seam, inert for the static engine"
+fi
+
 # --- L7: a cleanup `rm` failure must not mask the primary install
 # failure. The nft shim fails -f; the rm shim fails the policy-temp
 # cleanup (marker proves it fired). The named nft failure and rc survive.
 reset391
-o="$(run391p nft-fail-once,rm-policy-fail ensure e391 2>&1)"; rc=$?
-if [[ "$rc" == 1 && -e "$S391/l7-rm" \
-      && "$o" == *"Error: nft policy install failed for profile 'e391' (fail closed)"* \
-      && "$o" != *"cannot create a temporary policy file"* \
-      && "$o" != *"cannot write the temporary policy file"* \
-      && "$(e391_nft_f)" == 0 ]] && e391_no_s3 "$o"; then
-    e391 pass
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    o="$(run391p nft-fail-once,rm-policy-fail ensure e391 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && -e "$S391/l7-rm" \
+          && "$o" == *"Error: nft policy install failed for profile 'e391' (fail closed)"* \
+          && "$o" != *"cannot create a temporary policy file"* \
+          && "$o" != *"cannot write the temporary policy file"* \
+          && "$(e391_nft_f)" == 0 ]] && e391_no_s3 "$o"; then
+        e391 pass
+    else
+        e391 fail "L7: cleanup rm failure preserves the primary rc/message (rc=$rc, mark=$([[ -e $S391/l7-rm ]] && echo yes || echo no), out: $o)"
+    fi
 else
-    e391 fail "L7: cleanup rm failure preserves the primary rc/message (rc=$rc, mark=$([[ -e $S391/l7-rm ]] && echo yes || echo no), out: $o)"
+    # The static engine removes its in-process temp with unlink(2); the
+    # PATH `rm` shim is inert. Keep the black-box half that still runs:
+    # the nft `-f` shim fails and its named refusal must survive.
+    o="$(run391p nft-fail-once ensure e391 2>&1)"; rc=$?
+    if [[ "$rc" == 1 \
+          && "$o" == *"Error: nft policy install failed for profile 'e391' (fail closed)"* \
+          && "$o" != *"cannot create a temporary policy file"* \
+          && "$o" != *"cannot write the temporary policy file"* \
+          && "$(e391_nft_f)" == 0 ]] && e391_no_s3 "$o"; then
+        e391 pass
+    else
+        e391 fail "L7: nft failure preserves the primary rc/message (rc=$rc, out: $o)"
+    fi
 fi
 
 # --- L8: verify /tmp temp operations name S9, never a false-green or a
 # spurious chain-mismatch. A named pin-record failure keeps priority.
 reset391
 : > "$S391/tmplog"
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 o="$(run391p verify-mktemp verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-ruleset file in /tmp; the policy could not be checked (exit 1)"* \
       && "$o" != *"does not match"* ]]; then
@@ -26805,6 +28147,12 @@ if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-rulese
 else
     e391 fail "L8: verify mktemp S9 (rc=$rc, out: $o)"
 fi
+# EGL-630 (EGL-527 F3): one evidence window per verify invocation. A run
+# that leaks a temp path WITHOUT logging it would otherwise be masked by
+# a later run's clean log entry; truncating first makes that run's own
+# absent evidence red. (verify-mktemp fails before logging, so it has no
+# window of its own.)
+: > "$S391/tmplog"
 o="$(run391p verify-mv verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-ruleset file"* \
       && "$o" != *"does not match"* ]]; then
@@ -26812,6 +28160,13 @@ if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-rulese
 else
     e391 fail "L8: verify rename S9 (rc=$rc, out: $o)"
 fi
+e391_ver_leaks="$(e391_tmp_leaks verify)"
+if [[ -z "$e391_ver_leaks" ]]; then
+    e391 pass
+else
+    e391 fail "L8: verify rename temp cleanup (leaked=[$e391_ver_leaks])"
+fi
+: > "$S391/tmplog"
 o="$(run391i anti-spoof:1 verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-ruleset file"* \
       && "$o" != *"does not match"* ]]; then
@@ -26823,8 +28178,12 @@ e391_ver_leaks="$(e391_tmp_leaks verify)"
 if [[ -z "$e391_ver_leaks" ]]; then
     e391 pass
 else
-    e391 fail "L8: verify temp cleanup (leaked=[$e391_ver_leaks])"
+    e391 fail "L8: verify expected-write temp cleanup (leaked=[$e391_ver_leaks])"
 fi
+else
+    skip "static-engine-bash-injection" "EGL-391 verify temp-write injections use PATH/Bash seams inert for the static engine"
+fi
+
 rm -f "$S391/e391.pins"
 o="$(run391p verify-mv verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"verify: pin record missing for profile 'e391'"* \
@@ -26834,6 +28193,7 @@ if [[ "$rc" == 1 && "$o" == *"verify: pin record missing for profile 'e391'"* \
 else
     e391 fail "L8: named pin-record failure is not replaced by S9 or a stacked chain line (rc=$rc, out: $o)"
 fi
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # R-EGL-391-3 F1/F4: the `.new` rewrite's forward-hook header is its own
 # checked write. A failed header followed by a successful `cat` must not
 # verify a chain that has no hook. With the hook present the failure is
@@ -26847,14 +28207,22 @@ if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-rulese
 else
     e391 fail "L8: header write failure with the hook present is S9 (rc=$rc, out: $o)"
 fi
-reset391
-sed -i '/type filter hook forward/d' "$STATE/nft/egresslock.p_e391"
-o="$(run391i verify-header verify e391 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-ruleset file"* \
-      && "$o" != *"policy and gateway verified"* && "$o" != *"does not match"* ]]; then
-    e391 pass
 else
-    e391 fail "L8: hookless chain + header write failure is S9, not false green (rc=$rc, out: $o)"
+    skip "static-engine-bash-injection" "EGL-391 verify-header injection uses the BASH_ENV printf seam, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    reset391
+    sed -i '/type filter hook forward/d' "$STATE/nft/egresslock.p_e391"
+    o="$(run391i verify-header verify e391 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && "$o" == *"verify: cannot write the temporary expected-ruleset file"* \
+          && "$o" != *"policy and gateway verified"* && "$o" != *"does not match"* ]]; then
+        e391 pass
+    else
+        e391 fail "L8: hookless chain + header write failure is S9, not false green (rc=$rc, out: $o)"
+    fi
+else
+    skip "static-engine-bash-injection" "EGL-391 verify-header injection uses the BASH_ENV printf seam, inert for the static engine"
 fi
 reset391
 sed -i '/type filter hook forward/d' "$STATE/nft/egresslock.p_e391"
@@ -26867,6 +28235,7 @@ else
     e391 fail "L8: no-injection control still reports the hookless-chain mismatch with cause/run/details (rc=$rc, out: $o)"
 fi
 
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L9: changed pin + pin-record mktemp failure -> S2 + S3 (chain new,
 # record old, verify rc 1). The S3 state is the probed running holder.
 reset391
@@ -26889,6 +28258,11 @@ fi
 o="$(run391 verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 ]]; then e391 pass; else e391 fail "L9: verify after the split fails closed (rc=$rc, out: $o)"; fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 pin-record mktemp injection uses the mktemp PATH shim, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L10: same pin + pin-record write failure -> S3, chain rebuilt,
 # record still matches, verify rc 0 (the bounded "may pass" claim).
 reset391
@@ -26909,6 +28283,10 @@ else
     e391 fail "L10: verify may pass when the stored pins already match (rc=$rc, out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 pin-record mktemp injection uses the mktemp PATH shim, inert for the static engine"
+fi
+
 # --- L11: pin commit target protection. A directory/symlink is refused
 # pre-swap (S8, no nft -f); a zero-allow-host profile warns S7 and still
 # succeeds. A direct disallow post-swap pin failure keeps the path's
@@ -26917,8 +28295,8 @@ reset391
 sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/e391.conf"
 rm -rf "$S391/e391.pins"; mkdir "$S391/e391.pins"
 o="$(run391 ensure e391 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"Error: the pin record path "* \
-      && "$o" == *"is not a regular file; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)"* \
+if [[ "$rc" == 1 \
+      && "$(grep -cxF "Error: the pin record path $H391/.config/egresslock/e391.pins is not a regular file; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)" <<<"$o")" == 1 \
       && "$(e391_nft_f)" == 0 && e391_chain_same ]]; then
     e391 pass
 else
@@ -26928,7 +28306,8 @@ reset391
 sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/e391.conf"
 rm -rf "$S391/e391.pins"; printf 'x\n' > "$S391/real-pins"; ln -s "$S391/real-pins" "$S391/e391.pins"
 o="$(run391 ensure e391 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"is a symbolic link; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)"* \
+if [[ "$rc" == 1 \
+      && "$(grep -cxF "Error: the pin record path $H391/.config/egresslock/e391.pins is a symbolic link; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)" <<<"$o")" == 1 \
       && "$(e391_nft_f)" == 0 && e391_chain_same ]]; then
     e391 pass
 else
@@ -26947,6 +28326,7 @@ else
 fi
 o="$(run391 verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 0 ]]; then e391 pass; else e391 fail "L11: zero-pin verify stays green (rc=$rc, out: $o)"; fi
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # Direct-disallow context: the pin write fails after the swap while the
 # rule removal is in flight. S3 keeps the state sentence but no
 # `next action` (the path's drop-unauthorized recovery leads).
@@ -26962,6 +28342,11 @@ else
     e391 fail "L11: disallow-context S3 suppresses the ensure next action (rc=$rc, out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 disallow pin-record mktemp injection uses the mktemp PATH shim, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L12: `mv -T` on a late directory target: the temp is not absorbed
 # into the directory; S2 names the failed record commit. Mutation-red:
 # a plain mv would move the temp inside and still exit 0.
@@ -26976,6 +28361,11 @@ else
     e391 fail "L12: mv -T does not absorb the temp into a directory target (rc=$rc, race=$([[ -e $S391/l12-race ]] && echo fired || echo missed), type=$(stat -c %F "$S391/e391.pins" 2>/dev/null), dir=[$(ls -A "$S391/e391.pins" 2>/dev/null | tr '\n' ' ')], out: $o)"
 fi
 
+else
+    skip "static-engine-bash-injection" "EGL-391 mv-race injection uses the mv PATH shim, inert for the static engine"
+fi
+
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L13/L14: direct conf temp-write failure dies S6; the conf bytes are
 # unchanged and no false already-present/invalid-config/added/removed/
 # ensure path runs. Mutation-red: pre-fix fell through to load_config
@@ -27003,6 +28393,10 @@ if [[ "$rc" == 1 \
     e391 pass
 else
     e391 fail "L14: direct disallow write failure S6/conf-identical (rc=$rc, nft=$(e391_nft_f), out: $o)"
+fi
+
+else
+    skip "static-engine-bash-injection" "EGL-391 conf-write injection uses the BASH_ENV printf/sed seam, inert for the static engine"
 fi
 
 # --- L16/L17: S8's `next action` is context-suppressed in the two
@@ -27041,6 +28435,7 @@ else
     e391 fail "L17: proxy-disallow S8 suppresses the ensure next action, keeps lane retry advice (rc=$rc, nft=$(e391_nft_f), out: $o)"
 fi
 
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L18: the S3 states are probe-true. The pin failure arms a
 # section-local holder shim after the swap; each leg forces one honest
 # observation. `anchor_running`'s boolean contract is untouched.
@@ -27080,6 +28475,10 @@ fi
 # ensure/verify. The disclosure-local observer above is the only
 # tri-state path; a failed container listing here must still read as
 # "not running", never the disclosure's `state unknown`.
+else
+    skip "static-engine-bash-injection" "EGL-391 S3 holder-state legs arm through the pin mktemp shim, inert for the static engine"
+fi
+
 reset391
 : > "$S391/l18-arm"
 o="$(run391p holder-ps-fail verify e391 2>&1)"; rc=$?
@@ -27183,6 +28582,7 @@ fi
     # L15c: /tmp full -> verify names S9 (no false green, no mismatch).
     # TMPDIR is moved off the full mount so bash's own here-doc temp use
     # cannot confuse the engine's fixed /tmp temp paths.
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     reset391
     W="$(mktemp -d /var/tmp/e391c.XXXXXX)"
     mkdir -p "$W/home/.config/egresslock" "$W/bin" "$W/bashtmp"
@@ -27205,6 +28605,12 @@ else
     e391 fail "L15c: real full /tmp -> S9 (ns=$e391_ns, rc=$rc, out: $o)"
 fi
     rm -rf "$W"
+    else
+        # The static engine's verify never writes a temporary
+        # expected-ruleset file (the check is in-process), so the
+        # Bash S9 branch has no Rust counterpart to exercise.
+        skip "static-engine-no-tmp-ruleset" "EGL-391 L15c full-/tmp leg names the frozen Bash verify temp file; the static engine verifies in-process and writes none"
+    fi
 
     # L15d: proxy-env --out on a full target filesystem preserves the old
     # target bytes (the write is atomic; no partial file at the target).
@@ -27267,14 +28673,45 @@ E491_HOME="$(conf_home "$S491/s491.conf")"
 : > "$STATE/images/localhost_custom-gw_v9"
 E491_GW_SENT='is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies.'
 
+# Production mode resolves the account from the passwd database, so the
+# fixture cannot ride ARCMOCK_PASSWD_HOME (EGL-415-D9). Run those legs in
+# a private user+mount namespace with a tmpfs /root whose confdir is the
+# fixture (EGRESSLOCK_ALLOW_ROOT=1 only bypasses the non-root guard; the
+# kit flag stays unset). Frozen Bash keeps the getent-mock path.
+e491_prod_ok=1
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" ]] && ! unshare -rm true 2>/dev/null; then
+    e491_prod_ok=0
+fi
+e491_prod() { # <env-assignments-and-command...> — production (kit flag off)
+    if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+        env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
+            -u EGRESSLOCK_GW_IMAGE -u EGRESSLOCK_SHARE -u EGRESSLOCK_PROFILE \
+            ARCMOCK_PASSWD_HOME="$E491_HOME" "$@"
+        return
+    fi
+    env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
+        -u EGRESSLOCK_GW_IMAGE -u EGRESSLOCK_SHARE -u EGRESSLOCK_PROFILE \
+        E491_CONFDIR="$S491" \
+        unshare -rm bash -c '
+            mount -t tmpfs tmpfs /root || exit 125
+            mkdir -p /root/.config || exit 125
+            ln -sfn "$E491_CONFDIR" /root/.config/egresslock || exit 125
+            exec env EGRESSLOCK_ALLOW_ROOT=1 "$@"' e491-prod "$@"
+}
+
+# Without the test flag the engine resolves the real passwd home, so all
+# of the discard-branch legs (and the wrapper parity leg) run inside the
+# private /root namespace above. A host without unshare -rm skips them by
+# name rather than pretending the production fallback was observed.
+if (( e491_prod_ok )); then
+
 # 1. Flag off + EGRESSLOCK_GW_IMAGE: warn once (a fresh ensure resolves the
 #    image at two direct call sites), keep the production tag, and never
 #    echo the value. The once-per-name count is the D2 dedupe pin.
 ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
-    EGRESSLOCK_GW_IMAGE='localhost/custom-gw:v9' \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock ensure s491 2>"$S491/gw.err")"; e491_rc=$?
+e491_out="$(e491_prod EGRESSLOCK_GW_IMAGE='localhost/custom-gw:v9' \
+    egresslock ensure s491 2>"$S491/gw.err")"; e491_rc=$?
 e491_err="$(cat "$S491/gw.err")"
 e491_gwline="$(grep -m1 -- '--name egresslock-gateway-s491' "$STATE/runlog" || true)"
 [[ "$e491_rc" == 0 && "$e491_gwline" == *'localhost/egresslock-gateway:latest'* \
@@ -27288,12 +28725,15 @@ e491_gwline="$(grep -m1 -- '--name egresslock-gateway-s491' "$STATE/runlog" || t
 # 2. Flag off + EGRESSLOCK_ANCHOR_IMAGE: same contract on the anchor path.
 ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_GW_IMAGE \
-    EGRESSLOCK_ANCHOR_IMAGE='localhost/base:latest' \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock ensure s491 2>"$S491/anchor.err")"; e491_rc=$?
+e491_out="$(e491_prod EGRESSLOCK_ANCHOR_IMAGE='localhost/base:latest' \
+    egresslock ensure s491 2>"$S491/anchor.err")"; e491_rc=$?
 e491_err="$(cat "$S491/anchor.err")"
 e491_anchor="$(grep -m1 'egresslock-anchor-s491' "$STATE/runlog" || true)"
-e491_fallback="$(grep -oE 'docker\.io/library/alpine:[0-9.]+@sha256:[0-9a-f]{64}' "$TREE_ROOT/egresslock" | head -1)"
+if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
+    e491_fallback="$(grep -oE 'docker\.io/library/alpine:[0-9.]+@sha256:[0-9a-f]{64}' "$TREE_ROOT/egresslock" | head -1)"
+else
+    e491_fallback="$(grep -oE 'docker\.io/library/alpine:[0-9.]+@sha256:[0-9a-f]{64}' "$TREE_ROOT/crates/egl-runtime/src/hardening.rs" | head -1)"
+fi
 [[ "$e491_rc" == 0 && -n "$e491_fallback" && "$e491_anchor" == *"$e491_fallback"* \
     && "$e491_anchor" != *'localhost/base:latest'* \
     && "$e491_err" == *"Warning: EGRESSLOCK_ANCHOR_IMAGE $E491_GW_SENT"* \
@@ -27306,7 +28746,7 @@ e491_fallback="$(grep -oE 'docker\.io/library/alpine:[0-9.]+@sha256:[0-9a-f]{64}
 seed_doctor_stub
 e491_ctl="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_USERNS_SYSCTL \
     PATH="$stub45:$PATH" egresslock doctor 2>"$S491/userns-ctl.err")"; e491_ctl_rc=$?
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-off" \
+e491_out="$(e491_prod EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-off" \
     PATH="$stub45:$PATH" egresslock doctor 2>"$S491/userns.err")"; e491_rc=$?
 e491_err="$(cat "$S491/userns.err")"
 [[ "$e491_rc" == "$e491_ctl_rc" && "$e491_out" == "$e491_ctl" \
@@ -27335,13 +28775,12 @@ done
 #    warning lives at the discard branch; EGL-405's startup scan knows the
 #    name and stays silent). Also the plain unset-and-flag-off control is
 #    silent.
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_GW_IMAGE='localhost/custom-gw:v9' \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock list 2>"$S491/list.err")"; e491_rc=$?
+e491_out="$(e491_prod EGRESSLOCK_GW_IMAGE='localhost/custom-gw:v9' \
+    egresslock list 2>"$S491/list.err")"; e491_rc=$?
 [[ "$e491_rc" == 0 && "$e491_out" == *'s491'* \
     && "$(cat "$S491/list.err")" != *'is set but ignored'* ]] \
     && e491 pass || e491 fail "list does not warn about an unresolved image hook (rc=$e491_rc, err: $(cat "$S491/list.err"))"
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
-    -u EGRESSLOCK_GW_IMAGE egresslock --version 2>"$S491/clean.err")"; e491_rc=$?
+e491_out="$(e491_prod egresslock --version 2>"$S491/clean.err")"; e491_rc=$?
 [[ "$e491_rc" == 0 && "$e491_out" == "$e491_vctl" && ! -s "$S491/clean.err" ]] \
     && e491 pass || e491 fail "unset hooks + flag off stay silent (rc=$e491_rc, err: $(cat "$S491/clean.err"))"
 
@@ -27350,9 +28789,8 @@ e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
 #     unknown-name line (no double-warn for a known name).
 ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
-    -u EGRESSLOCK_GW_IMAGE EGRESSLOCK_SHARE="$S491/share-fixture" \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock ensure s491 2>"$S491/share.err")"; e491_rc=$?
+e491_out="$(e491_prod EGRESSLOCK_SHARE="$S491/share-fixture" \
+    egresslock ensure s491 2>"$S491/share.err")"; e491_rc=$?
 e491_err="$(cat "$S491/share.err")"
 [[ "$e491_rc" == 0 \
     && "$e491_err" == *"Warning: EGRESSLOCK_SHARE $E491_GW_SENT"* \
@@ -27364,17 +28802,15 @@ e491_err="$(cat "$S491/share.err")"
 #    so honored and never warned) all stay silent.
 ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
-    -u EGRESSLOCK_GW_IMAGE EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock ensure s491 2>"$S491/skip.err")"; e491_rc=$?
+e491_out="$(e491_prod EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    egresslock ensure s491 2>"$S491/skip.err")"; e491_rc=$?
 e491_err="$(cat "$S491/skip.err")"
 [[ "$e491_rc" == 0 && "$e491_err" != *'is set but ignored'* ]] \
     && e491 pass || e491 fail "accepted-live SKIP_NETNS_PROBE does not warn (rc=$e491_rc, err: $e491_err)"
 ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-e491_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_ANCHOR_IMAGE \
-    EGRESSLOCK_GW_IMAGE= \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock ensure s491 2>"$S491/empty.err")"; e491_rc=$?
+e491_out="$(e491_prod EGRESSLOCK_GW_IMAGE= \
+    egresslock ensure s491 2>"$S491/empty.err")"; e491_rc=$?
 e491_err="$(cat "$S491/empty.err")"
 e491_gwline="$(grep -m1 -- '--name egresslock-gateway-s491' "$STATE/runlog" || true)"
 [[ "$e491_rc" == 0 && "$e491_gwline" == *'localhost/egresslock-gateway:latest'* \
@@ -27399,21 +28835,17 @@ e491_gwline="$(grep -m1 -- '--name egresslock-gateway-s491' "$STATE/runlog" || t
 #    exactly one flag sentence on stderr; the gated image hook stays
 #    silent (verify never resolves the image) and its value is never
 #    echoed.
-e491_vctl_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_GW_IMAGE \
-    -u EGRESSLOCK_PROFILE \
-    EGRESSLOCK_DIR="$TREE_ROOT" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" \
-    "$TREE_ROOT/egresslock-verify" 2>"$S491/verwrap-ctl.err")"; e491_vctl_rc=$?
-e491_vout="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=true \
+e491_vctl_out="$(e491_prod \
+    EGRESSLOCK_DIR="$KIT_BIN_DIR" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    "$KIT_BIN_DIR/egresslock-verify" 2>"$S491/verwrap-ctl.err")"; e491_vctl_rc=$?
+e491_vout="$(e491_prod EGRESSLOCK_KIT_ALLOW_NON_ROOT=true \
     EGRESSLOCK_GW_IMAGE='localhost/custom-gw:v9' \
-    EGRESSLOCK_DIR="$TREE_ROOT" EGRESSLOCK_PROFILE=s491 EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" \
-    "$TREE_ROOT/egresslock-verify" 2>"$S491/verwrap.err")"; e491_vrc=$?
-e491_vbase_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=true \
+    EGRESSLOCK_DIR="$KIT_BIN_DIR" EGRESSLOCK_PROFILE=s491 EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    "$KIT_BIN_DIR/egresslock-verify" 2>"$S491/verwrap.err")"; e491_vrc=$?
+e491_vbase_out="$(e491_prod EGRESSLOCK_KIT_ALLOW_NON_ROOT=true \
     EGRESSLOCK_GW_IMAGE='localhost/custom-gw:v9' \
     EGRESSLOCK_PROFILE=s491 EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    ARCMOCK_PASSWD_HOME="$E491_HOME" \
-    "$TREE_ROOT/egresslock" verify --ensured 2>"$S491/verwrap-base.err")"; e491_vbase_rc=$?
+    egresslock verify --ensured 2>"$S491/verwrap-base.err")"; e491_vbase_rc=$?
 e491_verr="$(cat "$S491/verwrap.err")"
 [[ "$e491_vrc" == "$e491_vctl_rc" && "$e491_vout" == "$e491_vctl_out" \
     && "$e491_vrc" == "$e491_vbase_rc" && "$e491_vout" == "$e491_vbase_out" \
@@ -27424,6 +28856,10 @@ e491_verr="$(cat "$S491/verwrap.err")"
     && "$e491_verr" != *'localhost/custom-gw:v9'* \
     && "$(cat "$S491/verwrap-ctl.err")" != *'EGRESSLOCK_KIT_ALLOW_NON_ROOT'* ]] \
     && e491 pass || e491 fail "egresslock-verify wrapper: flag warning survives, set PROFILE ignored silently, rc/stdout parity with control and direct verify --ensured, no hook sentence/value (rc=$e491_vrc/$e491_vctl_rc/$e491_vbase_rc, err: $e491_verr)"
+
+else
+    skip "no-userns" "EGL-491 production-mode hook warnings and wrapper parity need a private mount namespace (unshare -rm unavailable)"
+fi
 
 ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || true
 section_end egl491
@@ -27460,15 +28896,21 @@ fi
 
 # End-to-end: a child arms the guard, writes to fd 2 and exits 0 — the EXIT
 # trap must dump the early log and force a nonzero rc.
+# R-EGL-703-3: pass the engine explicitly. lib.sh drops the export
+# (`export -n`) so child engine invocations never see it; a child that
+# sources lib.sh without an engine then auto-builds when the tree has no
+# target binary (the CI checkout) and its stderr noise pollutes the very
+# capture these controls assert is empty.
 cat > "$S352/early.sh" <<'EOF'
     # EGL-352 control: write to the armed fd 2 and exit 0; the trap reds.
+    EGRESSLOCK_BIN="$2"
     source "$1/tests/lib.sh"
     harness_stderr_guard_init
     printf 'early leak line\n' >&2
     exit 0
 EOF
 e352_rc=0
-e352_out="$(bash "$S352/early.sh" "$TREE_ROOT" 2>"$S352/early.err")" || e352_rc=$?
+e352_out="$(bash "$S352/early.sh" "$TREE_ROOT" "$EGRESSLOCK_BIN" 2>"$S352/early.err")" || e352_rc=$?
 if [[ "$e352_rc" == 1 \
       && "$e352_out" == *"FAIL: harness stderr was written before the tail check"* \
       && "$e352_out" == *"  harness stderr| early leak line"* \
@@ -27482,6 +28924,7 @@ fi
 # trap prints the named late-growth FAIL and forces rc 1 without a second
 # TOTAL.
 cat > "$S352/late.sh" <<'EOF'
+    EGRESSLOCK_BIN="$2"
     source "$1/tests/lib.sh"
     harness_stderr_guard_init
     harness_stderr_guard_check
@@ -27489,7 +28932,7 @@ cat > "$S352/late.sh" <<'EOF'
     exit 0
 EOF
 e352_rc=0
-e352_out="$(bash "$S352/late.sh" "$TREE_ROOT" 2>"$S352/late.err")" || e352_rc=$?
+e352_out="$(bash "$S352/late.sh" "$TREE_ROOT" "$EGRESSLOCK_BIN" 2>"$S352/late.err")" || e352_rc=$?
 if [[ "$e352_rc" == 1 \
       && "$e352_out" == *"PASS: harness stderr is clean (EGL-352)"* \
       && "$e352_out" == *"FAIL: harness stderr grew after the tail check"* \
@@ -27506,6 +28949,7 @@ cat > "$S352/wrapper.sh" <<'EOF'
     unset EGRESSLOCK_TEST_SHARDED EGRESSLOCK_TEST_SECTIONS \
         EGRESSLOCK_TEST_SHARD_RESULT EGRESSLOCK_TEST_BATTERY_RESULT \
         EGRESSLOCK_TEST_SHARD_PROGRESS
+    EGRESSLOCK_BIN="$2"
     source "$1/tests/lib.sh"
     harness_stderr_guard_init
     printf 'wrapper leak line\n' >&2
@@ -27514,7 +28958,7 @@ cat > "$S352/wrapper.sh" <<'EOF'
     exit 0
 EOF
 e352_rc=0
-e352_out="$(bash "$S352/wrapper.sh" "$TREE_ROOT" 2>"$S352/wrapper.err")" || e352_rc=$?
+e352_out="$(bash "$S352/wrapper.sh" "$TREE_ROOT" "$EGRESSLOCK_BIN" 2>"$S352/wrapper.err")" || e352_rc=$?
 if [[ "$e352_rc" == 0 \
       && "$e352_out" == *"RESULTS (EGL-352 harness stderr guard): 0 passed, 1 failed"* \
       && "$e352_out" == *"RESULTS TOTAL: 0 passed, 1 failed"* ]]; then

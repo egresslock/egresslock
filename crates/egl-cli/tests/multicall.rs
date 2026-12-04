@@ -1,0 +1,1825 @@
+//! Multicall integration tests: the four applets exercised through
+//! real `argv[0]` dispatch (symlinked copies of the built binary),
+//! real environment, and real process exit codes (EGL-671 R2/R3
+//! vectors).
+
+use std::ffi::OsString;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A symlink farm of the multicall names, plus one unknown stem to
+/// pin the engine default.
+fn applet_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "egl-cli-multicall-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let bin = env!("CARGO_BIN_EXE_egresslock");
+    for name in [
+        "egresslock",
+        "egresslock-setup",
+        "egresslock-verify",
+        "egresslock-start",
+        "wrapper-tool",
+    ] {
+        symlink(bin, dir.join(name)).expect("symlink");
+    }
+    dir
+}
+
+fn spawn(dir: &Path, applet: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(dir.join(applet));
+    cmd.args(args);
+    // A deterministic census: start from an empty environment and
+    // set exactly what each case needs.
+    cmd.env_clear();
+    cmd
+}
+
+fn run(mut cmd: Command) -> (i32, String, String) {
+    // EGL-683: a sibling test thread's fork can briefly clone an open
+    // write descriptor onto a freshly copied fixture binary; exec then
+    // fails ETXTBSY until that child reaches its own execve. Retry the
+    // same transient window the engine's runtime adapter retries.
+    let output = loop {
+        match cmd.output() {
+            Ok(output) => break output,
+            Err(error) if is_etxtbsy(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => panic!("spawn: {error:?}"),
+        }
+    };
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = output;
+    (
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    )
+}
+
+fn is_etxtbsy(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(26)
+}
+
+fn cleanup(dir: &Path) {
+    std::fs::remove_dir_all(dir).ok();
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "egl-cli-multicall-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+/// Write an executable `/bin/sh` script.
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("script dir");
+    }
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+/// A kit dir with an executable stub `egresslock` and the given body.
+fn stub_kit(tag: &str, body: &str) -> PathBuf {
+    let kit = scratch(tag);
+    write_script(&kit.join("egresslock"), body);
+    kit
+}
+
+fn euid() -> u32 {
+    egl_sys::process::effective_uid()
+}
+
+/// EGL-702: these vectors exercise the non-root kit seam
+/// (`ARCMOCK_PASSWD_HOME`, scratch homes, signal traps). Under
+/// `unshare -r` the engine's root guard fires before the behavior under
+/// test; the root-branch coverage lives in the unit suites (EGL-691
+/// F20/F12), so skip the vector instead of asserting a root shape it
+/// does not model.
+macro_rules! non_root_test {
+    () => {
+        if euid() == 0 {
+            return;
+        }
+    };
+}
+
+// ------------------------------------------------------------------
+// egresslock (engine)
+// ------------------------------------------------------------------
+
+#[test]
+fn engine_dispatch_via_argv0() {
+    let dir = applet_dir();
+    // Unknown argv[0] defaults to the engine (no PATH wrapper needed).
+    let mut cmd = spawn(&dir, "wrapper-tool", &[]);
+    cmd.env("TERM", "dumb");
+    let (code, stdout, _) = run(cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.starts_with("usage: egresslock COMMAND"));
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_config_refusal_wins_over_everything() {
+    let dir = applet_dir();
+    for args in [
+        vec!["--config"],
+        vec!["--config=/tmp/x.conf"],
+        vec!["ensure", "main", "--config"],
+        vec!["--version", "--config"],
+    ] {
+        let (code, stdout, stderr) = run(spawn(&dir, "egresslock", &args));
+        assert_eq!(code, 2, "rc for {args:?}");
+        assert!(stdout.is_empty(), "stdout for {args:?}");
+        assert!(
+            stderr.starts_with(
+                "Error: --config has been removed (v0.9.0); a profile's config is always ACCOUNT_HOME/.config/egresslock/PROFILE.conf"
+            ),
+            "EGL-325 line for {args:?}: {stderr}"
+        );
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_env_census_and_gate_warn_on_stderr_only() {
+    let dir = applet_dir();
+    let mut cmd = spawn(&dir, "egresslock", &[]);
+    cmd.env("EGRESSLOCK_CONF", "/tmp/old.conf")
+        .env("EGRESSLOCK_MYSTERY", "zzz")
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "0")
+        .env("EGRESSLOCK_PROFILE", "main"); // known: silent
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 0, "warnings never change the rc");
+    assert!(stdout.starts_with("usage: egresslock COMMAND"));
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "Warning: EGRESSLOCK_CONF is retired and is no longer read.",
+            "Warning: EGRESSLOCK_MYSTERY is not a recognized EGRESSLOCK_ variable; it is not read. Check the spelling, or unset it if it is a leftover.",
+            "Warning: EGRESSLOCK_KIT_ALLOW_NON_ROOT is set but is not the exact value 1, so test mode is off; test-harness overrides are ignored.",
+        ],
+        "census warnings, LC_ALL=C sorted, EGL-491 last: {stderr}"
+    );
+    // Values never leak.
+    assert!(!stderr.contains("/tmp/old.conf"));
+    assert!(!stderr.contains("zzz"));
+    // Exact value 1: gate warning gone, everything else unchanged.
+    let mut cmd = spawn(&dir, "egresslock", &[]);
+    cmd.env("EGRESSLOCK_CONF", "")
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1");
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 0);
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        vec!["Warning: EGRESSLOCK_CONF is retired and is no longer read."],
+        "empty value still counts as set (EGL-385)"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_version_and_help() {
+    let dir = applet_dir();
+    let (code, stdout, stderr) = run(spawn(&dir, "egresslock", &["--version"]));
+    assert_eq!(code, 0);
+    assert!(stderr.is_empty());
+    // From target/<...>/ the repo layout is not a fixed depth across
+    // cargo layouts, so pin only the shape: one trimmed line, non-empty,
+    // no trailing junk — the stamp resolves to a real file or "dev".
+    assert!(!stdout.trim().is_empty());
+    assert_eq!(stdout.lines().count(), 1, "one version line: {stdout:?}");
+    assert!(
+        stdout.trim() == "dev" || stdout.trim().starts_with("0."),
+        "dev fallback or the VERSION_BASE stamp: {stdout:?}"
+    );
+
+    // -h / --help / bare `help` print the FULL one-page usage
+    // (`usage()`, ARC-20-D1), rc 0, stderr clean.
+    for args in [
+        &["-h"] as &[&str],
+        &["--help"],
+        &["help"],
+        &["help", "config"],
+    ] {
+        let (code, stdout, stderr) = run(spawn(&dir, "egresslock", args));
+        assert_eq!(code, 0, "rc for {args:?}");
+        assert!(stderr.is_empty(), "stderr for {args:?}");
+        if *args == ["help", "config"] {
+            assert!(
+                stdout.starts_with("Profile configuration\n"),
+                "the config topic page: {stdout:?}"
+            );
+        } else {
+            assert!(
+                stdout.starts_with("Usage:\n  egresslock COMMAND [args...]"),
+                "full usage head for {args:?}: {stdout:?}"
+            );
+            assert!(
+                stdout.contains("Run 'egresslock help COMMAND' for one command's details, or"),
+                "full usage pointer for {args:?}"
+            );
+            assert!(
+                stdout.contains(
+                    "  egresslock --version                              kit stamp (or 'dev')"
+                ),
+                "full usage tail for {args:?}"
+            );
+        }
+    }
+    // An unknown help topic keeps the three-line usage error.
+    let (code, stdout, stderr) = run(spawn(&dir, "egresslock", &["help", "wat"]));
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        stderr,
+        "Error: unknown help topic 'wat'.\n\
+         usage: egresslock help [COMMAND or config or env]\n\
+         run 'egresslock help' for the command list.\n"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_bare_verb_shapes_are_usage_errors() {
+    non_root_test!();
+    let dir = applet_dir();
+    // Bare verbs: pre-conf argv shape errors, rc 2, zero state read
+    // (EGL-228-D2 — no conf, no lock, no passwd lookup).
+    for (args, first) in [
+        (&["ensure"][..], "Error: ensure requires a profile name."),
+        (&["verify"][..], "Error: verify requires a profile name."),
+        (&["teardown"][..], "Error: teardown requires an argument."),
+        (&["rules"][..], "Error: rules requires a profile name."),
+        (&["init"][..], "Error: init requires a profile name."),
+        (
+            &["drop-unauthorized"][..],
+            "Error: drop-unauthorized requires a profile name.",
+        ),
+        (
+            &["drop-unauthorized", "p"][..],
+            "Error: drop-unauthorized requires a port.",
+        ),
+        (&["status"][..], "Error: unknown command 'status'."),
+        (&["frobnicate"][..], "Error: unknown command 'frobnicate'."),
+        (&["-x"][..], "Error: unknown option '-x'."),
+    ] {
+        let (code, stdout, stderr) = run(spawn(&dir, "egresslock", args));
+        assert_eq!(code, 2, "rc for {args:?}");
+        assert!(stdout.is_empty(), "stdout for {args:?}");
+        assert!(
+            stderr.lines().next().is_some_and(|l| l == first),
+            "first line for {args:?}: {stderr}"
+        );
+        // The exact multi-line bytes are pinned by the argv unit
+        // tests; here the rc, the clean stdout, and the first line
+        // carry the contract.
+    }
+    // The lock-free `doctor`/`build-gateway` verbs are real now
+    // (EGL-687). With a clean environment doctor reports the missing
+    // runtime; the test binary has no neighbor gateway context.
+    let (code, stdout, _) = run(spawn(&dir, "egresslock", &["doctor"]));
+    assert_eq!(code, 1, "rc for doctor");
+    assert!(stdout.contains("podman: MISSING\n"), "{stdout}");
+    let (code, stdout, stderr) = run(spawn(&dir, "egresslock", &["build-gateway"]));
+    assert_eq!(code, 1, "rc for build-gateway");
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.starts_with("Error: no gateway build context at "),
+        "{stderr}"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
+    non_root_test!();
+    let dir = applet_dir();
+    // The kit-test seam: a synthetic account rooted at a scratch home,
+    // with one valid conf on disk.
+    let home = std::env::temp_dir().join(format!("egl-cli-multicall-kit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let confdir = home.join(".config/egresslock");
+    std::fs::create_dir_all(&confdir).unwrap();
+    std::fs::write(
+        confdir.join("main.conf"),
+        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
+    )
+    .unwrap();
+    // A no-op `podman` on PATH: `init` lists networks once up front
+    // (EGL-383) and proceeds with an empty network set.
+    let shim_dir = home.join("bin");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let shim = shim_dir.join("podman");
+    std::fs::write(&shim, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let kit = |args: &[&str]| {
+        let mut cmd = spawn(&dir, "egresslock", args);
+        cmd.env_clear()
+            .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .env("ARCMOCK_PASSWD_HOME", &home)
+            .env("PATH", &shim_dir);
+        cmd
+    };
+
+    // The read verbs answer for real.
+    let (code, stdout, stderr) = run(kit(&["network", "main"]));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "egresslock-main\n");
+    assert_eq!(
+        stderr,
+        format!("using config {}\n", confdir.join("main.conf").display())
+    );
+
+    // EGL-686 (Chunk 1.6c): the detect-and-allow lane verbs run for
+    // real AFTER the conf disclosure. `allow` hits its
+    // missing-allowlist refusal before any tool resolution (the
+    // proxy lane's first die), `denied` answers the container-down
+    // contract for the missing gateway log (rc 0), and
+    // `drop-unauthorized` is pinned through a non-executable
+    // `NFT_BIN` override (ARC-59-D1) so the refusal never depends on
+    // the host's tool set.
+    let no_nft = home.join("no-nft");
+    std::fs::write(&no_nft, b"not executable\n").unwrap();
+    std::fs::set_permissions(&no_nft, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // `allow main h:443`: the proxy lane's missing-allowlist die.
+    let (code, stdout, stderr) = run(kit(&["allow", "main", "h:443"]));
+    assert_eq!(code, 1, "rc for allow: {stderr}");
+    assert!(stdout.is_empty(), "stdout for allow: {stdout}");
+    assert_eq!(
+        stderr,
+        format!(
+            "using config {}\nError: proxy path: allowlist file missing: {} (check the \
+             profile's 'gateway' directive)\n",
+            confdir.join("main.conf").display(),
+            confdir.join("main-allowlist").display()
+        ),
+        "allow refusal: {stderr}"
+    );
+
+    // `denied main`: the container-down contract — the caveat on
+    // stderr, the no-log line on stdout, rc 0.
+    let (code, stdout, stderr) = run(kit(&["denied", "main"]));
+    assert_eq!(code, 0, "rc for denied: {stderr}");
+    assert_eq!(
+        stdout, "no gateway log (container down or no denials yet)\n",
+        "stdout for denied: {stdout}"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "using config {}\nnote: this view covers one lane and may be incomplete — a \
+             short or empty list is not proof nothing was denied. See: egresslock help denied.\n",
+            confdir.join("main.conf").display()
+        ),
+        "denied disclosure + caveat: {stderr}"
+    );
+
+    // `drop-unauthorized main 443`: the `nft` tool-resolution refusal.
+    let mut cmd = kit(&["drop-unauthorized", "main", "443"]);
+    cmd.env("NFT_BIN", &no_nft);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 1, "rc for drop-unauthorized: {stderr}");
+    assert!(stdout.is_empty(), "stdout for drop-unauthorized: {stdout}");
+    assert_eq!(
+        stderr,
+        format!(
+            "using config {}\nError: NFT_BIN='{}' is not executable\n",
+            confdir.join("main.conf").display(),
+            no_nft.display()
+        ),
+        "drop-unauthorized refusal: {stderr}"
+    );
+
+    // EGL-685 (1.6b) + EGL-698: `ensure`/`verify` still fail closed
+    // at the `nft` tool-resolution preflight (after the ARC-26 netns
+    // probe, which the no-op `podman` shim passes); `teardown` treats
+    // an unresolvable `nft` as a blind listing and still sweeps
+    // (EGL-519 parity), so it ends `incomplete` rc 1 instead.
+    let refusal = format!("Error: NFT_BIN='{}' is not executable\n", no_nft.display());
+    for argv in [vec!["ensure", "main"], vec!["verify", "main"]] {
+        let mut cmd = kit(&argv);
+        cmd.env("NFT_BIN", &no_nft);
+        let (code, stdout, stderr) = run(cmd);
+        assert_eq!(code, 1, "rc for {argv:?}: {stderr}");
+        assert!(stdout.is_empty(), "stdout for {argv:?}");
+        assert!(
+            stderr.starts_with(&format!(
+                "using config {}\n",
+                confdir.join("main.conf").display()
+            )),
+            "disclosure for {argv:?}: {stderr}"
+        );
+        assert!(stderr.ends_with(&refusal), "refusal for {argv:?}: {stderr}");
+    }
+    {
+        let mut cmd = kit(&["teardown", "all"]);
+        cmd.env("NFT_BIN", &no_nft);
+        let (code, stdout, stderr) = run(cmd);
+        assert_eq!(code, 1, "rc for teardown: {stderr}");
+        assert_eq!(
+            stderr, "teardown all: 1 profile: main\n",
+            "teardown names line: {stderr}"
+        );
+        assert_eq!(
+            stdout,
+            "not present gateway egresslock-gateway-main\n\
+             not present anchor egresslock-anchor-main\n\
+             not present egresslock-main\n\
+             note: could not read nft table inet egresslock; no firewall change was made \
+             (check it: podman unshare --rootless-netns nft list table inet egresslock)\n\
+             incomplete teardown: could not list every kit container, network, or firewall \
+             table; some objects may remain (see the notes above)\n",
+            "teardown sweep: {stdout}"
+        );
+    }
+
+    // `init` writes the starter pair end to end.
+    let (code, stdout, stderr) = run(kit(&["init", "web"]));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with(&format!(
+        "init: wrote {}\n",
+        confdir.join("web.conf").display()
+    )));
+    assert!(confdir.join("web.conf").is_file());
+    assert!(confdir.join("web-allowlist").is_file());
+    let _ = std::fs::remove_dir_all(&home);
+    cleanup(&dir);
+}
+
+// ------------------------------------------------------------------
+// egresslock-verify
+// ------------------------------------------------------------------
+
+#[test]
+fn verify_applet_dispatch() {
+    let dir = applet_dir();
+    let (code, stdout, _) = run(spawn(&dir, "egresslock-verify", &["-h"]));
+    assert_eq!(code, 0);
+    assert!(stdout.starts_with("usage: egresslock-verify"));
+    let (code, _, stderr) = run(spawn(&dir, "egresslock-verify", &["extra"]));
+    assert_eq!(code, 2);
+    assert!(stderr.starts_with("Error: egresslock-verify takes no arguments"));
+    // A missing kit engine is the named rc-1 refusal, not a stub.
+    let empty = scratch("verify-empty-kit");
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &empty)
+        .env("EGRESSLOCK_SKIP_NETNS_PROBE", "1");
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        stderr,
+        format!(
+            "egresslock-verify: egresslock not found/executable: {}\n",
+            empty.join("egresslock").display()
+        )
+    );
+    cleanup(&empty);
+    cleanup(&dir);
+}
+
+#[test]
+fn verify_applet_delegates_verify_ensured_with_the_forced_runtime_dir() {
+    let dir = applet_dir();
+    let kit = scratch("verify-kit");
+    let log = kit.join("delegation.log");
+    write_script(
+        &kit.join("egresslock"),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{log}'\n\
+             printf 'XDG=%s\\n' \"$XDG_RUNTIME_DIR\" >> '{log}'\n\
+             exit 0\n",
+            log = log.display()
+        ),
+    );
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("EGRESSLOCK_SKIP_NETNS_PROBE", "1")
+        // EGL-333-D6: a set profile is ignored silently, never warned.
+        .env("EGRESSLOCK_PROFILE", "other");
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty(), "{stderr}");
+    let delegated = std::fs::read_to_string(&log).expect("delegation log");
+    assert_eq!(
+        delegated.lines().collect::<Vec<_>>(),
+        vec![
+            "verify".to_owned(),
+            "--ensured".to_owned(),
+            format!("XDG=/run/user/{}", euid()),
+        ],
+        "the engine ran bare `verify --ensured` with the forced runtime dir"
+    );
+    cleanup(&kit);
+    cleanup(&dir);
+}
+
+#[test]
+fn verify_applet_probe_failures_keep_their_egl583_classes() {
+    let dir = applet_dir();
+    let kit = stub_kit("verify-probe-kit", "exit 0\n");
+    // 1. An external mid-window SIGKILL is a 137 completion, never the
+    //    5s timeout narrative (EGL-583 F1/F6).
+    let selfkill = scratch("verify-selfkill-bin");
+    write_script(
+        &selfkill.join("podman"),
+        "if [ \"$1\" = unshare ]; then kill -9 $$; fi\nexit 0\n",
+    );
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("PATH", &selfkill)
+        .env("EGRESSLOCK_PROFILE", "other");
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("egresslock-verify: Error: podman rootless-netns is broken"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rc=137)"), "{stderr}");
+    assert!(!stderr.contains("netns probe timed out"), "{stderr}");
+    assert!(!stderr.contains("ignored TERM"), "{stderr}");
+    assert!(
+        !stderr.contains("EGRESSLOCK_PROFILE"),
+        "the profile is ignored silently: {stderr}"
+    );
+
+    // 2. A probe that ignores TERM is SIGKILLed after the 1s grace:
+    //    the named 5s timeout plus the EGL-583 clause, no generic
+    //    broken-netns blame.
+    let termtrap = scratch("verify-termtrap-bin");
+    write_script(
+        &termtrap.join("podman"),
+        "if [ \"$1\" = unshare ]; then trap '' TERM; exec sleep 30; fi\nexit 0\n",
+    );
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("PATH", format!("{}:/usr/bin:/bin", termtrap.display()));
+    let started = std::time::Instant::now();
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("netns probe timed out after 5s"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("timeout -k 1 5 podman unshare --rootless-netns true"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the probe ignored TERM and was killed after the 1s grace"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("rootless-netns is broken"), "{stderr}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+
+    // 3. A prompt SIGTERM timeout has no grace-kill clause.
+    let hang = scratch("verify-hang-bin");
+    write_script(
+        &hang.join("podman"),
+        "if [ \"$1\" = unshare ]; then exec sleep 30; fi\nexit 0\n",
+    );
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("PATH", format!("{}:/usr/bin:/bin", hang.display()));
+    let started = std::time::Instant::now();
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("netns probe timed out after 5s"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ignored TERM"), "{stderr}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
+
+    // 4. An early non-zero probe exit (124 here) is the generic
+    //    broken-netns block with that rc — not the timeout narrative
+    //    and not the AppArmor routing.
+    let early = scratch("verify-early-bin");
+    write_script(
+        &early.join("podman"),
+        "if [ \"$1\" = unshare ]; then echo 'probe died: exit 124' >&2; exit 124; fi\nexit 0\n",
+    );
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &kit).env("PATH", &early);
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("egresslock-verify: Error: podman rootless-netns is broken"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rc=124)"), "{stderr}");
+    assert!(stderr.contains("probe died: exit 124"), "{stderr}");
+    assert!(!stderr.contains("netns probe timed out"), "{stderr}");
+    assert!(!stderr.contains("ignored TERM"), "{stderr}");
+    assert!(!stderr.contains("AppArmor"), "{stderr}");
+
+    cleanup(&selfkill);
+    cleanup(&termtrap);
+    cleanup(&hang);
+    cleanup(&early);
+    cleanup(&kit);
+    cleanup(&dir);
+}
+
+#[test]
+fn verify_applet_routes_the_apparmor_shape_and_uses_the_kit_docs() {
+    let dir = applet_dir();
+    let kit = scratch("verify-pasta-kit");
+    write_script(&kit.join("egresslock"), "exit 0\n");
+    for page in [
+        "troubleshooting/pasta-apparmor.md",
+        "troubleshooting/netns-inspection.md",
+    ] {
+        let path = kit.join("docs").join(page);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "guide").unwrap();
+    }
+    let pasta = scratch("verify-pasta-bin");
+    write_script(
+        &pasta.join("podman"),
+        "if [ \"$1\" = unshare ]; then \
+         echo 'Error: rootless netns: kill network process: permission denied' >&2; exit 126; \
+         fi\nexit 0\n",
+    );
+    let mut cmd = spawn(&dir, "egresslock-verify", &[]);
+    cmd.env("EGRESSLOCK_DIR", &kit).env("PATH", &pasta);
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("egresslock-verify: Error: podman rootless-netns is broken"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rootless netns: kill network process: permission denied"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("egresslock-verify:   sudo egresslock-setup apparmor check"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("egresslock-verify:   sudo egresslock-setup apparmor add"),
+        "{stderr}"
+    );
+    let pasta_page = kit.join("docs/troubleshooting/pasta-apparmor.md");
+    assert!(
+        stderr.contains(&pasta_page.display().to_string()),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("systemctl restart user@"), "{stderr}");
+    cleanup(&pasta);
+    cleanup(&kit);
+    cleanup(&dir);
+}
+
+// ------------------------------------------------------------------
+// egresslock-start
+// ------------------------------------------------------------------
+
+#[test]
+fn start_applet_requires_environment_and_consumes_no_flags() {
+    let dir = applet_dir();
+    // Missing EGRESSLOCK_PROFILE — even with -h on the argv (the R2
+    // parity vector: the wrapper never consumes flags, so a missing
+    // environment variable must refuse, not print help).
+    let (code, _, stderr) = run(spawn(&dir, "egresslock-start", &["-h"]));
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "egresslock-start: EGRESSLOCK_PROFILE is required (no site default)\n"
+    );
+    // Profile present, runner missing.
+    let mut cmd = spawn(&dir, "egresslock-start", &[]);
+    cmd.env("EGRESSLOCK_PROFILE", "main");
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "egresslock-start: RUNNER_BIN is required (no site default)\n"
+    );
+    // A missing kit engine is the named rc-1 refusal.
+    let empty = scratch("start-empty-kit");
+    let mut cmd = spawn(&dir, "egresslock-start", &[]);
+    cmd.env("EGRESSLOCK_PROFILE", "main")
+        .env("RUNNER_BIN", "/bin/true")
+        .env("EGRESSLOCK_DIR", &empty);
+    let (code, _, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        format!(
+            "egresslock-start: egresslock not found/executable: {}\n",
+            empty.join("egresslock").display()
+        )
+    );
+    cleanup(&empty);
+    cleanup(&dir);
+}
+
+#[test]
+fn start_applet_ensures_then_execs_the_runner_with_passthrough_args() {
+    let dir = applet_dir();
+    let kit = scratch("start-kit");
+    let ensure_log = kit.join("ensure.log");
+    write_script(
+        &kit.join("egresslock"),
+        &format!(
+            "printf '%s\\n' \"$@\" > '{log}'\n\
+             printf 'XDG=%s\\n' \"$XDG_RUNTIME_DIR\" >> '{log}'\n\
+             exit 0\n",
+            log = ensure_log.display()
+        ),
+    );
+    let runner = kit.join("runner");
+    let runner_log = kit.join("runner.log");
+    write_script(
+        &runner,
+        &format!(
+            "printf 'ARGS=%s\\n' \"$*\" > '{log}'\n\
+             printf 'PID=%s\\n' \"$$\" >> '{log}'\n\
+             printf 'XDG=%s\\n' \"$XDG_RUNTIME_DIR\" >> '{log}'\n\
+             exit 0\n",
+            log = runner_log.display()
+        ),
+    );
+    let mut cmd = spawn(&dir, "egresslock-start", &["-h", "--flag", "daemon", "arg"]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("EGRESSLOCK_PROFILE", "main")
+        .env("RUNNER_BIN", &runner)
+        // A polluted inherited value must be overwritten.
+        .env("XDG_RUNTIME_DIR", "/tmp/wrong-runtime-dir");
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(error) if is_etxtbsy(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => panic!("spawn start applet: {error:?}"),
+        }
+    };
+    let pid = child.id();
+    let output = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stderr,
+        "egresslock-start: profile 'main' ensured and verified; starting daemon\n"
+    );
+    let ensure = std::fs::read_to_string(&ensure_log).expect("ensure log");
+    assert_eq!(
+        ensure.lines().collect::<Vec<_>>(),
+        vec![
+            "ensure".to_owned(),
+            "main".to_owned(),
+            format!("XDG=/run/user/{}", euid()),
+        ],
+        "the ensure child ran with the forced runtime dir"
+    );
+    let executed = std::fs::read_to_string(&runner_log).expect("runner log");
+    let lines: Vec<&str> = executed.lines().collect();
+    assert_eq!(lines[0], "ARGS=-h --flag daemon arg", "args pass through");
+    assert_eq!(lines[1], format!("PID={pid}"), "exec preserves the PID");
+    assert_eq!(lines[2], format!("XDG=/run/user/{}", euid()));
+    cleanup(&kit);
+    cleanup(&dir);
+}
+
+#[test]
+fn start_applet_fails_closed_without_starting_the_runner() {
+    let dir = applet_dir();
+    let kit = scratch("start-fail-kit");
+    let ensure_log = kit.join("ensure.log");
+    write_script(
+        &kit.join("egresslock"),
+        &format!(
+            "printf 'ensure %s\\n' \"$*\" > '{log}'\nexit 7\n",
+            log = ensure_log.display()
+        ),
+    );
+    let runner_log = kit.join("runner-ran");
+    let runner = kit.join("runner");
+    write_script(
+        &runner,
+        &format!(": > '{}'\nexit 0\n", runner_log.display()),
+    );
+    let mut cmd = spawn(&dir, "egresslock-start", &["daemon"]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("EGRESSLOCK_PROFILE", "main")
+        .env("RUNNER_BIN", &runner);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 7, "the ensure child's status passes through");
+    assert!(stdout.is_empty());
+    assert!(
+        !stderr.contains("starting daemon"),
+        "no daemon line on failure: {stderr}"
+    );
+    assert!(!runner_log.exists(), "RUNNER_BIN must never start");
+    assert_eq!(
+        std::fs::read_to_string(&ensure_log).unwrap(),
+        "ensure ensure main\n"
+    );
+    cleanup(&kit);
+    cleanup(&dir);
+}
+
+#[test]
+fn start_applet_refuses_a_non_executable_runner() {
+    // F3: an exec failure fails closed with the named rc-1 diagnostic;
+    // Bash's `exec` would report 126 for the same mis-set RUNNER_BIN.
+    let dir = applet_dir();
+    let kit = scratch("start-exec-kit");
+    write_script(&kit.join("egresslock"), "exit 0\n");
+    let runner = kit.join("runner");
+    std::fs::write(&runner, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = std::fs::metadata(&runner).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&runner, perms).unwrap();
+    let mut cmd = spawn(&dir, "egresslock-start", &["daemon"]);
+    cmd.env("EGRESSLOCK_DIR", &kit)
+        .env("EGRESSLOCK_PROFILE", "main")
+        .env("RUNNER_BIN", &runner);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.starts_with(
+            "egresslock-start: profile 'main' ensured and verified; starting daemon\n"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "egresslock-start: cannot execute {}: Permission denied (os error 13)",
+            runner.display()
+        )),
+        "{stderr}"
+    );
+    cleanup(&kit);
+    cleanup(&dir);
+}
+
+// ------------------------------------------------------------------
+// doctor / build-gateway (engine)
+// ------------------------------------------------------------------
+
+#[test]
+fn engine_doctor_prints_rows_and_keeps_workloads_opt_in() {
+    non_root_test!();
+    let dir = applet_dir();
+    let home = scratch("doctor-home");
+    let bin = scratch("doctor-bin");
+    let mut cmd = spawn(&dir, "egresslock", &["doctor"]);
+    cmd.env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", &home)
+        .env("PATH", &bin);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 1, "missing required tools are rc 1");
+    assert!(stderr.is_empty(), "{stderr}");
+    for row in [
+        "podman: MISSING\n",
+        "netavark: MISSING\n",
+        "nft: MISSING\n",
+        "conntrack: MISSING\n",
+        "rootless_netns: skipped (podman MISSING)\n",
+        "bridge_driver: unknown\n",
+        "gateway image: skipped (podman MISSING)\n",
+        "workloads: skipped (not requested; run: egresslock doctor --workloads)\n",
+    ] {
+        assert!(stdout.contains(row), "row {row:?}: {stdout}");
+    }
+    let mut cmd = spawn(&dir, "egresslock", &["doctor", "--workloads"]);
+    cmd.env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", &home)
+        .env("PATH", &bin);
+    let (code, stdout, _) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("workloads: skipped (podman MISSING)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("not requested"), "{stdout}");
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&dir);
+}
+
+fn build_gateway_kit(tag: &str, pin: char) -> PathBuf {
+    let kit = scratch(tag);
+    let binary = env!("CARGO_BIN_EXE_egresslock");
+    std::fs::copy(binary, kit.join("egresslock")).expect("copy engine");
+    let gdir = kit.join("gateway");
+    std::fs::create_dir_all(&gdir).unwrap();
+    let digest: String = std::iter::repeat_n(pin, 64).collect();
+    std::fs::write(
+        gdir.join("Containerfile"),
+        format!("FROM docker.io/library/debian:13-slim@sha256:{digest}\n"),
+    )
+    .unwrap();
+    std::fs::write(gdir.join("security-floor"), "2000-01-01\n").unwrap();
+    let _ = gdir;
+    kit
+}
+
+#[test]
+fn engine_build_gateway_builds_missing_images_with_no_cache() {
+    non_root_test!();
+    let kit = build_gateway_kit("gw-missing", '1');
+    let bin = scratch("gw-missing-bin");
+    let log = bin.join("podman.log");
+    write_script(
+        &bin.join("podman"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in image) exit 1;; build) exit 0;; esac\nexit 0\n",
+            log = log.display()
+        ),
+    );
+    let home = scratch("gw-missing-home");
+    let mut cmd = Command::new(kit.join("egresslock"));
+    cmd.args(["build-gateway"])
+        .env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("EGRESSLOCK_GW_IMAGE", "localhost/test-gw:latest")
+        .env("ARCMOCK_PASSWD_HOME", &home)
+        .env("PATH", &bin);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Building localhost/test-gw:latest FROM 111111111111"),
+        "{stdout}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains(&format!(
+            "build -t localhost/test-gw:latest --format docker -f {} {} --no-cache",
+            kit.join("gateway/Containerfile").display(),
+            kit.join("gateway").display()
+        )),
+        "build argv: {calls}"
+    );
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&kit);
+}
+
+#[test]
+fn engine_build_gateway_streams_the_build_output() {
+    non_root_test!();
+    // R-EGL-687-2 F1: Bash `rt_image_build` inherits both streams, so
+    // build progress is live and "(build output above)" is true on
+    // failure. The pre-fix capture dropped podman's stdout entirely.
+    let kit = build_gateway_kit("gw-stream", '6');
+    let bin = scratch("gw-stream-bin");
+    let fail = bin.join("fail");
+    write_script(
+        &bin.join("podman"),
+        &format!(
+            "case \"$1\" in\n\
+               image) exit 1;;\n\
+               build)\n\
+                 echo 'STEP 1/2: apt-get update'\n\
+                 echo 'STEP 2/2: apt-get install squid' >&2\n\
+                 [ -f '{fail}' ] && exit 1\n\
+                 exit 0;;\n\
+             esac\nexit 0\n",
+            fail = fail.display()
+        ),
+    );
+    let home = scratch("gw-stream-home");
+    let build = || {
+        let mut cmd = Command::new(kit.join("egresslock"));
+        cmd.args(["build-gateway"])
+            .env_clear()
+            .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .env("EGRESSLOCK_GW_IMAGE", "localhost/test-gw:latest")
+            .env("ARCMOCK_PASSWD_HOME", &home)
+            .env("PATH", &bin);
+        cmd
+    };
+
+    // A successful build shows its progress on both streams.
+    let (code, stdout, stderr) = run(build());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Building localhost/test-gw:latest FROM 666666666666"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("STEP 1/2: apt-get update"),
+        "build stdout was dropped: {stdout}"
+    );
+    assert!(
+        stderr.contains("STEP 2/2: apt-get install squid"),
+        "build stderr was dropped: {stderr}"
+    );
+
+    // A failed build leaves the diagnostics above the retry line on
+    // BOTH streams (the line's "build output above" claim).
+    std::fs::write(&fail, b"").unwrap();
+    let (code, stdout, stderr) = run(build());
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("STEP 1/2: apt-get update"),
+        "failed-build stdout was dropped: {stdout}"
+    );
+    assert!(
+        stderr.contains("STEP 2/2: apt-get install squid"),
+        "failed-build stderr: {stderr}"
+    );
+    assert!(stderr.contains("(build output above)"), "{stderr}");
+
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&kit);
+}
+
+#[test]
+fn engine_doctor_userns_rows_and_the_ignored_override_warning() {
+    non_root_test!();
+    let dir = applet_dir();
+    let home = scratch("doctor-userns-home");
+    let bin = scratch("doctor-userns-bin");
+    let sysctl = bin.join("userns");
+    let doctor = |sysctl: Option<&Path>, kit: bool| {
+        let mut cmd = spawn(&dir, "egresslock", &["doctor"]);
+        cmd.env("ARCMOCK_PASSWD_HOME", &home).env("PATH", &bin);
+        if kit {
+            cmd.env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1");
+        }
+        if let Some(sysctl) = sysctl {
+            cmd.env("EGRESSLOCK_USERNS_SYSCTL", sysctl);
+        }
+        cmd
+    };
+
+    // A readable non-`1` is the required `userns: disabled` row (rc 1).
+    std::fs::write(&sysctl, "0\n").unwrap();
+    let (code, stdout, stderr) = run(doctor(Some(&sysctl), true));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stdout.contains("userns: disabled\n"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+
+    // Missing/unreadable means the kernel has no gate: enabled, rc 0
+    // for this row (the other MISSING tools still fail the run).
+    std::fs::remove_file(&sysctl).unwrap();
+    let (_, stdout, _) = run(doctor(Some(&sysctl), true));
+    assert!(
+        stdout.contains("userns: enabled (kernel has no unprivileged_userns_clone gate)\n"),
+        "{stdout}"
+    );
+
+    // Production ignores the test hook but warns once (EGL-491).
+    std::fs::write(&sysctl, "1\n").unwrap();
+    let (_, _, stderr) = run(doctor(Some(&sysctl), false));
+    assert!(
+        stderr.contains(
+            "Warning: EGRESSLOCK_USERNS_SYSCTL is set but ignored: it is a test-harness \
+             override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default \
+             applies."
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("{}", sysctl.display())),
+        "the hook value never leaks: {stderr}"
+    );
+
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_doctor_skip_netns_probe_row_is_advisory_only() {
+    non_root_test!();
+    let dir = applet_dir();
+    let home = scratch("doctor-skip-home");
+    let bin = scratch("doctor-skip-bin");
+    // A complete-enough kit: podman answers, netavark via podman info,
+    // and nft/conntrack are resolvable. The probe never runs because
+    // the harness knob is set.
+    write_script(
+        &bin.join("podman"),
+        "case \"$1\" in\n\
+           --version) echo 'podman version 6.2.0';;\n\
+           info) echo netavark;;\n\
+           *) exit 0;;\n\
+         esac\nexit 0\n",
+    );
+    for tool in ["nft", "conntrack"] {
+        write_script(&bin.join(tool), &format!("echo '{tool} version 1.0'"));
+    }
+    let sysctl = bin.join("userns");
+    std::fs::write(&sysctl, "1\n").unwrap();
+    let mut cmd = spawn(&dir, "egresslock", &["doctor"]);
+    cmd.env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", &home)
+        .env("EGRESSLOCK_USERNS_SYSCTL", &sysctl)
+        .env("EGRESSLOCK_SKIP_NETNS_PROBE", "1")
+        .env("PATH", &bin);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 0, "{stderr}\n{stdout}");
+    assert!(
+        stdout.contains("rootless_netns: skipped (EGRESSLOCK_SKIP_NETNS_PROBE=1)\n"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&dir);
+}
+
+#[test]
+fn engine_build_gateway_security_floor_and_age_lines() {
+    non_root_test!();
+    let kit = build_gateway_kit("gw-floor", '7');
+    let bin = scratch("gw-floor-bin");
+    let log = bin.join("podman.log");
+    let pin = "7".repeat(64);
+    let pin_file = bin.join("pin");
+    let created = bin.join("created");
+    std::fs::write(&pin_file, &pin).unwrap();
+    std::fs::write(&created, "1999-01-01T00:00:00Z").unwrap();
+    write_script(
+        &bin.join("podman"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               image)\n\
+                 case \"$2\" in\n\
+                   exists) exit 0;;\n\
+                   inspect) IFS= read -r p < '{pin_file}'; IFS= read -r c < '{created}'; \
+                     printf 'sha256:%s %s\\n' \"$p\" \"$c\"; exit 0;;\n\
+                 esac;;\n\
+               build) exit 0;;\n\
+             esac\nexit 0\n",
+            log = log.display(),
+            pin_file = pin_file.display(),
+            created = created.display()
+        ),
+    );
+    let home = scratch("gw-floor-home");
+    let build = |force: bool| {
+        let mut cmd = Command::new(kit.join("egresslock"));
+        let mut args = vec!["build-gateway"];
+        if force {
+            args.push("--force");
+        }
+        cmd.args(args)
+            .env_clear()
+            .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .env("EGRESSLOCK_GW_IMAGE", "localhost/test-gw:latest")
+            .env("ARCMOCK_PASSWD_HOME", &home)
+            .env("PATH", &bin);
+        cmd
+    };
+
+    // Below the recorded floor: the security-floor line + --no-cache.
+    let (code, stdout, stderr) = run(build(false));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains(
+            "security floor: image built 1999-01-01 predates the recorded rebuild floor \
+             2000-01-01 — rebuilding with --no-cache"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Building localhost/test-gw:latest FROM 777777777777"),
+        "{stdout}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("build ") && calls.contains(" --no-cache"),
+        "{calls}"
+    );
+
+    // At/after the floor with an equal pin: up to date, no rebuild line.
+    std::fs::write(&created, "2026-12-01T00:00:00Z").unwrap();
+    let (code, stdout, stderr) = run(build(false));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("already built from deployed pin 777777777777 — use --force to rebuild"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("security floor:"), "{stdout}");
+
+    // --force rebuilds without the floor narrative (age is doctor-only).
+    let (code, stdout, stderr) = run(build(true));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Building localhost/test-gw:latest FROM 777777777777"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("security floor:"), "{stdout}");
+
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&kit);
+}
+
+#[test]
+fn engine_build_gateway_refuses_a_flag_shaped_gw_override() {
+    non_root_test!();
+    let kit = build_gateway_kit("gw-flag", '8');
+    let mut cmd = Command::new(kit.join("egresslock"));
+    cmd.args(["build-gateway"])
+        .env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("EGRESSLOCK_GW_IMAGE", "-evil")
+        .env("PATH", "");
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert_eq!(
+        stderr,
+        "Error: EGRESSLOCK_GW_IMAGE value must not start with '-' (got '-evil')\n"
+    );
+    cleanup(&kit);
+}
+
+#[test]
+fn engine_build_gateway_retry_reproduces_the_honored_invocation() {
+    non_root_test!();
+    let kit = build_gateway_kit("gw-fail", '4');
+    let bin = scratch("gw-fail-bin");
+    write_script(
+        &bin.join("podman"),
+        "if [ \"$1\" = build ]; then echo 'Error: mock build failed' >&2; exit 1; fi\nexit 1\n",
+    );
+    let home = scratch("gw-fail-home");
+    let image = "localhost/test gw:latest";
+    let mut cmd = Command::new(kit.join("egresslock"));
+    cmd.args(["build-gateway", "--force"])
+        .env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("EGRESSLOCK_GW_IMAGE", image)
+        .env("ARCMOCK_PASSWD_HOME", &home)
+        .env("PATH", &bin);
+    let (code, stdout, stderr) = run(cmd);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains(&format!("Building {image} FROM 444444444444")),
+        "{stdout}"
+    );
+    let retry = format!(
+        "EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_GW_IMAGE='{image}' \
+         {} build-gateway --force",
+        kit.join("egresslock").display()
+    );
+    assert!(
+        stderr.contains(&format!(
+            "Error: gateway image build failed for {image} (build output above); fix the cause \
+             and re-run: {retry}"
+        )),
+        "{stderr}"
+    );
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&kit);
+}
+
+#[test]
+fn engine_build_gateway_answers_up_to_date_and_force_rebuilds() {
+    non_root_test!();
+    let kit = build_gateway_kit("gw-present", '2');
+    let bin = scratch("gw-present-bin");
+    let log = bin.join("podman.log");
+    write_script(
+        &bin.join("podman"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+               image)\n\
+                 if [ \"$2\" = exists ]; then exit 0; fi\n\
+                 printf 'sha256:{} 2026-12-01T00:00:00Z\\n'\n\
+                 exit 0;;\n\
+               build) exit 0;;\n\
+             esac\nexit 0\n",
+            "2".repeat(64),
+            log = log.display()
+        ),
+    );
+    let home = scratch("gw-present-home");
+    let build = |force: bool| {
+        let mut cmd = Command::new(kit.join("egresslock"));
+        let mut args = vec!["build-gateway"];
+        if force {
+            args.push("--force");
+        }
+        cmd.args(args)
+            .env_clear()
+            .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .env("EGRESSLOCK_GW_IMAGE", "localhost/test-gw:latest")
+            .env("ARCMOCK_PASSWD_HOME", &home)
+            .env("PATH", &bin);
+        cmd
+    };
+    let (code, stdout, stderr) = run(build(false));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("already built from deployed pin 222222222222 — use --force to rebuild"),
+        "{stdout}"
+    );
+    std::fs::write(&log, b"").unwrap();
+    let (code, stdout, stderr) = run(build(true));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Building localhost/test-gw:latest FROM 222222222222"),
+        "{stdout}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains(" --no-cache"), "forced build argv: {calls}");
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&kit);
+}
+
+#[test]
+fn engine_build_gateway_without_systemctl_proceeds_and_inactive_refuses() {
+    non_root_test!();
+    let kit = build_gateway_kit("gw-systemd", '3');
+    let bin = scratch("gw-systemd-bin");
+    write_script(
+        &bin.join("podman"),
+        "case \"$1\" in image) exit 1;; build) exit 0;; esac\nexit 0\n",
+    );
+    let home = scratch("gw-systemd-home");
+    let run_with = |path: &Path| {
+        let mut cmd = Command::new(kit.join("egresslock"));
+        cmd.args(["build-gateway"])
+            .env_clear()
+            .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .env("EGRESSLOCK_GW_IMAGE", "localhost/test-gw:latest")
+            .env("ARCMOCK_PASSWD_HOME", &home)
+            .env("PATH", path);
+        cmd
+    };
+    // No systemctl: the build proceeds (a containerless host).
+    let (code, stdout, stderr) = run(run_with(&bin));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Building localhost/test-gw:latest"),
+        "{stdout}"
+    );
+
+    // systemctl present but inactive: fail closed before any build.
+    let inactive = scratch("gw-systemd-inactive");
+    write_script(&inactive.join("systemctl"), "exit 1\n");
+    let path = format!("{}:{}", inactive.display(), bin.display());
+    let (code, stdout, stderr) = run(run_with(Path::new(&path)));
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("egresslock: no systemd user manager for 'testuser'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("loginctl enable-linger testuser"),
+        "{stderr}"
+    );
+    cleanup(&inactive);
+    cleanup(&bin);
+    cleanup(&home);
+    cleanup(&kit);
+}
+
+// ------------------------------------------------------------------
+// egresslock-setup
+// ------------------------------------------------------------------
+
+#[test]
+fn setup_applet_dispatch() {
+    let dir = applet_dir();
+    // No args / help: the full frozen synopsis, rc 0.
+    for args in [&[] as &[&str], &["-h"], &["--help"], &["help"]] {
+        let (code, stdout, stderr) = run(spawn(&dir, "egresslock-setup", args));
+        assert_eq!(code, 0, "rc for {args:?}");
+        assert!(
+            stdout.starts_with("Usage:\n  egresslock-setup VERB [options]"),
+            "stdout for {args:?}"
+        );
+        assert!(stderr.is_empty(), "stderr for {args:?}");
+    }
+    // --version answers (the intentional multicall uniformity).
+    let (code, stdout, _) = run(spawn(&dir, "egresslock-setup", &["--version"]));
+    assert_eq!(code, 0);
+    assert!(!stdout.trim().is_empty());
+    // The removed skeleton timer flags are ordinary unknown arguments
+    // with no usage footer, exactly like the frozen script.
+    for flag in ["--enable-timer", "--disable-timer"] {
+        let (code, stdout, stderr) = run(spawn(&dir, "egresslock-setup", &[flag]));
+        assert_eq!(code, 2, "rc for {flag}");
+        assert!(stdout.is_empty(), "stdout for {flag}");
+        assert_eq!(
+            stderr,
+            format!("egresslock-setup: unknown argument: {flag}\n")
+        );
+    }
+    // `apparmor` without a sub-verb is its own usage error.
+    let (code, _, stderr) = run(spawn(&dir, "egresslock-setup", &["apparmor"]));
+    assert_eq!(code, 2);
+    assert!(
+        stderr.starts_with("egresslock-setup: apparmor needs a sub-verb: add, remove, or check")
+    );
+    // Unknown: usage error.
+    let (code, _, stderr) = run(spawn(&dir, "egresslock-setup", &["wat"]));
+    assert_eq!(code, 2);
+    assert!(stderr.starts_with("egresslock-setup: unknown argument: wat"));
+    cleanup(&dir);
+}
+
+// ------------------------------------------------------------------
+// operator-message sanity: every diagnostic starts with a nameable
+// cause line (OPERATOR_MESSAGES checks 1-3, no internal shorthand
+// without a pointer).
+// ------------------------------------------------------------------
+
+#[test]
+fn diagnostics_are_searchable_error_lines() {
+    non_root_test!();
+    let dir = applet_dir();
+    let cases: Vec<(&str, &[&str], &str)> = vec![
+        ("egresslock", &["bogus"], "Error: unknown command 'bogus'."),
+        ("egresslock", &["--wat"], "Error: unknown option '--wat'."),
+        (
+            "egresslock",
+            &["ensure"],
+            "Error: ensure requires a profile name.",
+        ),
+        (
+            "egresslock-start",
+            &[],
+            "egresslock-start: EGRESSLOCK_PROFILE is required",
+        ),
+        (
+            "egresslock-verify",
+            &["x"],
+            "Error: egresslock-verify takes no arguments",
+        ),
+        (
+            "egresslock-setup",
+            &["wat"],
+            "egresslock-setup: unknown argument: wat",
+        ),
+    ];
+    for (applet, args, needle) in cases {
+        let mut cmd = spawn(&dir, applet, args);
+        if applet == "egresslock-start" {
+            cmd.env("EGRESSLOCK_PROFILE", "").env_remove("RUNNER_BIN");
+        }
+        let (_, _, stderr) = run(cmd);
+        assert!(
+            stderr.lines().next().is_some_and(|l| l.contains(needle)),
+            "{applet} {args:?}: first line should contain {needle:?}, got: {stderr}"
+        );
+    }
+    cleanup(&dir);
+}
+
+// Keep the unused-import lint quiet for OsString (used implicitly by
+// Command envs on some toolchains).
+#[allow(dead_code)]
+fn _os_string_marker(_: Option<OsString>) {}
+
+// ------------------------------------------------------------------
+// EGL-701: signal-time cleanup (the frozen traps' Rust equivalent)
+// ------------------------------------------------------------------
+
+/// A blocking `podman` shim: the first `unshare` (the ensure preflight
+/// after `allow`/`disallow` already mutated its source) drops the
+/// marker and blocks. `sleep`'s stdio is redirected so a killed parent
+/// never leaves a pipe-holding grandchild behind.
+fn blocking_podman(dir: &Path) {
+    write_script(
+        &dir.join("podman"),
+        "if [ \"$1\" = unshare ]; then\n\
+         \x20 : > \"$EGL_MOCK_MARKER\"\n\
+         \x20 /bin/sleep 10 </dev/null >/dev/null 2>&1\n\
+         \x20 exit 0\n\
+         fi\n\
+         exit 0\n",
+    );
+}
+
+fn kit_engine(dir: &Path, home: &Path, shim: &Path, args: &[&str]) -> Command {
+    let mut cmd = spawn(dir, "egresslock", args);
+    cmd.env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", home)
+        .env("PATH", shim);
+    cmd
+}
+
+fn wait_for_marker(marker: &Path, child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if marker.exists() {
+            return;
+        }
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("engine exited before the blocking preflight: {status:?}");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("engine never reached the blocking preflight");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn signal_pid(pid: u32, sig: i32) {
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("kill -{sig} {pid}"))
+        .status()
+        .expect("kill helper");
+    assert!(status.success(), "kill -{sig} {pid} failed");
+}
+
+/// The `.egresslock-stage.*` / `.egresslock-disallow-backup.*`
+/// leftovers in a confdir (EGL-701 R1/R2: a signal must leave none).
+fn rewrite_leftovers(confdir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(confdir)
+        .expect("confdir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.contains(".egresslock-stage.") || name.contains(".egresslock-disallow-backup.")
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn disallow_signal_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let home = scratch(tag);
+    let confdir = home.join(".config/egresslock");
+    std::fs::create_dir_all(&confdir).unwrap();
+    std::fs::write(
+        confdir.join("main.conf"),
+        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
+    )
+    .unwrap();
+    let allowlist = confdir.join("main-allowlist");
+    std::fs::write(&allowlist, b"example.test\nkeep.test\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let shim = home.join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    blocking_podman(&shim);
+    let marker = home.join("blocked");
+    let dir = applet_dir();
+    (dir, home, confdir, marker, shim)
+}
+
+fn spawn_disallow_direct(
+    dir: &Path,
+    home: &Path,
+    shim: &Path,
+    marker: &Path,
+) -> std::process::Child {
+    let mut cmd = kit_engine(dir, home, shim, &["disallow", "main", "example.test"]);
+    cmd.env("EGL_MOCK_MARKER", marker)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.spawn().expect("spawn disallow")
+}
+
+fn assert_disallow_restored(tag: &str, sig: i32) {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let (dir, home, confdir, marker, shim) = disallow_signal_fixture(tag);
+    let mut child = spawn_disallow_direct(&dir, &home, &shim, &marker);
+    let allowlist = confdir.join("main-allowlist");
+    let before_bytes = std::fs::read(&allowlist).unwrap();
+    let before_ino = std::fs::metadata(&allowlist).unwrap().ino();
+
+    wait_for_marker(&marker, &mut child);
+    // The source commit must already have landed: the frozen engine's
+    // post-commit kill restores the pre-image, not the rewrite.
+    assert_eq!(
+        std::fs::read(&allowlist).unwrap(),
+        b"keep.test\n",
+        "the rewrite is committed before the blocking preflight"
+    );
+    signal_pid(child.id(), sig);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(
+        output.status.signal(),
+        Some(sig),
+        "WIFSIGNALED({sig}) preserved: {:?}",
+        output.status
+    );
+    assert_eq!(
+        std::fs::read(&allowlist).unwrap(),
+        before_bytes,
+        "the pre-image bytes are restored"
+    );
+    assert_eq!(
+        std::fs::metadata(&allowlist).unwrap().ino(),
+        before_ino,
+        "the restored file is the frozen pre-image inode"
+    );
+    assert_eq!(
+        rewrite_leftovers(&confdir),
+        Vec::<String>::new(),
+        "no stage dir or backup survives the signal"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "disallow: nothing was revoked — the reinstall failed before the new allowlist was \
+             applied and the allowlist was put back — state: allowlist restored;"
+        ),
+        "the signal-time S-P restore disclosure: {stderr}"
+    );
+    assert!(
+        stderr.contains("gateway container state could not be determined"),
+        "the signal handler cannot probe the container, so the state stays honest: {stderr}"
+    );
+
+    cleanup(&dir);
+    cleanup(&home);
+}
+
+#[test]
+fn disallow_sigterm_restores_the_preimage_and_reraises() {
+    non_root_test!();
+    assert_disallow_restored("sigterm", 15);
+}
+
+#[test]
+fn disallow_sigint_restores_the_preimage_and_reraises() {
+    non_root_test!();
+    assert_disallow_restored("sigint", 2);
+}
+
+#[test]
+fn inherited_sigint_ignore_is_preserved() {
+    non_root_test!();
+    use std::os::unix::process::ExitStatusExt;
+
+    let (dir, home, confdir, marker, shim) = disallow_signal_fixture("sigign");
+    let allowlist = confdir.join("main-allowlist");
+    let before = std::fs::read(&allowlist).unwrap();
+    // The run is launched through a shell that sets SIG_IGN before
+    // exec, the POSIX background-job mask the frozen suite pins.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!(
+            "trap '' INT; exec '{}' disallow main example.test",
+            dir.join("egresslock").display()
+        ))
+        .env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", &home)
+        .env("PATH", &shim)
+        .env("EGL_MOCK_MARKER", &marker)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn ignored-INT disallow");
+    wait_for_marker(&marker, &mut child);
+    signal_pid(child.id(), 2);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "an inherited SIG_IGN stays ignored (no handler installed)"
+    );
+    // Finish deterministically through the installed TERM handler.
+    signal_pid(child.id(), 15);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(output.status.signal(), Some(15), "{:?}", output.status);
+    assert_eq!(std::fs::read(&allowlist).unwrap(), before);
+    assert_eq!(rewrite_leftovers(&confdir), Vec::<String>::new());
+
+    cleanup(&dir);
+    cleanup(&home);
+}
+
+fn assert_allow_signal_removes_the_stage(sig: i32) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::process::ExitStatusExt;
+
+    let home = scratch("allow-stage-signal");
+    let confdir = home.join(".config/egresslock");
+    std::fs::create_dir_all(&confdir).unwrap();
+    std::fs::write(
+        confdir.join("main.conf"),
+        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
+    )
+    .unwrap();
+    let allowlist = confdir.join("main-allowlist");
+    // A large valid source keeps the private stage window open long
+    // enough to land the signal inside it deterministically enough.
+    let mut body = Vec::with_capacity(48 * 1024 * 1024 + 16);
+    while body.len() < 48 * 1024 * 1024 {
+        body.extend_from_slice(b"host.example\n");
+    }
+    std::fs::write(&allowlist, &body).unwrap();
+    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let before = std::fs::read(&allowlist).unwrap();
+    let before_ino = std::fs::metadata(&allowlist).unwrap().ino();
+
+    let shim = home.join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    blocking_podman(&shim);
+    let marker = home.join("blocked");
+    let dir = applet_dir();
+    let mut cmd = kit_engine(&dir, &home, &shim, &["allow", "main", "new.test:8080"]);
+    cmd.env("EGL_MOCK_MARKER", &marker)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn allow");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let staged = std::fs::read_dir(&confdir).expect("confdir").any(|entry| {
+            entry
+                .map(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("main-allowlist.egresslock-stage.")
+                })
+                .unwrap_or(false)
+        });
+        if staged {
+            break;
+        }
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("engine exited before the stage window: {status:?}");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("engine never created the private stage directory");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    signal_pid(child.id(), sig);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(
+        output.status.signal(),
+        Some(sig),
+        "WIFSIGNALED({sig}): {:?}",
+        output.status
+    );
+    assert_eq!(
+        rewrite_leftovers(&confdir),
+        Vec::<String>::new(),
+        "the signal handler removes the stage dir and its candidate"
+    );
+    assert_eq!(
+        std::fs::read(&allowlist).unwrap(),
+        before,
+        "a signal inside the staging window leaves the source unchanged"
+    );
+    assert_eq!(
+        std::fs::metadata(&allowlist).unwrap().ino(),
+        before_ino,
+        "the source inode is untouched"
+    );
+
+    cleanup(&dir);
+    cleanup(&home);
+}
+
+#[test]
+fn allow_sigterm_removes_the_stage_directory_and_reraises() {
+    non_root_test!();
+    assert_allow_signal_removes_the_stage(15);
+}
+
+#[test]
+fn allow_sigint_removes_the_stage_directory_and_reraises() {
+    non_root_test!();
+    assert_allow_signal_removes_the_stage(2);
+}

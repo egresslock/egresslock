@@ -40,7 +40,10 @@ below are yours to keep.
 - **Do not give a workload write access to the host resolver inputs
   (`/etc/hosts`, `/etc/resolv.conf`)** — whoever controls them
   controls the policy; `ensure` pins the resolver's answer as-is.
-  (The container's own `/etc/hosts` is not a policy input.)
+  The gateway container's own hosts file is also a proxy-lane resolver
+  input (Squid's `hosts_file`, populated by the container runtime); the
+  account/root controls it, not the workload. (A workload container's
+  own `/etc/hosts` is not a policy input.)
 
 The normative wording lives in the [threat model](threat-model.md);
 this page is the one-screen index. [Who runs

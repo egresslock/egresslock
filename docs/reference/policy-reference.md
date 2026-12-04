@@ -24,15 +24,17 @@ additional profile is optional — see
 
 | If the destination is... | Use | Command | Special considerations |
 |---|---|---|---|
-| domain, HTTP(S), standard port | Squid allowlist | `allow main example.com` (bare = 443 group) | Squid resolves at request time — no pin drift; apt/wget/git/pip read only the LOWERCASE proxy vars |
+| domain, HTTP(S), standard port | Squid allowlist | `allow main example.com` (bare = 443 group) | Squid checks the name on every request and resolves through its DNS cache — no address pin or drift signal; a warm cache can keep the old answer until it expires or the gateway restarts. apt/wget/git/pip read only the LOWERCASE proxy vars |
 | domain, HTTP(S), non-standard port | Squid allowlist, explicit port | `allow main example.com:8443` | becomes its own per-port dstdomain group; a plain-HTTP GET denial needs an explicit `:80` entry (a bare 443 entry does NOT cover port 80) |
 | domain, non-HTTP protocol (ssh, git-over-SSH, rsync) | nft allow-host (direct) | `allow main git.example.test:2222 --direct` | bypasses the gateway; ssh ignores HTTP(S)_PROXY so no NO_PROXY entry is needed; pins the host's A set at `ensure` (up to the first 16 sorted distinct addresses; a larger answer truncates with a named stderr note) — drift only if a member address appears/disappears ([T13](threat-model.md#attacks-table)); a name that serves one rotating A per query (`github.com` SSH) can never be pinned stably — see [Direct rules in detail](#direct-rules-in-detail) |
 | IPv4 literal, any port/protocol | nft allow-host (direct) | `allow main 192.0.2.24:11434 --direct` | literals are REJECTED on the proxy path and accepted here (the proxy-path error names this retry); never drifts; `proxy-env` unions the pin into NO_PROXY — check `proxy-env main noproxy`, and **recreate** the workload; see [allow-non-http](../quickstart/allow-non-http.md) |
 | HTTP(S) service on the SAME host | Squid allowlist | `allow main host.containers.internal:8000` | proxied; the gateway resolves the podman-injected name; the host's LAN IP itself can never work (pasta hairpin — [paths-and-signatures](paths-and-signatures.md); fix: [cannot-reach-host-service](../troubleshooting/cannot-reach-host-service.md)) |
-| non-HTTP service on the SAME host | nft allow-host, IP literal | `allow main 169.254.1.2:8000 --direct` | `169.254.1.2` is pasta's host address (podman map-guest-addr); the NAME cannot be pinned — [paths-and-signatures](paths-and-signatures.md); fix: [cannot-reach-host-service](../troubleshooting/cannot-reach-host-service.md) |
+| non-HTTP service on the SAME host | nft allow-host, IP literal | `allow main 169.254.1.2:8000 --direct` | `169.254.1.2` is pasta's host address (podman map-guest-addr); the NAME cannot be pinned — [paths-and-signatures](paths-and-signatures.md); the pin trusts the address, not the service — a process that binds later inherits the grant; fix: [cannot-reach-host-service](../troubleshooting/cannot-reach-host-service.md) |
 | IP/CIDR range | not yet supported | — | (planned: conf rule, nft-only — dstdomain cannot express CIDRs) |
 
 **HTTP(S) by name is always proxied.** There is no name bypass: `NO_PROXY` is derived (`localhost,127.0.0.1` plus the profile's IPv4 direct pins), so a hostname cannot be added to it. Put the destination on the profile's Squid allowlist instead — it still uses the gateway. Only an IPv4 `--direct` pin also lands in the emitted `NO_PROXY`, which is what lets a proxy-honoring client take that literal down the direct path.
+
+Which endpoint each lane authorizes at each event — and the accepted crossings — is stated once in the threat model's [authorization bindings](threat-model.md#authorization-bindings--lane--event); this table routes a destination to a mechanism, not a drift signal.
 
 ## Profile conf
 
@@ -40,7 +42,11 @@ Each profile is a `<profile>.conf` + `<profile>-allowlist` pair under
 `~/.config/egresslock/` (see
 [Profile lifecycle](#profile-lifecycle)). `#`
 comments and blank lines are ignored; any unparseable or contradictory
-content fails closed with exit 2. Rule identity follows that same view:
+content fails closed with exit 2. A conf line's active text (the text
+before the first `#`) containing a NUL byte or invalid UTF-8 is refused
+with exit 2 as well (the byte is not silently truncated or skipped);
+this is a deliberate tightening over the 0.13.0 Bash engine, which
+truncated at a NUL and ignored the rest of the line. Rule identity follows that same view:
 everything from the first `#` is a comment, so
 `rule allow-host host:22 # ssh` is the same configured rule as
 `rule allow-host host:22`, while a fully commented-out `# rule ...`
@@ -52,7 +58,7 @@ line is not a rule.
 | `rule allow-host <host>:<port>` | direct host:port allow (repeatable; resolved at ensure time) |
 | `rule gateway-only` | **retired**: ignored at load, silently (it does not warn; exit code unchanged; on the canonical shape `init` writes — the line first among the rules — adding or removing the line does not change `egresslock rules` output). Every profile already allows the gateway's proxy port from its required `gateway` line, so this line has no effect — delete it when convenient. `egresslock doctor` lists each leftover line with one rc-neutral `conf: <conf>:<line>:` row naming the file, the line, and the plain status: the line has no effect, so ignore it or delete it (no `ensure` is needed) |
 | `gateway <ip> <port> <file>` | **required in every profile**: static gateway IP inside the subnet + Squid port + the co-located allowlist, which the line must name exactly `<profile>-allowlist`. Any other basename, an absolute path, or a path with a directory component is rejected at load (exit 2, naming the line and the expected file), so the line can never name another profile's file. (The sibling rule and the symlink/hardlink rewrite behavior: [File names](#file-names-the-convention).) A profile without a `gateway` directive is rejected at load (exit 2) — there is no direct-only profile mode |
-| `read-timeout <seconds>` | Squid `read_timeout` override, positive integer seconds (default 900 — Squid's stock 15 minutes). Raise it for long silent non-streaming calls (LLM completions); lower it for CI-style tight failure timing. The generated gateway config always carries the explicit `read_timeout <N> seconds` line. See [troubleshooting: long request dies at exactly 15m00](../troubleshooting/long-request-15m.md) |
+| `read-timeout <seconds>` | Squid `read_timeout` override, positive integer seconds no greater than `4294967295` (`u32`; default 900 — Squid's stock 15 minutes). Raise it for long silent non-streaming calls (LLM completions); lower it for CI-style tight failure timing. The generated gateway config always carries the explicit `read_timeout <N> seconds` line. See [troubleshooting: long request dies at exactly 15m00](../troubleshooting/long-request-15m.md) |
 
 ## Concepts
 
@@ -300,17 +306,18 @@ whose allowlist half is missing — is
   name-scans this store for kit containers, networks, and
   `p_<profile>` chains and removes those no remaining
   `<profile>.conf` owns, then deletes `inet egresslock` only when no
-  config remains and no kit network or chain is left. Live-profile
-  objects are kept silently; a legacy `all.conf` or an unreadable
-  config is kept and named, never swept. Every listing is bounded at
-  5s. When it cannot list containers, networks, or the firewall
-  table, it prints `incomplete sweep` and exits 1; a failed removal or
-  a kept network still exits 0 with its own note. A kept network also
-  keeps the firewall table (the attached workload stays policed);
-  remove the workload and re-run to delete it. `no kit leftovers`
-  prints only when it saw nothing kit-owned at all. A config directory
-  that exists but cannot be listed is a named exit-1 refusal with
-  nothing removed. Confirm the store is clean (see
+  config remains and no kit network, kit container, or chain is left.
+  Live-profile objects are kept silently; a legacy `all.conf` or an
+  unreadable config is kept and named, never swept. Every listing is
+  bounded at 5s. When it cannot list containers, networks, or the
+  firewall table, it prints `incomplete sweep` and exits 1; a failed
+  removal or a kept network still exits 0 with its own note. A kept
+  network, or a kit container that could not be removed, also keeps
+  the firewall table (the attached workload stays policed); remove the
+  workload (or the named container) and re-run to delete it. `no kit
+  leftovers` prints only when it saw nothing kit-owned at all. A
+  config directory that exists but cannot be listed is a named exit-1
+  refusal with nothing removed. Confirm the store is clean (see
   [Checking everything](check-everything.md)).
 
 ### Reserved profile name
@@ -564,11 +571,19 @@ contract is exactly the allowlist. Address pins stay on the direct path.
 The generated gateway config reserves `egresslock-probe.invalid`
 (RFC 2606). A dest-only deny sits before every allow and answers with a
 302 whose `Location` carries a token derived from the deployed config
-and its allowlist groups; `verify` compares that token with the one the
-running Squid serves. The deny wins over any allowlist entry, so do not
-add the reserved name to an allowlist — it can never be forwarded. The
-token is not a secret and grants no access. `egresslock denied` omits
-the engine's own probe requests for this exact host.
+and its allowlist groups; `verify` recomputes that token from the
+deployed files and compares it with the one the running Squid returns
+for a request to the reserved name. The deny wins over any allowlist
+entry, so do not add the reserved name to an allowlist — it can never
+be forwarded. The comparison covers those tokens only: `verify` does
+not inspect the access rules the running Squid has loaded, so a running
+instance that serves the token while enforcing a different policy is
+not detected. The token is not a secret and grants no access, and it
+carries no key: a green `verify` is a consistency check between the
+deployed files and that one probe response, not a provenance check on
+those files — a self-consistent swap of the deployed configuration and
+its groups is not detected. `egresslock denied` omits the engine's own
+probe requests for this exact host.
 
 A changed allowlist is applied by reloading the gateway in place when
 the reload can be confirmed, so established proxied sessions survive.
@@ -615,8 +630,11 @@ enforced independently of the HTTP gateway.
   The pin is one `ensure` answer. A name whose DNS serves **one A per
   query from a rotating pool** (`github.com` over SSH is the common
   case) goes stale as soon as the answer moves on: a cycle that
-  resolves another member fires `drift:`, and only the pinned member
-  is reachable — accepted risk [T13](threat-model.md#attacks-table). The replacements are the
+  resolves another member fires `drift:`, and with only this pin active
+  only the pinned member is reachable — a second active pin can keep
+  another member reachable, because the live authorization is the union
+  of the pins' accepts. Accepted risk
+  [T13](threat-model.md#attacks-table). The replacements are the
   literal pool (one `rule allow-host` line per observed member — never
   drifts) or the gateway name path when the client can tunnel
   ([Rotating names](rotating-names.md)).

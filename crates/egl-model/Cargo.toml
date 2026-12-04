@@ -1,0 +1,19 @@
+# egl-model — the pure domain model (Chunk 1.2a, EGL-671 P2).
+#
+# Zero I/O, zero external crates (`std` only), `#![forbid(unsafe_code)]`.
+# Every grammar rule is a parse-time-checked newtype so later chunks
+# inherit bug-for-bug Bash security parity by construction (D3): strict
+# IPv4 (no leading-zero octets), profile subnets (prefix 8..=29,
+# canonical host bits), ports (leading zeros stripped, octal-proof),
+# host/allowlist grammar (no trailing dot, DNS length caps, no `${VAR}`
+# interpolation), and the EGL-405 startup environment census.
+[package]
+name = "egl-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

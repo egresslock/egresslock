@@ -1,0 +1,47 @@
+# EGL-671 (Chunk 1.2a): the zero-external-crate Cargo workspace.
+#
+# D1: every `[dependencies]` entry is workspace-internal. The fleet and
+# CI containers deny crates.io (HTTP 403), and the aarch64-unknown-linux
+# musl target must link pure Rust via rust-lld without a C cross-compiler
+# (agent-image PROC-236 D2), so no external crate is ever added here.
+# `[net] offline` (see .cargo/config.toml) makes that posture mechanical.
+#
+# D7: the static multicall binary is the only engine entry point since
+# Chunk 1.8c (EGL-704 removed the four frozen root Bash scripts); the
+# installers deploy one ELF plus relative `egresslock-{setup,verify,start}`
+# applet symlinks. The permanent Bash reference is the private
+# `v0.13.0-bash-final` tag.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/egl-model",
+    "crates/egl-sys",
+    "crates/egl-runtime",
+    "crates/egl-cli",
+]
+default-members = ["crates/egl-cli"]
+
+[workspace.package]
+version = "0.14.0-dev"   # mirrors the repo VERSION_BASE stamp
+edition = "2021"
+rust-version = "1.85"
+
+# Release posture: one small static binary. `panic = "abort"` keeps the
+# musl binary free of unwind tables; `strip` + `lto` keep it small.
+# Tests always run under the dev profile and keep unwinding.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# The crate DAG (D2) is fixed ahead of the chunks that consume it:
+# egl-sys -> egl-model now (diagnostics), egl-runtime -> egl-sys and
+# egl-cli -> egl-runtime for Chunk 1.3's engine lock and Chunk 1.5's
+# PodmanBackend. Until those land, cargo's new unused-dependency lint
+# would nag on every build — allow it workspace-wide rather than
+# deleting a designed seam (revisit at the Chunk 1.5 handoff).
+[workspace.lints.cargo]
+unused_dependencies = "allow"

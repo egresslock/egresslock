@@ -160,10 +160,18 @@ daemon unless `ensure` succeeds. It is the kit's only shipped start
 wrapper and starts a site daemon, not a workload — workload launch stays
 with the operator's launcher (see
 [the wrapper reference](scripts-and-environment.md#egresslock-start--the-daemon-start-wrapper)).
-`verify` compares the live nftables chain with the
-expected policy and sends one probe request through the gateway to
-confirm the running Squid serves the deployed configuration;
-the timer repeats both checks for drift.
+`verify` compares the live nftables chain with the expected policy and
+sends one request for a reserved name through the gateway, comparing
+the token it returns with the token recomputed from the deployed config
+files; the timer repeats both checks for drift. That token comparison
+is the only gateway-side check `verify` makes of the running policy: it
+does not read the access rules the running Squid has loaded, so a
+running instance that returns the right token while enforcing different
+rules is not detected. The token is derived from the config file the
+gateway itself owns, with no key — a green `verify` is a consistency
+check between the deployed files and that one probe response, not a
+provenance check and not proof that the running policy matches the
+file.
 
 ## Fail-open vs fail-closed
 

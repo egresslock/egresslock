@@ -1,0 +1,19 @@
+# EGL-671 (Chunk 1.2a): build posture for the offline, zero-external-crate
+# workspace (D1). `[net] offline` makes every cargo command refuse the
+# network — with zero external crates nothing legitimate needs it, and a
+# future accidental `cargo add` fails closed instead of vendoring drift.
+[net]
+offline = true
+
+# Static CRT defaults for both fleet musl targets (PROC-236):
+# x86_64-unknown-linux-musl links via the host `cc` driver, and
+# aarch64-unknown-linux-musl links pure Rust via rust-lld — the launcher
+# environment provides it as
+# CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+# = /opt/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld
+# (a C cross-compiler is deliberately NOT required).
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]

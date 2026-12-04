@@ -3,9 +3,10 @@
 Upgrade the installed kit to a new build. Accounts, allowlists, and
 enabled timers are not touched — no re-setup needed.
 
-### 1. Get the new source
+### 1. Get the new source (source builds)
 
-In the checkout (your own shell):
+The source build in step 4 needs the checkout; it is also where you
+read `CHANGELOG.md` in step 3. In the checkout (your own shell):
 
 ```sh
 # your own user — no sudo needed
@@ -48,7 +49,7 @@ Desired=Unknown/Install/Remove/Purge/Hold
 |/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)
 ||/ Name           Version      Architecture Description
 +++-==============-============-============-=================
-ii  egresslock      <VERSION>    all          egress lock kit
+ii  egresslock      <VERSION>    <ARCH>       egress lock kit
 $ egresslock --version
 version: <VERSION>
 commit: <commit>
@@ -90,23 +91,34 @@ plain commands: they no-op on their own when nothing changed.
 
 ### 4. Build and install the new `.deb`
 
-Build in your own shell, install as root (full details:
+`v0.14.0` has no prebuilt release assets; build the `.deb` from the
+checkout, then install as root (full details:
 [install step 1](install.md#1-get-the-kit) and
-[step 2](install.md#2-install-the-package)):
+[step 2](install.md#2-install-the-package)).
+
+Requires Rust 1.85+ with the matching `musl` target; zero external
+crates, so the build is offline (see
+[install requirements](install.md#requirements)):
 
 ```sh
 # your own user — no sudo needed to build
 # prompt: $ (your own prompt)
 
-rm -f ./packaging/egresslock_*_all.deb
-./packaging/build-deb.sh        # → packaging/egresslock_VERSION_all.deb
+VERSION=0.14.0              # the release you are upgrading to
+ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
+rustup target add "$(uname -m)-unknown-linux-musl"   # once
+cd ~/egresslock
+git pull
+rm -f ./packaging/egresslock_*.deb
+./packaging/build-deb.sh        # → "packaging/egresslock_<VERSION>_<ARCH>.deb"
 ```
 
-<details><summary>Expected output:</summary>
+<details><summary>Expected output (source build):</summary>
 
 <pre>
 $ ./packaging/build-deb.sh
-build-deb: built packaging/egresslock_<VERSION>_all.deb (version <VERSION>)
+build-deb: version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>
+build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
 </pre>
 </details>
 
@@ -114,7 +126,7 @@ build-deb: built packaging/egresslock_<VERSION>_all.deb (version <VERSION>)
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-sudo dpkg -i ./packaging/egresslock_VERSION_all.deb
+sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
 ```
 
 <details><summary>Expected output:</summary>
@@ -122,20 +134,23 @@ an upgrade replaces the installed version ("preparing to replace");
 account data, allowlists, and enabled timers survive.
 
 <pre>
-$ sudo dpkg -i ./packaging/egresslock_<VERSION>_all.deb
+$ sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
 (Reading database ... 118294 files and directories currently installed.)
-Preparing to unpack .../egresslock_<VERSION>_all.deb ...
+Preparing to unpack .../egresslock_${VERSION}_${ARCH}.deb ...
 Unpacking egresslock (<VERSION>) over (<OLD VERSION>) ...
 Setting up egresslock (<VERSION>) ...
 </pre>
 </details>
 
-<details><summary>Alternative: tarball (prefix) install</summary>
-Re-run the install with the same prefix — idempotent, replaces the
-deployed kit files; accounts are not touched:
+<details><summary>Alternative: build the tarball instead</summary>
+From a source checkout, build the self-contained tarball and unpack it
+(no repo needed afterwards); expectations as above.
 
 <pre>
-$ sudo ./install-kit.sh --prefix "$PREFIX"
+$ ./packaging/build-tarball.sh
+build-tarball: built packaging/egresslock_<VERSION>.tar.gz
+$ tar -xzf packaging/egresslock_<VERSION>.tar.gz && cd egresslock
+$ sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
 PATH wrapper installed: /usr/local/bin/egresslock to /opt/egresslock/egresslock
 PATH wrapper installed: /usr/local/sbin/egresslock-setup to /opt/egresslock/egresslock-setup
 

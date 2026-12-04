@@ -95,6 +95,12 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    - `egresslock-setup` does **not** create the account — this step
      is the only account-creation step.
 
+4. **Rust 1.85+ with the matching `musl` target** — `rustup target add
+   x86_64-unknown-linux-musl` on `amd64`, `rustup target add
+   aarch64-unknown-linux-musl` on `arm64` — plus `dpkg-deb` (any
+   Debian with dpkg >= 1.19). The workspace has zero external crates,
+   so the build runs `--offline --locked` and downloads no crates.
+
 ## Install the kit
 
 The `.deb` install is recommended. Alternative methods (the tarball
@@ -105,8 +111,11 @@ refuses the install (exit 1) if `/opt/egresslock/egresslock` exists.
 
 ### 1. Get the kit
 
-The kit ships as source — there is **no hosted `.deb` or tarball** to
-download. In your own shell (building needs no root), get the
+`v0.14.0` ships as source only: clone the repository and build the
+per-architecture `.deb` on the host — no prebuilt release assets yet.
+The workspace has no external crates, so the build is offline and
+`--locked`; a built `.deb` installs on another host with no Rust
+toolchain. In your own shell (building needs no root), get the
 checkout (cloned only if missing; `git pull` updates a re-run) and
 build the `.deb` ([Packaging](../../packaging/README.md) has the
 build details):
@@ -115,12 +124,20 @@ build details):
 # your own user — no sudo needed to build
 # prompt: $ (your own prompt)
 
+VERSION=0.14.0
+ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
+rustup target add "$(uname -m)-unknown-linux-musl"   # once
 [ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
 cd ~/egresslock
 git pull
-rm -f ./packaging/egresslock_*_all.deb
-./packaging/build-deb.sh        # → packaging/egresslock_VERSION_all.deb
+rm -f ./packaging/egresslock_*.deb
+./packaging/build-deb.sh        # → "packaging/egresslock_<VERSION>_<ARCH>.deb"
 ```
+
+`build-deb.sh` runs `cargo build --release --locked --offline --target
+<arch>-unknown-linux-musl`; no registry access or external crates are
+needed. An `arm64` build on an `amd64` host needs
+`EGRESSLOCK_DEB_ARCH=arm64` (and the aarch64 `musl` target).
 
 <details><summary>Expected output:</summary>
 first run: clone noise, then the build's last line names the built
@@ -136,13 +153,14 @@ $ cd ~/egresslock
 $ git pull
 Already up to date.
 $ ./packaging/build-deb.sh
-build-deb: built packaging/egresslock_<VERSION>_all.deb (version <VERSION>)
+build-deb: version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>
+build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
 </pre>
 </details>
 
 <details><summary>Alternative: build the tarball instead</summary>
-Same clone; or, from the checkout, build the self-contained tarball
-and unpack it (no repo needed afterwards); expectations as above.
+From a source checkout, build the self-contained tarball and unpack it
+(no repo needed afterwards); expectations as above.
 
 <pre>
 $ ./packaging/build-tarball.sh
@@ -157,16 +175,16 @@ $ tar -xzf packaging/egresslock_<VERSION>.tar.gz && cd egresslock
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-sudo dpkg -i ./packaging/egresslock_VERSION_all.deb
+sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
 ```
 
 <details><summary>Expected output:</summary>
 
 <pre>
-$ sudo dpkg -i ./packaging/egresslock_<VERSION>_all.deb
+$ sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
 Selecting previously unselected package egresslock.
 (Reading database ... 118294 files and directories currently installed.)
-Preparing to unpack .../packaging/egresslock_<VERSION>_all.deb ...
+Preparing to unpack .../egresslock_${VERSION}_${ARCH}.deb ...
 Unpacking egresslock (<VERSION>) ...
 Setting up egresslock (<VERSION>) ...
 </pre>
@@ -221,8 +239,8 @@ the default. Keep that same path for upgrades and uninstall.
 
 A few hosts (pasta enforced **and** podman under an AppArmor label —
 Ubuntu >= 25.10 by default) need a one-rule AppArmor amendment before
-the first `ensure`. Check; act only if the verdict says so
-(why: the
+the first `ensure`. Check; act on the `Summary:` verdict (the
+`pasta amendment:` line gives the reason; why: the
 [pasta/AppArmor blocker](../troubleshooting/pasta-apparmor.md) —
 decision tree and affected-OS matrix;
 [apparmor/README.md](../../apparmor/README.md) has the
@@ -232,14 +250,32 @@ apply/verify/unapply steps):
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-sudo egresslock-setup apparmor check | grep Summary
+sudo egresslock-setup apparmor check | grep -E 'pasta amendment|Summary'
 ```
 
 <details><summary>Expected output (not needed):</summary>
-most hosts; nothing to do — continue with step 4.
+most hosts; nothing to do — continue with step 4. The parenthetical
+reason varies — `pasta not enforced`, `podman unlabeled`, `no
+AppArmor on this host` (Fedora/RHEL: no AppArmor module), or
+`AppArmor not enabled`.
 
 <pre>
-$ sudo egresslock-setup apparmor check | grep Summary
+$ sudo egresslock-setup apparmor check | grep -E 'pasta amendment|Summary'
+pasta amendment: not required on this host (pasta not enforced)
+Summary: CHECK OK (AppArmor patch not needed)
+</pre>
+</details>
+
+<details><summary>Expected output (no AppArmor on this host):</summary>
+Fedora/RHEL and other hosts whose kernel has no AppArmor module (or
+has it switched off): the check states the fact and exits 0 — there
+is nothing to patch, so continue with step 4. `apparmor add` skips
+the same hosts at rc 0.
+
+<pre>
+$ sudo egresslock-setup apparmor check | grep -E 'AppArmor:|pasta amendment|Summary'
+AppArmor: not installed (no AppArmor in this kernel)
+pasta amendment: not required on this host (no AppArmor on this host)
 Summary: CHECK OK (AppArmor patch not needed)
 </pre>
 </details>
@@ -249,7 +285,8 @@ affected host — apply the amendment before the first `ensure`
 (step 7; it fails without it):
 
 <pre>
-$ sudo egresslock-setup apparmor check | grep Summary
+$ sudo egresslock-setup apparmor check | grep -E 'pasta amendment|Summary'
+pasta amendment: required on this host
 Summary: CHECK FAILED (AppArmor patch needed)
 </pre>
 </details>

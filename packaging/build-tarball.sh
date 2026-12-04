@@ -15,10 +15,20 @@
 #   ... and on-box uninstall:
 #   sudo ./egresslock/uninstall-kit.sh --prefix /opt/egresslock
 #
+# The tarball carries the static musl multicall engine under
+# bin/<arch>/egresslock (EGL-703 D2): install-kit.sh installs it once and
+# creates the three relative applet symlinks, so an extracted tarball
+# needs no Rust toolchain on the target host.
+#
 # Environment:
 #   EGRESSLOCK_TARBALL_OUT=<path>  output tar.gz path (default:
 #                            packaging/egresslock_<version>.tar.gz next
 #                            to this script; artifacts are NOT committed)
+#   EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"  stage exactly these arches
+#                            (default: both when both musl targets are
+#                            available, else the host arch)
+#   EGRESSLOCK_BIN=<path>          single-arch engine override (its ELF
+#                            e_machine selects the staged arch)
 #   EGRESSLOCK_UNIT_SRC=<dir>      unit-template dir override (default:
 #                            <kit>/systemd — the templates are in-tree
 #                            kit assets since ARC-74-D5; there is no
@@ -66,6 +76,144 @@ version="${base}+git$(date -u '+%Y%m%d%H%M%S').$commit"
 # Default artifact name carries the version (matches packaging/README.md).
 out="${EGRESSLOCK_TARBALL_OUT:-$pkg_dir/egresslock_${version}.tar.gz}"
 
+# Small ELF reader (coreutils `od` only: no binutils needed). Values are
+# little-endian, matching both supported targets.
+_elf_u8()  { od -An -v -tu1 -j "$2" -N1 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_elf_u16() { od -An -v -tu2 -j "$2" -N2 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_elf_u32() { od -An -v -tu4 -j "$2" -N4 -- "$1" 2>/dev/null | tr -d ' \n'; }
+_elf_u64() { od -An -v -tu8 -j "$2" -N8 -- "$1" 2>/dev/null | tr -d ' \n'; }
+
+_elf_arch_of() { # <path> — prints amd64|arm64, rc 1 when not a static ELF
+    local bin="$1" machine phoff phentsize phnum i ptype
+    [[ -f "$bin" && -r "$bin" ]] || return 1
+    [[ "$(_elf_u8 "$bin" 0)" == 127 && "$(_elf_u8 "$bin" 1)" == 69 \
+       && "$(_elf_u8 "$bin" 2)" == 76 && "$(_elf_u8 "$bin" 3)" == 70 ]] || return 1
+    [[ "$(_elf_u8 "$bin" 4)" == 2 && "$(_elf_u8 "$bin" 5)" == 1 ]] || return 1
+    machine="$(_elf_u16 "$bin" 18)"
+    case "$machine" in
+        62)  printf 'amd64\n' ;;
+        183) printf 'arm64\n' ;;
+        *) return 1 ;;
+    esac
+    phoff="$(_elf_u64 "$bin" 32)"
+    phentsize="$(_elf_u16 "$bin" 54)"
+    phnum="$(_elf_u16 "$bin" 56)"
+    [[ "$phoff" =~ ^[0-9]+$ && "$phentsize" =~ ^[0-9]+$ \
+       && "$phnum" =~ ^[0-9]+$ && "$phentsize" -ge 4 && "$phnum" -gt 0 ]] || return 1
+    for ((i = 0; i < phnum; i++)); do
+        ptype="$(_elf_u32 "$bin" $(( phoff + i * phentsize )) )"
+        [[ "$ptype" == 3 ]] && return 1
+    done
+    return 0
+}
+
+_verify_static_elf_arch() { # <path> <arch> <label>
+    local bin="$1" want="$2" label="$3" got
+    [[ -f "$bin" && -r "$bin" ]] || {
+        echo "build-tarball: FAIL - $label is missing or unreadable: $bin" >&2
+        return 1
+    }
+    got="$(_elf_arch_of "$bin")" || {
+        echo "build-tarball: FAIL - $label is not a static 64-bit little-endian ELF: $bin" >&2
+        return 1
+    }
+    [[ "$got" == "$want" ]] || {
+        echo "build-tarball: FAIL - $label ELF architecture mismatch: $bin is $got, expected $want" >&2
+        return 1
+    }
+    return 0
+}
+
+host_arch=""
+case "$(uname -m)" in
+    x86_64|amd64)  host_arch=amd64 ;;
+    aarch64|arm64) host_arch=arm64 ;;
+    *)
+        echo "build-tarball: FAIL - unsupported machine: $(uname -m) (supported: amd64, arm64)" >&2
+        exit 2
+        ;;
+esac
+_rust_target_for() { # <arch>
+    case "$1" in
+        amd64) printf 'x86_64-unknown-linux-musl\n' ;;
+        arm64) printf 'aarch64-unknown-linux-musl\n' ;;
+    esac
+}
+# cargo honours CARGO_TARGET_DIR (the tier-0 job sets it); the build and
+# the read-back path must agree (R-EGL-703-2 F2). A relative value is
+# relative to the cargo invocation's cwd, which is $repo below.
+_cargo_target_dir() {
+    local dir="${CARGO_TARGET_DIR:-}"
+    if [[ -z "$dir" ]]; then
+        dir="$repo/target"
+    elif [[ "$dir" != /* ]]; then
+        dir="$repo/$dir"
+    fi
+    while [[ "$dir" == */ && "$dir" != / ]]; do
+        dir="${dir%/}"
+    done
+    printf '%s\n' "$dir"
+}
+_prebuilt_for() { # <arch> — print a prebuilt path when one is present
+    local arch="$1" target cand
+    target="$(_rust_target_for "$arch")"
+    for cand in "$(_cargo_target_dir)/$target/release/egresslock" \
+                "$kit/bin/$arch/egresslock"; do
+        if [[ -f "$cand" ]] && _elf_arch_of "$cand" >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+_build_host_binary() { # <arch> — cargo build on the host only
+    local arch="$1" target
+    target="$(_rust_target_for "$arch")"
+    [[ "$arch" == "$host_arch" ]] || return 1
+    [[ -f "$repo/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1 || return 1
+    echo "build-tarball: building target/$target/release/egresslock" >&2
+    ( cd "$repo" && cargo build --manifest-path "$repo/Cargo.toml" \
+        --release --locked --target "$target" --offline ) || return 1
+    printf '%s\n' "$(_cargo_target_dir)/$target/release/egresslock"
+}
+
+archs=()
+if [[ -n "${EGRESSLOCK_TARBALL_ARCHS:-}" ]]; then
+    read -r -a archs <<<"${EGRESSLOCK_TARBALL_ARCHS}"
+    for a in "${archs[@]}"; do
+        case "$a" in
+            amd64|arm64) ;;
+            *)
+                echo "build-tarball: FAIL - unsupported EGRESSLOCK_TARBALL_ARCHS entry: $a (supported: amd64, arm64)" >&2
+                exit 2
+                ;;
+        esac
+    done
+elif [[ -n "${EGRESSLOCK_BIN:-}" ]]; then
+    bin_arch="$(_elf_arch_of "$EGRESSLOCK_BIN")" || {
+        echo "build-tarball: FAIL - EGRESSLOCK_BIN is not a static 64-bit ELF: $EGRESSLOCK_BIN" >&2
+        exit 2
+    }
+    archs=("$bin_arch")
+else
+    have_amd64=0; have_arm64=0
+    _prebuilt_for amd64 >/dev/null 2>&1 && have_amd64=1
+    _prebuilt_for arm64 >/dev/null 2>&1 && have_arm64=1
+    if (( have_amd64 && have_arm64 )); then
+        archs=(amd64 arm64)
+    elif [[ "$host_arch" == amd64 ]] && (( have_amd64 )); then
+        archs=(amd64)
+    elif [[ "$host_arch" == arm64 ]] && (( have_arm64 )); then
+        archs=(arm64)
+    else
+        archs=("$host_arch")   # built from source below
+    fi
+fi
+(( ${#archs[@]} > 0 )) || {
+    echo "build-tarball: FAIL - no architectures selected" >&2
+    exit 2
+}
+
 # EGL-456: a build-time builder input (selects the unit-template source),
 # not a runtime test hook — the build runs as any user, so no EGL-491 gate.
 unit_src="${EGRESSLOCK_UNIT_SRC:-$kit/systemd}"
@@ -82,13 +230,41 @@ mkdir -p "$stage/egresslock/systemd"
 (
     cd "$kit"
     # Copy everything at the kit root (the repo root since the EGL-1
-    # flatten) except the packaging build outputs and the repo-only
-    # process files (git dir, CI workflows, AGENTS.md, .gitignore) — the
-    # shipped tarball carries kit payload only, exactly the file set the
-    # pre-flatten egresslock/ tree carried.
+    # flatten) except the packaging build outputs, the Rust source tree
+    # (the tarball ships prebuilt bin/<arch>/ binaries instead — EGL-703
+    # D2), the root Bash entry points removed from HEAD in Chunk 1.8c
+    # (EGL-704; the symlinked applets replace them here) and the repo-only
+    # process files (git dir, CI workflows, private harness, AGENTS.md,
+    # .gitignore). The shipped tarball carries kit payload only plus
+    # bin/<arch>/egresslock.
     tar -cf - --exclude=./packaging --exclude=./.git \
+        --exclude=./.forgejo --exclude=./internal_docs \
+        --exclude=./target --exclude=./Cargo.toml --exclude=./Cargo.lock \
+        --exclude=./crates --exclude=./.cargo \
+        --exclude=./egresslock --exclude=./egresslock-setup \
+        --exclude=./egresslock-verify --exclude=./egresslock-start \
         --exclude=./AGENTS.md --exclude=./.gitignore . | tar -xf - -C "$stage/egresslock"
 )
+# Stage the static engine(s) under bin/<arch>/ (EGL-703 D2). The .deb and
+# tarball producers share the same fail-closed static-ELF gate.
+for _arch in "${archs[@]}"; do
+    if [[ -n "${EGRESSLOCK_BIN:-}" ]]; then
+        _bin="$EGRESSLOCK_BIN"
+    else
+        _bin="$(_prebuilt_for "$_arch" || true)"
+        if [[ -z "$_bin" ]]; then
+            _bin="$(_build_host_binary "$_arch" || true)"
+        fi
+    fi
+    [[ -n "$_bin" ]] || {
+        echo "build-tarball: FAIL - no egresslock binary for $_arch (set EGRESSLOCK_BIN, build target/$(_rust_target_for "$_arch")/release/egresslock, or drop it from EGRESSLOCK_TARBALL_ARCHS)" >&2
+        exit 2
+    }
+    _verify_static_elf_arch "$_bin" "$_arch" "egresslock ($_arch)" || exit 2
+    install -d -m 0755 "$stage/egresslock/bin/$_arch"
+    install -m 0755 "$_bin" "$stage/egresslock/bin/$_arch/egresslock"
+done
+unset _arch _bin
 # EGL-550-D9: the private-material tripwires are retired. No private-
 # checkout tarball is distributed: this is a public tool, the published
 # tree carries none of those paths, and the publisher's source/stage
@@ -110,8 +286,8 @@ egresslock $version — manual install tarball
 Quick install (prefix deploy, root):
   tar -xzf $(basename "$out") && cd egresslock
   sudo ./install-kit.sh --prefix /opt/egresslock
-  sudo ./egresslock-setup init ACCT --init-conf --enable
-  sudo ./egresslock-setup apparmor check  # confirm pasta AppArmor compatibility on this host
+  sudo /opt/egresslock/egresslock-setup init ACCT --init-conf --enable
+  sudo /opt/egresslock/egresslock-setup apparmor check  # confirm pasta AppArmor compatibility on this host
 
 On-box uninstall (root):
   sudo ./uninstall-kit.sh --prefix /opt/egresslock

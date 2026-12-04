@@ -12,6 +12,7 @@ routine health check see
 | which doctor/check to run | four commands, four questions | [which-check](troubleshooting/which-check.md) |
 | Squid 403 error page | proxy path — not allowlisted, or a proxied IP literal | [proxied-or-direct](troubleshooting/proxied-or-direct.md) |
 | curl hangs, nothing in access.log | direct path, nft drop | [proxied-or-direct](troubleshooting/proxied-or-direct.md) |
+| UDP/ICMP flow hangs, `denied --direct` shows nothing | the direct record is IPv4 TCP only, so a UDP/ICMP drop is not listed — the hang alone does not prove one (same-bridge traffic can be delivered without a reply) | [gateway-logs](troubleshooting/gateway-logs.md), [counter proof](reference/paths-and-signatures.md#proving-a-drop-with-the-counter) |
 | instant `Connection refused` (0 ms), counters dead | host-local service — pasta hairpin | [proxied-or-direct](troubleshooting/proxied-or-direct.md) |
 | my container can't reach a service on the host / localhost | same-host service — pasta hairpin (host-addressed traffic never leaves the netns) | [cannot-reach-host-service](troubleshooting/cannot-reach-host-service.md) |
 | `denied` shows nothing but clients still 403 | stale engine or stale container env | [proxied-or-direct](troubleshooting/proxied-or-direct.md) |

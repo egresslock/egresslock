@@ -37,18 +37,18 @@ First run (image missing) prints:
 
 ```text
 egl-base image: missing (localhost/egl-base:latest)
-Building localhost/egl-base:latest FROM a72b4433de1c
+Building localhost/egl-base:latest FROM 8aa5a7bf5a19
 Done: localhost/egl-base:latest
 ```
 
-(`a72b4433de1c` is the first 12 hex of the deployed Debian base pin
+(`8aa5a7bf5a19` is the first 12 hex of the deployed Debian base pin
 in this Containerfile. podman build output sits between the Building
 and Done lines.)
 
 Re-run when current:
 
 ```text
-already built from deployed pin a72b4433de1c — use --force to rebuild
+already built from deployed pin 8aa5a7bf5a19 — use --force to rebuild
 ```
 
 Below the recorded floor (for example after a `ca-certificates`
@@ -56,7 +56,7 @@ advisory), a plain run prints:
 
 ```text
 egl-base image: built 2026-10-15 predates the recorded rebuild floor 2026-10-20 — rebuilding with --no-cache
-Building localhost/egl-base:latest FROM a72b4433de1c
+Building localhost/egl-base:latest FROM 8aa5a7bf5a19
 Done: localhost/egl-base:latest
 ```
 

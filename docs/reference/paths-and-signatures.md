@@ -78,7 +78,10 @@ Same-host services therefore use one of:
   host.containers.internal`). The packet IS forwarded, so the profile
   policy governs it, and the literal lands in NO_PROXY automatically.
   The NAME cannot be pinned: the direct path resolves on the
-  host, where this name does not exist — ensure fails closed.
+  host, where this name does not exist — ensure fails closed. The pin
+  trusts the address, not the service: a different process that binds
+  the port later inherits the grant, and no kit surface reports it
+  ([details](../troubleshooting/cannot-reach-host-service.md)).
 - Run the service itself as a container on the profile network —
   same-bridge traffic reaches it directly (this is how the Squid
   gateway is reached).

@@ -41,7 +41,8 @@ teardown removes only kit-named objects.
 The sweep matches the `egresslock-` name prefix, not who created an
 object: an `egresslock-*` container or network you created by hand is
 treated as a kit object and removed when nothing owns it (an in-use
-network is kept and named; containers are force-removed). Rename such
+network is kept and named; containers are force-removed, and one that
+cannot be removed is named and keeps the firewall table). Rename such
 objects before the sweep if they must survive it.
 
 `teardown all --yes` removes the profiles it finds; `teardown
@@ -63,8 +64,9 @@ sudo -iu ACCOUNT -- egresslock teardown --orphans
 `teardown all: 2 profiles: main, staging`), then the per-profile
 objects; the sweep names what it removes. `no kit leftovers` means
 every listing succeeded and nothing kit-owned remained. A failed
-removal or kept network still exits 0 with its own note; a failed or
-blind listing keeps the table and exits 1 (`incomplete sweep`, or
+removal or kept network still exits 0 with its own note; a container
+that could not be removed also keeps the table and is named. A failed
+or blind listing keeps the table and exits 1 (`incomplete sweep`, or
 `incomplete teardown` during `all`). The remedies are in the
 troubleshooting notes below.
 
@@ -73,16 +75,21 @@ $ sudo -iu <account> -- egresslock teardown all --yes
 teardown all: 2 profiles: main, staging
 removed gateway egresslock-gateway-main
 removed anchor egresslock-anchor-main
-removed network egresslock-main
+removed egresslock-main
 removed nft chain inet egresslock p_main
 removed gateway egresslock-gateway-staging
 removed anchor egresslock-anchor-staging
-removed network egresslock-staging
+removed egresslock-staging
 removed nft chain inet egresslock p_staging
 removed nft table inet egresslock
 $ sudo -iu <account> -- egresslock teardown --orphans
 no kit leftovers
 </pre>
+
+The nft lines may read `not present nft chain inet egresslock p_<name>`
+(and no `removed nft table` line) when removing the anchor already tore
+down the rootless netns — that is a clean result, not a failure. Only
+`kept …`, `note:`, or an `incomplete` line is a finding.
 
 Notes:
 - `teardown all --yes` reads the conf directory's file names only (a
@@ -233,7 +240,8 @@ had runtime):
    some systemd versions omit an enabled instance.
 2. **Prefix** (root): `test ! -e "$PREFIX"` succeeds for the prefix
    chosen in step 3, and its PATH wrappers are gone; `.deb` hosts: no
-   `/usr/lib/egresslock`, and `dpkg -l egresslock` says uninstalled.
+   `/usr/lib/egresslock`, and `dpkg -l egresslock` shows status `rc`
+   (removed; only dpkg's record remains).
 3. **Containers/networks** (account): `podman ps -a` and
    `podman network ls` have no kit `egresslock-*` objects; no workload
    may remain on a kit network without enforcement.

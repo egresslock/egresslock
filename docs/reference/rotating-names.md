@@ -6,7 +6,8 @@ address per query from a rotating pool**: every `ensure` sees a single pool
 member, pins that one, and the next query returns a different member — the pin
 can never be stable. This page explains the mechanism and the ways around it;
 if the service speaks HTTP(S), the simplest fix is to stop pinning it —
-the gateway resolves the name per request.
+the gateway checks the name on every request and resolves it through its
+DNS cache.
 
 ## The mechanism
 
@@ -23,9 +24,10 @@ differently:
     <old>` whenever a cycle resolves another member (a cycle that returns the
     pinned member is silent; exit code stays 0 — [verify timer
     signals](../troubleshooting/verify-timer-signals.md));
-  - only the pinned member is reachable; connections to the other members are
-    dropped until the next `ensure`, which swaps which single member is pinned.
-    The warning then returns.
+  - with only this pin active, only the pinned member is reachable; connections
+    to the other members are dropped until the next `ensure`, which swaps which
+    single member is pinned. The warning then returns. A second active pin can
+    keep another member reachable — pins add.
 
 This is a known, accepted limitation of direct pins — see the
 [threat model](threat-model.md). `github.com` over SSH is the common
@@ -35,8 +37,9 @@ option below replaces the rotating name with something stable.
 
 ## First choice — if the service speaks HTTP(S), don't pin it
 
-The gateway matches HTTP(S) requests by name **at request time**: no
-pin, no `drift:`, nothing to maintain ([destination → mechanism
+The gateway matches HTTP(S) requests by name **at request time** (the
+destination address comes from its DNS cache): no pin, no `drift:`,
+nothing to maintain ([destination → mechanism
 table](policy-reference.md#destination--mechanism-decision-table)). If
 a rotating name is only used over HTTP(S), replace the direct pin with
 the name on the `allow` list:
@@ -201,8 +204,9 @@ the address is later reassigned, the permission stays.
 ## Option B — tunnel by name through the gateway
 
 A client that speaks HTTP CONNECT can send the connection through the gateway
-instead: the gateway resolves the name **at connection time**, so there is no
-pin to go stale. For GitHub, use its port-443 SSH endpoint:
+instead: the gateway checks the name **at connection time** and resolves it
+through its DNS cache, so there is no direct pin to go stale. For GitHub, use
+its port-443 SSH endpoint:
 
 ```sh
 # account — run as the dedicated account: sudo -iu <account>
@@ -243,8 +247,8 @@ list). Notes:
 |---|---|---|---|
 | Client changes | none — run with the proxy env | none | `ProxyCommand` + a CONNECT helper |
 | Maintenance | none | add a line when a member appears; remove it when a fresh pass no longer shows it | none |
-| Authorizes | the name's answer at request time | exactly the members you listed, until you remove a line | the name's current answer at connection time |
-| Coverage | every answer — resolved per request | the members you observed — one you never saw stays blocked | every answer — resolved per connection |
+| Authorizes | the name, checked per request; the address is its cached resolution (old until the cache entry expires or the gateway restarts) | exactly the members you listed, until you remove a line | the name, checked per connection; the address is its cached resolution |
+| Coverage | every name the allowlist matches; the gateway re-resolves when its cache entry expires | the members you observed — one you never saw stays blocked | every name the allowlist matches; the gateway re-resolves when its cache entry expires |
 | Works for | services that speak HTTP(S) | any client | clients that speak HTTP CONNECT |
 
 A worked walkthrough for the GitHub case:

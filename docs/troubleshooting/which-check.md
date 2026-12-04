@@ -57,8 +57,8 @@ never change its exit code. The ones worth knowing by name:
   line, naming the file and line: the line is ignored at load and has
   no effect, so ignore it or delete it (no `ensure` is needed).
 
-The remaining rows (network backend, rootless netns, egl-base image)
-are self-describing.
+The remaining rows (rootless network helper binaries found on PATH,
+rootless netns, egl-base image) are self-describing.
 
 All four exit nonzero when something is missing, so "rc 0" is the
 shared green signal. For the runtime layer, `verify <profile>` is the

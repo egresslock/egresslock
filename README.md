@@ -5,7 +5,7 @@
 Assume the container is hostile. Give it no network. Then explicitly
 construct the network it is allowed to have.
 
-`egresslock` provides fail-closed egress control for rootless Podman
+`egresslock` provides fail-closed IP egress control for rootless Podman
 containers. A profile creates a private bridge network, installs an nftables
 policy in the account's rootless network namespace, and drops traffic by
 default. Profiles then grant only the destinations and services they declare.
@@ -25,11 +25,24 @@ history, so the changelog is that record.
 > **Alpha software:** egresslock is early and evolving — CLI flags,
 > file layout, and behavior may change between releases.
 
+> **Fresh Rust rewrite (`v0.14.0` MVP):** `v0.14.0` replaces the legacy
+> ~18,000-line Bash scripts (`egresslock`, `egresslock-setup`,
+> `egresslock-verify`, `egresslock-start`) with a single zero-dependency
+> static `musl` Rust multicall binary (`amd64` / `arm64`). Core
+> fail-closed enforcement invariants, CLI contracts, and the QEMU VM +
+> adversarial test batteries pass against the Rust engine, **but this
+> rewrite is brand new — edge-case bugs may exist, and significant
+> internal refactoring or module rewrites are expected in upcoming
+> `0.15+` releases.** Please test in staging before production cutover
+> and report any security discrepancy via [SECURITY.md](SECURITY.md).
+
 > **No security guarantee:** egresslock is provided without a warranty or
 > guarantee that a workload is secure, contained, or unable to escape. It
-> reduces the permitted egress surface under its documented deployment
-> assumptions; it is not a general container-escape prevention mechanism,
-> sandbox, host-isolation boundary, or substitute for defense in depth. Read
+> reduces the permitted IP egress surface under its documented deployment
+> assumptions (non-IP socket families are outside the nftables policy — see
+> the threat model's non-IP channels bullet); it is not a general
+> container-escape prevention mechanism, sandbox, host-isolation boundary,
+> or substitute for defense in depth. Read
 > the [threat model](docs/reference/threat-model.md) before relying on it.
 > Found a bypass or a behavior worse than a documented accepted risk?
 > Report it privately — see [SECURITY.md](SECURITY.md).
@@ -74,6 +87,9 @@ normative security claims and their limits).
    * **systemd**
    * which permits unprivileged user, network, and mount namespace creation
    * up-to-date with security patches
+   * **Rust 1.85+ with the matching `musl` target** to build the
+     `.deb` from source (zero external crates, so the build is offline
+     and `--locked`) ([install step 1](docs/setup/install.md#1-get-the-kit))
 
 ### One-step install
 
@@ -94,13 +110,17 @@ ACCOUNT=egl-runner
 id "$ACCOUNT" >/dev/null 2>&1 || sudo adduser --disabled-password \
     --gecos "egresslock runner" "$ACCOUNT"
 
-# --- build and install the kit ------------------------------------------
+# --- clone and build the kit from source (no root needed to build) -----
+# v0.14.0 ships as a source build — no prebuilt release assets yet
+VERSION=0.14.0
+ARCH=$(dpkg --print-architecture)
+rustup target add "$(uname -m)-unknown-linux-musl"   # once
 [ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
 cd ~/egresslock
 git pull
-rm -f ./packaging/egresslock_*_all.deb
+rm -f ./packaging/egresslock_*.deb
 ./packaging/build-deb.sh
-sudo dpkg -i ./packaging/egresslock_*_all.deb
+sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
 
 # --- apply the AppArmor pasta policy only if needed (root) --------------
 sudo egresslock-setup apparmor check | grep Summary
@@ -115,6 +135,11 @@ sudo egresslock-setup init "$ACCOUNT" --init-conf --enable
 sudo -iu "$ACCOUNT" -- egresslock ensure main
 sudo -iu "$ACCOUNT" -- /usr/share/egresslock/examples/egl-base/build-egl-base
 ```
+
+The source build needs Rust 1.85+ with the matching `musl` target and
+`dpkg-deb` (any Debian with dpkg >= 1.19); the workspace has zero
+external crates, so the build is offline and `--locked`. Details:
+[install step 1](docs/setup/install.md#1-get-the-kit).
 
 <details><summary>Expected output (the lines that matter):</summary>
 
@@ -143,7 +168,7 @@ gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
 note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: /usr/share/egresslock/docs/reference/operator-obligations.md
 $ sudo -iu egl-runner -- /usr/share/egresslock/examples/egl-base/build-egl-base
-Building localhost/egl-base:latest FROM a72b4433de1c
+Building localhost/egl-base:latest FROM 8aa5a7bf5a19
 Done: localhost/egl-base:latest
 </pre>
 </details>
@@ -233,7 +258,7 @@ exceptions stated, never silent):
 - [Agent in a custom container](examples/recipes/agentic-tool-opencode.md) <span style="color:#6a737d">(3 minutes)</span> — turn-key: opencode baked into a custom image, persistent workspace, built on the default network.
 - [Supply-chain-safe build (compilation lockdown)](examples/recipes/supply-chain-safe-build.md) — constrain compilers/builders to a tiny allowlist.
 - [Malware analysis](examples/recipes/malware-analysis.md) — detonate samples in an isolated container with a deny-all profile, allow only the C2/sinkhole hosts you choose.
-- [CI runner (forgejo-runner)](examples/recipes/ci-runner.md) — restricted runner profile; job containers attached to the profile network with the gateway proxy.
+- [CI runner (forgejo-runner)](examples/recipes/ci-runner.md) — restricted runner profile; job containers attached to the profile network with the generated gateway proxy, and no container runtime mounted into a job.
 - [Fleet deploy (one pair, many hosts)](examples/recipes/fleet-deploy.md) — push one conf+allowlist pair to N matching hosts with `egresslock-setup import` + `init`; the account-side `ensure` that makes a re-pin take effect.
 
 ### Specific program or configuration
