@@ -69,6 +69,7 @@ use egl_model::policy::ProfileName;
 use egl_sys::fs::{atomic_write, AtomicWriteSpec};
 
 use crate::backend::{CommandOutput, RuntimeBackend, RuntimeError};
+use crate::firewall::{probe_chain, ChainProbe};
 
 /// One parsed `conntrack -L` TCP row, keyed on the FIRST (original
 /// direction) `src=`/`dst=`/`sport=`/`dport=` tuple — the fields
@@ -707,24 +708,19 @@ fn accepted_set_live<B: RuntimeBackend>(
     port: Port,
 ) -> AcceptedRead {
     let chain = nft_chain_name(&scope.profile);
-    let list_chain = ["list", "chain", "inet", NFT_TABLE, chain.as_str()];
-    let argv = osvec(nft_bin, &list_chain);
-    let out = match backend.unshare_netns(&argv, None) {
-        Ok(out) => out,
-        Err(e) => {
+    let raw = match probe_chain(backend, nft_bin, &chain) {
+        ChainProbe::Present(raw) => raw,
+        // The frozen refusal text carries the probe's rc and output
+        // (the `cannot read the firewall rules …` line is
+        // byte-identical; EGL-696 D2). A spawn failure carries the
+        // runtime error detail.
+        ChainProbe::Absent { rc, output } | ChainProbe::Unreadable { rc, output } => {
             return AcceptedRead::ReadFailed {
-                rc: None,
-                output: e.to_string(),
+                rc,
+                output: output.trim_end_matches('\n').to_owned(),
             }
         }
     };
-    if !out.is_success() {
-        return AcceptedRead::ReadFailed {
-            rc: out.status_code,
-            output: combined_text(&out),
-        };
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).into_owned();
     if raw.is_empty() {
         return AcceptedRead::Unusable;
     }
@@ -1656,6 +1652,44 @@ mod tests {
             "cannot read the firewall rules for profile 'main' after the rule was removed (rc=1)"
         ));
         assert!(err.to_string().contains("inspect what is left"));
+
+        // An absent chain is also a READ FAILURE here, never the
+        // UNUSABLE "no accepts" class (EGL-696 D2) — the frozen text
+        // carries the probe's rc and the kernel's missing-chain line.
+        let mock = MockBackend::new();
+        mock.set_responder(Box::new(|argv, _| {
+            let t = toks(argv);
+            if t[0] == NFT {
+                return Ok(fail_out(1, "Error: No such file or directory"));
+            }
+            panic!("no conntrack call may run on an absent chain")
+        }));
+        let err = conntrack_reconcile_port(
+            &mock,
+            Path::new(CT),
+            Path::new(NFT),
+            &scope(),
+            port(PORT),
+            &[],
+            false,
+            "",
+            &AcceptedBasis::LiveChain,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConntrackError::ChainReadFailed { .. }));
+        assert_eq!(
+            err.to_string(),
+            "cannot read the firewall rules for profile 'main' after the rule was removed \
+             (rc=1): Error: No such file or directory; state: conf line removed, ruleset \
+             swapped, conntrack unproven; next action: the rule is already out and the firewall \
+             already replaced, but any connection left on port 443 cannot be checked against \
+             the removed rule while the rules are unreadable — inspect what is left: podman \
+             unshare --rootless-netns /usr/sbin/nft list chain inet egresslock p_main; podman \
+             unshare --rootless-netns /usr/sbin/conntrack -L -p tcp --dport 443; then delete a \
+             leftover by hand: podman unshare --rootless-netns /usr/sbin/conntrack -D -p tcp \
+             --dport 443 -d DESTINATION"
+        );
 
         // An empty listing is UNUSABLE, not "no accepts".
         let mock = MockBackend::new();

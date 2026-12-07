@@ -296,6 +296,131 @@ mod tests {
         }
     }
 
+    /// The production sources the two census self-scans read, with
+    /// their text: the `crates/**` walk minus `tests/` path components
+    /// (integration harnesses) and minus files loaded by an out-of-line
+    /// `#[cfg(test)] mod name;` declaration (EGL-722 D2).
+    fn production_sources() -> Vec<(std::path::PathBuf, String)> {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("crates");
+        let mut paths = Vec::new();
+        rust_sources(&crates, &mut paths);
+        let mut sources = Vec::new();
+        for path in paths {
+            if path
+                .components()
+                .any(|component| component.as_os_str() == "tests")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!(
+                    "cannot read '{}' for the census source scan: {e}",
+                    path.display()
+                )
+            });
+            sources.push((path, text));
+        }
+        let mut test_only = std::collections::BTreeSet::new();
+        for (path, text) in &sources {
+            test_only.extend(out_of_line_test_modules(path, text));
+        }
+        sources.retain(|(path, _)| !test_only.contains(path));
+        assert!(
+            sources.len() > 20,
+            "the source scan found only {} production Rust files under '{}' — the walk is broken",
+            sources.len(),
+            crates.display()
+        );
+        sources
+    }
+
+    /// The files an out-of-line `#[cfg(test)] mod name;` declaration in
+    /// `text` loads, resolved like rustc: `name.rs` beside `lib.rs`,
+    /// `main.rs`, or `mod.rs`, and under the stem's directory beside
+    /// any other module file.
+    fn out_of_line_test_modules(path: &Path, text: &str) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        let mut pending_cfg_test = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            // A commented-out declaration is not a declaration.
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with("#[cfg(test)]") {
+                pending_cfg_test = true;
+                continue;
+            }
+            if !pending_cfg_test {
+                continue;
+            }
+            pending_cfg_test = false;
+            let Some(name) = trimmed
+                .strip_prefix("mod ")
+                .and_then(|rest| rest.strip_suffix(';'))
+                .map(str::trim)
+            else {
+                continue;
+            };
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                continue;
+            }
+            let Some(dir) = path.parent() else {
+                continue;
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let mut bases = vec![dir.to_path_buf()];
+            if !matches!(stem, "lib" | "main" | "mod") {
+                bases.push(dir.join(stem));
+            }
+            for base in bases {
+                out.push(base.join(format!("{name}.rs")));
+                out.push(base.join(name).join("mod.rs"));
+            }
+        }
+        out
+    }
+
+    /// Feed every production line of `text` to `visit` with its 0-based
+    /// line number. Test-only code stays out: an inline
+    /// `#[cfg(test)] mod ... { }` body is skipped whole — the scan
+    /// resumes after its column-0 closing brace, so production items
+    /// that follow an inline test module still count — and a whole-line
+    /// `//` comment is prose, not a lookup or a literal.
+    fn for_each_production_line(text: &str, mut visit: impl FnMut(usize, &str)) {
+        let mut pending_cfg_test = false;
+        let mut in_test_module = false;
+        for (lineno, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if in_test_module {
+                if line == "}" {
+                    in_test_module = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("#[cfg(test)]") {
+                pending_cfg_test = true;
+                continue;
+            }
+            if pending_cfg_test {
+                pending_cfg_test = false;
+                if trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+                    in_test_module = true;
+                    continue;
+                }
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            visit(lineno, line);
+        }
+    }
+
     /// EGL-694 D1 pin: every `EGRESSLOCK_*` name the engine looks up in
     /// the process environment is a name the startup census declares.
     ///
@@ -305,66 +430,20 @@ mod tests {
     /// "it is not read" and then reads it. Only literal arguments of
     /// the lookup seams are scanned (`.lookup(`, `var_os(`,
     /// `env_lookup(`); warning fixtures that deliberately name an
-    /// unknown variable are not lookups and stay allowed. Test-only
-    /// code is out of scope (`tests/` files and a `#[cfg(test)]`
-    /// module): harness switches such as
+    /// unknown variable are not lookups and stay allowed. Identifier
+    /// arguments — a `const`, a parameter, a helper call — are EGL-722's
+    /// concern: its declaredness pin audits every `EGRESSLOCK_*`
+    /// spelling, so a name a seam reads through a binding is caught at
+    /// the binding's declaration. Test-only code is out of scope:
+    /// `tests/` files, inline `#[cfg(test)]` modules, and out-of-line
+    /// `#[cfg(test)] mod name;` files. Harness switches such as
     /// `EGRESSLOCK_BASH_ORACLE_DIR` never reach an engine process.
     #[test]
     fn every_egresslock_lookup_literal_is_in_the_census() {
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("crates");
-        let mut files = Vec::new();
-        rust_sources(&crates, &mut files);
-        assert!(
-            files.len() > 20,
-            "the source scan found only {} Rust files under '{}' — the walk is broken",
-            files.len(),
-            crates.display()
-        );
         let markers = [".lookup(\"", "var_os(\"", "env_lookup(\""];
         let mut offenders = Vec::new();
-        for path in &files {
-            let in_test_file = path
-                .components()
-                .any(|component| component.as_os_str() == "tests");
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-                panic!(
-                    "cannot read '{}' for the census lookup scan: {e}",
-                    path.display()
-                )
-            });
-            // A `#[cfg(test)] mod ... {` block is test-only; the scan
-            // resumes after its column-0 closing brace so production
-            // items that follow an out-of-line test module still count.
-            let mut pending_cfg_test = false;
-            let mut in_test_module = false;
-            for (lineno, line) in text.lines().enumerate() {
-                let trimmed = line.trim_start();
-                if in_test_module {
-                    if line == "}" {
-                        in_test_module = false;
-                    }
-                    continue;
-                }
-                if trimmed.starts_with("#[cfg(test)]") {
-                    pending_cfg_test = true;
-                    continue;
-                }
-                if pending_cfg_test {
-                    pending_cfg_test = false;
-                    if trimmed.starts_with("mod ") && trimmed.ends_with('{') {
-                        in_test_module = true;
-                        continue;
-                    }
-                }
-                if in_test_file {
-                    continue;
-                }
-                // Documentation about the census is not a lookup.
-                if trimmed.starts_with("//") {
-                    continue;
-                }
+        for (path, text) in production_sources() {
+            for_each_production_line(&text, |lineno, line| {
                 for marker in markers {
                     for (pos, _) in line.match_indices(marker) {
                         let rest = &line[pos + marker.len()..];
@@ -382,12 +461,80 @@ mod tests {
                         }
                     }
                 }
-            }
+            });
         }
         assert!(
             offenders.is_empty(),
             "an EGRESSLOCK_* lookup outside the census would warn 'it is not read' while \
              reading it:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// The leading `[A-Za-z0-9_]` run of `s` — the census token of a
+    /// source spelling such as `EGRESSLOCK_FOO=1` or `EGRESSLOCK_FOO is`.
+    fn leading_name_token(s: &str) -> &str {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        &s[..end]
+    }
+
+    /// EGL-722 D1 pin: every `EGRESSLOCK_*` spelling in production
+    /// source is a declared census name, so a name read through an
+    /// identifier cannot slip past the seam pin.
+    ///
+    /// The seam pin above sees only literal seam arguments; a name
+    /// reached as `env_lookup(KIT_ALLOW_NON_ROOT)` — the `const` at
+    /// `env.rs:83` — or carried by a helper call is invisible to it.
+    /// A name that is read must be spelled somewhere: at the read site
+    /// or at the declaration of the binding that feeds it. So this pin
+    /// audits every string literal starting `EGRESSLOCK_`: its leading
+    /// `[A-Za-z0-9_]` token must be in `KNOWN_EGRESSLOCK_ENV`,
+    /// `RETIRED_EGRESSLOCK_ENV`, or `DEPRECATED_EGRESSLOCK_ENV`; the
+    /// bare prefix (`EGRESSLOCK_ENV_PREFIX`) is the one skip. Matching
+    /// the leading token rather than the whole literal keeps
+    /// name-embedded spellings green — the test-mode prefix
+    /// `"EGRESSLOCK_KIT_ALLOW_NON_ROOT=1"` and diagnostics that open
+    /// with the name. Runtime-composed names (`format!`/`concat!`) and
+    /// a const-fed read of a retired name sit outside both pins; the
+    /// literal-hit floor below keeps a broken matcher from passing
+    /// vacuously.
+    #[test]
+    fn every_egresslock_literal_in_the_source_is_declared() {
+        let mut hits = 0usize;
+        let mut offenders = Vec::new();
+        for (path, text) in production_sources() {
+            for_each_production_line(&text, |lineno, line| {
+                for (pos, _) in line.match_indices("\"EGRESSLOCK_") {
+                    let token = leading_name_token(&line[pos + 1..]);
+                    hits += 1;
+                    if token == EGRESSLOCK_ENV_PREFIX {
+                        continue;
+                    }
+                    if KNOWN_EGRESSLOCK_ENV.contains(&token)
+                        || RETIRED_EGRESSLOCK_ENV.contains(&token)
+                        || DEPRECATED_EGRESSLOCK_ENV.contains(&token)
+                    {
+                        continue;
+                    }
+                    offenders.push(format!(
+                        "{}:{}: {token} is spelled in production source but is not a declared \
+                         census name",
+                        path.display(),
+                        lineno + 1
+                    ));
+                }
+            });
+        }
+        assert!(
+            hits > 50,
+            "the source scan found only {hits} EGRESSLOCK_* literals — the matcher is broken"
+        );
+        assert!(
+            offenders.is_empty(),
+            "an EGRESSLOCK_* spelling outside the census would warn 'it is not read' while \
+             being read:\n{}",
             offenders.join("\n")
         );
     }

@@ -1,0 +1,8 @@
+# EGL-712 multi-state podman fixtures — provisional-synthetic until the VM capture refresh.
+# columns: file	tool	state	provenance	tool_version	distro	captured_date
+cold/inspect.json	podman	cold	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+cold/version.txt	podman	cold	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/inspect.json	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/version.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+degraded/inspect.json	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+degraded/version.txt	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04

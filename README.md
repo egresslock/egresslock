@@ -18,7 +18,7 @@ anchor keeps the rootless network namespace and its policy alive between
 workloads, and a systemd timer re-verifies the live ruleset every 15 minutes.
 
 Designed for AI agents, CI runners, build environments, and other
-semi-trusted workloads. See [CHANGELOG.md](CHANGELOG.md) for what
+semi-trusted workloads. See `CHANGELOG.md` in the source tree for what
 changed between releases — the public repository ships without
 history, so the changelog is that record.
 
@@ -89,7 +89,7 @@ normative security claims and their limits).
    * up-to-date with security patches
    * **Rust 1.85+ with the matching `musl` target** to build the
      `.deb` from source (zero external crates, so the build is offline
-     and `--locked`) ([install step 1](docs/setup/install.md#1-get-the-kit))
+     and `--locked`) ([install requirements](docs/setup/install.md#requirements))
 
 ### One-step install
 
@@ -281,8 +281,9 @@ exceptions stated, never silent):
 - **[Uninstall the kit](docs/setup/uninstall.md)** — account teardown first,
   kit removal, the AppArmor revert, and the verify-it's-fully-gone
   checklist.
-- **[Packaging](packaging/README.md)** — building the `.deb` and
-  `tar.gz` artifacts, package layout, and the never-co-install rule.
+- **Packaging** — building the `.deb` and `tar.gz` artifacts, package
+  layout, and the never-co-install rule (the guide, `packaging/README.md`,
+  lives in the repository checkout).
 
 ### Reference docs
 
@@ -338,6 +339,9 @@ error.
 
 ### Development / contributing
 
+- Version branches: `master` (the default branch) carries stabilized
+  releases; branches named `vX.Y.Z-dev` are development previews and are
+  **not stable** — they may carry edge-case bugs or deferred polish.
 - The test battery is `bash tests/run.sh`, run from the repository
   root; it runs every `tests/test-*.sh` suite with no root, Podman, or
   nftables required. The engine harness shards across a few processes

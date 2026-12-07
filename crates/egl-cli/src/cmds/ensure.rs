@@ -23,12 +23,10 @@
 //! confirmation) run exactly that lane. A plain ensure passes
 //! `None`; every lane slot is a no-op then.
 
-use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-use egl_model::compiler::{nft_chain_name, parse_gw_dns_nameservers, NFT_TABLE};
+use egl_model::compiler::{nft_chain_name, parse_gw_dns_nameservers};
 use egl_model::conf::ParsedConf;
 use egl_model::diag::ExitCode;
 use egl_model::net::Port;
@@ -45,8 +43,8 @@ use egl_runtime::containers::{ensure_anchor, ensure_gateway, ContainerEnsureOutc
 use egl_runtime::context::{format_docs_hint, resolve_docs_base, IgnoredHookTracker, ScopePrefix};
 use egl_runtime::firewall::{
     bridge_failure_lines, chain_exists_or_fail, check_pin_record_target, install_profile_policy,
-    remove_unexpected_chains, resolve_profile_bridge_if, verify_profile_policy, FirewallError,
-    SwapProgress,
+    probe_chain, remove_unexpected_chains, resolve_profile_bridge_if, verify_profile_policy,
+    ChainProbe, FirewallError, SwapProgress,
 };
 use egl_runtime::gateway::{
     apply_gateway_allowlist, cap_gateway_logs, cleanup_gateway_config, parse_cleanup_grace,
@@ -58,21 +56,14 @@ use egl_runtime::kit::KitObjectNames;
 use egl_runtime::network::{ensure_profile_network, NetworkEnsureOutcome, NetworkError};
 use egl_runtime::unwind::{DisallowLane, EnsureUnwindTracker};
 use egl_sys::fs::{atomic_write, AtomicWriteSpec};
-use egl_sys::process::{engine_state_dir, AccountIdentity};
+use egl_sys::process::engine_state_dir;
 
 use super::common::{
-    self, announce_refreshed_lines, apply_scope_hints, expected_table_chains, kit_test_mode,
-    log_cap_line, netns_probe_step, read_allowlist_bytes, resolve_tool, verify_failure_lines,
-    PendingScan,
+    self, announce_refreshed_lines, apply_scope_hints, expected_table_chains, io_line,
+    kit_test_mode, log_cap_line, read_allowlist_bytes, resolve_tool, run_preflight, unix_now,
+    verify_failure_lines, PendingScan, Preflight,
 };
 use crate::preflight::EnvSource;
-use crate::stdio::VerbBudgets;
-
-/// The one writable-io error line (the engine's own top-level
-/// rendering, inlined so the body can carry every failure as lines).
-fn io_line(err: &io::Error) -> String {
-    format!("Error: cannot write output: {err}")
-}
 
 /// The five `ensure_network` drift dies interpolate
 /// `$(ensure_scope_prefix)` in front of their `podman network rm` hint
@@ -118,65 +109,20 @@ fn revoke_pending_corrupt_lines(
     ]
 }
 
-/// An `ensure` preflight refusal: the frozen lines still to print and
-/// the resolved `nft` path when resolution succeeded. A refusal is
-/// always pre-swap, so the unwind's pin-state step never reads the
-/// path; the proxy/host lane restore is filesystem-only.
-struct EnsurePreflightRefusal {
-    lines: Vec<String>,
-    nft_bin: Option<PathBuf>,
+/// The ensure body's typed failure (EGL-696-D3): the failed-removal
+/// step only replays the unwind (its per-chain notes are already on
+/// stderr), every other failure carries the pre-rendered lines still
+/// to print.
+enum EnsureFailure {
+    /// The failure lines are already on stderr.
+    AlreadyReported,
+    /// The pre-rendered failure lines still to print.
+    Lines(Vec<String>),
 }
 
-/// The fail-closed preflight of the ensure path: the netns probe, the
-/// `nft` tool resolution, and the probe-timeout parse. Every refusal
-/// renders its exact frozen lines and answers
-/// `Err(EnsurePreflightRefusal)`. Nothing has been started, but the
-/// `allow`/`disallow` callers have already mutated their target, so
-/// the caller still owes the EXIT-trap replay (EGL-700).
-fn ensure_preflight<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    budgets: &VerbBudgets,
-    stderr: &mut dyn Write,
-) -> Result<PathBuf, EnsurePreflightRefusal> {
-    // ARC-26-D3 (`egresslock:1502-1523`): the rootless-netns probe
-    // runs FIRST — a broken netns (or a missing `podman`) gets the
-    // `Do NOT reinstall the kit` diagnosis instead of a later
-    // missing-`nft` report (EGL-698-D2).
-    //
-    // The probe bound is `VerbBudgets::netns_probe` (EGL-694 D2):
-    // one fixed `5 s` source of truth for every probing verb. The
-    // accidental `EGRESSLOCK_NETNS_PROBE_TIMEOUT` read is gone
-    // (EGL-694 D1) — a set value now only triggers the census
-    // unknown-name warning.
-    match netns_probe_step(backend, budgets.netns_probe, stderr) {
-        Ok(true) => {}
-        // The frozen block (with its `Error: `) is already on stderr.
-        Ok(false) => {
-            return Err(EnsurePreflightRefusal {
-                lines: Vec::new(),
-                nft_bin: None,
-            })
-        }
-        Err(err) => {
-            return Err(EnsurePreflightRefusal {
-                lines: vec![io_line(&err)],
-                nft_bin: None,
-            })
-        }
-    }
-    // The `nft` binary (`nft_bin`, `:1358-1390`): resolved once per
-    // run — the Rust seam hoists the frozen engine's lazy per-call
-    // resolution to the start of the ensure body so the refusal
-    // precedes every mutation (a recorded deviation: Bash reaches the
-    // resolution only at the first netns nft call, after the anchor
-    // started).
-    match resolve_tool(NetnsTool::Nft, env) {
-        Ok(nft_bin) => Ok(nft_bin),
-        Err(err) => Err(EnsurePreflightRefusal {
-            lines: vec![format!("Error: {err}")],
-            nft_bin: None,
-        }),
+impl From<Vec<String>> for EnsureFailure {
+    fn from(lines: Vec<String>) -> Self {
+        Self::Lines(lines)
     }
 }
 
@@ -199,21 +145,17 @@ fn ensure_preflight<B: RuntimeBackend>(
 /// proxy); the body runs its EGL-460/EGL-389 slots and — only on
 /// failure — the unwind consumes it (`.take()`), so a successful
 /// caller keeps its state for the post-ensure `removed:` gate.
-#[allow(clippy::too_many_arguments)]
 pub fn ensure_profile<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     replace_gateway: bool,
     force_gateway_restart: bool,
     mut lane: Option<DisallowLane<'_>>,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let backend = ctx.backend;
+    let env = ctx.env;
+    let budgets = ctx.budgets;
+    let scope = ctx.scope;
     // EGL-700 D1: the tracker is armed BEFORE the preflight, matching
     // the frozen `ensure_exit_trap` (`:8336`). `allow`/`disallow` run
     // this function only after rewriting their target, so a preflight
@@ -221,59 +163,65 @@ pub fn ensure_profile<B: RuntimeBackend>(
     // EGL-389 pre-image restore is the only thing that puts a
     // `disallow` rewrite back.
     let mut tracker = EnsureUnwindTracker::new();
-    let nft_bin = match ensure_preflight(backend, env, budgets, stderr) {
-        Ok(nft_bin) => nft_bin,
-        Err(refusal) => {
-            for line in refusal.lines {
-                writeln!(stderr, "{line}")?;
+    // EGL-707 D3: arm the signal-time ensure disclosures for this run.
+    // The profile and the lane presence compose the lines; no slot is
+    // armed until a container is owned / the policy swap commits.
+    tracker.attach_signal_state(&conf.profile.name, lane.is_some());
+    let nft_bin = match run_preflight(backend, env, budgets, ctx.stderr) {
+        Preflight::Ready(nft_bin) => nft_bin,
+        outcome => {
+            if let Preflight::Refusal { lines } = outcome {
+                for line in lines {
+                    writeln!(ctx.stderr, "{line}")?;
+                }
             }
             // EGL-701 D1: the normal unwind owns the pre-image from
             // here; a signal must not race it to the backup rename.
             if let Some(lane) = lane.as_mut() {
                 lane.disarm_signal_cleanup();
             }
+            // EGL-707 D3: the normal unwind owns the post-swap pin
+            // disclosure from here; a signal must not race it.
+            tracker.disarm_pin_signal_disclosure();
             // Only the (silent) pre-swap pin-state step would read
-            // this path; when `nft` itself did not resolve the
-            // literal is never dereferenced.
-            let unwind_bin = refusal.nft_bin.unwrap_or_else(|| PathBuf::from("nft"));
+            // this path, and it never runs pre-swap; the literal is
+            // never dereferenced.
             for line in tracker.run_failure_unwind(
                 backend,
-                &unwind_bin,
+                Path::new("nft"),
                 &conf.profile.name,
                 scope,
                 lane.take(),
             ) {
-                writeln!(stderr, "{line}")?;
+                writeln!(ctx.stderr, "{line}")?;
             }
             return Ok(ExitCode::FailClosed);
         }
     };
     match ensure_profile_body(
-        backend,
-        env,
-        account,
-        confdir,
+        ctx,
         &conf.profile,
         replace_gateway,
         force_gateway_restart,
         &mut lane,
-        budgets,
-        scope,
         &nft_bin,
         &mut tracker,
-        stderr,
-        stdout,
     ) {
         Ok(()) => Ok(ExitCode::Ok),
-        Err(lines) => {
-            for line in lines {
-                writeln!(stderr, "{line}")?;
+        Err(failure) => {
+            if let EnsureFailure::Lines(lines) = failure {
+                for line in lines {
+                    writeln!(ctx.stderr, "{line}")?;
+                }
             }
             // EGL-701 D1: the normal unwind owns the pre-image from
             // here; a signal must not race it to the backup rename.
             if let Some(lane) = lane.as_mut() {
                 lane.disarm_signal_cleanup();
             }
+            // EGL-707 D3: the normal unwind's pin disclosure owns the
+            // post-swap/pre-pin state from here.
+            tracker.disarm_pin_signal_disclosure();
             // The EXIT-trap replay (`ensure_exit_trap`): container
             // rollback, the lane disclosure slot, the pin-state
             // disclosure — never alters the rc.
@@ -284,7 +232,7 @@ pub fn ensure_profile<B: RuntimeBackend>(
                 scope,
                 lane.take(),
             ) {
-                writeln!(stderr, "{line}")?;
+                writeln!(ctx.stderr, "{line}")?;
             }
             Ok(ExitCode::FailClosed)
         }
@@ -294,27 +242,26 @@ pub fn ensure_profile<B: RuntimeBackend>(
 /// The ensure body, step by step in the frozen order. `Err` carries
 /// the pre-rendered failure lines (already including every `Error: `
 /// prefix); the caller owns the unwind replay.
-#[allow(clippy::too_many_arguments)]
 fn ensure_profile_body<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     profile: &ProfileConfig,
     replace_gateway: bool,
     force_gateway_restart: bool,
     lane: &mut Option<DisallowLane<'_>>,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
     nft_bin: &Path,
     tracker: &mut EnsureUnwindTracker,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
-) -> Result<(), Vec<String>> {
+) -> Result<(), EnsureFailure> {
+    let backend = ctx.backend;
+    let env = ctx.env;
+    let account = ctx.account;
+    let confdir = ctx.confdir;
+    let budgets = ctx.budgets;
+    let scope = ctx.scope;
+    let stderr = &mut *ctx.stderr;
+    let stdout = &mut *ctx.stdout;
     let name = profile.name.as_str();
     let kit = KitObjectNames::for_profile(&profile.name);
     let net = kit.network_name();
-    let aname = kit.anchor_name();
     let gwname = kit.gateway_name();
     let state_dir = engine_state_dir(&account.home);
     let pin_path = confdir.join(format!("{name}.pins"));
@@ -339,7 +286,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
                 .map_err(|e| vec![io_line(&e)])?;
         }
         Ok(NetworkEnsureOutcome::ReusedExisting) => {}
-        Err(err) => return Err(vec![network_error_line(&err, scope)]),
+        Err(err) => return Err(vec![network_error_line(&err, scope)].into()),
     }
 
     // (2) `ensure_anchor` (`:2300-2372`, EGL-91-D4): the anchor is
@@ -352,14 +299,21 @@ fn ensure_profile_body<B: RuntimeBackend>(
     )
     .map_err(|err| vec![format!("Error: {err}")])?;
     emit_warning(warning, stderr)?;
-    match ensure_anchor(backend, profile, &anchor_image, &budgets.poll, |owned| {
-        tracker.own_container(owned)
-    }) {
-        Ok(ContainerEnsureOutcome::StartedNew) => {
-            writeln!(stdout, "started anchor {aname}").map_err(|e| vec![io_line(&e)])?;
-        }
-        Ok(ContainerEnsureOutcome::ReusedExisting) => {}
-        Err(err) => return Err(vec![format!("Error: {err}")]),
+    // EGL-705 D3: the source announces the start the moment the run
+    // is accepted (frozen `:2355`), before the wait/assert — a later
+    // `AnchorNotRunning`/`Hardening` refusal cannot drop the line.
+    match ensure_anchor(
+        backend,
+        profile,
+        &anchor_image,
+        &budgets.poll,
+        |owned| tracker.own_container(owned),
+        |notice| {
+            let _ = writeln!(stdout, "{notice}");
+        },
+    ) {
+        Ok(ContainerEnsureOutcome::StartedNew | ContainerEnsureOutcome::ReusedExisting) => {}
+        Err(err) => return Err(vec![format!("Error: {err}")].into()),
     }
 
     // (3) `ensure_snapshot_pins` (`:7944-7956`, ARC-12-D2): the
@@ -376,8 +330,12 @@ fn ensure_profile_body<B: RuntimeBackend>(
         &nft_chain_name(&profile.name),
         &profile.name,
     )
-    .map_err(|err| vec![format!("Error: {err}")])?
-    {
+    .map_err(|err| {
+        vec![format!(
+            "Error: {}",
+            apply_scope_hints(&err.to_string(), scope)
+        )]
+    })? {
         std::fs::read(&pin_path)
             .ok()
             .and_then(|bytes| PinRecord::parse_and_verify(&bytes, &profile.direct_rules).ok())
@@ -406,7 +364,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         common::scan_revoke_pending_file(&pending_path),
         PendingScan::Corrupt
     ) {
-        return Err(revoke_pending_corrupt_lines(&pending_path, name, scope));
+        return Err(revoke_pending_corrupt_lines(&pending_path, name, scope).into());
     }
 
     // (6) EGL-141-D1: resolve the bridge live, immediately before
@@ -427,7 +385,8 @@ fn ensure_profile_body<B: RuntimeBackend>(
                          {name}"
                         ),
                     ],
-                },
+                }
+                .into(),
             );
         }
     };
@@ -445,34 +404,55 @@ fn ensure_profile_body<B: RuntimeBackend>(
     // record" disclosure (Bash runs `write_pin_record` only after
     // the heal, `egresslock:8411-8422`); no enforcement delta — the
     // record matches the just-installed ruleset.
-    let installed =
-        match install_profile_policy(backend, nft_bin, profile, &bridge, &pin_path, |var| {
-            env.lookup(var)
-        }) {
-            Ok(installed) => installed,
-            Err(err) => {
-                tracker.record_swap_progress(err.progress());
-                // EGL-305/460: the atomic `-f` swap may already have
-                // committed when a readback/witness failure exits —
-                // the armed direct lane moves to its post-swap rung
-                // (`ENSURE_POLICY_SWAPPED=1`), so the unwind discloses
-                // the half-done state instead of restoring the conf.
-                if err.progress() != SwapProgress::PreSwap {
-                    if let Some(DisallowLane::Host(host)) = &mut *lane {
-                        host.mark_swapped();
-                    }
+    let installed = match install_profile_policy(
+        backend,
+        nft_bin,
+        profile,
+        &bridge,
+        &pin_path,
+        |var| env.lookup(var),
+        || {
+            // EGL-707 D3: the nft swap committed; arm the pin-record
+            // signal line for the pre-`.pins`-commit window. The
+            // successful return below disarms it again.
+            tracker.arm_pin_signal_disclosure();
+        },
+    ) {
+        Ok(installed) => installed,
+        Err(err) => {
+            tracker.record_swap_progress(err.progress());
+            // EGL-737 D1: the disclosure's lead is selected on this
+            // install's readback evidence — only `PinRecordBuild` /
+            // `PinsWriteFailed` proved the new rules are installed.
+            tracker.record_readback_proven(err.readback_proven());
+            // EGL-305/460: the atomic `-f` swap may already have
+            // committed when a readback/witness failure exits —
+            // the armed direct lane moves to its post-swap rung
+            // (`ENSURE_POLICY_SWAPPED=1`), so the unwind discloses
+            // the half-done state instead of restoring the conf.
+            if err.progress() != SwapProgress::PreSwap {
+                if let Some(DisallowLane::Host(host)) = &mut *lane {
+                    host.mark_swapped();
                 }
-                let mut lines = vec![format!("Error: {err}")];
-                // EGL-365-D14: a resolve failure gets the state-aware
-                // recovery hint every time (ensure is not paste-safe).
-                if let FirewallError::UnresolvedHost { host } = &err {
-                    lines.extend(allow_host_resolve_hint_lines(
-                        backend, nft_bin, confdir, profile, host,
-                    ));
-                }
-                return Err(lines);
             }
-        };
+            let mut lines = vec![format!(
+                "Error: {}",
+                apply_scope_hints(&err.to_string(), scope)
+            )];
+            // EGL-365-D14: a resolve failure gets the state-aware
+            // recovery hint every time (ensure is not paste-safe).
+            if let FirewallError::UnresolvedHost { host } = &err {
+                lines.extend(allow_host_resolve_hint_lines(
+                    backend, nft_bin, confdir, profile, host,
+                ));
+            }
+            return Err(lines.into());
+        }
+    };
+    // EGL-707 D3: the `.pins` commit landed with the successful
+    // install — close the signal-time pin-record window before any
+    // later output can be interrupted.
+    tracker.disarm_pin_signal_disclosure();
     for note in &installed.notes {
         writeln!(stderr, "{note}").map_err(|e| vec![io_line(&e)])?;
     }
@@ -494,7 +474,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         writeln!(stderr, "{note}").map_err(|e| vec![io_line(&e)])?;
     }
     if !removal.all_removed {
-        return Err(Vec::new());
+        return Err(EnsureFailure::AlreadyReported);
     }
 
     // (9) EGL-460-D2: the armed lane's early flush slot
@@ -516,7 +496,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             Err(err) => {
                 // Still inside the window: the unwind must skip the
                 // cleanup (the swap already committed).
-                return Err(vec![format!("Error: {err}")]);
+                return Err(vec![format!("Error: {err}")].into());
             }
         };
         let mut warnings: Vec<String> = Vec::new();
@@ -541,7 +521,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             // The window stays open: the Bash exited through set -e
             // before FLUSH_PROVEN was set, the trap read FLUSH_STEP=1
             // and skipped the cleanup.
-            Err(err) => return Err(vec![format!("Error: {err}")]),
+            Err(err) => return Err(vec![format!("Error: {err}")].into()),
         }
     }
 
@@ -608,7 +588,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         },
     ) {
         Ok(_) => {}
-        Err(err) => return Err(vec![format!("Error: {err}")]),
+        Err(err) => return Err(vec![format!("Error: {err}")].into()),
     }
     // The gw-stage sweeps (the Rust rewrite's EGL-682/EGL-664
     // pre-apply heal): a killed run's crashed stage is reaped before
@@ -678,7 +658,8 @@ fn ensure_profile_body<B: RuntimeBackend>(
                     line
                 } else {
                     format!("Error: {line}")
-                }]);
+                }]
+                .into());
             }
         };
 
@@ -697,7 +678,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
                 writeln!(stderr, "{line}").map_err(|e| vec![io_line(&e)])?;
             }
         }
-        Err(err) => return Err(vec![log_cap_line(&err)]),
+        Err(err) => return Err(vec![log_cap_line(&err)].into()),
     }
 
     // (11) `verify_policy` (`:8433`): the policy-verify die stays at
@@ -719,7 +700,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             lines.push(format!(
                 "Error: policy verification failed for profile '{name}' (fail closed)"
             ));
-            return Err(lines);
+            return Err(lines.into());
         }
     };
     // EGL-460-D6 (`DISALLOW_HOST_POLICY_VERIFIED=1`, `:8430`): the
@@ -772,7 +753,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         match common::scan_revoke_pending_file(&pending_path) {
             PendingScan::Absent => {}
             PendingScan::Corrupt => {
-                return Err(revoke_pending_corrupt_lines(&pending_path, name, scope));
+                return Err(revoke_pending_corrupt_lines(&pending_path, name, scope).into());
             }
             PendingScan::Present(record) => {
                 let key = host.pin_key();
@@ -836,7 +817,12 @@ fn ensure_profile_body<B: RuntimeBackend>(
         for warning in &warnings {
             writeln!(stderr, "{warning}").map_err(|e| vec![io_line(&e)])?;
         }
-        confirmed.map_err(|err| vec![format!("Error: {err}")])?;
+        confirmed.map_err(|err| {
+            vec![format!(
+                "Error: {}",
+                apply_scope_hints(&err.to_string(), scope)
+            )]
+        })?;
     }
 
     // (12) `ensure_announce_refreshed` (`:7971-7991`): healed DNS
@@ -855,7 +841,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         lines.push(format!(
             "Error: gateway verification failed for profile '{name}' (fail closed)"
         ));
-        return Err(lines);
+        return Err(lines.into());
     }
     // EGL-460-F5: the gateway half of the run's proof — a later
     // failure must state "gateway verified", not claim it never ran.
@@ -888,6 +874,9 @@ fn ensure_profile_body<B: RuntimeBackend>(
         "profile '{name}' ready (network {net}, policy verified)"
     )
     .map_err(|e| vec![io_line(&e)])?;
+    // EGL-707 D3: the converged run's `trap - EXIT` twin — a signal in
+    // the last output lines must print nothing.
+    tracker.disarm_signal_disclosures();
     Ok(())
 }
 
@@ -896,36 +885,29 @@ fn ensure_profile_body<B: RuntimeBackend>(
 /// one profile is loaded, the per-profile run in conf order (the
 /// first failure exits this run, nothing rolls back, no later
 /// profile runs), and the success bookend on stdout.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_ensure_all<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     confs: &[ParsedConf],
     replace_gateway: bool,
     yes: bool,
     stdin: &mut dyn crate::stdio::StdinSource,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
     let n = confs.len();
+    let scope = ctx.scope;
     // EGL-584: the gate runs after the load and before the first
     // ensure call, so a refusal changes nothing.
     if n > 1 && !yes {
         if stdin.is_terminal() {
             write!(
-                stderr,
+                ctx.stderr,
                 "ensure all will ensure every profile listed above; continue? [y/N] "
             )?;
             let answer = stdin.read_line();
             if !matches!(answer.as_deref(), Some("y") | Some("Y")) {
-                return ensure_all_refused(replace_gateway, n, scope, stderr);
+                return ensure_all_refused(replace_gateway, n, scope, ctx.stderr);
             }
         } else {
-            return ensure_all_refused(replace_gateway, n, scope, stderr);
+            return ensure_all_refused(replace_gateway, n, scope, ctx.stderr);
         }
     }
     // A plain call keeps the first-failure abort authoritative: no
@@ -933,29 +915,22 @@ pub fn cmd_ensure_all<B: RuntimeBackend>(
     // bookend is not printed.
     for conf in confs {
         let code = ensure_profile(
-            backend,
-            env,
-            account,
-            confdir,
+            ctx,
             conf,
             replace_gateway,
             // The fan-out never arms a lane nor forces the gateway
             // restart (1.6c's tail owns both).
             false,
             None,
-            budgets,
-            scope,
-            stderr,
-            stdout,
         )?;
         if code != ExitCode::Ok {
             return Ok(code);
         }
     }
     if n == 1 {
-        writeln!(stdout, "ensure all: 1 profile ensured")?;
+        writeln!(ctx.stdout, "ensure all: 1 profile ensured")?;
     } else {
-        writeln!(stdout, "ensure all: {n} profiles ensured")?;
+        writeln!(ctx.stdout, "ensure all: {n} profiles ensured")?;
     }
     Ok(ExitCode::Ok)
 }
@@ -1026,14 +1001,6 @@ fn emit_warning(warning: Option<String>, stderr: &mut dyn Write) -> Result<(), V
     Ok(())
 }
 
-/// `date +%s` parity — the sweep/cleanup `now`, saturating at 0.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 /// The EGL-365-D14 three-state proof behind the resolve-failure hint
 /// (`direct_pin_state` parity, `egresslock:4185-4260`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1081,21 +1048,13 @@ fn resolve_hint_state<B: RuntimeBackend>(
     };
     let key_present = record.as_ref().is_some_and(|r| r.get(&key).is_some());
     let chain = nft_chain_name(&profile.name);
-    let chain_argv = [
-        nft_bin.as_os_str(),
-        OsStr::new("list"),
-        OsStr::new("chain"),
-        OsStr::new("inet"),
-        OsStr::new(NFT_TABLE),
-        OsStr::new(&chain),
-    ];
-    let raw = match backend.unshare_netns(&chain_argv, None) {
-        Ok(out) if out.is_success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+    // EGL-696 F5/EGL-751 D3: consume the shared chain probe; an empty
+    // rc-0 read (`Present("")`), an absent chain, and an unreadable
+    // probe are all unproved — `Unknown`, never a zero-pin claim.
+    let raw = match probe_chain(backend, nft_bin, &chain) {
+        ChainProbe::Present(raw) if !raw.trim().is_empty() => raw,
         _ => return ResolveHintState::Unknown,
     };
-    if raw.trim().is_empty() {
-        return ResolveHintState::Unknown;
-    }
     let actual = canonicalize_nft_chain(&raw);
     let accepts = extract_chain_pin_accepts_excluding_gateway_hop(
         &actual,

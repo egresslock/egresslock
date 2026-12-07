@@ -42,13 +42,12 @@
 //!   `mktemp`+`cp`+`load_config`+`mv` chain re-validates a copy; the
 //!   in-memory bytes are the already-valid pre-delete conf).
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use egl_model::compiler::{nft_chain_name, NFT_TABLE};
+use egl_model::compiler::nft_chain_name;
 use egl_model::net::{Port, StrictIpv4};
 use egl_model::pins::{
     unwind_pending_entry, PinKey, RevokePendingRecord, RevokePendingScan, RevokeUnwindToken,
@@ -59,8 +58,8 @@ use egl_sys::signal::SignalCleanup;
 
 use crate::backend::RuntimeBackend;
 use crate::context::ScopePrefix;
-use crate::firewall::SwapProgress;
-use crate::gateway::{combined_output, failure_detail, GatewayApplyProgress};
+use crate::firewall::{probe_chain, ChainProbe, SwapProgress};
+use crate::gateway::{failure_detail, GatewayApplyProgress};
 use crate::kit::KitObjectNames;
 
 // --- the ternary container observers (EGL-389-D7 / EGL-391-D3) ---------
@@ -121,6 +120,24 @@ pub fn observe_container_registration<B: RuntimeBackend>(
 
 // --- EnsureUnwindTracker (EGL-217 / EGL-460-D5 / EGL-391) ---------------
 
+/// The ensure run's signal-time disclosure state (EGL-707 D3): attached
+/// once by `ensure_profile`, then armed by the ownership transitions
+/// (`own_container`) and the post-swap pin notification. Dropping the
+/// tracker drops every armed [`SignalCleanup`], which disarms it.
+#[derive(Debug)]
+struct EnsureSignalState {
+    profile: ProfileName,
+    /// The caller's armed disallow lane presence — suppresses the pin
+    /// line's next-action tail (the frozen lane rule).
+    lane_present: bool,
+    /// One disclosure slot per owned container name (armed as each
+    /// name is first owned).
+    container_slots: Vec<SignalCleanup>,
+    /// The post-swap / pre-`.pins`-commit line, armed by the install
+    /// notification and disarmed on commit / before the normal unwind.
+    pin_slot: Option<SignalCleanup>,
+}
+
 /// The `cmd_ensure` failure-trap state (`ensure_exit_trap` parity,
 /// `egresslock:1958-1968`) — every `ENSURE_*` global as one owned
 /// value the caller threads through the run (EGL-504).
@@ -129,13 +146,18 @@ pub fn observe_container_registration<B: RuntimeBackend>(
 /// transitions (EGL-217 R2): a converged short-circuit never owns, a
 /// committed apply owns the gateway, and a started/replaced anchor or
 /// gateway owns from its own run step.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct EnsureUnwindTracker {
     owned_containers: Vec<String>,
     removed_containers: Vec<String>,
     in_direct_flush_step: bool,
     swap_progress: SwapProgress,
+    /// EGL-737 D1: the install's post-swap readback matched the pins
+    /// this run resolved — the only evidence that the new rules are
+    /// installed. Defaults to false (never claim an unproven apply).
+    readback_proven: bool,
     gateway_verified: bool,
+    signal_state: Option<EnsureSignalState>,
 }
 
 impl Default for EnsureUnwindTracker {
@@ -153,16 +175,50 @@ impl EnsureUnwindTracker {
             removed_containers: Vec::new(),
             in_direct_flush_step: false,
             swap_progress: SwapProgress::PreSwap,
+            readback_proven: false,
             gateway_verified: false,
+            signal_state: None,
+        }
+    }
+
+    /// Attach the signal-time disclosure state once per run (EGL-707
+    /// D3): the profile name composes the lines; `lane_present`
+    /// carries the frozen in-lane next-action suppression.
+    pub fn attach_signal_state(&mut self, profile: &ProfileName, lane_present: bool) {
+        self.signal_state = Some(EnsureSignalState {
+            profile: profile.clone(),
+            lane_present,
+            container_slots: Vec::new(),
+            pin_slot: None,
+        });
+        // Normally attachment precedes every ownership transition; arm
+        // any name already owned so the state is consistent regardless.
+        let owned = self.owned_containers.clone();
+        for name in &owned {
+            self.arm_container_signal(name);
+        }
+    }
+
+    /// Arm one container disclosure slot for `name` when a signal
+    /// state is attached (no-op otherwise).
+    fn arm_container_signal(&mut self, name: &str) {
+        if let Some(state) = self.signal_state.as_mut() {
+            let msg = container_signal_line(&state.profile, name);
+            if let Some(slot) = SignalCleanup::disclose(&msg) {
+                state.container_slots.push(slot);
+            }
         }
     }
 
     /// Mark a container owned (`ensure_own`, EGL-217 M2): an
     /// order-preserving unique-by-name push — the unwind removes each
-    /// owned name at most once, in ownership order.
+    /// owned name at most once, in ownership order. EGL-707 D3: the
+    /// first ownership of a name also arms its signal-time disclosure
+    /// slot (a reused container is never owned and never named).
     pub fn own_container(&mut self, name: &str) {
         if !self.owned_containers.iter().any(|n| n == name) {
             self.owned_containers.push(name.to_owned());
+            self.arm_container_signal(name);
         }
     }
 
@@ -216,6 +272,13 @@ impl EnsureUnwindTracker {
         self.swap_progress = progress;
     }
 
+    /// Record whether the install's post-swap readback proved this
+    /// run's new rules are installed (EGL-737 D1). Any tracker that
+    /// never recorded evidence prints the unproven lead.
+    pub fn record_readback_proven(&mut self, proven: bool) {
+        self.readback_proven = proven;
+    }
+
     /// Record that this run's own `verify_gateway` returned success
     /// (`ENSURE_GATEWAY_VERIFIED`, `R-EGL-460-6 F5`): a failure after
     /// the verify must not claim an unverified gateway.
@@ -227,6 +290,48 @@ impl EnsureUnwindTracker {
     #[must_use]
     pub fn gateway_verified(&self) -> bool {
         self.gateway_verified
+    }
+
+    /// Arm the post-swap / pre-`.pins`-commit signal line (EGL-707
+    /// D3). Called once, immediately after the `nft -f -` swap commit
+    /// (the `install_profile_policy` notification); a no-op when no
+    /// signal state is attached or the slot is already armed.
+    pub fn arm_pin_signal_disclosure(&mut self) {
+        let Some(state) = self.signal_state.as_mut() else {
+            return;
+        };
+        if state.pin_slot.is_some() {
+            return;
+        }
+        let msg = pin_signal_line(&state.profile, state.lane_present);
+        state.pin_slot = SignalCleanup::disclose(&msg);
+    }
+
+    /// Disarm the post-swap pin line: after the `.pins` commit (the
+    /// call site) or before the normal failure unwind prints its own
+    /// probed disclosure (EGL-707 D3).
+    pub fn disarm_pin_signal_disclosure(&mut self) {
+        if let Some(state) = self.signal_state.as_mut() {
+            state.pin_slot = None;
+        }
+    }
+
+    /// Disarm every ensure signal disclosure — the successful run's
+    /// `trap - EXIT` twin (EGL-707 D3): a signal in the last output
+    /// lines of a converged run prints nothing.
+    pub fn disarm_signal_disclosures(&mut self) {
+        if let Some(state) = self.signal_state.as_mut() {
+            state.container_slots.clear();
+            state.pin_slot = None;
+        }
+    }
+
+    /// Test-only view of the armed ensure signal slots.
+    #[cfg(test)]
+    fn signal_slot_count(&self) -> usize {
+        self.signal_state.as_ref().map_or(0, |state| {
+            state.container_slots.len() + usize::from(state.pin_slot.is_some())
+        })
     }
 
     /// The EXIT-trap replay (`ensure_exit_trap` `:1958-1968`) in the
@@ -307,6 +412,12 @@ impl EnsureUnwindTracker {
     /// qualifies ([`SwapProgress::SwappedPinsUncommitted`]); a
     /// pre-swap failure stays silent, a pinned run stays silent.
     ///
+    /// EGL-737 D1: the lead is selected on the install's readback
+    /// evidence — `applied new firewall rules` only when the readback
+    /// matched the pins this run resolved, `could not confirm it
+    /// applied` otherwise (a warm chain alone cannot prove this run's
+    /// apply). The state clause is still the live probe below.
+    ///
     /// The holder container gets the disclosure-local ternary
     /// observation (`ensure_pin_holder_observe`); only a running
     /// holder probes the chain, and a failed listing selects the
@@ -336,38 +447,33 @@ impl EnsureUnwindTracker {
                 "firewall not proved live (holder container not running)"
             }
             ContainerLiveness::Running => {
-                // The one chain read classifies present / absent /
-                // read failed (`netns_nft list chain … 2>&1`).
+                // The one shared chain read classifies present /
+                // absent / read failed (EGL-696 D2).
                 let chain = nft_chain_name(profile);
-                let argv = [
-                    nft_bin.as_os_str(),
-                    OsStr::new("list"),
-                    OsStr::new("chain"),
-                    OsStr::new("inet"),
-                    OsStr::new(NFT_TABLE),
-                    OsStr::new(&chain),
-                ];
-                match backend.unshare_netns(&argv, None) {
-                    Ok(out) if out.is_success() => {
+                match probe_chain(backend, nft_bin, &chain) {
+                    ChainProbe::Present(_) => {
                         "firewall rules are present (holder container running)"
                     }
-                    answer => {
-                        let text = match answer {
-                            Ok(out) => combined_output(&out),
-                            Err(err) => failure_detail(&err),
-                        };
-                        if text.contains("No such file or directory") {
-                            "firewall chain absent (holder container running)"
-                        } else {
-                            "firewall presence could not be read (holder container running)"
-                        }
+                    ChainProbe::Absent { .. } => "firewall chain absent (holder container running)",
+                    ChainProbe::Unreadable { .. } => {
+                        "firewall presence could not be read (holder container running)"
                     }
                 }
             }
         };
+        let lead = if self.readback_proven {
+            format!(
+                "this run applied new firewall rules for profile '{profile}' but did not \
+                 update the pin record"
+            )
+        } else {
+            format!(
+                "this run could not confirm it applied new firewall rules for profile \
+                 '{profile}' and did not update the pin record"
+            )
+        };
         let mut line = format!(
-            "ensure: this run applied new firewall rules for profile '{profile}' but did not \
-             update the pin record (the stored list of allowed addresses) — state: {state}; the \
+            "ensure: {lead} (the stored list of allowed addresses) — state: {state}; the \
              pin record may not match — note: a later \"egresslock verify {profile}\" names a \
              pin-record mismatch if the stored list differs, and can pass if the stored pins \
              already match or the profile has no allow-hosts"
@@ -380,6 +486,37 @@ impl EnsureUnwindTracker {
         }
         lines.push(line);
     }
+}
+
+/// The per-owned-container signal line (EGL-707 D4), verbatim; the
+/// trailing newline is part of the pre-encoded slot text.
+fn container_signal_line(profile: &ProfileName, name: &str) -> String {
+    format!(
+        "ensure: a signal stopped this run — container '{name}' (started or replaced by this \
+         run) may still be running; next action: re-run egresslock ensure {profile} to \
+         converge the profile\n"
+    )
+}
+
+/// The post-swap / pre-`.pins`-commit signal line (EGL-707 D4),
+/// verbatim. The in-lane variant drops the next-action tail (the
+/// lane's own recovery instructions lead, the frozen suppression rule).
+fn pin_signal_line(profile: &ProfileName, lane_present: bool) -> String {
+    let mut line = format!(
+        "ensure: this run applied new firewall rules for profile '{profile}' but was stopped \
+         by a signal before it updated the pin record (the stored list of allowed addresses) \
+         — state: not probed (the run was stopped before it could check); the pin record may \
+         not match — note: a later \"egresslock verify {profile}\" names a pin-record \
+         mismatch if the stored list differs, and can pass if the stored pins already match \
+         or the profile has no allow-hosts"
+    );
+    if !lane_present {
+        line.push_str(&format!(
+            " — next action: re-run egresslock ensure {profile}"
+        ));
+    }
+    line.push('\n');
+    line
 }
 
 /// The one armed mutation lane passed to
@@ -982,6 +1119,15 @@ impl DisallowProxyState {
              if that was not the intent. To drop those sessions (this drops every proxied \
              session on the profile), run {scope}egresslock ensure --replace-gateway {profile}"
         );
+        // EGL-737 D3: the six could-not-put-back variants name the
+        // retained hard-link pre-image — the recovery artifact for a
+        // committed rewrite. One shared fragment so the phrase and path
+        // cannot drift between variants; empty when no handle survives.
+        let kept = self
+            .backup
+            .as_ref()
+            .map(|backup| format!("; the previous file is kept at {}", backup.path().display()))
+            .unwrap_or_default();
         match self.apply_progress {
             // EGL-395 S-P4: the rename outcome was not provable —
             // never claim the old policy is live, never restore, and
@@ -1061,7 +1207,7 @@ impl DisallowProxyState {
                     lines.push(format!(
                         "disallow: the reinstall failed before the new allowlist was applied, \
                          and the allowlist could not be put back after a retry — state: the \
-                         requested entries are no longer in {src}; gateway container \
+                         requested entries are no longer in {src}{kept}; gateway container \
                          '{gwname}' removed by the failed apply's cleanup (it is not serving \
                          anything) — next action: fix the underlying failure, then apply the \
                          current configuration {scope}egresslock ensure {profile}"
@@ -1070,7 +1216,7 @@ impl DisallowProxyState {
                     lines.push(format!(
                         "disallow: the reinstall failed before the new allowlist was applied, \
                          and the allowlist could not be put back after a retry — state: the \
-                         requested entries are no longer in {src}; gateway container \
+                         requested entries are no longer in {src}{kept}; gateway container \
                          '{gwname}' still running (its removal failed) — next action: fix the \
                          underlying failure, then apply the current configuration \
                          {scope}egresslock ensure {profile}"
@@ -1080,7 +1226,7 @@ impl DisallowProxyState {
                     lines.push(format!(
                         "disallow: the reinstall failed before the new allowlist was applied, \
                          and the allowlist could not be put back after a retry — state: the \
-                         requested entries are no longer in {src}; gateway container state \
+                         requested entries are no longer in {src}{kept}; gateway container state \
                          could not be determined (its removal failed or was not confirmed; it \
                          may still be serving them) — next action: fix the underlying failure, \
                          then apply the current configuration {scope}egresslock ensure \
@@ -1091,7 +1237,7 @@ impl DisallowProxyState {
                     lines.push(format!(
                         "disallow: the reinstall failed before the new allowlist was applied, \
                          and the allowlist could not be put back after a retry — state: the \
-                         requested entries are no longer in {src}; gateway container not \
+                         requested entries are no longer in {src}{kept}; gateway container not \
                          running — next action: fix the underlying failure, then apply the \
                          current configuration {scope}egresslock ensure {profile}"
                     ));
@@ -1099,7 +1245,7 @@ impl DisallowProxyState {
                     lines.push(format!(
                         "disallow: nothing was revoked — the reinstall failed before the new \
                          allowlist was applied, and the allowlist could not be put back after \
-                         a retry — state: the requested entries are no longer in {src}; this \
+                         a retry — state: the requested entries are no longer in {src}{kept}; this \
                          attempt did not restart or replace the running gateway, which still \
                          serves them — next action: fix the underlying failure, then either \
                          put the entries back and retry:\nrun {scope}egresslock allow \
@@ -1112,7 +1258,7 @@ impl DisallowProxyState {
                     lines.push(format!(
                         "disallow: nothing was revoked — the reinstall failed before the new \
                          allowlist was applied, and the allowlist could not be put back after \
-                         a retry — state: the requested entries are no longer in {src}; \
+                         a retry — state: the requested entries are no longer in {src}{kept}; \
                          gateway container state could not be determined (it may still be \
                          serving them) — next action: fix the underlying failure, then either \
                          put the entries back and retry:\nrun {scope}egresslock allow {profile} \
@@ -1273,6 +1419,7 @@ mod tests {
     use crate::mock::{MockBackend, MockOp, MockValue};
     use egl_model::pins::{union_pending_entry, PinKey};
     use egl_sys::fs::HardLinkBackup;
+    use egl_sys::signal::MAX_SIGNAL_MESSAGE;
     use std::os::unix::fs::PermissionsExt;
     use std::str::FromStr;
 
@@ -1424,6 +1571,112 @@ mod tests {
         assert_eq!(tracker.removed_containers(), ["egresslock-anchor-main"]);
     }
 
+    // --- EnsureUnwindTracker: EGL-707 signal disclosures -----------------
+
+    #[test]
+    fn signal_state_arms_one_disclosure_per_unique_owned_name() {
+        let mut tracker = EnsureUnwindTracker::new();
+        tracker.own_container("a");
+        assert_eq!(
+            tracker.signal_slot_count(),
+            0,
+            "an unattached tracker arms no signal slots"
+        );
+        tracker.attach_signal_state(&profile(), false);
+        tracker.own_container("a");
+        tracker.own_container("a"); // idempotent: no second slot
+        tracker.own_container("b");
+        assert_eq!(tracker.signal_slot_count(), 2, "one slot per unique name");
+        tracker.arm_pin_signal_disclosure();
+        tracker.arm_pin_signal_disclosure(); // idempotent
+        assert_eq!(tracker.signal_slot_count(), 3, "the pin slot arms once");
+        tracker.disarm_pin_signal_disclosure();
+        assert_eq!(tracker.signal_slot_count(), 2);
+        tracker.disarm_signal_disclosures();
+        assert_eq!(
+            tracker.signal_slot_count(),
+            0,
+            "the success twin disarms all"
+        );
+    }
+
+    #[test]
+    fn signal_lines_are_byte_pinned_and_fit_the_slot() {
+        let profile = profile();
+        let container = container_signal_line(&profile, "egresslock-anchor-main");
+        assert_eq!(
+            container,
+            concat!(
+                "ensure: a signal stopped this run — container 'egresslock-anchor-main' ",
+                "(started or replaced by this run) may still be running; next action: ",
+                "re-run egresslock ensure main to converge the profile\n"
+            )
+        );
+        assert!(container.len() <= MAX_SIGNAL_MESSAGE);
+        let pin = pin_signal_line(&profile, false);
+        assert_eq!(
+            pin,
+            concat!(
+                "ensure: this run applied new firewall rules for profile 'main' but was ",
+                "stopped by a signal before it updated the pin record (the stored list of ",
+                "allowed addresses) — state: not probed (the run was stopped before it could ",
+                "check); the pin record may not match — note: a later \"egresslock verify ",
+                "main\" names a pin-record mismatch if the stored list differs, and can pass ",
+                "if the stored pins already match or the profile has no allow-hosts — next ",
+                "action: re-run egresslock ensure main\n"
+            )
+        );
+        assert!(pin.len() <= MAX_SIGNAL_MESSAGE);
+        let lane = pin_signal_line(&profile, true);
+        assert_eq!(
+            lane,
+            concat!(
+                "ensure: this run applied new firewall rules for profile 'main' but was ",
+                "stopped by a signal before it updated the pin record (the stored list of ",
+                "allowed addresses) — state: not probed (the run was stopped before it could ",
+                "check); the pin record may not match — note: a later \"egresslock verify ",
+                "main\" names a pin-record mismatch if the stored list differs, and can pass ",
+                "if the stored pins already match or the profile has no allow-hosts\n"
+            )
+        );
+        assert!(lane.len() <= MAX_SIGNAL_MESSAGE);
+        assert!(
+            !lane.contains("next action"),
+            "the in-lane variant drops the next-action tail"
+        );
+    }
+
+    /// EGL-707 F4 / EGL-751 P1: the pin line grows three bytes per
+    /// profile byte (`473 + 3*|profile|`), so 98 bytes is the longest
+    /// name whose line still fits the fixed signal slot exactly. Pin
+    /// that boundary: a later line edit that pushed it over would
+    /// silently start cutting the honesty tail for names that fit
+    /// today. Longer names are the pre-existing `encode_msg`
+    /// truncation the F4 row records (no profile-name cap is added).
+    #[test]
+    fn signal_lines_fit_the_longest_supported_profile_name() {
+        let name = "p".repeat(98);
+        let maximal = ProfileName::from_str(&name).unwrap();
+        let pin = pin_signal_line(&maximal, false);
+        assert_eq!(
+            pin.len(),
+            MAX_SIGNAL_MESSAGE,
+            "the longest fitting pin line fills the slot exactly"
+        );
+        assert!(
+            pin.ends_with(&format!("next action: re-run egresslock ensure {name}\n")),
+            "the longest fitting line keeps its full honesty tail: {pin}"
+        );
+        let lane = pin_signal_line(&maximal, true);
+        assert!(lane.len() <= MAX_SIGNAL_MESSAGE);
+        let anchor = format!("egresslock-anchor-{name}");
+        let container = container_signal_line(&maximal, &anchor);
+        assert!(container.len() <= MAX_SIGNAL_MESSAGE);
+        assert!(container.ends_with(&format!(
+            "re-run egresslock ensure {name} to converge the profile\n"
+        )));
+    }
+
     // --- EnsureUnwindTracker: EGL-391 pin-state disclosure --------------
 
     #[test]
@@ -1455,9 +1708,9 @@ mod tests {
                 panic!("unexpected unshare argv: {line}");
             }
         }));
-        let tracker = EnsureUnwindTracker::new();
-        let mut swapped = tracker.clone();
+        let mut swapped = EnsureUnwindTracker::new();
         swapped.record_swap_progress(SwapProgress::SwappedPinsUncommitted);
+        swapped.record_readback_proven(true);
         let mut lines = Vec::new();
         swapped.pin_state_disclose(
             &mock,
@@ -1479,9 +1732,34 @@ mod tests {
             "profile has no allow-hosts — next action: fix the underlying failure, then ",
             "inspect and re-run as the account: egresslock ensure main"
         )));
+        // EGL-737 D1: the default (no recorded evidence) is the
+        // unproven lead, with the same state clause and tail.
+        let mut unproven = EnsureUnwindTracker::new();
+        unproven.record_swap_progress(SwapProgress::SwappedPinsUncommitted);
+        let mut lines = Vec::new();
+        unproven.pin_state_disclose(
+            &mock,
+            Path::new(NFT),
+            &profile(),
+            &scope(),
+            false,
+            &mut lines,
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(concat!(
+            "ensure: this run could not confirm it applied new firewall rules for profile ",
+            "'main' and did not update the pin record (the stored list of allowed addresses) ",
+            "— state: firewall rules are present (holder container running);"
+        )));
+        assert!(lines[0].ends_with(concat!(
+            "note: a later \"egresslock verify main\" names a pin-record mismatch if the ",
+            "stored list differs, and can pass if the stored pins already match or the ",
+            "profile has no allow-hosts — next action: fix the underlying failure, then ",
+            "inspect and re-run as the account: egresslock ensure main"
+        )));
         // Pre-swap and pinned runs stay silent.
         let mut quiet = Vec::new();
-        tracker.pin_state_disclose(
+        EnsureUnwindTracker::new().pin_state_disclose(
             &mock,
             Path::new(NFT),
             &profile(),
@@ -1489,7 +1767,7 @@ mod tests {
             false,
             &mut quiet,
         );
-        let mut pinned = tracker.clone();
+        let mut pinned = EnsureUnwindTracker::new();
         pinned.record_swap_progress(SwapProgress::SwappedAndPinned);
         pinned.pin_state_disclose(
             &mock,
@@ -1675,7 +1953,9 @@ mod tests {
             "removed container 'egresslock-anchor-main' (rm -f)"
         );
         assert!(lines[1].starts_with("disallow --direct: the revocation is only half done"));
-        assert!(lines[2].starts_with("ensure: this run applied new firewall rules"));
+        // EGL-737 D1: no readback evidence recorded -> unproven lead.
+        assert!(lines[2]
+            .starts_with("ensure: this run could not confirm it applied new firewall rules"));
         assert!(!lines[2].contains("next action"), "{}", lines[2]);
     }
 
@@ -1969,7 +2249,8 @@ mod tests {
         );
 
         // F7: a verified gateway the cleanup removed.
-        let mut verified_removed = verified.clone();
+        let mut verified_removed = EnsureUnwindTracker::new();
+        verified_removed.mark_gateway_verified();
         verified_removed
             .removed_containers
             .push("egresslock-gateway-main".to_owned());
@@ -2076,6 +2357,7 @@ mod tests {
         let src = dir.join("allowlist");
         fs::write(&src, b"b.example\n").unwrap();
         let backup = HardLinkBackup::freeze_next_to(&src).unwrap();
+        let backup_path = backup.path().to_path_buf();
         let mut proxy =
             DisallowProxyState::new(profile(), src.clone(), backup, vec!["a.example".to_owned()]);
         proxy.set_restore_retry_interval(Duration::ZERO);
@@ -2096,10 +2378,12 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains(&format!(
             concat!(
-                "the requested entries are no longer in {}; gateway container ",
-                "'egresslock-gateway-main' still running (its removal failed) — next action"
+                "the requested entries are no longer in {}; the previous file is kept at {}; ",
+                "gateway container 'egresslock-gateway-main' still running (its removal ",
+                "failed) — next action"
             ),
-            src.display()
+            src.display(),
+            backup_path.display()
         )));
         assert!(lines[1].starts_with(
             "disallow: warning: a plain 'egresslock ensure main' will apply the removal "
@@ -2110,10 +2394,13 @@ mod tests {
         let stranger = EnsureUnwindTracker::new();
         proxy.disclose_failure(&stranger, &mock, &scope(), &mut lines);
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains(
-            "this attempt did not restart or replace the running gateway, which still \
-             serves them"
-        ));
+        assert!(lines[0].contains(&format!(
+            concat!(
+                "the previous file is kept at {}; this attempt did not restart or replace ",
+                "the running gateway, which still serves them"
+            ),
+            backup_path.display()
+        )));
         assert!(lines[1].starts_with("disallow: warning:"));
 
         // Not running: no sp2w on that variant.
@@ -2124,7 +2411,44 @@ mod tests {
         let mut lines = Vec::new();
         proxy.disclose_failure(&stranger, &mock, &scope(), &mut lines);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("gateway container not running — next action"));
+        assert!(lines[0].contains(&format!(
+            concat!("the previous file is kept at {}; gateway container not running — next action"),
+            backup_path.display()
+        )));
+
+        // Owned + unknown: the removal failed or was not confirmed.
+        mock.set_op_responder(Box::new(|op| match op {
+            MockOp::PsNames { .. } => Some(MockValue::Err(RuntimeError::TimedOut {
+                limit: Duration::from_secs(1),
+                killed_after_grace: false,
+            })),
+            _ => None,
+        }));
+        let mut lines = Vec::new();
+        proxy.disclose_failure(&tracker, &mock, &scope(), &mut lines);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(&format!(
+            concat!(
+                "the previous file is kept at {}; gateway container state could not be ",
+                "determined (its removal failed or was not confirmed; it may still be ",
+                "serving them) — next action"
+            ),
+            backup_path.display()
+        )));
+        assert!(lines[1].starts_with("disallow: warning:"));
+
+        // Not owned + unknown: the fallback variant.
+        let mut lines = Vec::new();
+        proxy.disclose_failure(&stranger, &mock, &scope(), &mut lines);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(&format!(
+            concat!(
+                "the previous file is kept at {}; gateway container state could not be ",
+                "determined (it may still be serving them) — next action"
+            ),
+            backup_path.display()
+        )));
+        assert!(lines[1].starts_with("disallow: warning:"));
     }
 
     #[test]
@@ -2133,6 +2457,7 @@ mod tests {
         let src = dir.join("allowlist");
         fs::write(&src, b"b.example\n").unwrap();
         let backup = HardLinkBackup::freeze_next_to(&src).unwrap();
+        let backup_path = backup.path().to_path_buf();
         let mut proxy =
             DisallowProxyState::new(profile(), src.clone(), backup, vec!["a.example".to_owned()]);
         proxy.set_restore_retry_interval(Duration::ZERO);
@@ -2149,9 +2474,14 @@ mod tests {
         let mut lines = Vec::new();
         proxy.disclose_failure(&tracker, &mock, &scope(), &mut lines);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains(concat!(
-            "gateway container 'egresslock-gateway-main' removed by the failed apply's ",
-            "cleanup (it is not serving anything) — next action"
+        assert!(lines[0].contains(&format!(
+            concat!(
+                "the requested entries are no longer in {}; the previous file is kept at {}; ",
+                "gateway container 'egresslock-gateway-main' removed by the failed apply's ",
+                "cleanup (it is not serving anything) — next action"
+            ),
+            src.display(),
+            backup_path.display()
         )));
     }
 

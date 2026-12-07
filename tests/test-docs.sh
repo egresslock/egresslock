@@ -29,6 +29,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 harness_stderr_guard_init
 
 docs_root="$TREE_ROOT"   # scan root: the repo root (cwd-independent)
+# EGL-746-D3: a deployed-tree leg names its tree in every FAIL, so a red
+# says which artifact is broken. Empty for the checkout sweep (the
+# self-test pins the original FAIL wording byte-for-byte).
+docs_ctx=""
 
 # Link regexes live in variables: unquoted in [[ =~ ]] is a syntax error;
 # quoted would match literally.
@@ -69,7 +73,7 @@ docs_fail=0
 # the sweep continues. Out-of-cut shapes (empty, bare anchor, absolute
 # `/…`, scheme'd) skip, not FAIL (D2).
 docs_check_target() {
-    local f="$1" t="$2" t2 dir base
+    local f="$1" t="$2" t2 dir
     t="${t#"${t%%[![:space:]]*}"}"    # ltrim (an inline capture may hold spaces)
     t="${t%"${t##*[![:space:]]}"}"    # rtrim
     if [[ "$t" == \<* && "$t" == *\> ]]; then t="${t#<}"; t="${t%>}"; fi
@@ -84,10 +88,10 @@ docs_check_target() {
     # covers both escape shapes.
     if [[ -z "$docs_norm" || ( "$docs_norm" != "$docs_root" && "$docs_norm" != "$docs_root"/* ) ]]; then
         docs_fail=$(( docs_fail + 1 ))
-        echo "FAIL: $f: relative link '$t' resolves outside the repository root"
+        echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: relative link '$t' resolves outside the repository root"
     elif [[ ! -e "$docs_norm" ]]; then
         docs_fail=$(( docs_fail + 1 ))
-        echo "FAIL: $f: relative link '$t' does not resolve (want $docs_norm)"
+        echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: relative link '$t' does not resolve (want $docs_norm)"
     else
         docs_pass=$(( docs_pass + 1 ))
     fi
@@ -234,6 +238,48 @@ docs_require_nonempty() {
     return 0
 }
 
+# --- deployed-tree legs (EGL-746-D3) -----------------------------------
+# The checkout sweep above proves the sources; these legs sweep the two
+# trees an operator actually reads, staged through the real producers:
+# the install-kit prefix and the .deb share tree (build-deb keep-stage).
+# docs_sweep_tree <label> <tree-root>: the same extractor over every
+# regular `*.md` under the staged tree, with that tree as the containment
+# bar. An empty file list is a FAIL (vacuity), never a vacuous green.
+docs_sweep_tree() {
+    local label="$1" tree="$2" f
+    local -a tree_files=()
+    while IFS= read -r f; do
+        tree_files+=("$f")
+    done < <( cd "$tree" 2>/dev/null && find . -type f -name '*.md' -printf '%P\n' 2>/dev/null | sort )
+    if (( ${#tree_files[@]} == 0 )); then
+        docs_fail=$(( docs_fail + 1 ))
+        echo "FAIL: $label: deployed-tree file list is empty (tree=$tree)"
+        return 1
+    fi
+    local root_saved="$docs_root" ctx_saved="$docs_ctx"
+    docs_root="$tree"
+    docs_ctx="$label"
+    docs_sweep ${tree_files[@]+"${tree_files[@]}"}
+    docs_root="$root_saved"
+    docs_ctx="$ctx_saved"
+    return 0
+}
+
+# docs_deploy_leg <label> <tree-root> <producer...>: run the producer and
+# sweep its tree. A present-but-nonzero producer is a counted FAIL, never
+# a skip (R3); the caller skips only when the producer file is absent.
+docs_deploy_leg() {
+    local label="$1" tree="$2" out rc
+    shift 2
+    out="$( "$@" 2>&1 )"; rc=$?
+    if (( rc != 0 )); then
+        docs_fail=$(( docs_fail + 1 ))
+        echo "FAIL: $label: producer exited rc=$rc (expected 0): $out"
+        return 1
+    fi
+    docs_sweep_tree "$label" "$tree"
+}
+
 # --- self-test (EGL-163-D2): synthetic tree; proves the EGL-160 defect
 # class and out-of-cut skips before the real sweep. Asserts read captured
 # output (the sweep runs in a command substitution; shared counters unused).
@@ -313,6 +359,32 @@ else
 fi
 docs_root="$docs_root_saved"
 
+# EGL-746-D3 self-tests: a present-but-nonzero producer books a counted
+# FAIL (never a skip), and an empty staged tree is a vacuity FAIL.
+docs_stub_producer() { echo "stub producer failed" >&2; return 3; }
+docs_fail_saved=$docs_fail
+docs_deploy_leg "self-test producer" "$sd" docs_stub_producer >"$sd/leg-producer.out" 2>&1 || true
+if [[ "$docs_fail" -eq $((docs_fail_saved + 1)) ]] \
+   && grep -qF "FAIL: self-test producer: producer exited rc=3 (expected 0): stub producer failed" "$sd/leg-producer.out"; then
+    docs_fail=$docs_fail_saved
+    a_docs pass "self-test: a present-but-nonzero producer leg is a FAIL, not a skip"
+else
+    docs_fail=$docs_fail_saved
+    a_docs fail "self-test: producer-rc leg did not fail-closed: $(cat "$sd/leg-producer.out")"
+fi
+
+sd_empty="$TESTROOT/docs-empty-tree"; mkdir -p "$sd_empty"
+docs_fail_saved=$docs_fail
+docs_sweep_tree "self-test empty tree" "$sd_empty" >"$sd_empty/out" 2>&1 || true
+if [[ "$docs_fail" -eq $((docs_fail_saved + 1)) ]] \
+   && grep -qF "FAIL: self-test empty tree: deployed-tree file list is empty" "$sd_empty/out"; then
+    docs_fail=$docs_fail_saved
+    a_docs pass "self-test: an empty deployed-tree file list fails closed (vacuity)"
+else
+    docs_fail=$docs_fail_saved
+    a_docs fail "self-test: empty deployed-tree list did not fail-closed: $(cat "$sd_empty/out")"
+fi
+
 # EGL-517 self-test: the paste oracle flags a bare `<...>` on an `sh`-fence
 # command line and in a command-shaped inline span, and skips comments,
 # quoted text, non-`sh` fences, and non-command spans. R-EGL-517-5 F12:
@@ -391,6 +463,81 @@ docs_paste_sweep ${docs_paste_files[@]+"${docs_paste_files[@]}"}
 docs_pass=$(( docs_pass + docs_paste_checked ))
 docs_fail=$(( docs_fail + docs_paste_bad ))
 
+# --- EGL-746-D3: deployed-tree legs ------------------------------------
+# The checkout sweep above proves the sources; these two legs run the
+# real producers and sweep what they stage: the install-kit prefix and
+# the .deb share tree (build-deb keep-stage). Producer rc is asserted
+# (nonzero = FAIL, never a skip); an absent packaging/ (extracted kit)
+# is the one named skip. The mutation leg proves the deb walk reads the
+# stage: deleting a staged link target reddens exactly its linking pages.
+docs_deploy="$TESTROOT/docs-deploy"
+rm -rf "$docs_deploy"
+mkdir -p "$docs_deploy/units" "$docs_deploy/wbin" "$docs_deploy/wsbin"
+
+if [[ -f "$TREE_ROOT/install-kit.sh" ]]; then
+    d_kit="$docs_deploy/kit"
+    docs_deploy_leg "kit prefix" "$d_kit" \
+        env PATH="$TESTROOT/bin:$PATH" \
+            EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+            EGRESSLOCK_UNIT_DIR="$docs_deploy/units" \
+            EGRESSLOCK_PATH_BINDIR="$docs_deploy/wbin" \
+            EGRESSLOCK_PATH_SBINDIR="$docs_deploy/wsbin" \
+            EGRESSLOCK_UB_BIN="$docs_deploy/ub-bin" \
+            EGRESSLOCK_DEB_LIBDIR="$docs_deploy/deb-lib" \
+            EGRESSLOCK_BIN="${EGRESSLOCK_BIN:-}" \
+            "$TREE_ROOT/install-kit.sh" --prefix "$d_kit"
+else
+    skip "install-kit absent" "test-docs kit-prefix leg — install-kit.sh is not on this tree"
+fi
+
+if [[ -f "$TREE_ROOT/packaging/build-deb.sh" ]]; then
+    d_deb="$docs_deploy/deb"
+    d_deb_rc=0
+    docs_deploy_leg "deb share tree" "$d_deb" \
+        env PATH="$TESTROOT/bin:$PATH" \
+            EGRESSLOCK_BIN="${EGRESSLOCK_BIN:-}" \
+            EGRESSLOCK_DEB_KEEP_STAGE="$d_deb" \
+            EGRESSLOCK_DEB_OUT="$docs_deploy/egresslock.deb" \
+            "$TREE_ROOT/packaging/build-deb.sh" || d_deb_rc=$?
+    # R1 mutation: delete a staged target that docs/reference/policy-reference.md
+    # links to; the walk must fail naming that page and target, with no
+    # other target broken (proves it reads the stage, not the checkout).
+    if (( d_deb_rc == 0 )); then
+        d_mut="$docs_deploy/deb-mut"
+        d_mut_out="$( env PATH="$TESTROOT/bin:$PATH" \
+            EGRESSLOCK_BIN="${EGRESSLOCK_BIN:-}" \
+            EGRESSLOCK_DEB_KEEP_STAGE="$d_mut" \
+            EGRESSLOCK_DEB_OUT="$docs_deploy/mutation.deb" \
+            "$TREE_ROOT/packaging/build-deb.sh" 2>&1 )"; d_mut_rc=$?
+        d_mut_page="usr/share/egresslock/docs/reference/policy-reference.md"
+        d_mut_target="../../examples/egl-base/README.md#build"
+        if (( d_mut_rc != 0 )); then
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: deb share tree mutation: producer exited rc=$d_mut_rc (expected 0): $d_mut_out"
+        elif [[ ! -f "$d_mut/usr/share/egresslock/examples/egl-base/README.md" ]]; then
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: deb share tree mutation: staged target absent before the delete"
+        else
+            rm -f "$d_mut/usr/share/egresslock/examples/egl-base/README.md"
+            docs_pass_saved=$docs_pass; docs_fail_saved=$docs_fail
+            docs_pass=0; docs_fail=0
+            docs_sweep_tree "deb share tree" "$d_mut" >"$docs_deploy/mutation.out" 2>&1
+            d_mut_n=$docs_fail
+            docs_pass=$docs_pass_saved; docs_fail=$docs_fail_saved
+            if (( d_mut_n > 0 )) \
+               && [[ "$(grep -cF "FAIL: deb share tree: $d_mut_page: relative link '$d_mut_target' does not resolve" "$docs_deploy/mutation.out")" == 1 ]] \
+               && [[ -z "$(grep '^FAIL:' "$docs_deploy/mutation.out" | grep -vF "examples/egl-base/README.md" || true)" ]]; then
+                docs_pass=$(( docs_pass + 1 ))
+            else
+                docs_fail=$(( docs_fail + 1 ))
+                echo "FAIL: deb mutation self-check: expected the named policy-reference.md FAIL for the deleted target (out: $(tr '\n' '|' < "$docs_deploy/mutation.out"))"
+            fi
+        fi
+    fi
+else
+    skip "packaging-build-scripts absent" "test-docs deployed .deb leg — packaging/build-deb.sh is not on this tree (extracted kit)"
+fi
+
 # EGL-433-D9: the public refused-run claim must stay scoped to the
 # implemented guarantees. A stale broad claim, or an unconditional
 # "deny-all" description of the allowlist a failed --init-conf retains,
@@ -430,6 +577,24 @@ if [[ -f "$docs_root/CHANGELOG.md" ]]; then
     else
         docs_fail=$(( docs_fail + 1 ))
         echo "FAIL: CHANGELOG.md: scoped D9 refused-run claim is missing"
+    fi
+fi
+
+# EGL-714-F9: on a dev line, the shipped changelog's top heading must
+# match VERSION_BASE exactly — standing publish gate 1, whose `~dev`
+# marker is the artifact's maturity signal. A stabilize cut drops `~dev`
+# and ships a dated heading, so the pin applies only while it is present.
+if [[ -f "$docs_root/VERSION_BASE" ]]; then
+    f9_base="$(tr -d '[:space:]' < "$docs_root/VERSION_BASE")"
+    if [[ "$f9_base" == *'~dev'* ]]; then
+        f9_heading="$(grep -m1 '^## ' "$docs_root/CHANGELOG.md" 2>/dev/null || true)"
+        f9_heading="${f9_heading%$'\r'}"
+        if [[ "$f9_heading" == "## $f9_base" ]]; then
+            docs_pass=$(( docs_pass + 1 ))
+        else
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: CHANGELOG.md: top heading '$f9_heading' != '## $f9_base' (gate 1, dev line)"
+        fi
     fi
 fi
 

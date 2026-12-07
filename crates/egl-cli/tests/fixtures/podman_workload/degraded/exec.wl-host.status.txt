@@ -1,0 +1,4 @@
+Name:	sleep
+State:	S (sleeping)
+CapEff:	0000000000000000
+NoNewPrivs:	1

@@ -20,9 +20,6 @@ use egl_runtime::bins::is_executable_file;
 
 use crate::applet::{forced_xdg_runtime_dir, resolve_kit_engine_tool};
 
-/// The wrapper's required environment (ARC-16-D2).
-pub const REQUIRED_ENV: [&str; 2] = ["EGRESSLOCK_PROFILE", "RUNNER_BIN"];
-
 /// Run the start applet over `argv0` and `args` (argv[0] excluded) —
 /// `args` are never inspected: they all pass through to the daemon.
 pub fn run_start(argv0: &OsStr, args: &[OsString]) -> i32 {

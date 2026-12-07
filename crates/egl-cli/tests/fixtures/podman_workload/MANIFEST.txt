@@ -1,0 +1,11 @@
+# EGL-712 multi-state podman workload-inspect fixtures — provisional-synthetic until the VM capture refresh.
+# columns: file	tool	state	provenance	tool_version	distro	captured_date
+active/exec.workload1.status.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/exec.workload2.status.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/inspect.workload1.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/inspect.workload2.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/ps.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+cold/ps.txt	podman	cold	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+degraded/exec.wl-host.status.txt	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+degraded/inspect.wl-host.txt	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+degraded/ps.txt	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04

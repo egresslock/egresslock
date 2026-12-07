@@ -1,0 +1,11 @@
+table inet egresslock {
+	chain p_main {
+		type filter hook forward priority -150; policy accept;
+		ct state established,related counter packets 7 bytes 400 accept
+	}
+}
+table inet foreign {
+	chain early {
+		type filter hook forward priority -200; policy drop;
+	}
+}

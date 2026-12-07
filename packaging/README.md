@@ -22,12 +22,18 @@ ownership in the archive):
 
 Requires `dpkg-deb` (any Debian with dpkg ≥ 1.19); no debhelper, no
 `debian/` project — the script stages an FHS tree and runs
-`dpkg-deb --root-owner-group --build`.
+`dpkg-deb --root-owner-group --build`. When the script compiles the
+engine it also needs Rust 1.85+ with the matching `musl` target;
+[install requirements](../docs/setup/install.md#requirements) has the
+toolchain bootstrap.
 
-Package facts: name `egresslock`, `Architecture: amd64` or `arm64`
-version `<VERSION_BASE>+git<YYYYMMDDHHMMSS>.<12-char-sha>` (`-dirty` on
-a dirty tree; the UTC second-resolution timestamp is the dpkg ordering
-key so rebuilds never compare as a downgrade),
+Package facts: name `egresslock`, `Architecture: amd64` or `arm64`,
+version `<VERSION_BASE>` — a dev-line build carries
+`<X.Y.Z>~dev+git<YYYYMMDDHHMMSS>.<12-char-sha>` (`-dirty` on a dirty
+tree; the UTC second-resolution timestamp is the dpkg ordering key so
+dev rebuilds never compare as a downgrade), and a stable cut ships the
+bare `<X.Y.Z>` (package metadata is authoritative; a file rename is
+cosmetic),
 `Depends: podman, netavark, nftables, conntrack`, `Recommends: apparmor`.
 `EGRESSLOCK_DEB_ARCH=amd64|arm64` overrides the host-derived arch; the
 engine comes from `EGRESSLOCK_BIN`, else a cargo build of the matching
@@ -38,7 +44,9 @@ Layout: `/usr/bin/egresslock` and `/usr/sbin/egresslock-setup` are
 wrappers around `/usr/lib/egresslock/` (one static multicall `egresslock`
 ELF plus relative symlinks `egresslock-start`/`-verify`/`-setup` ->
 `egresslock`, `gateway/`, `VERSION`); data under
-`/usr/share/egresslock/{examples,doc,apparmor}`; unit templates in
+`/usr/share/egresslock/` — `README.md`, `SECURITY.md`, `LICENSE`,
+`examples/`, `docs/` (the real tree; `doc/docs -> ../docs` keeps the
+older path resolving), and `apparmor/`; unit templates in
 `/usr/lib/systemd/system/`. A site-name screen keeps fleet-fact
 docs/recipes out of the package.
 
@@ -61,18 +69,24 @@ The account setup needs no repo and no `--prefix` on a .deb-only host
 
 One release base lives in `VERSION_BASE` at the repo root (a single
 line, e.g. `0.1.0`; no quotes, trailing newline is fine). From the
-release open (H) until the metadata cut (T9) it may carry the cycle
-marker `<X.Y.Z>-dev` (e.g. `0.2.0-dev`); T9 drops the marker, so
-released artifacts always use the bare `<X.Y.Z>`. `build-deb.sh`,
-`build-tarball.sh`, and `install-kit.sh` all read it and **fail closed**
-if it is missing or empty — the version edit is that one line; the
-`+git<YYYYMMDDHHMMSS>.<short12>[-dirty]` suffix is unchanged.
+release open (H) until the metadata cut (T9) it carries the cycle
+marker `<X.Y.Z>~dev` (e.g. `0.2.0~dev`; `~` is Debian's pre-release
+separator, so the bare marker already sorts below the release); T9
+drops the marker, so released artifacts use the bare `<X.Y.Z>`. Branch
+names keep the `-dev` spelling because `~` is illegal in git refnames —
+the one documented separator mismatch. `build-deb.sh`,
+`build-tarball.sh`, and `install-kit.sh` all call the shared generator
+`lib-version.sh` (also at the repo root) and **fail closed** if
+`VERSION_BASE` is missing, empty, or not `N.N.N`/`N.N.N~dev` — the
+version edit is that one line. A dev-line artifact carries the
+`+git<YYYYMMDDHHMMSS>.<short12>[-dirty]` ordering tail; a stable cut
+ships the bare base.
 
 Every `VERSION` stamp written by `install-kit.sh` or the .deb build
 starts with the full version string:
 
 ```text
-version: <VERSION_BASE>+git<YYYYMMDDHHMMSS>.<commit>
+version: <VERSION_BASE>[+git<YYYYMMDDHHMMSS>.<commit>]   # tail on a dev line only
 commit:  <full sha or unknown>
 deployed: <UTC ISO>
 ```

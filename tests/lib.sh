@@ -1844,6 +1844,13 @@ case "$cmd" in
                 *) break ;;
             esac
         done
+        # EGL-707 test hook: block a selected container `run` so a real
+        # signal can land inside the engine's owned-container window
+        # (ownership is marked before the run). Inert unless armed.
+        if [[ -n "${EGL707_BLOCK_RUN:-}" && "$name" == "${EGL707_BLOCK_RUN}" ]]; then
+            : > "${EGL_MOCK_MARKER:?EGL707_BLOCK_RUN requires EGL_MOCK_MARKER}"
+            /bin/sleep 10 </dev/null >/dev/null 2>&1
+        fi
         # Model real IPAM: a static IP already held by another container
         # fails AFTER the name is registered (partial storage left
         # behind), which is what the on-host ARC-5 incident showed.

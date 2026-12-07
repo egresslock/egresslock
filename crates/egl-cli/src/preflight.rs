@@ -523,27 +523,11 @@ pub fn aggregate_configs(
     // Bash glob parity: no match (or an unreadable dir) yields the
     // literal pattern, which `-f` rejects — every read_dir failure is
     // the empty set.
-    let mut paths: Vec<PathBuf> = fs::read_dir(confdir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    // `*` never matches a leading dot, and `[[ -f ]]`
-                    // keeps regular files only.
-                    let Some(name) = path.file_name() else {
-                        return false;
-                    };
-                    let bytes = name.as_encoded_bytes();
-                    !bytes.starts_with(b".") && bytes.ends_with(b".conf")
-                })
-                .filter(|path| fs::metadata(path).map(|m| m.is_file()).unwrap_or(false))
-                .collect()
-        })
-        .unwrap_or_default();
-    // LC_ALL=C byte order on the file name — equivalent to sorting
-    // the full path (the confdir is the common prefix).
-    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let paths = crate::cmds::common::confdir_entries(
+        confdir,
+        crate::cmds::common::ConfdirEntry::RegularFile,
+    )
+    .unwrap_or_default();
 
     let confdir_display = confdir.display().to_string();
     if paths.is_empty() {

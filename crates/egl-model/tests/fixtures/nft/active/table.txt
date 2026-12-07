@@ -1,0 +1,18 @@
+table inet egresslock {
+	set d_main {
+		type ipv4_addr . inet_service
+		size 65536
+		flags timeout
+		elements = { 203.0.113.10 . 443 timeout 1h expires 59m58s }
+	}
+
+	chain p_main {
+		type filter hook forward priority -150; policy accept;
+		ct state established,related counter packets 4812 bytes 390144 accept
+		ip saddr 10.199.85.0/24 iifname "egl-main0" ip daddr 203.0.113.10 tcp dport 443 counter packets 120 bytes 8920 accept
+	}
+
+	chain p_v6deny {
+		meta nfproto ipv6 drop
+	}
+}

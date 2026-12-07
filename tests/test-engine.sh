@@ -73,7 +73,7 @@ assert_leg_engine_path() { # assert_leg_engine_path <path> <leg-label>
 # EGL-702 R4 (R-EGL-702-4 F1): a section-local launcher named
 # `egresslock` ahead of `$KIT_BIN_DIR` is a third resolution path the
 # path assertion above cannot see. Prove what the leg *executes*: the
-# staged Rust kit reports the kit `VERSION_BASE` (`0.14.0-dev`), while
+# staged Rust kit reports the kit `VERSION_BASE` (`0.15.0~dev`), while
 # the frozen Bash engine reports the bare `dev`. Call with the leg PATH
 # after any launcher (or rebuilt PATH) is installed.
 assert_effective_engine() { # assert_effective_engine <path> <leg-label>
@@ -6459,13 +6459,20 @@ else
     a32 fail "D3.2b egl-base base labels missing or drifted from FROM (from=$c32_egl_from_dig label=$c32_egl_lbl_dig)"
 fi
 
-# D5.1–D5.6 (EGL-654) — scripts/check-base-pin.sh owns the 0/1/2
-# contract. Hermetic: a $A32/bin/curl shim maps the registry paths to
-# generated fixtures (a 78-entry dpkg status plus tiny JSON), so the
-# battery never gains a registry dependency and no binary fixture enters
-# git. The real probe is handoff evidence, not a test.
+# D5.1–D5.6 (EGL-654) — internal_docs/publishing/check-base-pin.sh owns
+# the 0/1/2 contract. Hermetic: a $A32/bin/curl shim maps the registry
+# paths to generated fixtures (a 78-entry dpkg status plus tiny JSON), so
+# the battery never gains a registry dependency and no binary fixture
+# enters git. The real probe is handoff evidence, not a test. The probe
+# and its watchlist are maintainer-internal (EGL-718): the public
+# snapshot does not carry them, so the legs book a named skip when the
+# script is absent (never a vacuous pass).
+d5_probe="$TREE_ROOT/internal_docs/publishing/check-base-pin.sh"
+if [[ ! -f "$d5_probe" ]]; then
+    skip "private-base-pin-absent" "arc32 D5.1–D5.6 base-pin probe legs — internal_docs/publishing/check-base-pin.sh is not on this tree (public snapshot)"
+else
 d5="$A32/d5"; rm -rf "$d5"; mkdir -p "$d5/layer-root/var/lib/dpkg" "$A32/bin"
-d5_watchlist="$TREE_ROOT/scripts/base-pin-watchlist.tsv"
+d5_watchlist="$TREE_ROOT/internal_docs/publishing/base-pin-watchlist.tsv"
 d5_pin="$(grep '^FROM ' "$TREE_ROOT/gateway/Containerfile" \
     | grep -oE 'sha256:[0-9a-f]{64}' | head -1)"
 d5_live_idx="sha256:$(printf 'egl654-live-index' | sha256sum | cut -d' ' -f1)"
@@ -6583,7 +6590,7 @@ chmod +x "$A32/bin/curl"
 printf ok > "$d5/mode"
 
 d5_run() { # sets d5_out and d5_rc (stdout+stderr captured)
-    d5_out="$(PATH="$A32/bin:$PATH" bash "$TREE_ROOT/scripts/check-base-pin.sh" 2>&1)"
+    d5_out="$(PATH="$A32/bin:$PATH" bash "$d5_probe" 2>&1)"
     d5_rc=$?
 }
 
@@ -6706,6 +6713,7 @@ else
     a32 fail "D5.6 check-base-pin HEAD 405 fail-closed (rc=$d5_rc out=$d5_out)"
 fi
 printf ok > "$d5/mode"
+fi
 
 # D4.1 — NOPASSWD documented as unsupported; no sudoers file shipped.
 if grep -q 'NOPASSWD' "$TREE_ROOT/docs/setup/install.md" \
@@ -8796,6 +8804,10 @@ d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT
     && a45 pass || a45 fail "advisory netns fail keeps rc 0 + apparmor hint (rc=$d_rc, out: $d_out)"
 
 # 4. pasta on PATH -> advisory rootless_network_helpers: pasta.
+#    Smoke only: the load-bearing pin for this row is the byte-exact
+#    five-leg test engine_doctor_pins_the_rootless_helpers_row_byte_exact
+#    in crates/egl-cli/tests/multicall.rs (EGL-720); these substring
+#    legs stay because they run end-to-end through the stubbed battery.
 printf '#!/bin/sh\n' > "$stub45/pasta"; chmod +x "$stub45/pasta"
 d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" PATH="$stub45:$PATH" egresslock doctor 2>/dev/null)"
 [[ "$d_out" == *"rootless_network_helpers: pasta"* && "$d_out" != *"network_backend:"* ]] \
@@ -22807,21 +22819,26 @@ S_P1_389="disallow: nothing was revoked — the reinstall failed before the new 
 S_P1N_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied and the allowlist was put back — state: allowlist restored; gateway container not running — next action: fix the underlying failure, then retry: egresslock disallow s389 revoke.example.test:8443"
 S_P1U_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied and the allowlist was put back — state: allowlist restored; gateway container state could not be determined — next action: fix the underlying failure, then retry: egresslock disallow s389 revoke.example.test:8443"
 S_P1R_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied and the allowlist was put back — state: allowlist restored; gateway container '$GW389' removed by the failed apply's cleanup (connections through it ended) — next action: fix the underlying failure, then retry: egresslock disallow s389 revoke.example.test:8443"
-S_P2_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; this attempt did not restart or replace the running gateway, which still serves them — next action: fix the underlying failure, then either put the entries back and retry:
+S_P2_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; the previous file is kept at @BAK@; this attempt did not restart or replace the running gateway, which still serves them — next action: fix the underlying failure, then either put the entries back and retry:
 run as $ENSURE_ACCT: egresslock allow s389 revoke.example.test:8443
 then run as $ENSURE_ACCT: egresslock disallow s389 revoke.example.test:8443
 or keep the removal and apply it:
 run as $ENSURE_ACCT: egresslock ensure s389"
 S_P2W_389="disallow: warning: a plain 'egresslock ensure s389' will apply the removal from $SRC389 by reloading the running gateway — established proxied sessions to those destinations may keep running until they close; restore the entries first if that was not the intent. To drop those sessions (this drops every proxied session on the profile), run as $ENSURE_ACCT: egresslock ensure --replace-gateway s389"
-S_P2U_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; gateway container state could not be determined (it may still be serving them) — next action: fix the underlying failure, then either put the entries back and retry:
+S_P2U_389="disallow: nothing was revoked — the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; the previous file is kept at @BAK@; gateway container state could not be determined (it may still be serving them) — next action: fix the underlying failure, then either put the entries back and retry:
 run as $ENSURE_ACCT: egresslock allow s389 revoke.example.test:8443
 then run as $ENSURE_ACCT: egresslock disallow s389 revoke.example.test:8443
 or keep the removal and apply it:
 run as $ENSURE_ACCT: egresslock ensure s389"
-S_P2R_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; gateway container '$GW389' removed by the failed apply's cleanup (it is not serving anything) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
-S_P2N_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; gateway container not running — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
-S_P2S_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; gateway container '$GW389' still running (its removal failed) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
-S_P2SU_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; gateway container state could not be determined (its removal failed or was not confirmed; it may still be serving them) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
+S_P2R_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; the previous file is kept at @BAK@; gateway container '$GW389' removed by the failed apply's cleanup (it is not serving anything) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
+S_P2N_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; the previous file is kept at @BAK@; gateway container not running — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
+S_P2S_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; the previous file is kept at @BAK@; gateway container '$GW389' still running (its removal failed) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
+S_P2SU_389="disallow: the reinstall failed before the new allowlist was applied, and the allowlist could not be put back after a retry — state: the requested entries are no longer in $SRC389; the previous file is kept at @BAK@; gateway container state could not be determined (its removal failed or was not confirmed; it may still be serving them) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
+# EGL-737: the six could-not-be-put-back disclosures name the retained
+# hard-link pre-image; its random suffix is only known after the run.
+# '@BAK@' binds to the one retained backup beside the source.
+e389_kept() { compgen -G "$SRC389.egresslock-disallow-backup.*" | head -n1; }
+e389_pin() { local bak; bak="$(e389_kept)"; printf '%s' "${1//@BAK@/$bak}"; }
 S_P3_389="disallow: the new allowlist was written into the gateway's configuration, but the reinstall failed after that — state: the requested entries are no longer in $SRC389; the new allowlist is in the gateway's configuration — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
 S_P3C_389="disallow: the new allowlist was written into the gateway's configuration, but the reinstall failed after that — state: the requested entries are no longer in $SRC389; gateway container '$GW389' removed by the failed reinstall's cleanup (it is not serving anything) — next action: fix the underlying failure, then apply the current configuration as $ENSURE_ACCT: egresslock ensure s389"
 S_P3F_389="disallow: the new allowlist was written into the gateway's configuration, but the reinstall failed after that — state: the requested entries are no longer in $SRC389; gateway container '$GW389' still running (its removal failed) — next action: fix the underlying failure, then remove the gateway by hand as $ENSURE_ACCT: podman rm -f $GW389"
@@ -23097,11 +23114,11 @@ printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 0755 "$S389"
 rm -f "$STATE/allowlist-invalid" "$STATE/proxy-source-restore-fails-cp"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
       && [[ "$o" != *"removed:"* && "$o" != *"removed container '$GW389'"* ]] \
-      && [[ "$o" != *"$S_P2U_389"* && "$o" != *"$S_P2N_389"* \
-         && "$o" != *"$S_P2R_389"* && "$o" != *"$S_P2S_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2U_389")"* && "$o" != *"$(e389_pin "$S_P2N_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2R_389")"* && "$o" != *"$(e389_pin "$S_P2S_389")"* ]] \
       && [[ -f "$STATE/running/$GW389" ]] \
       && ! grep -qxF 'revoke.example.test:8443' "$SRC389" \
       && ! grep -q '^podman restart' "$STATE/opslog"; then
@@ -23123,10 +23140,10 @@ printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 0755 "$S389"
 rm -f "$STATE/allowlist-invalid" "$STATE/proxy-source-restore-fails-cp"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2R_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2R_389")" <<<"$o" \
       && [[ "$o" != *"$S_P2W_389"* && "$o" != *"removed:"* ]] \
-      && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2N_389"* \
-         && "$o" != *"$S_P2S_389"* && "$o" != *"$S_P2U_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2_389")"* && "$o" != *"$(e389_pin "$S_P2N_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2S_389")"* && "$o" != *"$(e389_pin "$S_P2U_389")"* ]] \
       && [[ ! -f "$STATE/running/$GW389" && ! -f "$STATE/containers/$GW389.net" ]]; then
     e389 pass
 else
@@ -23141,10 +23158,10 @@ printf '%s\n' "$S389" > "$STATE/nft/proxy-source-restore-fails"
 o="$(run389dns disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 0755 "$S389"
 rm -f "$STATE/nft/proxy-source-restore-fails"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2N_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2N_389")" <<<"$o" \
       && [[ "$o" != *"$S_P2W_389"* && "$o" != *"removed:"* ]] \
-      && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2U_389"* \
-         && "$o" != *"$S_P2R_389"* && "$o" != *"$S_P2S_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2_389")"* && "$o" != *"$(e389_pin "$S_P2U_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2R_389")"* && "$o" != *"$(e389_pin "$S_P2S_389")"* ]] \
       && [[ ! -f "$STATE/running/$GW389" ]]; then
     e389 pass
 else
@@ -23162,11 +23179,11 @@ printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 0755 "$S389"
 rm -f "$STATE/allowlist-invalid" "$STATE/rm-container-fails" "$STATE/proxy-source-restore-fails-cp"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2S_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2S_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
       && [[ "$o" != *"removed:"* ]] \
-      && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2N_389"* \
-         && "$o" != *"$S_P2R_389"* && "$o" != *"$S_P2U_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2_389")"* && "$o" != *"$(e389_pin "$S_P2N_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2R_389")"* && "$o" != *"$(e389_pin "$S_P2U_389")"* ]] \
       && [[ "$o" == *"cleanup: removal failed:"* ]] \
       && [[ -f "$STATE/running/$GW389" ]]; then
     e389 pass
@@ -23185,7 +23202,7 @@ printf '%s\n' "$SRC389" > "$STATE/replace-src-with-dir"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 rm -f "$STATE/allowlist-invalid" "$STATE/replace-src-with-dir"
 bak="$(ls -1 "$S389"/s389-allowlist.egresslock-disallow-backup.* 2>/dev/null | head -n1)"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
       && [[ "$o" != *"$S_P1_389"* && "$o" != *"$S_P1U_389"* && "$o" != *"removed:"* ]] \
       && [[ -d "$SRC389" && -n "$bak" && -f "$bak" ]] \
@@ -23208,10 +23225,10 @@ o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 0755 "$S389"
 rm -f "$STATE/allowlist-invalid" "$STATE/proxy-source-restore-fails-cp" \
       "$STATE/ps-fails-late" "$STATE/ps-fails-active"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2U_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2U_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
-      && [[ "$o" != *"$S_P2N_389"* && "$o" != *"$S_P2_389"* \
-         && "$o" != *"$S_P2R_389"* && "$o" != *"$S_P2S_389"* \
+      && [[ "$o" != *"$(e389_pin "$S_P2N_389")"* && "$o" != *"$(e389_pin "$S_P2_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2R_389")"* && "$o" != *"$(e389_pin "$S_P2S_389")"* \
          && "$o" != *"removed:"* ]] \
       && [[ -f "$STATE/running/$GW389" ]] \
       && ! grep -q '^podman restart' "$STATE/opslog"; then
@@ -23233,11 +23250,11 @@ chmod 0755 "$S389"
 rm -f "$STATE/allowlist-invalid" "$STATE/rm-container-fails" \
       "$STATE/proxy-source-restore-fails-cp" "$STATE/ps-fails-late" \
       "$STATE/ps-fails-active"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2SU_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2SU_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
-      && [[ "$o" != *"$S_P2S_389"* && "$o" != *"removed:"* ]] \
-      && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2N_389"* \
-         && "$o" != *"$S_P2R_389"* && "$o" != *"$S_P2U_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2S_389")"* && "$o" != *"removed:"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2_389")"* && "$o" != *"$(e389_pin "$S_P2N_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2R_389")"* && "$o" != *"$(e389_pin "$S_P2U_389")"* ]] \
       && [[ "$o" == *"cleanup: removal failed:"* ]] \
       && [[ -f "$STATE/running/$GW389" ]]; then
     e389 pass
@@ -23262,14 +23279,14 @@ o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 chmod 0755 "$S389"
 rm -f "$STATE/probe-fails-active-$GW389" "$STATE/rm-container-fails" \
       "$STATE/name-in-use-$GW389" "$STATE/proxy-source-restore-fails-rmf-$GW389"
-if [[ "$rc" == 1 ]] && grep -qxF "$S_P2S_389" <<<"$o" \
+if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2S_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
       && [[ "$o" == *"is already in use by another container"* \
          && "$o" == *"gateway start failed"* ]] \
       && [[ "$o" != *"removed:"* ]] \
-      && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2N_389"* \
-         && "$o" != *"$S_P2R_389"* && "$o" != *"$S_P2U_389"* \
-         && "$o" != *"$S_P2SU_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2_389")"* && "$o" != *"$(e389_pin "$S_P2N_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2R_389")"* && "$o" != *"$(e389_pin "$S_P2U_389")"* \
+         && "$o" != *"$(e389_pin "$S_P2SU_389")"* ]] \
       && [[ "$o" == *"cleanup: removal failed:"* ]] \
       && [[ -f "$STATE/running/$GW389" ]] \
       && ! grep -q '^podman restart' "$STATE/opslog"; then
@@ -23306,7 +23323,7 @@ else
 fi
 if [[ "$rc" == 1 ]] && grep -qxF "$S_P1_389" <<<"$o" \
       && [[ "$e389_marker_ok" == 1 ]] \
-      && [[ "$o" != *"$S_P2_389"* && "$o" != *"$S_P2W_389"* ]] \
+      && [[ "$o" != *"$(e389_pin "$S_P2_389")"* && "$o" != *"$S_P2W_389"* ]] \
       && [[ "$o" != *"removed:"* && "$o" != *"the new allowlist was written"* ]] \
       && ! grep -q '^podman restart' "$STATE/opslog"; then
     e389 pass
@@ -28865,6 +28882,115 @@ ARCMOCK_PASSWD_HOME="$E491_HOME" egresslock teardown s491 >/dev/null 2>&1 || tru
 section_end egl491
 fi # EGL-451: shard gate for egl491
 
+# --- EGL-707: signal-time ensure disclosure + next-ensure recovery ------
+# A real SIGTERM inside the engine's owned-anchor window prints the
+# pre-encoded container line (no removal claim) and dies 143; the next
+# plain ensure converges over the interrupted state and rewrites the
+# pin record. A SIGKILL prints nothing (the no-handler split).
+if shard_section_run egl707; then
+section_begin egl707 "EGL-707 signal-time ensure disclosure + next-ensure recovery"
+e707() { assert "$@"; }
+
+S707="$TESTROOT/s707"; rm -rf "$S707"; mkdir -p "$S707"
+cat > "$S707/s707.conf" <<'EOF'
+profile s707 10.199.170.0/24
+    rule allow-host git.example.test:443
+    gateway 10.199.170.2 3128 s707-allowlist
+EOF
+printf 'git.example.test\n' > "$S707/s707-allowlist"
+e707_home="$(conf_home "$S707/s707.conf")"
+e707_anchor="egresslock-anchor-s707"
+e707_pin="$S707/s707.pins"
+e707_run() { env ARCMOCK_PASSWD_HOME="$e707_home" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+
+# Seed: one converged ensure writes the pin record.
+e707_out="$(e707_run ensure s707 2>&1)"; e707_rc=$?
+if [[ "$e707_rc" == 0 && -f "$e707_pin" \
+      && "$(cat "$e707_pin")" == *"git.example.test|443 192.0.2.10"* ]]; then
+    e707 pass
+else
+    e707 fail "setup: converged ensure wrote the seed pin record (rc=$e707_rc, pin: $(cat "$e707_pin" 2>/dev/null), out: $e707_out)"
+fi
+
+# Add a second rule AFTER the seed: the interrupted run must not reach
+# the pin commit, so the record still lacks the new pin.
+cat > "$S707/s707.conf" <<'EOF'
+profile s707 10.199.170.0/24
+    rule allow-host git.example.test:443
+    rule allow-host cache.example.test:8443
+    gateway 10.199.170.2 3128 s707-allowlist
+EOF
+
+# Run one ensure and block it inside the owned-anchor `podman run`
+# window; send <signal>, then return the engine's wait status.
+e707_interrupt() { # <signal> <marker> <stdout> <stderr>
+    env ARCMOCK_PASSWD_HOME="$e707_home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+        EGL707_BLOCK_RUN="$e707_anchor" EGL_MOCK_MARKER="$2" \
+        egresslock ensure s707 >"$3" 2>"$4" &
+    local pid=$! waited=0
+    for _ in $(seq 1 1000); do
+        if [[ -e "$2" ]]; then waited=1; break; fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.02
+    done
+    if (( ! waited )); then
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        e707_rc=255
+        return 0
+    fi
+    kill -s "$1" "$pid"
+    e707_rc=0
+    wait "$pid" 2>/dev/null || e707_rc=$?
+}
+
+# The next ensure must start the anchor again (ownership is marked
+# before the run, so the signal lands inside the owned window).
+rm -f "$STATE/running/$e707_anchor"
+rm -f "$S707/blocked"
+e707_interrupt TERM "$S707/blocked" "$S707/int.out" "$S707/int.err"
+e707_err="$(cat "$S707/int.err" 2>/dev/null)"
+if [[ "$e707_rc" == 143 \
+      && "$e707_err" == *"ensure: a signal stopped this run — container '$e707_anchor' (started or replaced by this run) may still be running; next action: re-run egresslock ensure s707 to converge the profile"* \
+      && "$e707_err" != *"removed container"* \
+      && "$(cat "$e707_pin" 2>/dev/null)" != *"cache.example.test"* ]]; then
+    e707 pass
+else
+    e707 fail "the signal names the owned container, claims no removal, and holds the pin commit (rc=$e707_rc, pin: $(cat "$e707_pin" 2>/dev/null), err: $e707_err)"
+fi
+
+# Recovery contract: a plain ensure converges over the interrupted state
+# and rewrites the pin record from the live chain.
+e707_out="$(e707_run ensure s707 2>&1)"; e707_rc=$?
+e707_pin_bytes="$(cat "$e707_pin" 2>/dev/null)"
+if [[ "$e707_rc" == 0 \
+      && "$e707_pin_bytes" == *"git.example.test|443 192.0.2.10"* \
+      && "$e707_pin_bytes" == *"cache.example.test|8443 192.0.2.11"* ]]; then
+    e707 pass
+else
+    e707 fail "the next ensure converged and rewrote the pin record (rc=$e707_rc, pin: $e707_pin_bytes, out: $e707_out)"
+fi
+
+# SIGKILL split: no handler runs, so nothing is named; the on-disk shape
+# is the same input a converging ensure already took above.
+rm -f "$STATE/running/$e707_anchor"
+rm -f "$S707/blocked-kill"
+e707_interrupt KILL "$S707/blocked-kill" "$S707/kill.out" "$S707/kill.err"
+e707_err="$(cat "$S707/kill.err" 2>/dev/null)"
+if [[ "$e707_rc" == 137 \
+      && "$e707_err" != *"a signal stopped this run"* \
+      && "$e707_err" != *"applied new firewall rules"* ]]; then
+    e707 pass
+else
+    e707 fail "SIGKILL prints no signal disclosure (rc=$e707_rc, err: $e707_err)"
+fi
+e707_out="$(e707_run ensure s707 2>&1)"; e707_rc=$?
+[[ "$e707_rc" == 0 ]] \
+    && e707 pass || e707 fail "the SIGKILL-interrupted state still converges (rc=$e707_rc, out: $e707_out)"
+
+section_end egl707
+fi # EGL-451: shard gate for egl707
+
 # --- EGL-352: harness stderr tripwire controls ---------------------------
 # P2: the guard must itself be able to fail — this ticket's original defect
 # was an assert that passed vacuously. Every leg uses a throwaway capture or
@@ -29090,6 +29216,7 @@ results_emit egl392
 results_emit egl402
 results_emit egl391
 results_emit egl491
+results_emit egl707
 results_emit egl352
 # EGL-352: unconditional tail check (never behind shard_section_run) —
 # every engine shard process verifies its own fd 2 before the TOTAL.

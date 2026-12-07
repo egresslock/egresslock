@@ -18,6 +18,32 @@ pub mod read;
 pub mod teardown;
 pub mod verify;
 
+use std::io::Write;
+use std::path::Path;
+
+use egl_runtime::backend::RuntimeBackend;
+use egl_runtime::context::ScopePrefix;
+use egl_sys::process::AccountIdentity;
+
+use crate::preflight::EnvSource;
+use crate::stdio::VerbBudgets;
+
+/// The shared profile-verb run context (EGL-696-D4): the account,
+/// confdir, budgets, scope, and both sinks — built once in
+/// [`crate::engine::profile_class`] and threaded by `&mut`. Residual
+/// specifics (the parsed conf, verb arguments, the lock, stdin, the
+/// resolved `nft` path, trackers) stay parameters.
+pub(crate) struct RunCtx<'a, B: RuntimeBackend> {
+    pub backend: &'a B,
+    pub env: &'a dyn EnvSource,
+    pub account: &'a AccountIdentity,
+    pub confdir: &'a Path,
+    pub budgets: &'a VerbBudgets,
+    pub scope: &'a ScopePrefix,
+    pub stderr: &'a mut dyn Write,
+    pub stdout: &'a mut dyn Write,
+}
+
 /// The single-value emission belt (`emit_token`,
 /// `egresslock:8672-8700`): machine-readable outputs are validated
 /// before printing so a command substitution can never ingest an

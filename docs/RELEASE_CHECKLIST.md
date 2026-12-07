@@ -3,6 +3,10 @@
 **Audience: maintainers cutting a release.** This is the public gates
 list, not an operator how-to, and not a pentest claim.
 
+> A push to a `-dev` development branch is a development preview, not a
+> release — it does not go through this process. Everything below applies
+> to stabilized releases.
+
 egresslock is a security-sensitive networking tool. A release is a
 **file-allowlist snapshot** of product files (no git history, no
 process tickets). Review it against the primary invariant:

@@ -10,10 +10,9 @@
 //!
 //! [`VerbBudgets`] carries the wall-clock knobs the runtime seams
 //! take (anchor/gateway polls, the gateway-apply activation budget,
-//! the log-cap reopen poll, the netns-probe bound, the teardown
-//! listing bound): production keeps the frozen Bash budgets, tests
-//! run with zero-interval policies so every failure path completes
-//! without sleeping.
+//! the log-cap reopen poll, the netns-probe bound): production keeps
+//! the frozen Bash budgets, tests run with zero-interval policies so
+//! every failure path completes without sleeping.
 
 use std::io::{self, IsTerminal};
 use std::time::Duration;
@@ -118,9 +117,6 @@ pub struct VerbBudgets {
     /// The netns-probe bound ([`DEFAULT_NETNS_PROBE_TIMEOUT`], 5 s;
     /// EGL-694 D2: every probing verb reads this one field).
     pub netns_probe: Duration,
-    /// The teardown listing bound (EGL-519-D9: every `ps` /
-    /// `network ls` / netns `nft` call, 5 s).
-    pub teardown_listing: Duration,
 }
 
 impl VerbBudgets {
@@ -132,7 +128,6 @@ impl VerbBudgets {
             gateway_apply: GatewayApplyPolicy::production(),
             log_cap: LogCapPolicy::production(),
             netns_probe: DEFAULT_NETNS_PROBE_TIMEOUT,
-            teardown_listing: Duration::from_secs(5),
         }
     }
 
@@ -148,7 +143,6 @@ impl VerbBudgets {
             gateway_apply: GatewayApplyPolicy::instant(),
             log_cap: LogCapPolicy::instant(),
             netns_probe: Duration::ZERO,
-            teardown_listing: Duration::ZERO,
         }
     }
 }
@@ -161,7 +155,6 @@ mod tests {
     fn the_budgets_split_production_from_instant() {
         let prod = VerbBudgets::production();
         assert_eq!(prod.netns_probe, Duration::from_secs(5));
-        assert_eq!(prod.teardown_listing, Duration::from_secs(5));
         assert_eq!(prod.poll.anchor_attempts, 20);
         assert_eq!(prod.poll.gateway_attempts, 120);
         let fast = VerbBudgets::instant();

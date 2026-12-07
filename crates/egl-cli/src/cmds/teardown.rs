@@ -42,11 +42,9 @@ use egl_model::diag::ExitCode;
 use egl_model::nft::{nft_table_chain_names, nft_table_set_names};
 use egl_runtime::backend::RuntimeBackend;
 use egl_runtime::bins::NetnsTool;
-use egl_sys::process::AccountIdentity;
 
-use super::common::resolve_tool;
+use super::common::{confdir_entries, resolve_tool, ConfdirEntry};
 use crate::argv::TeardownTarget;
-use crate::preflight::{confdir_for, EnvSource};
 use crate::stdio::StdinSource;
 
 /// The teardown listing bound (`EGL-519-D9`: 5 s, the frozen
@@ -57,13 +55,9 @@ const LISTING_BOUND: Duration = Duration::from_secs(5);
 /// Teardown never probes the netns (`EGL-519-D6`) and never loads a
 /// conf — the dispatch resolved only the account.
 pub fn cmd_teardown<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
+    ctx: &mut super::RunCtx<'_, B>,
     target: &TeardownTarget,
     stdin: &mut dyn StdinSource,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
     // `td_nft`'s `nft_bin` (`:1358-1390`) is resolved inside every
     // netns call in the frozen engine, and its `die` lands in the
@@ -73,15 +67,12 @@ pub fn cmd_teardown<B: RuntimeBackend>(
     // up-front refusal, so the container/network sweep still runs
     // (EGL-519 parity). The Rust seam resolves once and carries the
     // `Option` into the nft steps.
-    let nft_bin = resolve_tool(NetnsTool::Nft, env).ok();
+    let nft_bin = resolve_tool(NetnsTool::Nft, ctx.env).ok();
     let nft_bin = nft_bin.as_deref();
-    let confdir = confdir_for(account);
     match target {
-        TeardownTarget::Profile(profile) => cmd_teardown_named(backend, nft_bin, profile, stdout),
-        TeardownTarget::All { yes } => {
-            cmd_teardown_all(backend, nft_bin, &confdir, *yes, stdin, stderr, stdout)
-        }
-        TeardownTarget::Orphans => cmd_teardown_orphans(backend, nft_bin, &confdir, stderr, stdout),
+        TeardownTarget::Profile(profile) => cmd_teardown_named(ctx, nft_bin, profile),
+        TeardownTarget::All { yes } => cmd_teardown_all(ctx, nft_bin, *yes, stdin),
+        TeardownTarget::Orphans => cmd_teardown_orphans(ctx, nft_bin),
     }
 }
 
@@ -172,27 +163,7 @@ fn teardown_conf_owner(confdir: &Path, profile: &str) -> Owner {
 /// directory that merely ends `.conf` is skipped (F1) — in
 /// LC_ALL=C basename order (the glob's order).
 fn teardown_conf_paths(confdir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(confdir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name();
-            let bytes = name.as_encoded_bytes();
-            !bytes.starts_with(b".") && bytes.ends_with(b".conf")
-        })
-        .filter(|entry| {
-            // `[[ -e || -L ]] && ! [[ -d ]]`: a broken link counts,
-            // a directory (following) does not.
-            let path = entry.path();
-            (fs::metadata(&path).is_ok() || fs::symlink_metadata(&path).is_ok())
-                && !fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
-        })
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
-    paths
+    confdir_entries(confdir, ConfdirEntry::PresentNonDir).unwrap_or_default()
 }
 
 /// The once-per-run keep notes of the orphan sweep's ownership
@@ -326,22 +297,20 @@ fn teardown_nft_chains<B: RuntimeBackend>(backend: &B, nft_bin: Option<&Path>) -
 /// derive object names from the token, load no config; a
 /// well-formed unknown name is an idempotent rc-0 no-op.
 fn cmd_teardown_named<B: RuntimeBackend>(
-    backend: &B,
+    ctx: &mut super::RunCtx<'_, B>,
     nft_bin: Option<&Path>,
     target: &str,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
-    let (ps_blind, listed) = list_containers(backend, stdout)?;
-    let (net_blind, nets) = list_networks(backend, stdout)?;
-    let sweep = teardown_profile_objects(
-        backend, nft_bin, target, &listed, &nets, net_blind, ps_blind, stdout,
-    )?;
+    let (ps_blind, listed) = list_containers(ctx.backend, ctx.stdout)?;
+    let (net_blind, nets) = list_networks(ctx.backend, ctx.stdout)?;
+    let sweep =
+        teardown_profile_objects(ctx, nft_bin, target, &listed, &nets, net_blind, ps_blind)?;
     if sweep.not_present && !sweep.removed {
-        writeln!(stdout, "nothing left for profile '{target}'")?;
+        writeln!(ctx.stdout, "nothing left for profile '{target}'")?;
     }
     if ps_blind || net_blind || sweep.blind {
         writeln!(
-            stdout,
+            ctx.stdout,
             "incomplete teardown: could not list every kit container, network, or firewall \
              table; some objects may remain (see the notes above)"
         )?;
@@ -357,18 +326,16 @@ fn cmd_teardown_named<B: RuntimeBackend>(
 /// / `all.conf` / zero-conf refusals; rc 1 for the gate refusal
 /// and an incomplete sweep.
 fn cmd_teardown_all<B: RuntimeBackend>(
-    backend: &B,
+    ctx: &mut super::RunCtx<'_, B>,
     nft_bin: Option<&Path>,
-    confdir: &Path,
     yes: bool,
     stdin: &mut dyn StdinSource,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let confdir = ctx.confdir;
     // EGL-519-F4: rc 2 on the `all` form.
     if let Err(lines) = teardown_confdir_preflight(confdir) {
         for line in &lines {
-            writeln!(stderr, "{line}")?;
+            writeln!(ctx.stderr, "{line}")?;
         }
         return Ok(ExitCode::Usage);
     }
@@ -376,13 +343,13 @@ fn cmd_teardown_all<B: RuntimeBackend>(
     let all_conf = confdir.join("all.conf");
     if fs::metadata(&all_conf).is_ok() || fs::symlink_metadata(&all_conf).is_ok() {
         writeln!(
-            stderr,
+            ctx.stderr,
             "Error: refusing 'teardown all': '{}' exists, and 'all' is a reserved profile \
              name, so no profile can be selected from it.",
             all_conf.display()
         )?;
         writeln!(
-            stderr,
+            ctx.stderr,
             "Rename the profile and its conf file (or remove all.conf), then remove the \
              objects it left behind: egresslock teardown --orphans"
         )?;
@@ -404,7 +371,7 @@ fn cmd_teardown_all<B: RuntimeBackend>(
             names.push(base.to_owned());
         } else {
             writeln!(
-                stderr,
+                ctx.stderr,
                 "note: skipping '{}': its file name is not a valid profile name, so teardown \
                  cannot derive object names from it; rename it to PROFILE.conf to include it",
                 path.display()
@@ -413,12 +380,12 @@ fn cmd_teardown_all<B: RuntimeBackend>(
     }
     if names.is_empty() {
         writeln!(
-            stderr,
+            ctx.stderr,
             "Error: teardown all found no profile configs in '{}'; nothing was torn down.",
             confdir.display()
         )?;
         writeln!(
-            stderr,
+            ctx.stderr,
             "To remove kit objects whose config is already gone, run: egresslock teardown \
              --orphans"
         )?;
@@ -427,41 +394,40 @@ fn cmd_teardown_all<B: RuntimeBackend>(
     let n = names.len();
     let joined = names.join(", ");
     if n == 1 {
-        writeln!(stderr, "teardown all: 1 profile: {joined}")?;
+        writeln!(ctx.stderr, "teardown all: 1 profile: {joined}")?;
     } else {
-        writeln!(stderr, "teardown all: {n} profiles: {joined}")?;
+        writeln!(ctx.stderr, "teardown all: {n} profiles: {joined}")?;
     }
     if n > 1 && !yes {
         if stdin.is_terminal() {
             write!(
-                stderr,
+                ctx.stderr,
                 "teardown all will tear down every profile listed above; continue? [y/N] "
             )?;
             let answer = stdin.read_line();
             if !matches!(answer.as_deref(), Some("y") | Some("Y")) {
-                return teardown_all_refused(n, stderr);
+                return teardown_all_refused(n, ctx.stderr);
             }
         } else {
-            return teardown_all_refused(n, stderr);
+            return teardown_all_refused(n, ctx.stderr);
         }
     }
-    let (ps_blind, listed) = list_containers(backend, stdout)?;
-    let (net_blind, nets) = list_networks(backend, stdout)?;
+    let (ps_blind, listed) = list_containers(ctx.backend, ctx.stdout)?;
+    let (net_blind, nets) = list_networks(ctx.backend, ctx.stdout)?;
     let mut incomplete = false;
     for profile in &names {
-        let sweep = teardown_profile_objects(
-            backend, nft_bin, profile, &listed, &nets, net_blind, ps_blind, stdout,
-        )?;
+        let sweep =
+            teardown_profile_objects(ctx, nft_bin, profile, &listed, &nets, net_blind, ps_blind)?;
         if sweep.blind {
             incomplete = true;
         }
         if sweep.not_present && !sweep.removed {
-            writeln!(stdout, "nothing left for profile '{profile}'")?;
+            writeln!(ctx.stdout, "nothing left for profile '{profile}'")?;
         }
     }
     if ps_blind || net_blind || incomplete {
         writeln!(
-            stdout,
+            ctx.stdout,
             "incomplete teardown: could not list every kit container, network, or firewall \
              table; some objects may remain (see the notes above)"
         )?;
@@ -476,12 +442,13 @@ fn cmd_teardown_all<B: RuntimeBackend>(
 /// profile chain remains (and the listings succeeded). Frozen
 /// order: containers → networks → chains → table → summary.
 fn cmd_teardown_orphans<B: RuntimeBackend>(
-    backend: &B,
+    ctx: &mut super::RunCtx<'_, B>,
     nft_bin: Option<&Path>,
-    confdir: &Path,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let confdir = ctx.confdir;
+    let backend = ctx.backend;
+    let stderr = &mut *ctx.stderr;
+    let stdout = &mut *ctx.stdout;
     // EGL-519-F4: rc 1 on the `--orphans` form.
     if let Err(mut lines) = teardown_confdir_preflight(confdir) {
         // The frozen `--orphans` form's fix line names `--orphans`
@@ -799,17 +766,17 @@ struct ProfileSweep {
     blind: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn teardown_profile_objects<B: RuntimeBackend>(
-    backend: &B,
+    ctx: &mut super::RunCtx<'_, B>,
     nft_bin: Option<&Path>,
     profile: &str,
     listed: &[String],
     nets: &[String],
     net_blind: bool,
     ps_blind: bool,
-    stdout: &mut dyn Write,
 ) -> io::Result<ProfileSweep> {
+    let backend = ctx.backend;
+    let stdout = &mut *ctx.stdout;
     let gwname = format!("egresslock-gateway-{profile}");
     let aname = format!("egresslock-anchor-{profile}");
     let netname = format!("egresslock-{profile}");

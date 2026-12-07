@@ -821,6 +821,9 @@ impl AccountExec {
         // 125 = mount-namespace setup, 126 = credential drop/chdir.
         unsafe {
             cmd.pre_exec(move || {
+                // EGL-701 F9 / EGL-707 D6: the child must not run the
+                // parent's armed signal handler between fork and exec.
+                crate::signal::reset_child_signal_dispositions();
                 if let Some((stage, target)) = &overlay_c {
                     if unshare(CLONE_NEWNS) != 0 {
                         _exit(125);

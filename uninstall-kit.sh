@@ -245,6 +245,23 @@ _kit_prefix_refuse_changed() {
     exit 1
 }
 
+# EGL-745-D1: classify the prefix before any unit deletion. Only `kit` and
+# `absent` may remove the host-global verify templates; a `foreign` path
+# (it exists but is not a kit) must keep them even though section 1 stops
+# the timers recoverably. `absent` is distinct from `foreign`: an empty
+# prefix still removes stale templates so a later install cannot shadow
+# them. The marker test is the one the removal fence re-runs authoritatively.
+prefix_kind=absent
+if [[ -d "$prefix_probe" \
+      && -f "$prefix_probe/egresslock" && -x "$prefix_probe/egresslock" \
+      && -f "$prefix_probe/egresslock-verify" \
+      && -f "$prefix_probe/VERSION" \
+      && -f "$prefix_probe/gateway/Containerfile" ]]; then
+    prefix_kind=kit
+elif [[ -e "$prefix_probe" || -L "$prefix_probe" ]]; then
+    prefix_kind=foreign
+fi
+
 # 1. Stop/disable the per-account timers (D2: conservative, explicit).
 # EGL-463-D1: the attempt's exit status is the only locale/version-stable
 # signal. Record it instead of discarding it; a nonzero disable or an
@@ -365,18 +382,23 @@ fi
 unset _stop_line _stop_units _stop_path _stop_list
 
 # 2. Remove the instanced templates and the deployed kit.
-rm -f "$unit_dest/egresslock-verify@.service" \
-      "$unit_dest/egresslock-verify@.timer"
-# EGL-102-D6-R2: a timers.target.wants symlink whose template is gone
-# cannot be cleared by disable and would leave a not-found timer after
-# this uninstall. Sweep only the kit's own dangling enablement symlinks;
-# anything else in wants/ is not ours.
-for _want in "$unit_dest"/timers.target.wants/egresslock-verify@*.timer; do
-    [[ -L "$_want" && ! -e "$_want" ]] || continue
-    rm -f "$_want"
-    echo "uninstall-kit: removed dangling timer enablement: $_want"
-done
-unset _want
+# EGL-745-D1: the host-global template removal and the dangling-wants sweep
+# run only when the named prefix is the kit being removed or is absent; a
+# foreign path keeps them (the fence below warns and keeps the path).
+if [[ "$prefix_kind" != foreign ]]; then
+    rm -f "$unit_dest/egresslock-verify@.service" \
+          "$unit_dest/egresslock-verify@.timer"
+    # EGL-102-D6-R2: a timers.target.wants symlink whose template is gone
+    # cannot be cleared by disable and would leave a not-found timer after
+    # this uninstall. Sweep only the kit's own dangling enablement symlinks;
+    # anything else in wants/ is not ours.
+    for _want in "$unit_dest"/timers.target.wants/egresslock-verify@*.timer; do
+        [[ -L "$_want" && ! -e "$_want" ]] || continue
+        rm -f "$_want"
+        echo "uninstall-kit: removed dangling timer enablement: $_want"
+    done
+    unset _want
+fi
 # R-017-1 F5 / EGL-89-D1: only remove a directory that IS a kit prefix —
 # an absolute, charset-clean path (checked above) carrying all four
 # regular-file markers. A checkout (egresslock, no VERSION) or a scratch
@@ -417,6 +439,18 @@ if [[ -d "$prefix_probe" \
     prefix_removed=1
 elif [[ -e "$prefix" ]]; then
     echo "uninstall-kit: WARNING - $prefix exists but is not a real kit prefix (missing real-kit markers: egresslock, egresslock-verify, VERSION, gateway/Containerfile); not removing" >&2
+    # EGL-745-D1: the templates were kept because this is not the kit the
+    # operator named. Name them and the stopped timers so a typo is
+    # recoverable; the stop-attempt list is section 1's own set.
+    if [[ "$prefix_kind" == foreign ]]; then
+        echo "  Kept the host verify timer templates: $unit_dest/egresslock-verify@.service, $unit_dest/egresslock-verify@.timer" >&2
+        if (( ${#_stop_attempted_units[@]} > 0 )); then
+            printf '  This run stopped these verify timers:' >&2
+            printf ' %s' "${_stop_attempted_units[@]}" >&2
+            printf '\n' >&2
+            echo "  Re-enable each stopped timer once the real kit prefix is known: systemctl enable --now egresslock-verify@ACCOUNT.timer" >&2
+        fi
+    fi
 fi
 unset prefix_id _kit_id_now
 
@@ -436,6 +470,15 @@ else
     egl491_warn_ignored_hook EGRESSLOCK_PATH_SBINDIR "${EGRESSLOCK_PATH_SBINDIR:-}"
 fi
 for _wdest in "$path_bindir/egresslock" "$path_sbindir/egresslock-setup"; do
+    # EGL-599-D1: classify a symlink first, before `-e` and the marker
+    # read (a dangling link is still a link). The shipped symlink rule
+    # (EGL-559-D1) leaves a link and its referent untouched; the loop
+    # keeps going so one operator-created link cannot wedge the removal.
+    if [[ -L "$_wdest" ]]; then
+        echo "uninstall-kit: not removing $_wdest: it is a symbolic link" >&2
+        echo "  (the link and the file it points to are untouched; remove the link yourself if it is stale)." >&2
+        continue
+    fi
     [[ -e "$_wdest" ]] || continue
     _wmarker="$(sed -n '2p' "$_wdest" 2>/dev/null || true)"
     if [[ "$_wmarker" == "# egresslock-path-wrapper prefix=$prefix" ]]; then
@@ -443,24 +486,30 @@ for _wdest in "$path_bindir/egresslock" "$path_sbindir/egresslock-setup"; do
         echo "uninstall-kit: removed PATH wrapper $_wdest"
     fi
 done
-# EGL-121: the templates are already removed; on a host without systemd a
-# bare reload failed *after* the removal and `set -e` skipped the
-# account-data/summary lines. Warn and continue (rc 0); the attempt is the
-# check (a `systemctl` binary may exist with no reachable systemd).
-# Confirmed only on rc 0 with no captured output (a chroot/offline systemd
-# ignores `daemon-reload` after logging it and still exits 0). Together
-# with the stop outcome above it drives the closing timer clause (D5,
-# EGL-463-D2): `timers stopped` requires every stop attempt and this
+# EGL-121: on the kit/absent paths the templates are already removed; on a
+# host without systemd a bare reload failed *after* the removal and `set -e`
+# skipped the account-data/summary lines. Warn and continue (rc 0); the
+# attempt is the check (a `systemctl` binary may exist with no reachable
+# systemd). Confirmed only on rc 0 with no captured output (a chroot/offline
+# systemd ignores `daemon-reload` after logging it and still exits 0).
+# Together with the stop outcome above it drives the closing timer clause
+# (D5, EGL-463-D2): `timers stopped` requires every stop attempt and this
 # reload to be confirmed. The captured text is not echoed.
-_reload_rc=0
-_reload_out="$(systemctl daemon-reload 2>&1)" || _reload_rc=$?
-_reload_confirmed=0
-if (( _reload_rc == 0 )) && [[ -z "$_reload_out" ]]; then
-    _reload_confirmed=1
-else
-    echo "uninstall-kit: WARNING - systemd did not confirm the unit-file reload; the verify timer templates were removed, but a running systemd may still have them loaded." >&2
-    echo "  An enabled verify timer may still be active; when systemd is available, run: systemctl daemon-reload" >&2
-    echo "  If a verify timer is still active, stop it: systemctl disable --now egresslock-verify@ACCT.timer" >&2
+# EGL-745-D3: the foreign path keeps the templates, so there is nothing to
+# reload; skip the call and its EGL-121 warning, and treat the reload as
+# satisfied for the summary.
+_reload_confirmed=1
+if [[ "$prefix_kind" != foreign ]]; then
+    _reload_rc=0
+    _reload_out="$(systemctl daemon-reload 2>&1)" || _reload_rc=$?
+    _reload_confirmed=0
+    if (( _reload_rc == 0 )) && [[ -z "$_reload_out" ]]; then
+        _reload_confirmed=1
+    else
+        echo "uninstall-kit: WARNING - systemd did not confirm the unit-file reload; the verify timer templates were removed, but a running systemd may still have them loaded." >&2
+        echo "  An enabled verify timer may still be active; when systemd is available, run: systemctl daemon-reload" >&2
+        echo "  If a verify timer is still active, stop it: systemctl disable --now egresslock-verify@ACCT.timer" >&2
+    fi
 fi
 
 # 3. Account data: preserved unless explicitly purged.
@@ -504,6 +553,8 @@ else
 fi
 if (( prefix_removed )); then
     echo "uninstall-kit: kit removed from $prefix; instanced templates removed; $_timer_clause"
+elif [[ "$prefix_kind" == foreign ]]; then
+    echo "uninstall-kit: done — $prefix left in place (see warning above); instanced templates kept; $_timer_clause"
 elif [[ -e "$prefix" ]]; then
     echo "uninstall-kit: done — $prefix left in place (see warning above); instanced templates removed; $_timer_clause"
 else

@@ -41,9 +41,10 @@ teardown removes only kit-named objects.
 The sweep matches the `egresslock-` name prefix, not who created an
 object: an `egresslock-*` container or network you created by hand is
 treated as a kit object and removed when nothing owns it (an in-use
-network is kept and named; containers are force-removed, and one that
-cannot be removed is named and keeps the firewall table). Rename such
-objects before the sweep if they must survive it.
+network is kept and named — `kept network <name> (in use)`; containers
+are force-removed, and one that cannot be removed is named and keeps
+the firewall table). Rename such objects before the sweep if they must
+survive it.
 
 `teardown all --yes` removes the profiles it finds; `teardown
 --orphans` sweeps the kit objects their configs left behind and never
@@ -101,10 +102,15 @@ Notes:
   the invoking account's.
 
 Troubleshooting:
-- `kept network <name> (in use)` — a workload is still attached; it
+- `kept egresslock-<name> (in use)` — a workload is still attached; it
   stays policed while the network is kept. Remove it (and disable
   whatever relaunched it), then re-run `teardown all --yes` (or
-  `teardown PROFILE`). Do not force-remove the network.
+  `teardown PROFILE`). Do not force-remove the network. The chain keep
+  that follows (`kept nft chain inet egresslock p_<name> …`) goes with
+  the same workload.
+- `note: could not remove nft chain inet egresslock p_<name>; remove it
+  manually: …` — the profile's chain could not be deleted; the removal
+  command is in the message. Re-run the teardown after clearing it.
 - `note: could not delete nft table inet …` — teardown found the
   table but could not remove it; the removal command is in the message.
 - `incomplete sweep` — the sweep could not list part of the runtime
@@ -192,7 +198,10 @@ uninstall-kit: kit removed from /opt/egresslock; instanced templates removed; ti
 </pre>
 
 The final line names your chosen prefix; do not continue if the
-uninstaller reports that it kept the prefix or could not remove it.
+uninstaller reports that it kept the prefix or could not remove it. A
+kept prefix also keeps the host verify timer templates; fix the prefix
+and re-run, then re-enable any timer this run stopped
+(`systemctl enable --now egresslock-verify@ACCOUNT.timer`).
 </details>
 
 `--purge-account-data` also deletes the account's confdir

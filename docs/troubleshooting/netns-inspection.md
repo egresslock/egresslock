@@ -64,9 +64,12 @@ and the timer wrapper run their own probes from `/` and are not affected.
 
 ## Symptom: a root run leaked into the account's netns
 
-Root-owned files under `/run/user/<uid>/netns/` mean a root/sudo run
-of the engine leaked into the account's netns; clean them as
-root.
+Root-owned files under `/run/user/<uid>/netns/` are a leak signature
+only on podman 4.x, where that directory holds the shared netns; clean
+them as root. On podman 5.x the directory holds only per-container
+namespaces by design, so root-owned entries there are not a leak
+signature — the shared netns lives under the runroot, and the
+inspection block above names its path.
 
 ## Cause
 

@@ -1,0 +1,9 @@
+table inet egresslock {
+	chain p_main {
+		type filter hook forward priority -150; policy accept;
+		ct state established,related counter packets 4812 bytes 390144 accept
+		ip saddr 10.199.85.0/24 iifname "egl-main0" ip daddr 203.0.113.10 tcp dport 443 counter packets 120 bytes 8920 accept
+		ip saddr 10.199.85.0/24 iifname "egl-main0" ip daddr 192.0.2.53 meta l4proto { tcp, udp } th dport 53 counter packets 20 bytes 1840 accept
+		ip saddr 10.199.85.0/24 iifname "egl-main0" ip daddr 198.51.100.7 tcp dport 8443 counter packets 0 bytes 0 drop
+	}
+}

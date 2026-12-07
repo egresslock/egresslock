@@ -1,0 +1,4 @@
+table inet egresslock {
+	chain p_main {
+	}
+}

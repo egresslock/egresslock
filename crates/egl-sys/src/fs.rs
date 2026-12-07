@@ -607,6 +607,7 @@ pub fn set_rename_fails(fail: bool) {
 thread_local! {
     static RENAME_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DIRSYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test-only: force the commit rename to succeed but the following
@@ -618,6 +619,17 @@ thread_local! {
 #[doc(hidden)]
 pub fn set_dirsync_fails(fail: bool) {
     DIRSYNC_FAILS.with(|flag| flag.set(fail));
+}
+
+/// Test-only: force the staged candidate `write_all` to fail with
+/// `EACCES`, so the `EGL-726` pre-commit refusal (`Unchanged` cleanup
+/// arm) is provable at the CLI without a contrived filesystem fault.
+/// Compiled only for `cfg(test)` or the `test-hooks` feature (never a
+/// release build).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_temp_write_fails(fail: bool) {
+    TEMP_WRITE_FAILS.with(|flag| flag.set(fail));
 }
 
 // --- EGL-702 F2: test-only failure seams for the remaining staged-write
@@ -1424,6 +1436,15 @@ fn commit_staged_allowlist_in_stage<E>(
     let (mut candidate, mut file) = TempFileGuard::create_exact(&stage.path, "candidate", 0o600)
         .map_err(|e| StagedAllowlistFailure::from(StagedAllowlistError::Fs(e)))?;
     ignore_sigxfsz();
+    #[cfg(any(test, feature = "test-hooks"))]
+    if TEMP_WRITE_FAILS.with(std::cell::Cell::get) {
+        return Err(StagedAllowlistFailure::from(StagedAllowlistError::Fs(
+            FsError::TempWrite {
+                path: candidate.path().to_owned(),
+                errno: EACCES,
+            },
+        )));
+    }
     file.write_all(&transformed).map_err(|e| {
         StagedAllowlistFailure::from(StagedAllowlistError::Fs(FsError::TempWrite {
             path: candidate.path().to_owned(),
@@ -3950,6 +3971,7 @@ mod tests {
             STAGE_CLEANUP_FAILS.with(|flag| flag.set(false));
             RENAME_FAILS.with(|flag| flag.set(false));
             DIRSYNC_FAILS.with(|flag| flag.set(false));
+            TEMP_WRITE_FAILS.with(|flag| flag.set(false));
             set_source_not_writable(false);
             set_source_uid_override(None);
         }

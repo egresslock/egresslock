@@ -11,11 +11,14 @@
 #   /usr/lib/egresslock/             static musl engine + relative applet
 #                                    symlinks (egresslock-start/-verify/-setup
 #                                    -> egresslock), gateway/, VERSION
-#   /usr/share/egresslock/examples/  starter conf + allowlist + recipes + egl-base
-#   /usr/share/egresslock/doc/       docs/ tree (EGL-28 structure,
-#                                    structure-preserving) + README.md
-#   /usr/share/egresslock/docs       relative symlink -> doc/docs, so the
-#                                    stable docs/ path resolves everywhere
+#   /usr/share/egresslock/README.md, SECURITY.md, LICENSE
+#                                    the pages the shipped docs link to
+#   /usr/share/egresslock/examples/  starter conf + allowlist + recipes
+#                                    (incl. agent-container-example) + egl-base
+#   /usr/share/egresslock/docs/      docs/ tree (EGL-28 structure,
+#                                    structure-preserving, checkout depth)
+#   /usr/share/egresslock/doc/docs   relative symlink -> ../docs, the
+#                                    compatibility path for older references
 #   /usr/share/egresslock/apparmor/  ARC-27 pasta snippet + README (shipped,
 #                                    NOT applied — activation is
 #                                    egresslock-setup --apparmor-add, ARC-22-D3)
@@ -71,16 +74,14 @@ keep_stage="${EGRESSLOCK_DEB_KEEP_STAGE:-}"
 # ownership in the archive without fakeroot (R-022-2 follow-up: the
 # install-kit-style root gate was over-conservative for a pure build).
 
-# Version (ARC-22-D2, EGL-27-D1, EGL-72-D1/D2, EGL-342-D1):
-# <VERSION_BASE>+git<YYYYMMDDHHMMSS>.<short12>
-# (VERSION_BASE is the one release base at the repo root — between H and
-# T9 it carries the cycle marker `<X.Y.Z>-dev`; T9 drops the marker.
-# Never hard-code the base here). All characters are legal in a Debian
-# Version (alnum . + - ~).
-# EGL-27: the UTC second-resolution timestamp is the dpkg ORDERING key
-# (the old date-only prefix collided within a day, and hex commit hashes
-# do not sort monotonically — a later rebuild could compare as a
-# DOWNGRADE); the 12-char sha is identification only.
+# Version (ARC-22-D2, EGL-27-D1, EGL-72-D1/D2, EGL-342-D1, EGL-714-D7):
+# one shared generator, lib-version.sh next to VERSION_BASE, derives the
+# string from the base + the UTC stamp + the commit. A dev-line base
+# (`<X.Y.Z>~dev`, between H and T9) keeps the
+# `+git<YYYYMMDDHHMMSS>.<short12>` tail (EGL-27 ordering key: the UTC
+# second-resolution stamp is monotonic across rebuilds, the 12-char sha
+# is identification only); a stable base (`<X.Y.Z>`, T9 drops the
+# marker) ships bare. Never hard-code the base here.
 # EGL-72-D1: fail closed if VERSION_BASE is missing or empty.
 [[ -s "$kit/VERSION_BASE" ]] || {
     echo "build-deb: FAIL - VERSION_BASE missing or empty at $kit/VERSION_BASE (EGL-72-D1)" >&2
@@ -99,7 +100,18 @@ fi
 if [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]]; then
     commit="$commit-dirty"
 fi
-version="${base}+git$(date -u '+%Y%m%d%H%M%S').$commit"
+# EGL-714-F5: the version grammar/validation lives in one sourced
+# library, not in each producer.
+[[ -f "$kit/lib-version.sh" ]] || {
+    echo "build-deb: FAIL - lib-version.sh missing at $kit/lib-version.sh (EGL-714-F5)" >&2
+    exit 2
+}
+# shellcheck source=lib-version.sh
+. "$kit/lib-version.sh"
+version="$(make_version "$base" "$(version_stamp)" "$commit")" || {
+    echo "build-deb: FAIL - VERSION_BASE '$base' is not N.N.N or N.N.N~dev (EGL-714-D7)" >&2
+    exit 2
+}
 
 # EGL-27-D2: operator signal when rebuilding on a host that already has
 # an installed egresslock whose dpkg version is not older than this
@@ -363,30 +375,69 @@ install -m 0644 "$kit/examples/egl-base/README.md"     "$share/examples/egl-base
 install -m 0644 "$kit/examples/egl-base/security-floor" "$share/examples/egl-base/security-floor"
 install -m 0755 "$kit/examples/egl-base/build-egl-base" "$share/examples/egl-base/build-egl-base"
 chmod -R go-w "$share/examples/egl-base"
+# EGL-746-D4: the agent-container-example recipe directory ships beside
+# egl-base (the recipes loop above is file-only and would skip it), so
+# the shipped recipe names a directory the .deb actually carries.
+install -d -m 0755 "$share/examples/recipes/agent-container-example"
+install -m 0644 "$kit/examples/recipes/agent-container-example/Containerfile" \
+    "$share/examples/recipes/agent-container-example/Containerfile"
+chmod -R go-w "$share/examples/recipes/agent-container-example"
 # EGL-28 / EGL-550-D9: the docs/ tree ships structure-preserving
 # (quickstart/setup/reference/troubleshooting tiers + the index);
-# site-named docs never ship. README.md sits beside the tree at
-# doc/README.md. The old ticket/board process guard is retired: the
-# ticket flow and board live outside the shipped tree, which this docs
-# loop never reads.
-while IFS= read -r f; do
-    # ARC-22 verification: no site names in the package. A doc that
-    # carries fleet facts is skipped (named on stderr) rather than
-    # redacted here; the prefix deploy keeps shipping everything.
-    if grep -q 'home\.arpa' "$f" 2>/dev/null; then
-        echo "build-deb: skipping doc with site names: ${f#"$kit"/}" >&2
-        continue
-    fi
-    rel="${f#"$kit"/}"
-    mkdir -p "$share/doc/$(dirname "$rel")"
-    install -m 0644 "$f" "$share/doc/$rel"
-done < <(find "$kit/docs" -name '*.md' | sort)
-install -m 0644 "$kit/README.md" "$share/doc/README.md"
-# EGL-556-D3: one docs path on every layout. The deb keeps the documented
-# `doc/` tree; a relative alias beside it makes the `docs/` path the
-# shipped messages and apparmor/README.md's relative link already name
-# resolve on an installed host. Additive only: no rename, no moved file.
-ln -s doc/docs "$share/docs"
+# site-named docs never ship. EGL-746-D2: the tree sits at
+# $share/docs/ (checkout/prefix depth) so its relative links resolve;
+# the old ticket/board process guard is retired: the ticket flow and
+# board live outside the shipped tree, which this docs loop never reads.
+#
+# EGL-399: classify every docs entry before any read. `find` matches a
+# link's own name and both grep and install(1) dereference it, so a
+# symlink named *.md (resolving or dangling) would copy private bytes
+# from outside the kit into the package; a directory/FIFO/socket/device
+# named *.md would block or fail the read. Skip-and-warn, matching the
+# EGL-420 recipes guard: name the entry on stderr and never read or
+# install it. A linked docs/ tree is named and the whole walk skipped
+# (`find` at its default -P never traverses it anyway; the share-root
+# README/SECURITY/LICENSE are separate installs and still ship). Only
+# regular files reach the site-name screen and the install.
+if [[ -L "$kit/docs" ]]; then
+    echo "build-deb: skipping doc symlink: docs" >&2
+    docs_staged=0
+else
+    docs_staged=1
+    while IFS= read -r f; do
+        rel="${f#"$kit"/}"
+        if [[ -L "$f" ]]; then
+            echo "build-deb: skipping doc symlink: $rel" >&2
+            continue
+        fi
+        if [[ ! -f "$f" ]]; then
+            echo "build-deb: skipping non-regular doc: $rel" >&2
+            continue
+        fi
+        # ARC-22 verification: no site names in the package. A doc that
+        # carries fleet facts is skipped (named on stderr) rather than
+        # redacted here; the prefix deploy keeps shipping everything.
+        if grep -q 'home\.arpa' "$f" 2>/dev/null; then
+            echo "build-deb: skipping doc with site names: $rel" >&2
+            continue
+        fi
+        # rel is docs/<page>; stage at the checkout/prefix depth.
+        drel="${rel#docs/}"
+        mkdir -p "$share/docs/$(dirname "$drel")"
+        install -m 0644 "$f" "$share/docs/$drel"
+    done < <(find "$kit/docs" -name '*.md' | sort)
+fi
+# EGL-746-D1: the share root carries the pages the shipped docs link to.
+install -m 0644 "$kit/README.md" "$share/README.md"
+install -m 0644 "$kit/SECURITY.md" "$share/SECURITY.md"
+install -m 0644 "$kit/LICENSE" "$share/LICENSE"
+# EGL-746-D2: one relative-link shape on every layout. The deb's real
+# docs tree sits at $share/docs/ (checkout depth); doc/docs -> ../docs
+# keeps the older path resolving on an installed host, and a skipped
+# docs walk (linked input) creates no dangling alias.
+if [[ "$docs_staged" == 1 ]]; then
+    ln -s ../docs "$share/doc/docs"
+fi
 install -m 0644 "$kit/apparmor/usr.bin.pasta.local" "$share/apparmor/usr.bin.pasta.local"
 install -m 0644 "$kit/apparmor/README.md" "$share/apparmor/README.md"
 

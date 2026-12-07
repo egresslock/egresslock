@@ -20,7 +20,7 @@ adapt the profile name if you run on a different one.
 > rule allow-host github.com:22
 > 
 > # ~/work/agent/            persistent workspace, mounted at /workspace
-> # examples/recipes/agent-container-example/Containerfile   (deployed to /opt/egresslock by install-kit)
+> # examples/recipes/agent-container-example/Containerfile   (ships with the kit and the .deb)
 > ```
 
 ## 1. Set up the profile
@@ -56,15 +56,18 @@ egresslock allow main github.com:22 --direct   # git-over-SSH
 
 ## 2. Build the image
 
-install-kit deploys the example to `/opt/egresslock/examples/recipes/agent-container-example`
-(no checkout needed). The build runs on the **default rootless network**
-— the profile's fail-closed policy applies at runtime, not build time,
-so no `--network` or proxy args are needed (and rootless builds can't
-join a named network anyway):
+The example ships beside this recipe in both install channels —
+`/opt/egresslock/examples/recipes/agent-container-example` for a kit
+install, `/usr/share/egresslock/examples/recipes/agent-container-example`
+for the `.deb` (no checkout needed). The build runs on the **default
+rootless network** — the profile's fail-closed policy applies at
+runtime, not build time, so no `--network` or proxy args are needed
+(and rootless builds can't join a named network anyway):
 
 ```sh
+PREFIX=/opt/egresslock        # .deb: PREFIX=/usr/share/egresslock
 podman build -t localhost/agent-image-example \
-    /opt/egresslock/examples/recipes/agent-container-example
+    "$PREFIX/examples/recipes/agent-container-example"
 ```
 
 ## 3. Run the agent

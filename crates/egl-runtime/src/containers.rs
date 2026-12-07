@@ -29,17 +29,25 @@
 //!   `UNKNOWN` precedence.
 //!
 //! Documented deltas from the frozen Bash text:
-//! - The `started anchor <name>` / `--replace-gateway` stderr notice
-//!   lines are caller-owned: [`ContainerEnsureOutcome::StartedNew`]
-//!   and the returned notice vector carry them (the CLI layer owns
-//!   stdout/stderr framing, Chunk 1.6).
+//! - The `started anchor <name>` / `--replace-gateway` notice lines
+//!   are caller-owned `on_notice` callbacks: `ensure_anchor` fires
+//!   the start line immediately after a successful `run_detached`
+//!   (before the wait and the caps assertion, so a later refusal
+//!   cannot drop it — EGL-705 D3), and `ensure_gateway` fires the
+//!   replace notice before the removal. The CLI layer owns
+//!   stdout/stderr framing (Chunk 1.6).
 //! - A raw anchor `run_detached` failure dies through
 //!   [`ContainerLifecycleError::AnchorStartFailed`] (Bash exited with
 //!   podman's raw stderr and no named message).
-//! - Every `$(ensure_scope_prefix)` account rendering keeps the
-//!   `ScopePrefix` parameter the EGL-547 advisory names verbatim;
-//!   the other messages start at the literal command (same rule as
-//!   `firewall.rs`).
+//! - The EGL-547 advisory interpolates its `ScopePrefix` parameter
+//!   directly (the runtime knows it there). Every other
+//!   `$(ensure_scope_prefix)` rendering drops the prefix: the
+//!   recovery command starts at the literal command, and the CLI
+//!   renderer inserts the caller-owned prefix on every operator path
+//!   (`cmds/common.rs::apply_scope_hints`, `network_error_line`,
+//!   `verify_failure_lines`, [`crate::firewall::bridge_failure_lines`])
+//!   — a new runtime hint must be routed through one of them, never
+//!   printed from a bare `Display` (EGL-705 D5).
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -251,15 +259,22 @@ fn gw_gateway_health_ok<B: RuntimeBackend>(backend: &B, gwname: &str, port: u16)
 /// BEFORE the spawn (EGL-217 M2/R1), the hardened `run_detached`
 /// argv (`--network <net> --ip <anchor_ip> --cap-drop=all
 /// --security-opt=no-new-privileges --restart=always <img> sleep
-/// 86400`), the liveness poll, then the live caps assertion
-/// (EGL-208 — a bad-hardening container is removed before the error
-/// returns).
+/// 86400`), then `on_notice` with the `started anchor <name>` line
+/// (the frozen `:2355` order: the moment the run is accepted, before
+/// the wait and the caps assertion), the liveness poll, then the live
+/// caps assertion (EGL-208 — a bad-hardening container is removed
+/// before the error returns).
+///
+/// `on_notice` is the caller-owned stdout seam (EGL-705 D3): a start
+/// that later fails the wait or hardening check still announced
+/// itself, exactly as the frozen engine does.
 pub fn ensure_anchor<B: RuntimeBackend>(
     backend: &B,
     profile: &ProfileConfig,
     anchor_image: &str,
     poll: &PollPolicy,
     mut on_own: impl FnMut(&str),
+    mut on_notice: impl FnMut(&str),
 ) -> Result<ContainerEnsureOutcome, ContainerLifecycleError> {
     let kit = KitObjectNames::for_profile(&profile.name);
     let anchor = kit.anchor_name();
@@ -313,8 +328,12 @@ pub fn ensure_anchor<B: RuntimeBackend>(
             detail: failure_detail(&err),
         });
     }
-    // ARC-69-D3: the caller announces only the create — a silent
-    // ensure_anchor was indistinguishable from reuse.
+    // ARC-69-D3: announce only the create — a silent ensure_anchor
+    // was indistinguishable from reuse. EGL-705 D3: fire it HERE,
+    // immediately after the accepted run, before the wait and the
+    // live caps assertion, so a later refusal cannot drop the line
+    // (the frozen `:2355` order).
+    on_notice(&format!("started anchor {anchor}"));
     // Give Podman a moment to report it as running before we rely on
     // it (EGL-206-D2b: wait-until-running, then assert live
     // hardening on the success path).
@@ -873,6 +892,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap();
         assert_eq!(outcome, ContainerEnsureOutcome::ReusedExisting);
@@ -946,6 +966,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap();
         assert_eq!(outcome, ContainerEnsureOutcome::StartedNew);
@@ -1013,6 +1034,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap();
         assert_eq!(outcome, ContainerEnsureOutcome::StartedNew);
@@ -1054,6 +1076,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap_err();
         assert_eq!(
@@ -1098,6 +1121,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap_err();
         match err {
@@ -1117,6 +1141,65 @@ mod tests {
             .calls()
             .iter()
             .any(|c| c == "rm_force egresslock-anchor-main"));
+    }
+
+    #[test]
+    fn ensure_anchor_announces_the_start_before_the_caps_assertion() {
+        // EGL-705 D3: the `started anchor <name>` notice fires the
+        // moment the run is accepted, BEFORE the wait/caps assertion —
+        // a start that fails its live-hardening check still announced
+        // itself, exactly as the frozen `:2355` order.
+        let mock = MockBackend::new();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let events_for_responder = events.clone();
+        let counter = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counter_clone = counter.clone();
+        mock.set_op_responder(Box::new(move |op| match op {
+            MockOp::PsNames { .. } => {
+                let n = counter_clone.get();
+                counter_clone.set(n + 1);
+                // The converged check (call 0) says not running; the
+                // post-run polls (calls 1+) say running.
+                Some(MockValue::StrList(if n == 0 {
+                    Vec::new()
+                } else {
+                    vec!["egresslock-anchor-main".to_owned()]
+                }))
+            }
+            MockOp::RmForceRetry { .. } => Some(MockValue::Void),
+            MockOp::ImageExists { .. } => Some(MockValue::Bool(true)),
+            MockOp::ImageInspectFormat { .. } => Some(MockValue::Str(String::new())),
+            MockOp::RunDetached { .. } => Some(MockValue::Str("id-1".to_owned())),
+            MockOp::Exec { .. } => Some(exec_stdout("CapEff:\t0000000000000005\nNoNewPrivs:\t1\n")),
+            MockOp::RmForce { .. } => {
+                events_for_responder
+                    .borrow_mut()
+                    .push("rm_force".to_owned());
+                Some(MockValue::Void)
+            }
+            _ => None,
+        }));
+        let mut notices = Vec::new();
+        let events_for_notice = events.clone();
+        let err = ensure_anchor(
+            &mock,
+            &test_profile(),
+            "localhost/anchor:1",
+            &fast_poll(),
+            |_| {},
+            |notice| {
+                events_for_notice.borrow_mut().push("notice".to_owned());
+                notices.push(notice.to_owned());
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainerLifecycleError::Hardening(_)));
+        assert_eq!(notices, ["started anchor egresslock-anchor-main"]);
+        // The notice precedes the caps-failure removal.
+        assert_eq!(
+            *events.borrow(),
+            ["notice".to_owned(), "rm_force".to_owned()]
+        );
     }
 
     #[test]
@@ -1141,6 +1224,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap_err();
         assert_eq!(
@@ -1169,6 +1253,7 @@ mod tests {
             "localhost/anchor:1",
             &fast_poll(),
             |name| owned.push(name.to_owned()),
+            |_| {},
         )
         .unwrap_err();
         assert!(

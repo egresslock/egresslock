@@ -52,11 +52,20 @@ apply it ends at `(the firewall was not changed)`, and after a post-apply
 pin failure it drops the `next action` tail — not a plain `ensure`.
 
 After a successful `nft -f`, the pin write can still fail; `ensure`
-exits 1 and says what this run established:
+exits 1 and says what this run established. When the post-install
+readback proved the new rules (it read the chain and its pins matched
+this run's resolved set), the line leads with `applied`:
 
     Error: cannot write the pin record <rec> for profile '<p>': the stored list of allowed addresses was not updated by this run
 
     ensure: this run applied new firewall rules for profile '<p>' but did not update the pin record (the stored list of allowed addresses) — state: <state>; the pin record may not match — note: a later "egresslock verify <p>" names a pin-record mismatch if the stored list differs, and can pass if the stored pins already match or the profile has no allow-hosts — next action: fix the underlying failure, then inspect and re-run as <account>: egresslock ensure <p>
+
+When the readback could not confirm the new rules (the just-installed
+chain could not be read back, or its pins did not match), the same
+line leads with `could not confirm it applied` instead — same state
+clause, same tail:
+
+    ensure: this run could not confirm it applied new firewall rules for profile '<p>' and did not update the pin record (the stored list of allowed addresses) — state: <state>; the pin record may not match — note: a later "egresslock verify <p>" names a pin-record mismatch if the stored list differs, and can pass if the stored pins already match or the profile has no allow-hosts — next action: fix the underlying failure, then inspect and re-run as <account>: egresslock ensure <p>
 
 `<state>` is one of `firewall rules are present (holder container
 running)`, `firewall chain absent (holder container running)` (a clean

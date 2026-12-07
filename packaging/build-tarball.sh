@@ -48,11 +48,12 @@ repo="$(git -C "$kit" rev-parse --show-toplevel 2>/dev/null || echo "$kit")"
 # the install-kit-style root gate was over-conservative for a pure
 # build).
 
-# Version scheme (EGL-27-D1, EGL-72-D1/D2, EGL-342-D1): same as
-# build-deb.sh — <VERSION_BASE>+git<YYYYMMDDHHMMSS>.<short12>; the UTC
-# second-resolution timestamp is the ordering key; the 12-char sha is
-# identification only. VERSION_BASE carries the cycle marker
-# `<X.Y.Z>-dev` between H and T9 (T9 drops it). EGL-72-D1: fail closed
+# Version scheme (EGL-27-D1, EGL-72-D1/D2, EGL-342-D1, EGL-714-D7): same
+# as build-deb.sh — one shared generator, lib-version.sh next to
+# VERSION_BASE. A dev-line base (`<X.Y.Z>~dev`, between H and T9) gets
+# `+git<YYYYMMDDHHMMSS>.<short12>` (UTC second-resolution stamp = the
+# ordering key; 12-char sha = identification only); a stable base
+# (`<X.Y.Z>`, T9 drops the marker) ships bare. EGL-72-D1: fail closed
 # if VERSION_BASE is missing or empty.
 [[ -s "$kit/VERSION_BASE" ]] || {
     echo "build-tarball: FAIL - VERSION_BASE missing or empty at $kit/VERSION_BASE (EGL-72-D1)" >&2
@@ -71,7 +72,18 @@ fi
 if [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]]; then
     commit="$commit-dirty"
 fi
-version="${base}+git$(date -u '+%Y%m%d%H%M%S').$commit"
+# EGL-714-F5: the version grammar/validation lives in one sourced
+# library, not in each producer.
+[[ -f "$kit/lib-version.sh" ]] || {
+    echo "build-tarball: FAIL - lib-version.sh missing at $kit/lib-version.sh (EGL-714-F5)" >&2
+    exit 2
+}
+# shellcheck source=lib-version.sh
+. "$kit/lib-version.sh"
+version="$(make_version "$base" "$(version_stamp)" "$commit")" || {
+    echo "build-tarball: FAIL - VERSION_BASE '$base' is not N.N.N or N.N.N~dev (EGL-714-D7)" >&2
+    exit 2
+}
 
 # Default artifact name carries the version (matches packaging/README.md).
 out="${EGRESSLOCK_TARBALL_OUT:-$pkg_dir/egresslock_${version}.tar.gz}"

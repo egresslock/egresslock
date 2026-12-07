@@ -343,6 +343,8 @@ a16_kit549_run() { # <kit tree> <prefix>
 rm -rf "$sc" "$scp"
 mkdir -p "$sc" "$TESTROOT/kit549-units" "$TESTROOT/kit549-wbin" "$TESTROOT/kit549-wsbin"
 cp -a "$TREE_ROOT/install-kit.sh" "$TREE_ROOT/VERSION_BASE" \
+      "$TREE_ROOT/lib-version.sh" \
+      "$TREE_ROOT/README.md" "$TREE_ROOT/SECURITY.md" "$TREE_ROOT/LICENSE" \
       "$TREE_ROOT/gateway" "$TREE_ROOT/apparmor" "$TREE_ROOT/examples" \
       "$TREE_ROOT/docs" "$TREE_ROOT/systemd" "$sc/"
 # 1. listed-but-missing: the gate names the leaf and writes nothing.
@@ -901,14 +903,16 @@ env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
 
 # EGL-102-D6-R2: stage a dangling kit wants symlink (template gone) so
 # the uninstall's sweep has something to clear. Staged after the F5
-# refusal run — that run sweeps wants/ too and would consume it.
+# refusal run for clarity; since EGL-745 that foreign run no longer sweeps
+# wants/ (or reloads), so it would survive either way.
 mkdir -p "$u17/units/timers.target.wants"
 ln -s "$u17/units/egresslock-verify@ghost.timer" "$u17/units/timers.target.wants/egresslock-verify@ghost.timer"
 
 # EGL-462: the log is shared with the marker-less refusal run above, which
-# still reaches the per-account disable and the final reload. Clear it
-# before the real-prefix run so the disable/reload asserts below read only
-# this run's own calls (otherwise removing them here stays green).
+# still reaches the per-account disable (since EGL-745 it no longer
+# reaches the final reload). Clear it before the real-prefix run so the
+# disable/reload asserts below read only this run's own calls (otherwise
+# removing them here stays green).
 : > "$STATE/systemctl.log"
 
 u_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
@@ -1058,6 +1062,40 @@ mkdir -p "$u17/fakekit/gateway"
 e89_out="$(e89run "$u17/fakekit")"; e89_rc=$?
 [[ "$e89_rc" == 0 && ! -e "$u17/fakekit" ]] \
     && a17 pass || a17 fail "real-kit quadruple still removed (rc=$e89_rc, out: $e89_out)"
+
+# 6. EGL-745: a foreign --prefix (exists, but not a kit) keeps the host
+#    verify templates and discloses the stopped timers; nothing was removed,
+#    so the final daemon-reload is skipped and the clause is not downgraded.
+: > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e89_out="$(e89run "$u17/victim-co")"; e89_rc=$?
+[[ "$e89_rc" == 0 \
+    && -e "$u17/units/egresslock-verify@.service" \
+    && -e "$u17/units/egresslock-verify@.timer" \
+    && "$e89_out" == *"not a real kit prefix"* \
+    && "$e89_out" == *"Kept the host verify timer templates: $u17/units/egresslock-verify@.service, $u17/units/egresslock-verify@.timer"* \
+    && "$e89_out" == *"This run stopped these verify timers: egresslock-verify@root.timer"* \
+    && "$e89_out" == *"Re-enable each stopped timer once the real kit prefix is known: systemctl enable --now egresslock-verify@ACCOUNT.timer"* \
+    && "$e89_out" == *"instanced templates kept; timers stopped"* ]] \
+    && a17 pass || a17 fail "foreign prefix keeps templates + discloses stopped timers (rc=$e89_rc, out: $e89_out)"
+grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
+    && a17 fail "foreign prefix must skip daemon-reload" || a17 pass
+
+# 7. EGL-745: an absent --prefix still removes the stale templates (a later
+#    install must not be shadowed), and the absent path still reloads.
+: > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e89_out="$(e89run "$u17/no-kit-egl745")"; e89_rc=$?
+[[ "$e89_rc" == 0 \
+    && ! -e "$u17/units/egresslock-verify@.service" \
+    && ! -e "$u17/units/egresslock-verify@.timer" \
+    && "$e89_out" == *"uninstall-kit: done — no kit at $u17/no-kit-egl745; instanced templates removed; timers stopped"* \
+    && "$e89_out" != *"Kept the host verify timer templates"* ]] \
+    && a17 pass || a17 fail "absent prefix still removes templates (rc=$e89_rc, out: $e89_out)"
+grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
+    && a17 pass || a17 fail "absent prefix still reloads the units"
 
 # EGL-382: the account-home hook is test-only. Fake root (id -u -> 0)
 # plus a getent passwd stub: without the flag the passwd-resolved home is
@@ -2343,38 +2381,42 @@ o="$(a43_env "$p43/opt")"; rc=$?
 [[ "$rc" == 0 ]] && grep -qF "exec \"$p43/opt/egresslock\" \"\$@\"" "$p43/bin/egresslock" \
     && a43 pass || a43 fail "same-prefix re-run overwrites (upgrade, D3) (rc=$rc, out: $o)"
 
-# 3. Dest file without the marker -> rc 1, file unchanged (D3).
+# 3. Dest file without the marker -> rc 1, file unchanged, fresh prefix
+#    untouched (D3; EGL-744: the guard phase runs before the fence/copy).
 mkdir -p "$p43/opt2" "$p43/bin2"
 printf 'not-a-wrapper\n' > "$p43/bin2/egresslock"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin2" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt2" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$(cat "$p43/bin2/egresslock")" == "not-a-wrapper" ]] \
-    && a43 pass || a43 fail "foreign dest refused, file unchanged (rc=$rc, out: $o)"
+[[ "$rc" == 1 && "$(cat "$p43/bin2/egresslock")" == "not-a-wrapper" \
+    && -z "$(ls -A "$p43/opt2")" ]] \
+    && a43 pass || a43 fail "foreign dest refused, file unchanged, prefix untouched (rc=$rc, out: $o)"
 
-# 4. Another prefix's wrapper -> rc 1 (no PATH fights, D3).
+# 4. Another prefix's wrapper -> rc 1 (no PATH fights, D3); a fresh
+#    absent prefix stays absent (EGL-744: no write on refusal).
 mkdir -p "$p43/bin3"
 printf '#!/bin/sh\n# egresslock-path-wrapper prefix=/elsewhere\nexec /elsewhere/egresslock "$@"\n' > "$p43/bin3/egresslock"
 cp "$p43/bin3/egresslock" "$p43/bin3/pre-image"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin3" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
-    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
-if [[ "$rc" == 1 ]] && cmp -s "$p43/bin3/egresslock" "$p43/bin3/pre-image"; then
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt4" 2>&1)"; rc=$?
+if [[ "$rc" == 1 && ! -e "$p43/opt4" ]] && cmp -s "$p43/bin3/egresslock" "$p43/bin3/pre-image"; then
     a43 pass
 else
-    a43 fail "different-prefix wrapper refused (rc=$rc, out: $o)"
+    a43 fail "different-prefix wrapper refused, prefix absent (rc=$rc, out: $o)"
 fi
 
-# 5. Installed .deb -> rc 1 naming 'apt remove egresslock' (D3/ARC-22-D1).
+# 5. Installed .deb -> rc 1 naming 'apt remove egresslock' (D3/ARC-22-D1);
+#    a fresh absent prefix stays absent (EGL-744).
 mkdir -p "$p43/stubbin"
 printf '#!/bin/sh\necho "install ok installed"\n' > "$p43/stubbin/dpkg-query"
 chmod 0755 "$p43/stubbin/dpkg-query"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
     PATH="$p43/stubbin:$PATH" \
-    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *'apt remove egresslock'* ]] \
-    && a43 pass || a43 fail "deb co-install refused (rc=$rc, out: $o)"
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt5" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *'apt remove egresslock'* && ! -e "$p43/opt5" ]] \
+    && a43 pass || a43 fail "deb co-install refused, prefix absent (rc=$rc, out: $o)"
 
 # 5b. EGL-80-L2: the deb-shape guard is env-pinnable — a NON-wrapper
 #     file at EGRESSLOCK_UB_BIN refuses rc 1. Hermetic coverage for the
@@ -2386,9 +2428,10 @@ chmod 0755 "$p43/ub/egresslock"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_PATH_BINDIR="$p43/bin" EGRESSLOCK_PATH_SBINDIR="$p43/sbin" \
     EGRESSLOCK_UB_BIN="$p43/ub/egresslock" \
-    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"exists and is not an egresslock kit PATH"* ]] \
-    && a43 pass || a43 fail "deb-shape /usr/bin guard refused (rc=$rc, out: $o)"
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt5b" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"exists and is not an egresslock kit PATH"* \
+    && ! -e "$p43/opt5b" ]] \
+    && a43 pass || a43 fail "deb-shape /usr/bin guard refused, prefix absent (rc=$rc, out: $o)"
 
 # 6. Uninstall removes only THIS prefix's wrappers (D4); another
 #    prefix's wrapper in the same dir is kept.
@@ -2408,6 +2451,74 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"cannot install PATH wrapper"* ]] \
     && a43 pass || a43 fail "unwritable PATH dir warns and continues (rc=$rc, out: $o)"
+
+# 8. EGL-599: a marker-matching symlink at the engine destination is a
+#    refused layout — rc 1, a named symbol-link refusal, the link stays a
+#    link, the referent is byte-identical, and a fresh prefix stays absent
+#    (D1: `-L` is classified before `-e` and the marker read). Mutation:
+#    drop the `-L` branch and the write follows the link (cmp reds).
+mkdir -p "$p43/bin8" "$p43/sbin8"
+printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec /orig/engine "$@"\n' "$p43/opt8" > "$p43/ref8"
+cp "$p43/ref8" "$p43/ref8.pre"
+ln -s "$p43/ref8" "$p43/bin8/egresslock"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
+    EGRESSLOCK_PATH_BINDIR="$p43/bin8" EGRESSLOCK_PATH_SBINDIR="$p43/sbin8" \
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt8" 2>&1)"; rc=$?
+[[ "$rc" == 1 && -L "$p43/bin8/egresslock" && ! -e "$p43/opt8" ]] \
+    && a43 pass || a43 fail "engine-dest symlink refused, link kept, prefix absent (rc=$rc, out: $o)"
+[[ "$o" == *"$p43/bin8/egresslock is a symbolic link"* ]] \
+    && a43 pass || a43 fail "engine-dest refusal names the symlink and destination (out: $o)"
+cmp -s "$p43/ref8" "$p43/ref8.pre" \
+    && a43 pass || a43 fail "engine-dest referent bytes unchanged"
+
+# 9. EGL-599: same shape at the setup destination. A refused run never
+#    reaches the second destination after the first, so this leg stages
+#    only the setup link (the engine slot is absent).
+mkdir -p "$p43/bin9" "$p43/sbin9"
+printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec /orig/setup "$@"\n' "$p43/opt9" > "$p43/ref9"
+cp "$p43/ref9" "$p43/ref9.pre"
+ln -s "$p43/ref9" "$p43/sbin9/egresslock-setup"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
+    EGRESSLOCK_PATH_BINDIR="$p43/bin9" EGRESSLOCK_PATH_SBINDIR="$p43/sbin9" \
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt9" 2>&1)"; rc=$?
+[[ "$rc" == 1 && -L "$p43/sbin9/egresslock-setup" && ! -e "$p43/opt9" ]] \
+    && a43 pass || a43 fail "setup-dest symlink refused, link kept, prefix absent (rc=$rc, out: $o)"
+[[ "$o" == *"$p43/sbin9/egresslock-setup is a symbolic link"* ]] \
+    && a43 pass || a43 fail "setup-dest refusal names the symlink and destination (out: $o)"
+cmp -s "$p43/ref9" "$p43/ref9.pre" \
+    && a43 pass || a43 fail "setup-dest referent bytes unchanged"
+
+# 10. EGL-599: uninstall names-and-skips a symlink at either destination —
+#     rc 0, one named skip line per destination, both links still links,
+#     both referents byte-identical, the kit removed, and the closing
+#     summary unchanged. Mutation: drop the `-L` branch and the loop's
+#     `rm -f` deletes the links (both `-L` asserts red).
+mkdir -p "$p43/bin10" "$p43/sbin10"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
+    EGRESSLOCK_PATH_BINDIR="$p43/bin10" EGRESSLOCK_PATH_SBINDIR="$p43/sbin10" \
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$p43/opt10" 2>&1)"; rc=$?
+[[ "$rc" == 0 ]] && a43 pass || a43 fail "EGL-599 uninstall fixture installs (rc=$rc, out: $o)"
+rm -f "$p43/bin10/egresslock" "$p43/sbin10/egresslock-setup"
+printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec /orig/engine "$@"\n' "$p43/opt10" > "$p43/ref10b"
+printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec /orig/setup "$@"\n' "$p43/opt10" > "$p43/ref10s"
+cp "$p43/ref10b" "$p43/ref10b.pre"; cp "$p43/ref10s" "$p43/ref10s.pre"
+ln -s "$p43/ref10b" "$p43/bin10/egresslock"
+ln -s "$p43/ref10s" "$p43/sbin10/egresslock-setup"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$p43/units" \
+    EGRESSLOCK_PATH_BINDIR="$p43/bin10" EGRESSLOCK_PATH_SBINDIR="$p43/sbin10" \
+    "$TREE_ROOT/uninstall-kit.sh" --prefix "$p43/opt10" 2>&1)"; rc=$?
+[[ "$rc" == 0 ]] && a43 pass || a43 fail "uninstall with symlink dests keeps rc 0 (rc=$rc, out: $o)"
+[[ "$o" == *"not removing $p43/bin10/egresslock: it is a symbolic link"* ]] \
+    && a43 pass || a43 fail "uninstall names the engine-dest symlink skip (out: $o)"
+[[ "$o" == *"not removing $p43/sbin10/egresslock-setup: it is a symbolic link"* ]] \
+    && a43 pass || a43 fail "uninstall names the setup-dest symlink skip (out: $o)"
+[[ -L "$p43/bin10/egresslock" && -L "$p43/sbin10/egresslock-setup" ]] \
+    && a43 pass || a43 fail "uninstall leaves both symlinks in place"
+cmp -s "$p43/ref10b" "$p43/ref10b.pre" && cmp -s "$p43/ref10s" "$p43/ref10s.pre" \
+    && a43 pass || a43 fail "uninstall leaves both referents byte-identical"
+[[ ! -e "$p43/opt10" ]] && a43 pass || a43 fail "uninstall still removes the kit prefix"
+[[ "$o" == *"instanced templates removed; timers stopped"* ]] \
+    && a43 pass || a43 fail "uninstall closing summary unchanged after a skip (out: $o)"
 
 section_end egl43
 
@@ -2548,6 +2659,133 @@ else
 fi
 fi
 section_end egl420
+
+
+# --- EGL-399: build-deb must not dereference a docs symlink ----------------
+# Sibling of EGL-420 (docs loop): `find` matched a `docs/*.md` link's own
+# name and install(1) dereferenced it, copying private bytes into the
+# package; a directory/FIFO named *.md blocked or failed the read, and a
+# linked docs root was a silent empty walk. The pin covers a resolving
+# link, a dangling link, a directory, a FIFO (behind timeout), a linked
+# docs root, the clean regular-docs control, and the built artifact when
+# dpkg-deb is present.
+section_begin egl399 "EGL-399 docs symlink publication guard"
+e399() { assert "$@"; }
+if [[ "$HAVE_BUILD_DEB" == 0 ]]; then
+    skip "$PKG_SKIP_TAG" "EGL-399 docs symlink pins — packaging/build-deb.sh is not on this tree (extracted kit)"
+else
+p399="$STATE/egl399"; rm -rf "$p399"; mkdir -p "$p399/kit"
+(cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target .) | tar -xf - -C "$p399/kit"
+# Canary literal is split so this shipped file never contains the bytes
+# the pin searches for. The link resolves in the source tree to a file
+# outside docs/; it must never be followed into a stage.
+e399_canary='EGL399-synthetic-'"canary"' bytes must never publish'
+printf '%s\n' "$e399_canary" > "$p399/private-canary.md"
+DEB399="$p399/kit/packaging/build-deb.sh"
+
+# Clean control first: no guard misfire on a regular tree.
+s399="$p399/stage-clean"; rm -rf "$s399"
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s399" EGRESSLOCK_DEB_OUT="$p399/clean.deb" "$DEB399" 2>&1)"; rc=$?
+[[ "$rc" == 0 ]] && e399 pass || e399 fail "clean docs staging run rc 0 (rc=$rc, out: $o)"
+[[ -f "$s399/usr/share/egresslock/docs/setup/install.md" \
+   && -f "$s399/usr/share/egresslock/README.md" \
+   && -f "$s399/usr/share/egresslock/doc/docs/setup/install.md" ]] \
+    && e399 pass || e399 fail "regular docs still staged (clean control; real docs/ + doc/docs alias)"
+[[ "$o" != *"skipping doc"* ]] \
+    && e399 pass || e399 fail "clean docs tree prints no skip line (out: $o)"
+[[ -z "$(find "$s399/usr/share/egresslock/docs" ! -type f ! -type d -print -quit 2>/dev/null)" ]] \
+    && e399 pass || e399 fail "clean stage holds no non-regular doc entry"
+
+# Entry shapes: resolving + dangling *.md links, a directory, and a FIFO.
+# Every one is named exactly once and skipped before grep/install.
+ln -s ../../private-canary.md "$p399/kit/docs/review-only-canary.md"
+ln -s no-such-egl399-target "$p399/kit/docs/dangling-canary.md"
+mkdir -p "$p399/kit/docs/dir-canary.md"
+mkfifo "$p399/kit/docs/fifo-canary.md"
+s399e="$p399/stage-entry-shapes"; rm -rf "$s399e"
+o="$(timeout 60 env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s399e" EGRESSLOCK_DEB_OUT="$p399/entry-shapes.deb" "$DEB399" 2>&1)"; rc=$?
+[[ "$rc" == 0 ]] && e399 pass || e399 fail "entry-shapes staging run rc 0 (rc=$rc, out: $o)"
+for pair in \
+    "doc symlink|docs/review-only-canary.md" \
+    "doc symlink|docs/dangling-canary.md" \
+    "non-regular doc|docs/dir-canary.md" \
+    "non-regular doc|docs/fifo-canary.md"; do
+    kind="${pair%%|*}"; rel="${pair#*|}"
+    line="build-deb: skipping $kind: $rel"
+    [[ "$(grep -cxF "$line" <<< "$o")" == 1 ]] \
+        && e399 pass || e399 fail "exactly one '$line' line (out: $o)"
+    [[ ! -L "$s399e/usr/share/egresslock/doc/$rel" \
+       && ! -e "$s399e/usr/share/egresslock/doc/$rel" ]] \
+        && e399 pass || e399 fail "docs $kind not staged: $rel"
+done
+grep -rIlF -- "$e399_canary" "$s399e" >/dev/null 2>&1 \
+    && e399 fail "docs symlink canary bytes absent from the stage" \
+    || e399 pass
+[[ -f "$s399e/usr/share/egresslock/docs/setup/install.md" \
+   && -f "$s399e/usr/share/egresslock/README.md" ]] \
+    && e399 pass || e399 fail "regular docs still staged beside the skipped shapes"
+[[ -z "$(find "$s399e/usr/share/egresslock/docs" ! -type f ! -type d -print -quit 2>/dev/null)" ]] \
+    && e399 pass || e399 fail "stage holds no non-regular doc entry"
+
+# Artifact shape: the built .deb carries no skipped entry and no referent
+# bytes (stage-only builds skip dpkg-deb by design).
+if command -v dpkg-deb >/dev/null 2>&1; then
+    d399="$p399/entry-shapes.deb"; rm -f "$d399"
+    o="$(timeout 60 env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$d399" "$DEB399" 2>&1)"; rc=$?
+    if [[ "$rc" == 0 && -f "$d399" ]]; then
+        e399 pass
+    else
+        e399 fail "built .deb run (rc=$rc, out: $o)"
+    fi
+    if [[ -f "$d399" ]]; then
+        # One listing capture: `dpkg-deb -c | grep -q` can SIGPIPE the
+        # producer on an early match, which the EGL-352 stderr guard books.
+        if dpkg-deb -c "$d399" > "$p399/listing.txt" 2>/dev/null; then
+            e399 pass
+        else
+            e399 fail "built .deb listing"
+        fi
+        ! grep -qE 'review-only-canary|dangling-canary|dir-canary|fifo-canary' "$p399/listing.txt" \
+            && e399 pass || e399 fail "built .deb lists no docs link/non-regular entry"
+        grep -q 'usr/share/egresslock/docs/setup/install\.md' "$p399/listing.txt" \
+            && e399 pass || e399 fail "built .deb still lists the regular docs set"
+        grep -q 'usr/share/egresslock/README\.md' "$p399/listing.txt" \
+            && e399 pass || e399 fail "built .deb lists the share-root README"
+        x399="$p399/extract"; rm -rf "$x399"
+        dpkg-deb -x "$d399" "$x399" 2>/dev/null || true
+        grep -rIlF -- "$e399_canary" "$x399" >/dev/null 2>&1 \
+            && e399 fail "built .deb carries no canary bytes" \
+            || e399 pass
+    fi
+else
+    skip "dpkg-deb absent" "EGL-399 built-.deb artifact check — dpkg-deb not available"
+fi
+
+# Linked docs root: the whole walk is named and skipped; the share-root
+# README/SECURITY/LICENSE are separate installs and still ship, while no
+# docs tree and no dangling doc/docs alias are staged.
+p399r="$p399/kit-docs-root"; rm -rf "$p399r"; mkdir -p "$p399r"
+(cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target .) | tar -xf - -C "$p399r"
+mv "$p399r/docs" "$p399/private-docs"
+printf '%s\n' "$e399_canary" > "$p399/private-docs/root-canary.md"
+ln -s ../private-docs "$p399r/docs"
+DEB399R="$p399r/packaging/build-deb.sh"
+s399r="$p399/stage-docs-root"; rm -rf "$s399r"
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s399r" EGRESSLOCK_DEB_OUT="$p399/docs-root.deb" "$DEB399R" 2>&1)"; rc=$?
+[[ "$rc" == 0 ]] && e399 pass || e399 fail "linked docs root run rc 0 (rc=$rc, out: $o)"
+grep -qxF 'build-deb: skipping doc symlink: docs' <<< "$o" \
+    && e399 pass || e399 fail "docs root symlink named on stderr (out: $o)"
+[[ -f "$s399r/usr/share/egresslock/README.md" \
+   && -f "$s399r/usr/share/egresslock/SECURITY.md" ]] \
+    && e399 pass || e399 fail "share-root files still staged with a linked docs root"
+[[ ! -e "$s399r/usr/share/egresslock/docs" \
+   && ! -L "$s399r/usr/share/egresslock/doc/docs" ]] \
+    && e399 pass || e399 fail "linked docs root stages no docs tree and no dangling alias"
+grep -rIlF -- "$e399_canary" "$s399r" >/dev/null 2>&1 \
+    && e399 fail "linked docs root canary bytes absent from the stage" \
+    || e399 pass
+fi
+section_end egl399
 
 
 # --- EGL-49: .deb other-readable for apt's _apt sandbox (D1) ----------------
@@ -5755,9 +5993,12 @@ for f in DEBIAN/control DEBIAN/postinst DEBIAN/postrm \
          usr/share/egresslock/examples/egl-base/README.md \
          usr/share/egresslock/examples/egl-base/build-egl-base \
          usr/share/egresslock/examples/egl-base/security-floor \
-         usr/share/egresslock/doc/README.md \
-         usr/share/egresslock/doc/docs/quickstart/allow-non-http.md \
-         usr/share/egresslock/doc/docs/setup/install.md \
+         usr/share/egresslock/examples/recipes/agent-container-example/Containerfile \
+         usr/share/egresslock/README.md \
+         usr/share/egresslock/SECURITY.md \
+         usr/share/egresslock/LICENSE \
+         usr/share/egresslock/docs/quickstart/allow-non-http.md \
+         usr/share/egresslock/docs/setup/install.md \
          usr/share/egresslock/apparmor/usr.bin.pasta.local \
          usr/lib/systemd/system/egresslock-verify@.service \
          usr/lib/systemd/system/egresslock-verify@.timer; do
@@ -5785,21 +6026,27 @@ done
 # layout check on the staged artifact.
 [[ ! -e "$p22/stage/usr/share/egresslock/doc/BOARD.md" ]] \
     && a22 pass || a22 fail "deb doc dir excludes BOARD.md (process file)"
-# EGL-556-D3: one docs path on the deb layout. A relative `docs -> doc/docs`
-# alias resolves the pages the messages name and apparmor/README.md's
-# relative link, while every documented doc/ path stays in place.
-if [[ -L "$p22/stage/usr/share/egresslock/docs" \
-      && "$(readlink "$p22/stage/usr/share/egresslock/docs")" == "doc/docs" \
+# EGL-746-D2: one relative-link shape on the deb layout. The real docs
+# tree sits at $share/docs/ (checkout depth); doc/docs -> ../docs keeps
+# the older path resolving for the messages and apparmor/README.md's
+# relative link. doc/README.md is no longer staged.
+if [[ -d "$p22/stage/usr/share/egresslock/docs" \
+      && ! -L "$p22/stage/usr/share/egresslock/docs" \
+      && -L "$p22/stage/usr/share/egresslock/doc/docs" \
+      && "$(readlink "$p22/stage/usr/share/egresslock/doc/docs")" == "../docs" \
+      && -f "$p22/stage/usr/share/egresslock/README.md" \
+      && -f "$p22/stage/usr/share/egresslock/SECURITY.md" \
+      && -f "$p22/stage/usr/share/egresslock/LICENSE" \
       && -f "$p22/stage/usr/share/egresslock/docs/reference/operator-obligations.md" \
       && -f "$p22/stage/usr/share/egresslock/docs/troubleshooting/pasta-apparmor.md" \
       && -f "$p22/stage/usr/share/egresslock/docs/troubleshooting/netns-inspection.md" \
       && -f "$p22/stage/usr/share/egresslock/docs/setup/upgrade.md" \
-      && -f "$p22/stage/usr/share/egresslock/doc/README.md" \
       && -f "$p22/stage/usr/share/egresslock/doc/docs/setup/install.md" \
+      && ! -e "$p22/stage/usr/share/egresslock/doc/README.md" \
       && -e "$p22/stage/usr/share/egresslock/apparmor/../docs/troubleshooting/pasta-apparmor.md" ]]; then
     a22 pass
 else
-    a22 fail "deb docs alias is doc/docs and resolves the shipped pages + apparmor relative link"
+    a22 fail "deb docs tree is docs/ with doc/docs -> ../docs resolving the shipped pages + apparmor relative link"
 fi
 grep -q 'doc/upgrade.md' "$p22/stage/DEBIAN/postinst" \
     && a22 fail "deb postinst still names the nonexistent doc/upgrade.md" \
@@ -6962,40 +7209,65 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_SHARE="$aa22/share" \
     && a22 pass || a22 fail "D1 unapply without enforcement (rc=$rc, out: $o)"
 
 # --- EGL-27: monotonic version stamps (dpkg ordering) ----------------------
-# D1: version = <VERSION_BASE>+git<YYYYMMDDHHMMSS>.<12-char-sha> in BOTH
-# build scripts; the second-resolution UTC stamp is the ordering key, the sha
-# is identification only. EGL-107-D1: the script-shape greps skip on the
-# extracted kit (scripts absent there); the dpkg-ordering pins below stay.
-if [[ "$HAVE_BUILD_DEB" == 1 && "$HAVE_BUILD_TARBALL" == 1 ]]; then
-grep -q "%Y%m%d%H%M%S" "$DEBSH" && grep -q "rev-parse --short=12" "$DEBSH" \
-    && a22 pass || a22 fail "EGL-27 build-deb.sh stamps second-resolution + short12"
-grep -q "%Y%m%d%H%M%S" "$TARSH" && grep -q "rev-parse --short=12" "$TARSH" \
-    && a22 pass || a22 fail "EGL-27 build-tarball.sh stamps second-resolution + short12"
-if ! grep -q "%Y%m%d')." "$DEBSH" && ! grep -q "%Y%m%d')." "$TARSH"; then
-    a22 pass
+# D1 (EGL-714-D7/F5): one shared generator, lib-version.sh, derives the
+# version string for every producer. A dev-line base (`N.N.N~dev`) keeps
+# the `+git<YYYYMMDDHHMMSS>.<12-char-sha>` tail (the UTC second-resolution
+# stamp is the dpkg ordering key, the sha is identification only); a
+# stable base (`N.N.N`) ships bare. The tests call the production
+# function with a static input/output table instead of grepping the
+# producer scripts (maintainer 2026-12-05: "a grep of a script is not a
+# very good test"). EGL-107-D1: the script-shape skip tag is gone — the
+# library ships on every tree.
+LIBV="$TREE_ROOT/lib-version.sh"
+LIBV_OK=0
+if [[ -f "$LIBV" ]]; then
+    LIBV_OK=1
+    # shellcheck source=/dev/null
+    . "$LIBV"
+    for mv_case in \
+        '0.15.0~dev|20260911040000|2b6f0a1c9d3e|0.15.0~dev+git20260911040000.2b6f0a1c9d3e|dev base keeps the +git ordering tail' \
+        '0.15.0|20260911040000|2b6f0a1c9d3e|0.15.0|stable base ships bare' \
+        '0.15.0~dev|20260911040000|2b6f0a1c9d3e-dirty|0.15.0~dev+git20260911040000.2b6f0a1c9d3e-dirty|dirty commit marker' \
+        '0.15.0~dev|20260911040000|unknown|0.15.0~dev+git20260911040000.unknown|unknown commit fallback' \
+        '0.15.0-dev|20260911040000|2b6f0a1c9d3e||dash separator rejected' \
+        '0.15.0~rc1|20260911040000|2b6f0a1c9d3e||unknown tilde marker rejected' \
+        '0.15.0~dev|2026091104000|2b6f0a1c9d3e||13-digit stamp rejected' \
+        '0.15.0~dev|20260911040000|2b6f0a1c9d3||11-char commit rejected' \
+        '0.15.0~dev|20260911040000|2b6f0a1c9d3g||non-hex commit rejected'
+    do
+        IFS='|' read -r mv_base mv_stamp mv_commit mv_want mv_desc <<< "$mv_case"
+        if mv_got="$(make_version "$mv_base" "$mv_stamp" "$mv_commit")"; then
+            [[ -n "$mv_want" && "$mv_got" == "$mv_want" ]] \
+                && a22 pass \
+                || a22 fail "EGL-714-F5 make_version: $mv_desc ('$mv_base' -> '$mv_got', want '${mv_want:-failure}')"
+        else
+            [[ -z "$mv_want" ]] && a22 pass \
+                || a22 fail "EGL-714-F5 make_version: $mv_desc ('$mv_base' failed, want '$mv_want')"
+        fi
+    done
+    [[ "$(version_stamp)" =~ ^[0-9]{14}$ ]] \
+        && a22 pass || a22 fail "EGL-714-F5 version_stamp is not 14 UTC digits"
 else
-    a22 fail "EGL-27 old date-only stamp still present"
-fi
-else
-    skip "$PKG_SKIP_TAG" "EGL-27 build-script stamp-shape greps — packaging/build-*.sh are not on this tree (extracted kit)"
+    skip "lib-version.sh absent" "EGL-714-F5 version generator is not on this tree"
 fi
 
 # The point of the fix: two stamps from the NEW scheme, second timestamp
 # later, must always compare lt — including the same-day rebuild case
 # that DOWNGRADED under the old hex-suffix scheme. Synthetic shas are
 # chosen so the OLD scheme's lexical order is inverted (2... < e...) to
-# pin the regression. EGL-72-D4: both literals carry the 0.1.0 base
-# (the synthetic pair pins same-base timestamp monotonicity).
-v27_older="0.1.0+git20260911040000.2b6f0a1c9d3e"
-v27_newer="0.1.0+git20260911045959.e05db24d86f0"
+# pin the regression. EGL-72-D4/EGL-714: both literals carry the 0.1.0
+# dev base (the synthetic pair pins same-base timestamp monotonicity).
+v27_older="0.1.0~dev+git20260911040000.2b6f0a1c9d3e"
+v27_newer="0.1.0~dev+git20260911045959.e05db24d86f0"
 # EGL-342-D6: derive the previous release base from VERSION_BASE. The
-# cycle marker `<X.Y.Z>-dev` (EGL-342-D1) is the ONLY accepted suffix and
-# is stripped before the anchored N.N.N match; any other suffix (e.g.
-# `-dirty`) or a below-floor base (0.0.x) returns nonzero (fail closed).
+# cycle marker `~dev` (EGL-714 option B: Debian's pre-release separator)
+# is the ONLY accepted suffix and is stripped before the anchored N.N.N
+# match; any other suffix (e.g. `-dev`, `-dirty`) or a below-floor base
+# (0.0.x) returns nonzero (fail closed).
 e273_prev_base() { # <base> -> previous base on stdout; rc 1 = cannot derive
     local raw="${1-}" core=""
     case "$raw" in
-        *-dev) core="${raw%-dev}" ;;
+        *~dev) core="${raw%~dev}" ;;
         *)     core="$raw" ;;
     esac
     [[ "$core" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
@@ -7017,24 +7289,26 @@ if command -v dpkg >/dev/null 2>&1; then
     # bump alone (same timestamp, same sha — worst case) must still
     # compare as an upgrade; a release bump needs no test edit
     # (replaces the per-release literal pairs, EGL-72-D4 .. EGL-242-D8).
-    # EGL-342-D6: the cycle marker `-dev` is stripped before the anchored
-    # N.N.N match; every other suffix still fails closed.
+    # EGL-342-D6/EGL-714: the `~dev` marker is stripped before the
+    # anchored N.N.N match; every other suffix still fails closed.
     e273_base="$(tr -d ' \t\n' < "$TREE_ROOT/VERSION_BASE" 2>/dev/null || true)"
     e273_prev="$(e273_prev_base "$e273_base" 2>/dev/null || true)"
     if [[ -z "$e273_prev" ]]; then
-        a22 fail "EGL-273 cross-base check: cannot derive a previous base from VERSION_BASE '$e273_base' (EGL-164-D1 N.N.N shape, optional -dev marker)"
-    elif dpkg --compare-versions "${e273_prev}+git20260924192516.76f1e51d345a" \
+        a22 fail "EGL-273 cross-base check: cannot derive a previous base from VERSION_BASE '$e273_base' (EGL-164-D1 N.N.N shape, optional ~dev marker)"
+    elif dpkg --compare-versions "${e273_prev}~dev+git20260924192516.76f1e51d345a" \
             lt "${e273_base}+git20260924192516.76f1e51d345a"; then
         a22 pass
     else
         a22 fail "EGL-273 derived cross-base stamp not an upgrade under dpkg ordering ($e273_prev -> $e273_base)"
     fi
     # EGL-342-D6: derivation accept/reject matrix — the bare base and the
-    # chosen `-dev` marker derive minor-1; `-dirty`/unknown suffixes and a
-    # below-floor base (no previous base exists) fail closed.
+    # chosen `~dev` marker derive minor-1; `-dev`/`-dirty`/unknown
+    # suffixes and a below-floor base (no previous base exists) fail
+    # closed.
     for e273_case in \
         '0.9.0|0.8.0|bare N.N.N accepted' \
-        '0.9.0-dev|0.8.0|-dev marker stripped' \
+        '0.9.0~dev|0.8.0|~dev marker stripped' \
+        '0.9.0-dev||dash separator fails closed' \
         '0.8.0-dirty||-dirty fails closed' \
         '0.9.0-rc1||unknown suffix fails closed' \
         '0.0.1||prev floor fails closed'
@@ -7049,6 +7323,37 @@ if command -v dpkg >/dev/null 2>&1; then
                 || a22 fail "EGL-342 derivation: $e273_desc ('$e273_in' failed, want '$e273_want')"
         fi
     done
+    # EGL-714-D7: derive the ordering strings from the production
+    # generator (not literals). A dev artifact (`N.X.Y~dev+git…`) must
+    # sort below its stable release (`N.X.Y`), dev stamps must be
+    # monotonic, and stable N must sort below dev N+1. The `~` marker is
+    # the ordering fix: the bare dev base already sorts below the bare
+    # release (unlike `-dev`, a Debian revision).
+    if (( LIBV_OK )); then
+        d7_dev_early="$(make_version '0.15.0~dev' '20260101000000' 'aaaaaaaaaaaa')"
+        d7_dev_late="$(make_version '0.15.0~dev' '20260102000000' 'bbbbbbbbbbbb')"
+        d7_stable="$(make_version '0.15.0' '20260102000000' 'bbbbbbbbbbbb')"
+        d7_next_dev="$(make_version '0.16.0~dev' '20260103000000' 'cccccccccccc')"
+        for d7_case in \
+            "${d7_dev_early}|lt|${d7_stable}|dev artifact sorts below the stable bare base" \
+            "${d7_dev_early}|lt|${d7_dev_late}|dev stamps monotonic" \
+            "${d7_stable}|lt|${d7_next_dev}|stable N sorts below dev N+1"
+        do
+            IFS='|' read -r d7_a d7_op d7_b d7_desc <<< "$d7_case"
+            if dpkg --compare-versions "$d7_a" "$d7_op" "$d7_b"; then
+                a22 pass
+            else
+                a22 fail "EGL-714-D7 ordering: $d7_desc ($d7_a not $d7_op $d7_b)"
+            fi
+        done
+        if dpkg --compare-versions "0.15.0~dev" lt "0.15.0"; then
+            a22 pass
+        else
+            a22 fail "EGL-714-D7: bare 0.15.0~dev no longer sorts below bare 0.15.0 — the ~ separator is the ordering fix"
+        fi
+    else
+        skip "lib-version.sh absent" "EGL-714-D7 generator-derived ordering pins — lib-version.sh is not on this tree"
+    fi
 else
     skip "dpkg absent" "EGL-27 dpkg not available; skipping compare-versions assert"
 fi
@@ -7079,15 +7384,17 @@ else
         a22 fail "EGL-164 VERSION_BASE missing/empty at $TREE_ROOT/VERSION_BASE — derived live-base pin cannot run"
         base164="IMPOSSIBLE_BASE_EGL_164"   # never matches; downstream assert stays fail-closed
     fi
-    # EGL-164-D1 / EGL-342-D7: the base is N.N.N, optionally carrying the
-    # `-dev` cycle marker — escape only '.'. Inside double quotes
-    # \\+ / \\. yield \+ / \. in the ERE — byte-identical to the old
-    # hardcoded literal (the EGL-188-D8 shape); a maintainer-written base
-    # could only widen the match (in-repo, reviewed file; accepted,
-    # EGL-164-D1). The derived regex already matches a marked base
-    # (e.g. `0.9.0-dev\+git…`), so no code change is needed here.
-    re164="$(printf '%s' "$base164" | sed 's/\./\\./g')\\+git[0-9]{14}\\.[0-9a-f]{12}(-dirty)?"
-    v27_real="$(grep -oE "$re164" "$b27/log" | head -1)"
+    # EGL-164-D1 / EGL-342-D7 / EGL-714-D7: the base is N.N.N, optionally
+    # carrying the `~dev` cycle marker — escape only '.'. A dev-line
+    # build must carry the `+git` ordering tail; a stable cut ships the
+    # bare base. A maintainer-written base could only widen the match
+    # (in-repo, reviewed file; accepted, EGL-164-D1).
+    if [[ "$base164" == *"~dev" ]]; then
+        re164="$(printf '%s' "$base164" | sed 's/\./\\./g')\\+git[0-9]{14}\\.[0-9a-f]{12}(-dirty)?"
+    else
+        re164="$(printf '%s' "$base164" | sed 's/\./\\./g')"
+    fi
+    v27_real="$(grep -oE "\(version ${re164}\)" "$b27/log" | head -1 | sed 's/^(version //; s/)$//')"
     [[ "$t27_rc" == 0 && -f "$b27/k.tgz" && -n "$v27_real" ]] \
         && a22 pass || a22 fail "EGL-27 tarball build stamps new scheme (rc=$t27_rc, log: $(cat "$b27/log"))"
 fi
@@ -7827,8 +8134,11 @@ e434_sel_ns_run() { # <root> <hook-var> <hook-value> <prefix>
 #    test-only hooks. Each no-flag leg proves the hook is ignored (the
 #    run reaches the prefix copy using the production path); each flag-on
 #    leg proves the hook is live (the completeness check or a host-leftover
-#    refusal fires). The real-root success path is VM
-#    A-kit-path-hooks-root.
+#    refusal fires). The no-flag legs run namespace-bound (EGL-524-D3;
+#    EGL-744-F3 adds UNIT_SRC): the co-install guards now run ahead of the
+#    copy, so a host that already carries a kit or the .deb would refuse
+#    before <prefix>/egresslock exists and red a correct proof. The
+#    real-root success path is VM A-kit-path-hooks-root.
 e434sel="$e434d/selectors"; rm -rf "$e434sel"
 mkdir -p "$e434sel/decoy-systemd" "$e434sel/ub" "$e434sel/libdir"
 mkdir -p "$e434sel/opt-src-neg" "$e434sel/opt-src-pos" \
@@ -7836,12 +8146,16 @@ mkdir -p "$e434sel/opt-src-neg" "$e434sel/opt-src-pos" \
          "$e434sel/opt-deb-neg" "$e434sel/opt-deb-pos"
 # Decoy UNIT_SRC: service only, no timer -> incomplete tree.
 : > "$e434sel/decoy-systemd/egresslock-verify@.service"
-e434o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT PATH="$e434_fakeroot:$PATH" \
-    EGRESSLOCK_UNIT_SRC="$e434sel/decoy-systemd" \
-    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-src-neg" 2>&1)"; e434rc=$?
-[[ -f "$e434sel/opt-src-neg/egresslock" && "$e434o" != *"incomplete kit tree"* \
-    && "$e434o" != *"$e434sel/decoy-systemd"* ]] \
-    && e434 pass || e434 fail "install ignores UNIT_SRC without the flag (rc=$e434rc, out: $e434o)"
+if e434_sel_ns_available; then
+    e434_sel_ns_prepare "$e434sel/ns-src" "$e434sel/opt-src-neg"
+    e434_sel_ns_run "$e434sel/ns-src" EGRESSLOCK_UNIT_SRC "$e434sel/decoy-systemd" "$e434sel/opt-src-neg"
+    [[ -f "$e434sel/opt-src-neg/egresslock" \
+        && "$e434_sel_out" != *"incomplete kit tree"* \
+        && "$e434_sel_out" != *"$e434sel/decoy-systemd"* ]] \
+        && e434 pass || e434 fail "install ignores UNIT_SRC without the flag (rc=$e434_sel_rc, out: $e434_sel_out)"
+else
+    skip "namespace-unavailable" "UNIT_SRC no-flag selector leg skipped: unshare -rm or bind mount unavailable"
+fi
 e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_UNIT_SRC="$e434sel/decoy-systemd" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-src-pos" 2>&1)"; e434rc=$?
@@ -7869,8 +8183,9 @@ e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_UB_BIN="$e434sel/ub/egresslock" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-ub-pos" 2>&1)"; e434rc=$?
 [[ "$e434rc" == 1 \
-    && "$e434o" == *"$e434sel/ub/egresslock exists and is not an egresslock kit PATH"* ]] \
-    && e434 pass || e434 fail "install honors UB_BIN with the flag (deb-shape refusal; rc=$e434rc, out: $e434o)"
+    && "$e434o" == *"$e434sel/ub/egresslock exists and is not an egresslock kit PATH"* \
+    && -z "$(ls -A "$e434sel/opt-ub-pos")" ]] \
+    && e434 pass || e434 fail "install honors UB_BIN with the flag (deb-shape refusal, prefix untouched; rc=$e434rc, out: $e434o)"
 # DEB_LIBDIR: a VERSION marker at the probe path refuses with the flag.
 # Same namespace-bound no-flag leg (EGL-524-D3): a production libdir
 # leftover is a legitimate host shape, not a hook leak.
@@ -7889,8 +8204,9 @@ e434o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e434_fakeroot:$PATH" \
     EGRESSLOCK_DEB_LIBDIR="$e434sel/libdir" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e434sel/opt-deb-pos" 2>&1)"; e434rc=$?
 [[ "$e434rc" == 1 \
-    && "$e434o" == *"an egresslock .deb kit exists at $e434sel/libdir"* ]] \
-    && e434 pass || e434 fail "install honors DEB_LIBDIR with the flag (libdir refusal; rc=$e434rc, out: $e434o)"
+    && "$e434o" == *"an egresslock .deb kit exists at $e434sel/libdir"* \
+    && -z "$(ls -A "$e434sel/opt-deb-pos")" ]] \
+    && e434 pass || e434 fail "install honors DEB_LIBDIR with the flag (libdir refusal, prefix untouched; rc=$e434rc, out: $e434o)"
 section_end egl434
 
 # --- ARC-72: pasta profile resolution (distro-dependent names) -------------
@@ -9228,8 +9544,9 @@ else
 fi
 
 # D3: install-kit refuses a deb-libdir kit (EGRESSLOCK_DEB_LIBDIR/VERSION
-# present, no dpkg-query needed) rc 1, and writes NO units and NO PATH
-# wrappers (the refusal sits in the wrapper stage, before section 2).
+# present, no dpkg-query needed) rc 1, and writes NO prefix (the guard
+# phase runs before the fence/copy; EGL-744), NO units, and NO PATH
+# wrappers (the refusal precedes section 2 and the wrapper writes).
 e83d="$e83/libdir"; mkdir -p "$e83d/libdir" "$e83d/units" "$e83d/wbin" "$e83d/wsbin"
 : > "$e83d/libdir/VERSION"
 e83o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e83d/units" \
@@ -9238,9 +9555,10 @@ e83o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e83d/units" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e83d/opt" 2>&1)"; e83_rc=$?
 [[ "$e83_rc" == 1 && "$e83o" == *'apt remove egresslock'* \
     && "$e83o" == *'rm -r'* \
+    && ! -e "$e83d/opt" \
     && ! -e "$e83d/units/egresslock-verify@.service" \
     && ! -e "$e83d/wbin/egresslock" && ! -e "$e83d/wsbin/egresslock-setup" ]] \
-    && e83 pass || e83 fail "deb-libdir kit refuses install-kit rc 1 (rc=$e83_rc, out: $e83o)"
+    && e83 pass || e83 fail "deb-libdir kit refuses install-kit rc 1, prefix untouched (rc=$e83_rc, out: $e83o)"
 
 section_end egl83
 
@@ -9273,6 +9591,7 @@ e102o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e102d/units" 
 # hand-maintained copies that grew one entry per release.
 e102_manifest=(
     install-kit.sh
+    README.md SECURITY.md LICENSE
     gateway/Containerfile gateway/entrypoint.sh gateway/squid.conf
     gateway/security-floor
     apparmor/usr.bin.pasta.local apparmor/README.md
@@ -11947,6 +12266,7 @@ results_emit egl463
 results_emit egl258
 results_emit egl43
 results_emit egl420
+results_emit egl399
 results_emit egl49
 results_emit arc18
 results_emit egl328

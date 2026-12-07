@@ -930,6 +930,114 @@ fn engine_doctor_prints_rows_and_keeps_workloads_opt_in() {
     cleanup(&dir);
 }
 
+/// EGL-720: pin the advisory `rootless_network_helpers` row through the
+/// shipped binary, with `PATH` seeded hermetically per leg — the Bash
+/// battery can only substring-match the positive shapes and cannot
+/// assert `none found` without reading the host `PATH` (EGL-80-L4).
+/// The five legs run independently and report together, so a one-leg
+/// mutation (order, executability) names exactly that leg while a
+/// row-wide mutation (rename, delete) reds all five.
+#[test]
+fn engine_doctor_pins_the_rootless_helpers_row_byte_exact() {
+    non_root_test!();
+    let dir = applet_dir();
+    let home = scratch("doctor-helpers-home");
+
+    // The whole line, including its trailing newline: `split_inclusive`
+    // keeps every row's newline, so a prefix or suffix on the same line
+    // cannot satisfy the equality.
+    fn check_helper_row(stdout: &str, expected: &str, tag: &str) -> Result<(), String> {
+        const PREFIX: &str = "rootless_network_helpers:";
+        if stdout.matches(PREFIX).count() != 1 {
+            return Err(format!(
+                "{tag}: advisory row must appear exactly once: {stdout:?}"
+            ));
+        }
+        let row = format!("{PREFIX} {expected}\n");
+        if !stdout.split_inclusive('\n').any(|line| line == row) {
+            return Err(format!(
+                "{tag}: expected complete line {row:?} in {stdout:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    let doctor_stdout = |bin: &Path, tag: &str| -> Result<String, String> {
+        let mut cmd = spawn(&dir, "egresslock", &["doctor"]);
+        cmd.env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .env("ARCMOCK_PASSWD_HOME", &home)
+            .env("PATH", bin);
+        let (code, stdout, stderr) = run(cmd);
+        if code != 1 {
+            return Err(format!(
+                "{tag}: missing required tools are rc 1, got {code}: {stdout:?} {stderr:?}"
+            ));
+        }
+        if !stderr.is_empty() {
+            return Err(format!("{tag}: unexpected stderr: {stderr:?}"));
+        }
+        if stdout.contains("network_backend:") {
+            return Err(format!(
+                "{tag}: no row may claim a single backend: {stdout:?}"
+            ));
+        }
+        Ok(stdout)
+    };
+
+    struct Leg {
+        tag: &'static str,
+        helpers: &'static [(&'static str, u32)],
+        expected: &'static str,
+    }
+    let legs = [
+        Leg {
+            tag: "none",
+            helpers: &[],
+            expected: "none found",
+        },
+        Leg {
+            tag: "pasta",
+            helpers: &[("pasta", 0o755)],
+            expected: "pasta",
+        },
+        Leg {
+            tag: "slirp4netns",
+            helpers: &[("slirp4netns", 0o755)],
+            expected: "slirp4netns",
+        },
+        Leg {
+            tag: "both",
+            helpers: &[("pasta", 0o755), ("slirp4netns", 0o755)],
+            expected: "pasta, slirp4netns",
+        },
+        Leg {
+            tag: "not-exec",
+            helpers: &[("pasta", 0o644)],
+            expected: "none found",
+        },
+    ];
+    let mut failures = Vec::new();
+    for leg in legs {
+        let bin = scratch(&format!("doctor-helpers-{}", leg.tag));
+        for &(name, mode) in leg.helpers {
+            let path = bin.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").expect("write helper");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod helper");
+        }
+        if let Err(failure) = doctor_stdout(&bin, leg.tag)
+            .and_then(|stdout| check_helper_row(&stdout, leg.expected, leg.tag))
+        {
+            failures.push(failure);
+        }
+        cleanup(&bin);
+    }
+    cleanup(&home);
+    cleanup(&dir);
+    assert!(failures.is_empty(), "legs red:\n{}", failures.join("\n"));
+}
+
 fn build_gateway_kit(tag: &str, pin: char) -> PathBuf {
     let kit = scratch(tag);
     let binary = env!("CARGO_BIN_EXE_egresslock");
@@ -1505,6 +1613,349 @@ fn diagnostics_are_searchable_error_lines() {
     cleanup(&dir);
 }
 
+// ------------------------------------------------------------------
+// EGL-707: signal-time ensure disclosures + recovery contract
+// ------------------------------------------------------------------
+
+/// An ensure mock runtime that answers the pre-swap flow and blocks at
+/// `EGL707_BLOCK`: `anchor` blocks the anchor's `podman run` (after
+/// ownership is marked), `pin` blocks the post-swap chain readback
+/// (after the nft swap, before the `.pins` commit).
+fn ensure_podman(dir: &Path) {
+    write_script(
+        &dir.join("podman"),
+        r#"if [ "$1" = unshare ]; then
+    if [ "$3" = ip ]; then echo "podman9 UP 02:00:00:00:00:09"; exit 0; fi
+    case "$4" in
+        -f) : > "$EGL_MOCK_SWAP"; exit 0 ;;
+        list)
+            if [ -e "$EGL_MOCK_SWAP" ]; then
+                if [ "$EGL707_BLOCK" = pin ]; then
+                    : > "$EGL_MOCK_MARKER"
+                    /bin/sleep 10 </dev/null >/dev/null 2>&1
+                    exit 0
+                fi
+                printf '%s\n' \
+                    'table inet egresslock {' \
+                    'chain p_main {' \
+                    'type filter hook forward priority -150; policy accept;' \
+                    'ip saddr 10.100.0.0/24 iifname "podman9" ip daddr 192.0.2.10 tcp dport 443 counter accept' \
+                    '}' \
+                    '}'
+                exit 0
+            fi
+            echo "Error: No such file or directory" >&2
+            exit 1
+            ;;
+        *) exit 0 ;;
+    esac
+fi
+if [ "$1" = network ]; then
+    if [ "$2" = inspect ] && [ "$3" = --format ]; then echo "podman9"; exit 0; fi
+    if [ "$2" = inspect ]; then exit 1; fi
+    exit 0
+fi
+if [ "$1" = ps ]; then
+    if [ -e "$EGL_MOCK_ANCHOR" ]; then echo "egresslock-anchor-main"; fi
+    exit 0
+fi
+if [ "$1" = exec ]; then
+    printf 'CapEff:\t0000000000000000\nNoNewPrivs:\t1\n'
+    exit 0
+fi
+if [ "$1" = run ] && [ "$4" = egresslock-anchor-main ]; then
+    : > "$EGL_MOCK_ANCHOR"
+    if [ "$EGL707_BLOCK" = anchor ]; then
+        : > "$EGL_MOCK_MARKER"
+        /bin/sleep 10 </dev/null >/dev/null 2>&1
+    fi
+    exit 0
+fi
+if [ "$1" = run ] && [ "$4" = egresslock-gateway-main ]; then
+    : > "$EGL_MOCK_GATEWAY"
+    if [ "$EGL707_BLOCK" = gateway ]; then
+        : > "$EGL_MOCK_MARKER"
+        /bin/sleep 10 </dev/null >/dev/null 2>&1
+    fi
+    exit 0
+fi
+exit 0
+"#,
+    );
+    write_script(&dir.join("nft"), "exit 0\n");
+}
+
+fn ensure_signal_fixture(
+    tag: &str,
+) -> (
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = scratch(tag);
+    let confdir = home.join(".config/egresslock");
+    std::fs::create_dir_all(&confdir).unwrap();
+    std::fs::write(
+        confdir.join("main.conf"),
+        "profile main 10.100.0.0/24\n    rule allow-host example.test:443\n    \
+         gateway 10.100.0.2 3128 main-allowlist\n",
+    )
+    .unwrap();
+    let allowlist = confdir.join("main-allowlist");
+    std::fs::write(&allowlist, b"example.test\n").unwrap();
+    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let shim = home.join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    ensure_podman(&shim);
+    let marker = home.join("blocked");
+    let swap = home.join("swapped");
+    let anchor = home.join("anchor-running");
+    let gateway = home.join("gateway-running");
+    let dir = applet_dir();
+    (dir, home, shim, marker, swap, anchor, gateway)
+}
+
+fn assert_ensure_signal_discloses(tag: &str, sig: i32, block: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let (dir, home, shim, marker, swap, anchor, gateway) = ensure_signal_fixture(tag);
+    let nft = shim.join("nft");
+    let mut cmd = kit_engine(&dir, &home, &shim, &["ensure", "main"]);
+    cmd.env("EGL_MOCK_MARKER", &marker)
+        .env("EGL_MOCK_SWAP", &swap)
+        .env("EGL_MOCK_ANCHOR", &anchor)
+        .env("EGL_MOCK_GATEWAY", &gateway)
+        .env("EGL707_BLOCK", block)
+        .env("NFT_BIN", &nft)
+        .env("ARCMOCK_DNS_BASE", "example.test=192.0.2.10")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn ensure");
+    wait_for_marker(&marker, &mut child);
+    signal_pid(child.id(), sig);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(
+        output.status.signal(),
+        Some(sig),
+        "WIFSIGNALED({sig}) preserved: {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    match block {
+        "anchor" => {
+            assert!(
+                stderr.contains(
+                    "ensure: a signal stopped this run — container 'egresslock-anchor-main' \
+                     (started or replaced by this run) may still be running; next action: \
+                     re-run egresslock ensure main to converge the profile"
+                ),
+                "the owned-container signal line: {stderr}"
+            );
+            assert!(
+                !stderr.contains("removed container"),
+                "the signal handler performs no removal and claims none: {stderr}"
+            );
+            // EGL-707 R-EGL-707-2 F1: the anchor window precedes the
+            // `nft -f` swap, so the pin line must stay silent.
+            assert!(
+                !stderr.contains("ensure: this run applied new firewall rules"),
+                "the pre-swap anchor window must not claim an applied swap: {stderr}"
+            );
+        }
+        "gateway" => {
+            assert!(
+                stderr.contains(
+                    "ensure: a signal stopped this run — container 'egresslock-gateway-main' \
+                     (started or replaced by this run) may still be running; next action: \
+                     re-run egresslock ensure main to converge the profile"
+                ),
+                "the gateway-owned signal line: {stderr}"
+            );
+            assert!(
+                !stderr.contains("removed container"),
+                "the signal handler performs no removal and claims none: {stderr}"
+            );
+            // EGL-707 F6: the gateway window begins after the `.pins`
+            // commit, so the pin-record disclosure is already disarmed
+            // and must stay silent here.
+            assert!(
+                !stderr.contains("ensure: this run applied new firewall rules"),
+                "the post-`.pins` gateway window must not claim an uncommitted pin: {stderr}"
+            );
+        }
+        "pin" => {
+            assert!(
+                stderr.contains(
+                    "ensure: this run applied new firewall rules for profile 'main' but was \
+                     stopped by a signal before it updated the pin record"
+                ),
+                "the post-swap/pre-pin signal line: {stderr}"
+            );
+            assert!(
+                stderr.contains("state: not probed (the run was stopped before it could check)"),
+                "the handler never claims a probe: {stderr}"
+            );
+            assert!(
+                stderr.contains("next action: re-run egresslock ensure main"),
+                "the plain pin line carries the recovery action: {stderr}"
+            );
+        }
+        other => panic!("unknown block point {other}"),
+    }
+
+    cleanup(&dir);
+    cleanup(&home);
+}
+
+#[test]
+fn ensure_sigterm_names_the_owned_container_and_reraises() {
+    non_root_test!();
+    assert_ensure_signal_discloses("sigterm-anchor", 15, "anchor");
+}
+
+#[test]
+fn ensure_sigint_names_the_owned_container_and_reraises() {
+    non_root_test!();
+    assert_ensure_signal_discloses("sigint-anchor", 2, "anchor");
+}
+
+#[test]
+fn ensure_sighup_names_the_owned_container_and_reraises() {
+    non_root_test!();
+    // EGL-707 R-EGL-707-2 F2: the cards/docs claim all four tracked
+    // signals, so the two not covered above get their own legs.
+    assert_ensure_signal_discloses("sighup-anchor", 1, "anchor");
+}
+
+#[test]
+fn ensure_sigquit_names_the_owned_container_and_reraises() {
+    non_root_test!();
+    assert_ensure_signal_discloses("sigquit-anchor", 3, "anchor");
+}
+
+#[test]
+fn ensure_sigterm_names_the_owned_gateway_and_reraises() {
+    non_root_test!();
+    // The gateway is the second owned name; its line must appear when
+    // a signal lands inside the gateway's `podman run` window.
+    assert_ensure_signal_discloses("sigterm-gateway", 15, "gateway");
+}
+
+#[test]
+fn ensure_sigterm_in_the_pin_window_names_the_uncommitted_pin_state() {
+    non_root_test!();
+    assert_ensure_signal_discloses("sigterm-pin", 15, "pin");
+}
+
+/// A proxy `disallow` fixture whose re-ensure reaches the post-swap /
+/// pre-pin window with the lane armed: the profile has a direct rule
+/// (so the post-swap chain readback is the blocking step) and an
+/// allowlist entry the disallow can remove.
+fn lane_pin_signal_fixture(
+    tag: &str,
+) -> (
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = scratch(tag);
+    let confdir = home.join(".config/egresslock");
+    std::fs::create_dir_all(&confdir).unwrap();
+    std::fs::write(
+        confdir.join("main.conf"),
+        "profile main 10.100.0.0/24\n    rule allow-host example.test:443\n    \
+         gateway 10.100.0.2 3128 main-allowlist\n",
+    )
+    .unwrap();
+    let allowlist = confdir.join("main-allowlist");
+    std::fs::write(&allowlist, b"example.test\nkeep.test\n").unwrap();
+    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let shim = home.join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    ensure_podman(&shim);
+    let marker = home.join("blocked");
+    let swap = home.join("swapped");
+    let anchor = home.join("anchor-running");
+    let gateway = home.join("gateway-running");
+    let dir = applet_dir();
+    (dir, home, shim, marker, swap, anchor, gateway)
+}
+
+#[test]
+fn ensure_lane_pin_window_uses_the_in_lane_line() {
+    use std::os::unix::process::ExitStatusExt;
+
+    // EGL-707 R-EGL-707-2 F2: the in-lane pin variant (the lane's own
+    // recovery instructions lead, so the next-action tail is dropped)
+    // exercised end-to-end through a proxy `disallow` re-ensure.
+    let (dir, home, shim, marker, swap, anchor, gateway) = lane_pin_signal_fixture("lane-pin");
+    let nft = shim.join("nft");
+    let mut cmd = kit_engine(&dir, &home, &shim, &["disallow", "main", "keep.test"]);
+    cmd.env("EGL_MOCK_MARKER", &marker)
+        .env("EGL_MOCK_SWAP", &swap)
+        .env("EGL_MOCK_ANCHOR", &anchor)
+        .env("EGL_MOCK_GATEWAY", &gateway)
+        .env("EGL707_BLOCK", "pin")
+        .env("NFT_BIN", &nft)
+        .env("ARCMOCK_DNS_BASE", "example.test=192.0.2.10")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn disallow");
+    wait_for_marker(&marker, &mut child);
+    signal_pid(child.id(), 15);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(
+        output.status.signal(),
+        Some(15),
+        "WIFSIGNALED(15) preserved: {:?}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let pin_line = stderr
+        .lines()
+        .find(|line| line.starts_with("ensure: this run applied new firewall rules"))
+        .unwrap_or_else(|| panic!("the post-swap/pre-pin signal line: {stderr}"));
+    assert!(
+        pin_line.contains("state: not probed (the run was stopped before it could check)"),
+        "the handler never claims a probe: {pin_line}"
+    );
+    assert!(
+        pin_line.contains("or the profile has no allow-hosts"),
+        "the in-lane line keeps the honesty tail: {pin_line}"
+    );
+    assert!(
+        !pin_line.contains("next action"),
+        "the in-lane variant drops the next-action tail: {pin_line}"
+    );
+    assert!(
+        stderr.contains(
+            "disallow: nothing was revoked — the reinstall failed before the new \
+                         allowlist was applied and the allowlist was put back"
+        ),
+        "the lane's own restore disclosure leads: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(home.join(".config/egresslock/main-allowlist")).unwrap(),
+        b"example.test\nkeep.test\n",
+        "the signal handler restores the disallow pre-image"
+    );
+
+    cleanup(&dir);
+    cleanup(&home);
+}
+
 // Keep the unused-import lint quiet for OsString (used implicitly by
 // Command envs on some toolchains).
 #[allow(dead_code)]
@@ -1607,7 +2058,18 @@ fn spawn_disallow_direct(
     shim: &Path,
     marker: &Path,
 ) -> std::process::Child {
-    let mut cmd = kit_engine(dir, home, shim, &["disallow", "main", "example.test"]);
+    // `ulimit -c 0` keeps a deliberately-induced fatal signal from
+    // writing a host core file (TESTING.md "Induced deaths are
+    // non-coring"); `exec` keeps the observed pid the engine's.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("ulimit -c 0; exec \"$0\" \"$@\"")
+        .arg(dir.join("egresslock"))
+        .args(["disallow", "main", "example.test"])
+        .env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", home)
+        .env("PATH", shim);
     cmd.env("EGL_MOCK_MARKER", marker)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1637,8 +2099,9 @@ fn assert_disallow_restored(tag: &str, sig: i32) {
     assert_eq!(
         output.status.signal(),
         Some(sig),
-        "WIFSIGNALED({sig}) preserved: {:?}",
-        output.status
+        "WIFSIGNALED({sig}) preserved: {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         std::fs::read(&allowlist).unwrap(),
@@ -1682,6 +2145,107 @@ fn disallow_sigterm_restores_the_preimage_and_reraises() {
 fn disallow_sigint_restores_the_preimage_and_reraises() {
     non_root_test!();
     assert_disallow_restored("sigint", 2);
+}
+
+/// EGL-742 D1/R1: every tracked signal that can kill the run restores
+/// the disallow pre-image, discloses the S-P line, leaves no
+/// stage/backup, and still dies by the signal (`128 + sig`). The list
+/// is deliberately literal rather than the production table: deleting
+/// a `TRACKED_SIGNALS` row must redden its leg, which a loop over that
+/// table could not do. `SIGPIPE` (Rust runtime ignore) and `SIGXFSZ`
+/// (`ignore_sigxfsz`, the frozen `trap '' XFSZ`) are the two preserved
+/// ignores; their own leg pins that divergence (D4).
+#[test]
+fn disallow_restores_the_preimage_for_every_tracked_signal() {
+    non_root_test!();
+    // EGL-742 F2: `ulimit -c 0` does not suppress a piped
+    // core_pattern (`TESTING.md`); on such a host, skip only the
+    // signals whose default disposition dumps core (SIGQUIT included)
+    // rather than spamming the host's core collector. Every non-core
+    // tracked signal still proves the handler.
+    let piped_core = std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+        .map(|pattern| pattern.trim_start().starts_with('|'))
+        .unwrap_or(false);
+    let core_default = [
+        "quit", "ill", "trap", "abrt", "bus", "fpe", "segv", "xcpu", "sys",
+    ];
+    let mut executed = 0;
+    for (name, sig) in [
+        ("hup", 1),
+        ("int", 2),
+        ("quit", 3),
+        ("ill", 4),
+        ("trap", 5),
+        ("abrt", 6),
+        ("bus", 7),
+        ("fpe", 8),
+        ("usr1", 10),
+        ("segv", 11),
+        ("usr2", 12),
+        ("alrm", 14),
+        ("term", 15),
+        ("xcpu", 24),
+        ("vtalrm", 26),
+        ("sys", 31),
+    ] {
+        if piped_core && core_default.contains(&name) {
+            eprintln!(
+                "skip: SIG{sig} has a core-dumping default and this host pipes cores \
+                 (/proc/sys/kernel/core_pattern starts with '|')"
+            );
+            continue;
+        }
+        assert_disallow_restored(&format!("tracked-{name}"), sig);
+        executed += 1;
+    }
+    assert_eq!(
+        executed,
+        if piped_core { 7 } else { 16 },
+        "the non-core tracked signals must still run on a core-piping host"
+    );
+}
+
+/// EGL-742 D4: two tracked Tier-B signals stay ignored by design, so
+/// the install must not claim them. `SIGPIPE` is the Rust runtime's
+/// ignore; `SIGXFSZ` is `ignore_sigxfsz` (the frozen `trap '' XFSZ`,
+/// which turns an oversized staged write into `EFBIG`). A broken pipe
+/// and an XFSZ stay the normal error path instead of the frozen
+/// engine's cleanup-then-death; a later tracked signal still unwinds.
+#[test]
+fn disallow_preserved_ignores_stay_ignored_and_a_later_signal_unwinds() {
+    non_root_test!();
+    use std::os::unix::process::ExitStatusExt;
+
+    let (dir, home, confdir, marker, shim) = disallow_signal_fixture("sigignored");
+    let allowlist = confdir.join("main-allowlist");
+    let before = std::fs::read(&allowlist).unwrap();
+    let mut child = spawn_disallow_direct(&dir, &home, &shim, &marker);
+    wait_for_marker(&marker, &mut child);
+    for (name, sig) in [("PIPE", 13), ("XFSZ", 25)] {
+        signal_pid(child.id(), sig);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "the preserved SIG{name} ignore holds (no death, no cleanup)"
+        );
+    }
+    // Finish deterministically through the installed TERM handler.
+    signal_pid(child.id(), 15);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(output.status.signal(), Some(15), "{:?}", output.status);
+    assert_eq!(std::fs::read(&allowlist).unwrap(), before);
+    assert_eq!(rewrite_leftovers(&confdir), Vec::<String>::new());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "disallow: nothing was revoked — the reinstall failed before the new allowlist was \
+             applied and the allowlist was put back — state: allowlist restored;"
+        ),
+        "the later tracked signal still restores the pre-image: {stderr}"
+    );
+
+    cleanup(&dir);
+    cleanup(&home);
 }
 
 #[test]

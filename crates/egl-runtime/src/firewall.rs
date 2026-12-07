@@ -50,7 +50,13 @@
 //! caller-owned):
 //! - Every `$(ensure_scope_prefix)` account rendering is the literal
 //!   `egresslock <verb> <profile>` here; the CLI layer owns the
-//!   account framing (Chunk 1.6 OPERATOR_STATE_MAP).
+//!   account framing (Chunk 1.6 OPERATOR_STATE_MAP). The CLI
+//!   renderers are `apply_scope_hints` and `verify_failure_lines`
+//!   (`cmds/common.rs`), `network_error_line` (`cmds/ensure.rs`),
+//!   and [`bridge_failure_lines`]; a runtime hint is operator-visible
+//!   only when the CLI routes it through one of them, so a new hint
+//!   must land there at the same time as its `Display` arm (EGL-705
+//!   D5).
 //! - The Bash `/tmp` staging failure messages (`:4563/:4613` and the
 //!   S9 family `:4819-4859`) are replaced by their in-memory
 //!   equivalents — EGL-664 removes the staged files those strings
@@ -317,6 +323,40 @@ impl FirewallError {
             SwapProgress::SwappedPinsUncommitted
         } else {
             SwapProgress::PreSwap
+        }
+    }
+
+    /// Whether the post-swap readback PROVED this run's new rules are
+    /// installed (EGL-737 D1): the chain listing was read and its pin
+    /// accepts matched the sets this run resolved. Only the two
+    /// record-commit refusals happen after that comparison; every other
+    /// kind — including the readback failures themselves — leaves the
+    /// apply unproven. The total `match` makes a future variant an
+    /// explicit choice; the safe default is unproven.
+    #[must_use]
+    pub fn readback_proven(&self) -> bool {
+        match self {
+            Self::PinRecordBuild { .. } | Self::PinsWriteFailed { .. } => true,
+            Self::PinTargetSymlink { .. }
+            | Self::PinTargetNotRegular { .. }
+            | Self::BridgeUnresolvable { .. }
+            | Self::BridgeUnconfirmed { .. }
+            | Self::UnresolvedHost { .. }
+            | Self::BatchCompile { .. }
+            | Self::ChainProbeFailed { .. }
+            | Self::NftInstallFailed { .. }
+            | Self::ReadbackFailed { .. }
+            | Self::PinAcceptCountMismatch { .. }
+            | Self::PinAcceptPortMismatch { .. }
+            | Self::PinAcceptDaddrMismatch { .. }
+            | Self::LiveChainUnreadable { .. }
+            | Self::PinRecordMissing { .. }
+            | Self::PinRecordReadFailed { .. }
+            | Self::PinRecordUnreadable { .. }
+            | Self::DirectCountMismatch { .. }
+            | Self::DirectPortOrder { .. }
+            | Self::DirectDaddr { .. }
+            | Self::DirectRuleNotFound { .. } => false,
         }
     }
 }
@@ -891,25 +931,6 @@ fn combined_output_text(out: &CommandOutput) -> String {
     text
 }
 
-/// `nft list chain inet egresslock <chain>` — `Some(text)` on rc 0,
-/// `None` on any failure (spawn or nonzero rc).
-fn chain_listing<B: RuntimeBackend>(backend: &B, nft_bin: &Path, chain: &str) -> Option<String> {
-    let argv = [
-        nft_bin.as_os_str(),
-        OsStr::new("list"),
-        OsStr::new("chain"),
-        OsStr::new("inet"),
-        OsStr::new(NFT_TABLE),
-        OsStr::new(chain),
-    ];
-    let out = backend.unshare_netns(&argv, None).ok()?;
-    if out.is_success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        None
-    }
-}
-
 /// The three-state answer of a `nft list chain` probe (EGL-695-D1).
 ///
 /// The old boolean probe folded every failure into "the chain does not
@@ -923,7 +944,7 @@ fn chain_listing<B: RuntimeBackend>(backend: &B, nft_bin: &Path, chain: &str) ->
 pub enum ChainProbe {
     /// The chain (or its table) does not exist: the probe answered
     /// nonzero carrying `"No such file or directory"`.
-    Absent,
+    Absent { rc: Option<i32>, output: String },
     /// The chain exists; carries the `nft list chain` stdout listing.
     Present(String),
     /// The probe could not answer: a spawn failure, or an `nft`
@@ -955,7 +976,10 @@ pub fn probe_chain<B: RuntimeBackend>(backend: &B, nft_bin: &Path, chain: &str) 
         Ok(out) => {
             let output = combined_output_text(&out);
             if output.contains("No such file or directory") {
-                ChainProbe::Absent
+                ChainProbe::Absent {
+                    rc: out.status_code,
+                    output,
+                }
             } else {
                 ChainProbe::Unreadable {
                     rc: out.status_code,
@@ -963,9 +987,9 @@ pub fn probe_chain<B: RuntimeBackend>(backend: &B, nft_bin: &Path, chain: &str) 
                 }
             }
         }
-        Err(_) => ChainProbe::Unreadable {
+        Err(err) => ChainProbe::Unreadable {
             rc: None,
-            output: String::new(),
+            output: err.to_string(),
         },
     }
 }
@@ -983,7 +1007,7 @@ pub fn chain_exists_or_fail<B: RuntimeBackend>(
     profile: &ProfileName,
 ) -> Result<bool, FirewallError> {
     match probe_chain(backend, nft_bin, chain) {
-        ChainProbe::Absent => Ok(false),
+        ChainProbe::Absent { .. } => Ok(false),
         ChainProbe::Present(_) => Ok(true),
         ChainProbe::Unreadable { rc, output } => Err(FirewallError::ChainProbeFailed {
             profile: profile.clone(),
@@ -1168,8 +1192,9 @@ pub fn check_pin_record_target(
 /// 4. Build the atomic batch in memory and feed it to literal
 ///    `[nft, "-f", "-"]` over fd 0 (EGL-652-D1 — never a file path,
 ///    never a `/tmp` staging file, EGL-664).
-/// 5. Mark the swap (EGL-305), then best-effort legacy `p_gw_egress`
-///    flush/delete.
+/// 5. Mark the swap (EGL-305) and notify the caller once (EGL-707 D3 —
+///    the signal-time pin-record disclosure window), then best-effort
+///    legacy `p_gw_egress` flush/delete.
 /// 6. Commit the witness: a zero-rule profile removes a stale record
 ///    (the S7 warning is non-fatal); otherwise the readback must be
 ///    non-empty and its pin accepts must match the resolved sets
@@ -1186,6 +1211,7 @@ pub fn install_profile_policy<B: RuntimeBackend>(
     bridge_if: &str,
     pin_path: &Path,
     env_lookup: impl Fn(&str) -> Option<OsString>,
+    mut notify_swapped: impl FnMut(),
 ) -> Result<InstallOutcome, FirewallError> {
     let mut notes: Vec<String> = Vec::new();
     // (1) EGL-391-D5: refuse a non-writable witness target pre-swap.
@@ -1238,6 +1264,11 @@ pub fn install_profile_policy<B: RuntimeBackend>(
             profile: profile.name.clone(),
         });
     }
+    // (4b) EGL-707 D3: the atomic swap is committed. Notify the caller
+    // once, before the `.pins` commit, so it can arm the signal-time
+    // pin-record disclosure for exactly this window (the handler
+    // cannot see this function's progress).
+    notify_swapped();
     // (5) EGL-305: the swap is committed — the legacy cleanup is
     // best-effort and never fails the run.
     for verb in ["flush", "delete"] {
@@ -1269,10 +1300,16 @@ pub fn install_profile_policy<B: RuntimeBackend>(
             notes,
         });
     }
-    let raw =
-        chain_listing(backend, nft_bin, &chain).ok_or_else(|| FirewallError::ReadbackFailed {
-            profile: profile.name.clone(),
-        })?;
+    let raw = match probe_chain(backend, nft_bin, &chain) {
+        ChainProbe::Present(raw) => raw,
+        // The design's readback rule (D2): only a present listing is
+        // a readback; absence and an unreadable probe both fail.
+        ChainProbe::Absent { .. } | ChainProbe::Unreadable { .. } => {
+            return Err(FirewallError::ReadbackFailed {
+                profile: profile.name.clone(),
+            });
+        }
+    };
     if raw.is_empty() {
         return Err(FirewallError::ReadbackFailed {
             profile: profile.name.clone(),
@@ -1373,7 +1410,7 @@ pub fn check_profile_stale_unpolicied<B: RuntimeBackend>(
     let chain = nft_chain_name(profile);
     match probe_chain(backend, nft_bin, &chain) {
         ChainProbe::Present(_) => Ok(false),
-        ChainProbe::Absent => Ok(true),
+        ChainProbe::Absent { .. } => Ok(true),
         ChainProbe::Unreadable { rc, output } => Err(VerifyFailure::HardProbe {
             profile: profile.clone(),
             rc,
@@ -1478,9 +1515,22 @@ pub fn verify_profile_policy<B: RuntimeBackend>(
     }
     // (5) the shared v6-deny chain: exact ordered content.
     let v6_expected = compile_expected_v6deny_chain();
-    let v6_actual = canonicalize_nft_chain(
-        &chain_listing(backend, nft_bin, NFT_V6DENY_CHAIN).unwrap_or_default(),
-    );
+    let v6_listing = match probe_chain(backend, nft_bin, NFT_V6DENY_CHAIN) {
+        ChainProbe::Present(raw) => raw,
+        // Absent canonicalizes to the empty chain: the existing
+        // mismatch diff is the frozen answer for a missing chain.
+        ChainProbe::Absent { .. } => String::new(),
+        // A probe that cannot answer is a named refusal, never a
+        // drift claim (EGL-695 F3 / EGL-696 D2).
+        ChainProbe::Unreadable { rc, output } => {
+            return Err(VerifyFailure::HardProbe {
+                profile: p.clone(),
+                rc,
+                output,
+            })
+        }
+    };
+    let v6_actual = canonicalize_nft_chain(&v6_listing);
     if v6_actual != v6_expected {
         return Err(VerifyFailure::V6ChainMismatch {
             profile: p.clone(),
@@ -1489,8 +1539,17 @@ pub fn verify_profile_policy<B: RuntimeBackend>(
     }
     // (6) the profile chain: one read, canonicalized exactly as the
     // deep compare does; the listing this run proves is returned.
-    let actual =
-        canonicalize_nft_chain(&chain_listing(backend, nft_bin, &chain).unwrap_or_default());
+    let actual = match probe_chain(backend, nft_bin, &chain) {
+        ChainProbe::Present(raw) => canonicalize_nft_chain(&raw),
+        ChainProbe::Absent { .. } => canonicalize_nft_chain(""),
+        ChainProbe::Unreadable { rc, output } => {
+            return Err(VerifyFailure::HardProbe {
+                profile: p.clone(),
+                rc,
+                output,
+            })
+        }
+    };
     let mut verified_pins: Option<PinRecord> = None;
     if !profile.direct_rules.is_empty() {
         let bytes = match std::fs::read(pin_path) {
@@ -1763,21 +1822,12 @@ pub fn capture_live_pin_daddrs<B: RuntimeBackend>(
 ) -> Result<Vec<StrictIpv4>, FirewallError> {
     let p = &profile.name;
     let chain = nft_chain_name(p);
-    // (1) a non-empty rc-0 live read.
-    let raw = match backend.unshare_netns(
-        &[
-            nft_bin.as_os_str(),
-            OsStr::new("list"),
-            OsStr::new("chain"),
-            OsStr::new("inet"),
-            OsStr::new(NFT_TABLE),
-            OsStr::new(&chain),
-        ],
-        None,
-    ) {
-        Ok(out) if out.is_success() && !out.stdout.is_empty() => {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        }
+    // (1) EGL-696 F1/EGL-751 D3: one chain probe; only a non-empty
+    // rc-0 listing is the live chain. `Present("")` — an empty rc-0
+    // read is never a valid chain listing — plus `Absent` and
+    // `Unreadable` all fail closed.
+    let raw = match probe_chain(backend, nft_bin, &chain) {
+        ChainProbe::Present(raw) if !raw.is_empty() => raw,
         _ => {
             return Err(FirewallError::LiveChainUnreadable {
                 profile: p.clone(),
@@ -2159,6 +2209,7 @@ mod tests {
             "podman9",
             &pin_path,
             no_env,
+            || {},
         );
         (mock, pin_path, result)
     }
@@ -2218,6 +2269,7 @@ mod tests {
             "podman9",
             &pin_path,
             no_env,
+            || {},
         )
         .unwrap_err();
         assert!(matches!(err, FirewallError::PinTargetSymlink { .. }));
@@ -2226,6 +2278,97 @@ mod tests {
         assert!(mock.calls().is_empty());
         assert!(mock.recorded_stdin().is_empty());
         assert_eq!(err.progress(), SwapProgress::PreSwap);
+    }
+
+    #[test]
+    fn install_notifies_the_swap_once_and_only_after_it_commits() {
+        // A pre-swap refusal (the symlink pin target) must not notify.
+        let mock = MockBackend::new();
+        let dir = fresh_dir("notify");
+        let real = dir.join("real.pins");
+        std::fs::write(&real, b"old\n").unwrap();
+        let pin_path = dir.join("main.pins");
+        std::os::unix::fs::symlink(&real, &pin_path).unwrap();
+        let pre = Cell::new(0u32);
+        let err = install_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &one_rule_profile(),
+            "podman9",
+            &pin_path,
+            no_env,
+            || pre.set(pre.get() + 1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FirewallError::PinTargetSymlink { .. }));
+        assert_eq!(pre.get(), 0, "a pre-swap refusal must not notify");
+
+        // A post-swap readback failure: the swap committed, notify once.
+        let mock = MockBackend::new();
+        let probes = Cell::new(0u32);
+        mock.set_responder(Box::new(move |argv, _| {
+            let t = toks(argv);
+            if t.contains(&"-f".to_owned()) {
+                return Ok(ok_out(""));
+            }
+            if t.contains(&"list".to_owned()) && t.contains(&"chain".to_owned()) {
+                if t[5] == "p_v6deny" {
+                    return Ok(fail_out(1, "Error: No such file or directory"));
+                }
+                let n = probes.get();
+                probes.set(n + 1);
+                if n == 0 {
+                    return Ok(fail_out(1, "Error: No such file or directory"));
+                }
+                return Ok(ok_out(""));
+            }
+            Ok(ok_out(""))
+        }));
+        let post = Cell::new(0u32);
+        let err = install_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &one_rule_profile(),
+            "podman9",
+            &dir.join("post.pins"),
+            no_env,
+            || post.set(post.get() + 1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FirewallError::ReadbackFailed { .. }));
+        assert!(err.is_post_swap());
+        assert_eq!(post.get(), 1, "the committed swap notifies exactly once");
+
+        // The atomic swap itself failing must never notify (EGL-707
+        // R-EGL-707-2 F1): the pin line claims new rules were applied,
+        // so the notification may only fire after the `nft -f -`
+        // accept. Moving the call before that exec reddens this leg.
+        let mock = MockBackend::new();
+        mock.set_responder(Box::new(|argv, _| {
+            let t = toks(argv);
+            if t.contains(&"-f".to_owned()) {
+                return Ok(fail_out(1, "Syntax error"));
+            }
+            Ok(fail_out(1, "Error: No such file or directory"))
+        }));
+        let swap_failed = Cell::new(0u32);
+        let err = install_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &one_rule_profile(),
+            "podman9",
+            &dir.join("swap-failed.pins"),
+            no_env,
+            || swap_failed.set(swap_failed.get() + 1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FirewallError::NftInstallFailed { .. }));
+        assert!(!err.is_post_swap());
+        assert_eq!(
+            swap_failed.get(),
+            0,
+            "a failed swap must not notify: no rules were applied"
+        );
     }
 
     #[test]
@@ -2247,6 +2390,7 @@ mod tests {
             "podman9",
             &dir.join("main.pins"),
             env,
+            || {},
         )
         .unwrap_err();
         assert!(matches!(err, FirewallError::UnresolvedHost { .. }));
@@ -2275,6 +2419,7 @@ mod tests {
             "podman9",
             &dir.join("main.pins"),
             no_env,
+            || {},
         )
         .unwrap_err();
         assert!(matches!(err, FirewallError::NftInstallFailed { .. }));
@@ -2316,6 +2461,7 @@ mod tests {
                 "podman9",
                 &dir.join("main.pins"),
                 no_env,
+                || {},
             )
             .unwrap_err();
             let chain = if unreadable { "p_v6deny" } else { "p_main" };
@@ -2361,6 +2507,7 @@ mod tests {
             "podman9",
             &dir.join("main.pins"),
             no_env,
+            || {},
         )
         .unwrap_err();
         assert!(matches!(
@@ -2370,8 +2517,9 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "cannot probe the nft chain 'p_v6deny' for profile 'main' in the rootless netns \
-             (rc=unavailable): (no output); the firewall was not changed — check pasta/podman \
-             health, then re-run egresslock ensure main"
+             (rc=unavailable): the container runtime is not installed or not executable; the \
+             firewall was not changed — check pasta/podman health, then re-run egresslock ensure \
+             main"
         );
         assert!(!mock
             .calls()
@@ -2398,7 +2546,10 @@ mod tests {
         }));
         assert_eq!(
             probe_chain(&mock, Path::new(NFT), "p_main"),
-            ChainProbe::Absent
+            ChainProbe::Absent {
+                rc: Some(1),
+                output: "Error: No such file or directory".to_owned(),
+            }
         );
 
         // Any other nonzero answer: Unreadable with rc and output.
@@ -2412,14 +2563,14 @@ mod tests {
             }
         );
 
-        // A spawn error: Unreadable with no rc or output.
+        // A spawn error: Unreadable carrying the runtime error detail.
         let mock = MockBackend::new();
         mock.set_responder(Box::new(|_, _| Err(RuntimeError::MissingRuntime)));
         assert_eq!(
             probe_chain(&mock, Path::new(NFT), "p_main"),
             ChainProbe::Unreadable {
                 rc: None,
-                output: String::new(),
+                output: "the container runtime is not installed or not executable".to_owned(),
             }
         );
     }
@@ -2436,11 +2587,58 @@ mod tests {
         );
         assert!(err.is_post_swap());
         assert_eq!(err.progress(), SwapProgress::SwappedPinsUncommitted);
+        // EGL-737 D1: a failed readback proves nothing about the apply.
+        assert!(!err.readback_proven());
         // The swap itself DID happen (EGL-305): the stdin call ran.
         assert!(mock
             .recorded_stdin()
             .iter()
             .any(|p| p.as_ref().is_some_and(|b| !b.is_empty())));
+    }
+
+    #[test]
+    fn install_readback_refuses_absent_or_unreadable_post_swap_reads() {
+        // D2's readback rule: only a Present listing is a readback;
+        // Absent and Unreadable both fail closed (today's
+        // pre-refactor readback rule).
+        for failure in ["Error: No such file or directory", "netlink refused"] {
+            let mock = MockBackend::new();
+            let main_probes = Cell::new(0u32);
+            mock.set_responder(Box::new(move |argv, _| {
+                let t = toks(argv);
+                if t.contains(&"-f".to_owned()) {
+                    return Ok(ok_out(""));
+                }
+                if t.contains(&"list".to_owned()) && t.contains(&"chain".to_owned()) {
+                    if t[5] == "p_v6deny" {
+                        return Ok(fail_out(1, "Error: No such file or directory"));
+                    }
+                    let n = main_probes.get();
+                    main_probes.set(n + 1);
+                    if n == 0 {
+                        return Ok(fail_out(1, "Error: No such file or directory"));
+                    }
+                    return Ok(fail_out(1, failure));
+                }
+                Ok(ok_out(""))
+            }));
+            let dir = fresh_dir("readback-refused");
+            let err = install_profile_policy(
+                &mock,
+                Path::new(NFT),
+                &one_rule_profile(),
+                "podman9",
+                &dir.join("main.pins"),
+                no_env,
+                || {},
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, FirewallError::ReadbackFailed { .. }),
+                "{failure}: {err:?}"
+            );
+            assert!(err.is_post_swap());
+        }
     }
 
     #[test]
@@ -2482,6 +2680,51 @@ mod tests {
     }
 
     #[test]
+    fn readback_proven_only_after_the_accept_comparison() {
+        let profile = ProfileName::from_str("main").unwrap();
+        let host = DirectHost::from_str("198.51.100.7").unwrap();
+        // Unproven: the readback itself failed ...
+        let (_, _, result) = install_with_readback("");
+        let err = result.unwrap_err();
+        assert!(matches!(err, FirewallError::ReadbackFailed { .. }));
+        assert!(!err.readback_proven());
+        // ... or its accepts did not match (count, port, daddr).
+        let (_, _, result) = install_with_readback(&format!(
+            "{}\n\
+             ip saddr 10.10.0.0/24 iifname \"podman9\" ip daddr 203.0.113.99 tcp dport 443 \
+             counter accept",
+            one_rule_readback("198.51.100.7", 443)
+        ));
+        let err = result.unwrap_err();
+        assert!(matches!(err, FirewallError::PinAcceptCountMismatch { .. }));
+        assert!(!err.readback_proven());
+        let (_, _, result) = install_with_readback(&one_rule_readback("198.51.100.7", 8443));
+        let err = result.unwrap_err();
+        assert!(matches!(err, FirewallError::PinAcceptPortMismatch { .. }));
+        assert!(!err.readback_proven());
+        let (_, _, result) = install_with_readback(&one_rule_readback("203.0.113.5", 443));
+        let err = result.unwrap_err();
+        assert!(matches!(err, FirewallError::PinAcceptDaddrMismatch { .. }));
+        assert!(!err.readback_proven());
+
+        // Proven: both record-commit refusals sit after the matched readback.
+        let build = FirewallError::PinRecordBuild {
+            profile: profile.clone(),
+            core: PinBuildError::EmptyResolvedSet { host: host.clone() },
+        };
+        assert!(build.readback_proven());
+        let write = FirewallError::PinsWriteFailed {
+            profile,
+            path: PathBuf::from("/tmp/main.pins"),
+        };
+        assert!(write.readback_proven());
+
+        // A pre-swap refusal never proves an apply either.
+        let unresolved = FirewallError::UnresolvedHost { host };
+        assert!(!unresolved.readback_proven());
+    }
+
+    #[test]
     fn zero_rule_install_removes_stale_pins_with_s7_warning_on_failure() {
         // A stale regular record is removed silently.
         let mock = MockBackend::new();
@@ -2502,6 +2745,7 @@ mod tests {
             "podman9",
             &pin_path,
             no_env,
+            || {},
         )
         .unwrap();
         assert_eq!(outcome.progress, SwapProgress::SwappedAndPinned);
@@ -2528,6 +2772,7 @@ mod tests {
             "podman9",
             &pin_path,
             no_env,
+            || {},
         )
         .unwrap();
         assert_eq!(outcome.progress, SwapProgress::SwappedAndPinned);
@@ -2825,8 +3070,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "cannot probe the nft policy for profile 'main' in the rootless netns \
-             (rc=unavailable): (no output); check pasta/podman health — run egresslock \
-             ensure main"
+             (rc=unavailable): the container runtime is not installed or not executable; check \
+             pasta/podman health — run egresslock ensure main"
         );
     }
 
@@ -2977,6 +3222,123 @@ mod tests {
              the live one"
         ));
         assert!(text.contains("< meta nfproto ipv6 counter drop"));
+    }
+
+    #[test]
+    fn verify_refuses_an_unreadable_chain_read_instead_of_claiming_drift() {
+        let profile = one_rule_profile();
+
+        // Step 5: the shared v6-deny read cannot answer -> the named
+        // hard-probe refusal, never a chain-mismatch diff (EGL-695 F3).
+        let mock = MockBackend::new();
+        mock.push_data_response(String::new());
+        anchor_running(&mock);
+        mock.set_responder(Box::new(|argv, _| {
+            let t = toks(argv);
+            if t.contains(&"ruleset".to_owned()) {
+                return Ok(ok_out(""));
+            }
+            if t[5] == "p_v6deny" {
+                return Ok(fail_out(1, "netlink refused"));
+            }
+            Ok(ok_out(""))
+        }));
+        let dir = fresh_dir("vunreadable-v6");
+        let err = verify_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &profile,
+            Some("podman9"),
+            &dir.join("main.pins"),
+            &[],
+            "/tmp/confdir",
+        )
+        .unwrap_err();
+        assert!(matches!(err, VerifyFailure::HardProbe { .. }), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.starts_with(
+                "cannot probe the nft policy for profile 'main' in the rootless \
+                              netns (rc=1): netlink refused;"
+            ),
+            "got: {text}"
+        );
+        assert!(!text.contains("details: chain diff"), "got: {text}");
+
+        // Step 6: an unreadable profile read is the same refusal and
+        // never a `ProfileChainMismatch` diff.
+        let mock = MockBackend::new();
+        mock.push_data_response(String::new());
+        anchor_running(&mock);
+        let v6 = compile_expected_v6deny_chain();
+        let p_main_reads = std::sync::atomic::AtomicUsize::new(0);
+        mock.set_responder(Box::new(move |argv, _| {
+            let t = toks(argv);
+            if t.contains(&"ruleset".to_owned()) {
+                return Ok(ok_out(""));
+            }
+            if t[5] == "p_v6deny" {
+                return Ok(ok_out(&v6));
+            }
+            // Step 2's stale-unpolicied probe answers present; the
+            // step-6 read then cannot answer.
+            let read = p_main_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if read == 0 {
+                Ok(ok_out(""))
+            } else {
+                Ok(fail_out(1, "netlink refused"))
+            }
+        }));
+        let dir = fresh_dir("vunreadable-profile");
+        let err = verify_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &profile,
+            Some("podman9"),
+            &dir.join("main.pins"),
+            &[],
+            "/tmp/confdir",
+        )
+        .unwrap_err();
+        assert!(matches!(err, VerifyFailure::HardProbe { .. }), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("cannot probe the nft policy for profile 'main'"),
+            "{text}"
+        );
+        assert!(!text.contains("details: ruleset diff"), "{text}");
+
+        // An absent chain still takes the frozen mismatch-diff answer
+        // (`Absent` canonicalizes to the empty chain).
+        let mock = MockBackend::new();
+        mock.push_data_response(String::new());
+        anchor_running(&mock);
+        mock.set_responder(Box::new(|argv, _| {
+            let t = toks(argv);
+            if t.contains(&"ruleset".to_owned()) {
+                return Ok(ok_out(""));
+            }
+            if t[5] == "p_v6deny" {
+                return Ok(fail_out(1, "Error: No such file or directory"));
+            }
+            Ok(ok_out(""))
+        }));
+        let dir = fresh_dir("vabsent-v6");
+        let err = verify_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &profile,
+            Some("podman9"),
+            &dir.join("main.pins"),
+            &[],
+            "/tmp/confdir",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, VerifyFailure::V6ChainMismatch { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("details: chain diff"));
     }
 
     #[test]

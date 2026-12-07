@@ -1,0 +1,4 @@
+Name:	sh
+State:	S (sleeping)
+CapEff:	00000000000000cb
+NoNewPrivs:	1

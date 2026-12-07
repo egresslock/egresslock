@@ -43,6 +43,13 @@ enforced in nftables inside the account's rootless netns, and a
 workload must not be able to bypass it with ordinary container
 capabilities.
 
+The enforced surface is **forwarded** traffic entering from a workload
+on a profile bridge. A process that speaks from the host network
+namespace — a systemd daemon, the engine itself, or the account's own
+shell — is never forwarded, so no profile rule can apply to it and it is
+outside this promise. `proxy-env` is a convenience generator, not a
+trust boundary (see [Trust boundaries](#trust-boundaries)).
+
 Explicitly **not** in scope — this kit does not claim to provide:
 
 - host isolation or a sandbox: the workload runs in the same kernel,

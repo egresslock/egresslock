@@ -26,6 +26,9 @@ below are yours to keep.
   [after a reboot](../troubleshooting/after-a-reboot.md).
 - **Keep the host OS and kernel security-patched.** Every container
   runs on the host kernel.
+- **Confirm which of your processes run in the host network namespace.**
+  A systemd daemon, the engine itself, and your own shell are not
+  forwarded through a profile bridge, so their egress is not policed.
 
 ## Do not
 

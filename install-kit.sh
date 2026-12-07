@@ -15,7 +15,8 @@
 #      examples/ (starter conf + empty allowlist for egresslock-setup
 #      --init-conf, recipes/, egl-base/), apparmor/ (pasta snippet for
 #      --apparmor-add), docs/ (the installed copy of the shipped pages
-#      the engine/verify messages point at), and a VERSION stamp
+#      the engine/verify messages point at), README.md, SECURITY.md,
+#      LICENSE (the pages the shipped docs link to), and a VERSION stamp
 #      (version string + deployed commit SHA + UTC date). This is the
 #      ONLY thing accounts share.
 #   1b. Installs PATH wrappers: /usr/local/bin/egresslock and
@@ -82,7 +83,8 @@
 #     egresslock, gateway/, examples/ (starter
 #     conf + allowlist + recipes/ incl. the container example +
 #     egl-base/), apparmor/ (pasta snippet), docs/ (regular .md pages;
-#     no tickets/ or BOARD.md), VERSION (all root-owned)
+#     no tickets/ or BOARD.md), README.md/SECURITY.md/LICENSE (the
+#     deployed docs' link targets), VERSION (all root-owned)
 #   - unit template names: egresslock-verify@.{service,timer}
 #   - the installed unit template's ExecStart is rewritten with the
 #     deployed prefix at install time
@@ -396,6 +398,9 @@ _kit_verify_elf "$kit_egl_bin" "egresslock binary" || exit 1
 # to the unit dir, not the prefix.
 _kit_manifest() {
     cat <<'EOF'
+file 0644 README.md
+file 0644 SECURITY.md
+file 0644 LICENSE
 file 0755 egresslock
 link egresslock egresslock-start
 link egresslock egresslock-verify
@@ -498,24 +503,136 @@ unset _kit_missing _ut
 
 # EGL-72-D3: the version line. A tarball install carries KIT_VERSION
 # (written by build-tarball.sh) so the deployed stamp is the BUILD
-# version; a checkout install synthesizes it from VERSION_BASE + git.
-# The install-time timestamp is expected there.
+# version; a checkout install synthesizes it from VERSION_BASE + git via
+# the shared generator (EGL-714-F5). The install-time timestamp is
+# expected there.
 kit_version=""
 if [[ -f "$src/KIT_VERSION" ]]; then
     kit_version="$(tr -d ' \t\n' < "$src/KIT_VERSION")"
 fi
 if [[ -z "$kit_version" ]]; then
+    [[ -f "$src/lib-version.sh" ]] || {
+        echo "install-kit: FAIL - lib-version.sh missing at $src/lib-version.sh (EGL-714-F5)" >&2
+        exit 1
+    }
+    # shellcheck source=lib-version.sh
+    . "$src/lib-version.sh"
     vcommit="$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null || true)"
     if [[ -z "$vcommit" ]]; then
-        echo "install-kit: WARNING - cannot determine a git commit for the version;" \
-            "falls back to '${base}+gitTS.unknown'" >&2
+        echo "install-kit: WARNING - cannot determine a git commit for the version; using 'unknown'" >&2
         vcommit=unknown
     fi
     if [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]]; then
         vcommit="$vcommit-dirty"
     fi
-    kit_version="${base}+git$(date -u '+%Y%m%d%H%M%S').$vcommit"
+    kit_version="$(make_version "$base" "$(version_stamp)" "$vcommit")" || {
+        echo "install-kit: FAIL - VERSION_BASE '$base' is not N.N.N or N.N.N~dev (EGL-714-D7)" >&2
+        exit 1
+    }
 fi
+
+# EGL-744: the channel-conflict guards run in one phase here, ahead of
+# the prefix fence and every prefix-scoped write, so a refusal leaves
+# the host as it found it — no prefix (or parent) dir, no copy, no
+# VERSION stamp, no units, no wrappers. They read host state only (the
+# $prefix string, dpkg-query, the deb libdir, the PATH dirs); refusal
+# order, messages, and rc 1 are unchanged. The post-copy write phase
+# repeats the wrapper-destination classification adjacent to each write
+# (D2).
+#
+# D1: an sh wrapper with an absolute exec (never a symlink); line 2 is
+# the marker comment so upgrade (EGL-43-D3) and uninstall (D4) touch
+# only this prefix's wrappers. Two names only: engine +
+# egresslock-setup; start/verify are invoked by the installed units'
+# rewritten ExecStart. D3: refuse co-install with the .deb (ARC-22-D1)
+# and never clobber a foreign dest.
+# EGL-80-L2: the deb-shape guard honours EGRESSLOCK_UB_BIN (default
+# /usr/bin/egresslock), so it is testable on hosts with the .deb.
+# EGL-434-D1/D3: the PATH dirs are test-only hooks. Without the flag an
+# inherited value is ignored and the production default is used, exactly
+# as if the variable were unset.
+path_bindir="/usr/local/bin"
+path_sbindir="/usr/local/sbin"
+if kit_test_mode; then
+    if [[ -n "${EGRESSLOCK_PATH_BINDIR:-}" ]]; then path_bindir="$EGRESSLOCK_PATH_BINDIR"; fi
+    if [[ -n "${EGRESSLOCK_PATH_SBINDIR:-}" ]]; then path_sbindir="$EGRESSLOCK_PATH_SBINDIR"; fi
+else
+    egl491_warn_ignored_hook EGRESSLOCK_PATH_BINDIR "${EGRESSLOCK_PATH_BINDIR:-}"
+    egl491_warn_ignored_hook EGRESSLOCK_PATH_SBINDIR "${EGRESSLOCK_PATH_SBINDIR:-}"
+fi
+ub_bin="/usr/bin/egresslock"
+# EGL-456-D4: the host-leftover guard fixtures are test-only hooks. Without
+# the flag an inherited value is ignored and the production probe applies.
+if kit_test_mode; then
+    if [[ -n "${EGRESSLOCK_UB_BIN:-}" ]]; then ub_bin="$EGRESSLOCK_UB_BIN"; fi
+else
+    egl491_warn_ignored_hook EGRESSLOCK_UB_BIN "${EGRESSLOCK_UB_BIN:-}"
+fi
+deb_status="$(dpkg-query -W -f='${Status}' egresslock 2>/dev/null || true)"
+if [[ "$deb_status" == *'installed'* ]]; then
+    echo "install-kit: the egresslock .deb is installed on this host ($deb_status);" >&2
+    echo "  never run both installs at once — 'apt remove egresslock' first." >&2
+    exit 1
+fi
+# EGL-83-D2: dpkg-query can be missing or wrong (non-dpkg cleanup,
+# foreign host) while the deb's libdir kit is still present. Refuse on
+# the deb libdir's VERSION marker too (hookable for tests); never
+# auto-remove the deb (same never-co-install policy as above).
+deb_libdir="/usr/lib/egresslock"
+if kit_test_mode; then
+    if [[ -n "${EGRESSLOCK_DEB_LIBDIR:-}" ]]; then deb_libdir="$EGRESSLOCK_DEB_LIBDIR"; fi
+else
+    egl491_warn_ignored_hook EGRESSLOCK_DEB_LIBDIR "${EGRESSLOCK_DEB_LIBDIR:-}"
+fi
+if [[ -e "$deb_libdir/VERSION" ]]; then
+    echo "install-kit: FAIL - an egresslock .deb kit exists at $deb_libdir" >&2
+    echo "  (dpkg-query did not report an installed egresslock, but the libdir kit" >&2
+    echo "  is present); never run both install channels. If dpkg still lists the" >&2
+    echo "  package, remove it: 'apt remove egresslock'; otherwise remove the" >&2
+    echo "  leftover kit dir: sudo rm -r $deb_libdir." >&2
+    exit 1
+fi
+if [[ -e "$ub_bin" ]]; then
+    _ub_marker="$(sed -n '2p' "$ub_bin" 2>/dev/null || true)"
+    if [[ "$_ub_marker" != '# egresslock-path-wrapper prefix='* ]]; then
+        echo "install-kit: $ub_bin exists and is not an egresslock kit PATH" >&2
+        echo "  wrapper (deb shape?); remove it first — install-kit will not clobber it." >&2
+        exit 1
+    fi
+fi
+# EGL-744-D2: classify a wrapper destination (this prefix's wrapper,
+# another prefix's, or foreign) without writing. The write phase calls
+# this again immediately before each write, so a destination that
+# changes mid-run still refuses instead of being clobbered.
+_kit_check_wrapper_dest() { # <dest> — exit 1 unless this prefix may write it
+    local _wdest="$1" _wmarker
+    # EGL-599-D1: classify a symlink first, before `-e` and the marker
+    # read (a dangling link is still a link). The shipped symlink rule
+    # (EGL-559-D1) refuses a link by name and never follows it, so the
+    # write below can never land in, or rewrite, the file it points to.
+    if [[ -L "$_wdest" ]]; then
+        echo "install-kit: $_wdest is a symbolic link; not following it - the" >&2
+        echo "  link and the file it points to are untouched. Remove the link first if it is stale." >&2
+        exit 1
+    fi
+    [[ -e "$_wdest" ]] || return 0
+    _wmarker="$(sed -n '2p' "$_wdest" 2>/dev/null || true)"
+    if [[ "$_wmarker" == "# egresslock-path-wrapper prefix=$prefix" ]]; then
+        return 0
+    elif [[ "$_wmarker" == '# egresslock-path-wrapper prefix='* ]]; then
+        echo "install-kit: $_wdest wraps a DIFFERENT prefix; two prefix installs" >&2
+        echo "  must not fight over PATH. Remove one first." >&2
+        exit 1
+    else
+        echo "install-kit: $_wdest exists and is not an egresslock PATH wrapper;" >&2
+        echo "  not clobbering it — remove it first if it is stale." >&2
+        exit 1
+    fi
+}
+for _wl in "$path_bindir/egresslock:$prefix/egresslock" \
+           "$path_sbindir/egresslock-setup:$prefix/egresslock-setup"; do
+    _kit_check_wrapper_dest "${_wl%%:*}"
+done
 
 # 1. Shared kit — root:root, the only shared copy (ARC-16-D6: gateway
 #    build context ships with the kit so accounts build from the PREFIX,
@@ -693,85 +810,17 @@ unset prefix_id _kit_id_now
 
 # 1b. PATH wrappers (EGL-43): the .deb ships /usr/bin wrappers, but a
 #     prefix deploy had none, so bare `egresslock` (the root-guard
-#     guidance, EGL-31) failed command-not-found. D1: an sh wrapper with
-#     an absolute exec (never a symlink); line 2 is the marker comment so
-#     upgrade (D3) and uninstall (D4) touch only this prefix's wrappers.
-#     Two names only: engine + egresslock-setup; start/verify are invoked
-#     by the installed units' rewritten ExecStart. D3: refuse co-install
-#     with the .deb (ARC-22-D1) and never clobber a foreign dest.
-#     EGL-80-L2: the deb-shape guard honours EGRESSLOCK_UB_BIN (default
-#     /usr/bin/egresslock), so it is testable on hosts with the .deb.
-# EGL-434-D1/D3: the PATH dirs are test-only hooks. Without the flag an
-# inherited value is ignored and the production default is used, exactly
-# as if the variable were unset.
-path_bindir="/usr/local/bin"
-path_sbindir="/usr/local/sbin"
-if kit_test_mode; then
-    if [[ -n "${EGRESSLOCK_PATH_BINDIR:-}" ]]; then path_bindir="$EGRESSLOCK_PATH_BINDIR"; fi
-    if [[ -n "${EGRESSLOCK_PATH_SBINDIR:-}" ]]; then path_sbindir="$EGRESSLOCK_PATH_SBINDIR"; fi
-else
-    egl491_warn_ignored_hook EGRESSLOCK_PATH_BINDIR "${EGRESSLOCK_PATH_BINDIR:-}"
-    egl491_warn_ignored_hook EGRESSLOCK_PATH_SBINDIR "${EGRESSLOCK_PATH_SBINDIR:-}"
-fi
-ub_bin="/usr/bin/egresslock"
-# EGL-456-D4: the host-leftover guard fixtures are test-only hooks. Without
-# the flag an inherited value is ignored and the production probe applies.
-if kit_test_mode; then
-    if [[ -n "${EGRESSLOCK_UB_BIN:-}" ]]; then ub_bin="$EGRESSLOCK_UB_BIN"; fi
-else
-    egl491_warn_ignored_hook EGRESSLOCK_UB_BIN "${EGRESSLOCK_UB_BIN:-}"
-fi
-deb_status="$(dpkg-query -W -f='${Status}' egresslock 2>/dev/null || true)"
-if [[ "$deb_status" == *'installed'* ]]; then
-    echo "install-kit: the egresslock .deb is installed on this host ($deb_status);" >&2
-    echo "  never run both installs at once — 'apt remove egresslock' first." >&2
-    exit 1
-fi
-# EGL-83-D2: dpkg-query can be missing or wrong (non-dpkg cleanup,
-# foreign host) while the deb's libdir kit is still present. Refuse on
-# the deb libdir's VERSION marker too (hookable for tests); never
-# auto-remove the deb (same never-co-install policy as above).
-deb_libdir="/usr/lib/egresslock"
-if kit_test_mode; then
-    if [[ -n "${EGRESSLOCK_DEB_LIBDIR:-}" ]]; then deb_libdir="$EGRESSLOCK_DEB_LIBDIR"; fi
-else
-    egl491_warn_ignored_hook EGRESSLOCK_DEB_LIBDIR "${EGRESSLOCK_DEB_LIBDIR:-}"
-fi
-if [[ -e "$deb_libdir/VERSION" ]]; then
-    echo "install-kit: FAIL - an egresslock .deb kit exists at $deb_libdir" >&2
-    echo "  (dpkg-query did not report an installed egresslock, but the libdir kit" >&2
-    echo "  is present); never run both install channels. If dpkg still lists the" >&2
-    echo "  package, remove it: 'apt remove egresslock'; otherwise remove the" >&2
-    echo "  leftover kit dir: sudo rm -r $deb_libdir." >&2
-    exit 1
-fi
-if [[ -e "$ub_bin" ]]; then
-    _ub_marker="$(sed -n '2p' "$ub_bin" 2>/dev/null || true)"
-    if [[ "$_ub_marker" != '# egresslock-path-wrapper prefix='* ]]; then
-        echo "install-kit: $ub_bin exists and is not an egresslock kit PATH" >&2
-        echo "  wrapper (deb shape?); remove it first — install-kit will not clobber it." >&2
-        exit 1
-    fi
-fi
+#     guidance, EGL-31) failed command-not-found. The ownership
+#     classification ran in the pre-fence guard phase; it is repeated
+#     here adjacent to the write (EGL-744-D2), so a destination that
+#     changes mid-run is still refused, never clobbered. An unwritable
+#     PATH dir stays warn-and-continue: the wrappers are a convenience,
+#     the prefix kit is the deploy.
 for _wl in "$path_bindir/egresslock:$prefix/egresslock" \
            "$path_sbindir/egresslock-setup:$prefix/egresslock-setup"; do
     _wdest="${_wl%%:*}"
     _wtarget="${_wl#*:}"
-    _wdir="$(dirname "$_wdest")"
-    if [[ -e "$_wdest" ]]; then
-        _wmarker="$(sed -n '2p' "$_wdest" 2>/dev/null || true)"
-        if [[ "$_wmarker" == "# egresslock-path-wrapper prefix=$prefix" ]]; then
-            : # this prefix's own wrapper — upgrade, overwrite below
-        elif [[ "$_wmarker" == '# egresslock-path-wrapper prefix='* ]]; then
-            echo "install-kit: $_wdest wraps a DIFFERENT prefix; two prefix installs" >&2
-            echo "  must not fight over PATH. Remove one first." >&2
-            exit 1
-        else
-            echo "install-kit: $_wdest exists and is not an egresslock PATH wrapper;" >&2
-            echo "  not clobbering it — remove it first if it is stale." >&2
-            exit 1
-        fi
-    fi
+    _kit_check_wrapper_dest "$_wdest"
     # EGL-90-D1.2 (audit I-03): the exec target is double-quoted so a
     # prefix can never become wrapper code even if a future regression
     # reintroduces a permissive charset. The line-2 marker stays unquoted

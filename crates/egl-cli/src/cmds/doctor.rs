@@ -20,7 +20,7 @@
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use egl_model::advisory::podman_advisory_lines;
 use egl_model::diag::ExitCode;
@@ -32,7 +32,7 @@ use egl_runtime::containers::{
 use egl_runtime::context::{format_docs_hint, resolve_docs_base, IgnoredHookTracker, ScopePrefix};
 use egl_runtime::hardening::{resolve_kit_image, KitImageKind};
 
-use crate::cmds::common::kit_test_mode;
+use crate::cmds::common::{kit_test_mode, short_digest, unix_now};
 use crate::preflight::EnvSource;
 use crate::stdio::VerbBudgets;
 
@@ -460,7 +460,7 @@ fn doctor_image_rows<B: RuntimeBackend>(
             &probe,
             "gateway",
             &floor_file,
-            now_utc_secs(),
+            i64::try_from(unix_now()).unwrap_or(i64::MAX),
             "egresslock build-gateway --force && egresslock ensure --replace-gateway PROFILE per \
              affected profile",
             "(see \"The gateway image\" reference page)",
@@ -524,7 +524,7 @@ fn doctor_image_rows<B: RuntimeBackend>(
                         &probe,
                         "egl-base",
                         &egl_dir.join("security-floor"),
-                        now_utc_secs(),
+                        i64::try_from(unix_now()).unwrap_or(i64::MAX),
                         &format!("{} --force", helper.display()),
                         "(see the egl-base README)",
                     ) {
@@ -858,26 +858,11 @@ fn doctor_conf_scan(
         return Ok(());
     }
     let confdir = Path::new(&home).join(".config/egresslock");
-    let entries = match std::fs::read_dir(&confdir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(()),
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name();
-            let bytes = name.as_encoded_bytes();
-            // The Bash `*.conf` glob never matches a leading dot.
-            !bytes.starts_with(b".") && bytes.ends_with(b".conf")
-        })
-        .filter(|entry| {
-            std::fs::metadata(entry.path())
-                .map(|meta| meta.is_file())
-                .unwrap_or(false)
-        })
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
+    let paths =
+        match super::common::confdir_entries(&confdir, super::common::ConfdirEntry::RegularFile) {
+            Ok(paths) => paths,
+            Err(_) => return Ok(()),
+        };
     for path in paths {
         // Byte-safe like the Bash `cat`: a non-UTF-8 conf still gets
         // its ASCII retired lines reported (lossy conversion only
@@ -915,17 +900,6 @@ fn cfg_trim(line: &str) -> &str {
     line.trim_matches(|c: char| c.is_ascii_whitespace())
 }
 
-/// Strip `sha256:` and keep the first 12 hex characters (the Bash
-/// `${x#sha256:}` + `${x:0:12}` pair).
-fn short_digest(value: &str) -> String {
-    value
-        .strip_prefix("sha256:")
-        .unwrap_or(value)
-        .chars()
-        .take(12)
-        .collect()
-}
-
 /// The `, built YYYY-MM-DD` fragment, empty when the stamp is absent.
 fn built_suffix(created: Option<&str>) -> String {
     match created {
@@ -935,14 +909,6 @@ fn built_suffix(created: Option<&str>) -> String {
         }
         _ => String::new(),
     }
-}
-
-/// `date +%s` parity for the age backstop.
-fn now_utc_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// `$(...)` capture parity: trailing newlines (and a directly

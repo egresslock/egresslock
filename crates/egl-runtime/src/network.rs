@@ -40,10 +40,12 @@
 //!
 //! Documented deltas from the frozen Bash text (all fail-closed
 //! tightenings or caller-owned renderings):
-//! - Every `$(ensure_scope_prefix)` account rendering is dropped —
-//!   the remediation commands start at `podman network rm`, and the
-//!   CLI layer owns the account framing (Chunk 1.6,
-//!   `OPERATOR_STATE_MAP`; same rule as `firewall.rs`).
+//! - The five network-drift renderings drop the
+//!   `$(ensure_scope_prefix)` — the remediation commands start at
+//!   `podman network rm`, and the CLI caller inserts the account
+//!   prefix (`cmds/ensure.rs::network_error_line`). A bare `Display`
+//!   print loses the account, so any new drift hint must be routed
+//!   through that renderer (EGL-705 D5; same rule as `firewall.rs`).
 //! - An existing network whose JSON omits `ipv6_enabled` entirely is
 //!   REFUSED (Bash's grep only fails on `true|True`, so an absent key
 //!   passed); real Podman and the kit mock both always emit it.

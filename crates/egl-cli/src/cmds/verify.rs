@@ -20,14 +20,13 @@
 //! timer's only post-reboot drift signal.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use egl_model::conf::{has_direct_rule, ParsedConf};
 use egl_model::diag::ExitCode;
 use egl_model::pins::{PinKey, PinRecord};
 use egl_model::policy::ProfileConfig;
 use egl_runtime::backend::RuntimeBackend;
-use egl_runtime::bins::NetnsTool;
 use egl_runtime::context::ScopePrefix;
 use egl_runtime::dns::resolve_host_ipv4_set;
 use egl_runtime::firewall::{
@@ -37,73 +36,26 @@ use egl_runtime::gateway::{cap_gateway_logs, verify_gateway};
 use egl_runtime::hardening::{format_caps_problem, read_live_caps_state, KitCapsState};
 use egl_runtime::kit::KitObjectNames;
 use egl_sys::lock::try_lock_log_cap;
-use egl_sys::process::AccountIdentity;
 
 use super::common::{
-    self, expected_table_chains, log_cap_line, netns_probe_step, validate_log_max_bytes,
-    verify_failure_lines, PendingScan,
+    self, expected_table_chains, log_cap_line, run_preflight, validate_log_max_bytes,
+    verify_failure_lines, PendingScan, Preflight,
 };
 use crate::preflight::{AccountLock, EnvSource};
-use crate::stdio::VerbBudgets;
-
-/// The shared verify preflight: the netns probe, the `nft` tool
-/// resolution, and the probe-timeout parse (`cmd_verify` /
-/// `cmd_verify_all` / `cmd_verify_ensured` all open with it). Every
-/// refusal renders its exact frozen lines.
-fn verify_preflight<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    budgets: &VerbBudgets,
-    stderr: &mut dyn Write,
-) -> Result<PathBuf, Vec<String>> {
-    // ARC-26-D3 (`egresslock:1502-1523`): the rootless-netns probe
-    // runs FIRST, so a broken netns (or a missing `podman`) gets the
-    // `Do NOT reinstall the kit` diagnosis instead of a later
-    // missing-`nft` report (EGL-698-D2).
-    //
-    // The probe bound is `VerbBudgets::netns_probe` (EGL-694 D2):
-    // one fixed `5 s` source of truth for every probing verb. The
-    // accidental `EGRESSLOCK_NETNS_PROBE_TIMEOUT` read is gone
-    // (EGL-694 D1) — a set value now only triggers the census
-    // unknown-name warning.
-    if !netns_probe_step(backend, budgets.netns_probe, stderr).map_err(|e| vec![io_line(&e)])? {
-        return Err(Vec::new());
-    }
-    common::resolve_tool(NetnsTool::Nft, env).map_err(|err| vec![format!("Error: {err}")])
-}
 
 /// `cmd_verify` (`egresslock:8530-8533`): probe, then the named
 /// check; a named failure is rc 1.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_verify<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    lock: &AccountLock,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
+    lock: &AccountLock,
 ) -> io::Result<ExitCode> {
-    let nft_bin = match verify_preflight(backend, env, budgets, stderr) {
-        Ok(nft_bin) => nft_bin,
-        Err(lines) => return preflight_rc(lines, stderr),
+    let nft_bin = match run_preflight(ctx.backend, ctx.env, ctx.budgets, ctx.stderr) {
+        Preflight::Ready(nft_bin) => nft_bin,
+        Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
+        Preflight::Refusal { lines } => return preflight_rc(lines, ctx.stderr),
     };
-    if verify_profile_named(
-        backend,
-        env,
-        account,
-        lock,
-        confdir,
-        &conf.profile,
-        &nft_bin,
-        budgets,
-        scope,
-        stderr,
-        stdout,
-    )? {
+    if verify_profile_named(ctx, lock, &conf.profile, &nft_bin)? {
         Ok(ExitCode::Ok)
     } else {
         Ok(ExitCode::FailClosed)
@@ -114,47 +66,28 @@ pub fn cmd_verify<B: RuntimeBackend>(
 /// is probed once; the blindness guard runs before any named check;
 /// per-profile failures do not stop the sweep; the run ends in the
 /// tally.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_verify_all<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    lock: &AccountLock,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     confs: &[ParsedConf],
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
+    lock: &AccountLock,
 ) -> io::Result<ExitCode> {
-    let nft_bin = match verify_preflight(backend, env, budgets, stderr) {
-        Ok(nft_bin) => nft_bin,
-        Err(lines) => return preflight_rc(lines, stderr),
+    let nft_bin = match run_preflight(ctx.backend, ctx.env, ctx.budgets, ctx.stderr) {
+        Preflight::Ready(nft_bin) => nft_bin,
+        Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
+        Preflight::Refusal { lines } => return preflight_rc(lines, ctx.stderr),
     };
     let n = confs.len();
     let mut failed = 0usize;
     // EGL-563-D5: a blind container listing never reaches the named
     // helper — `anchor_running` would read the failure as an empty
     // list and mis-report "anchor not running".
-    let listing = backend.ps_names(false, None);
+    let listing = ctx.backend.ps_names(false, None);
     for conf in confs {
         let ok = match &listing {
-            Ok(_) => verify_profile_named(
-                backend,
-                env,
-                account,
-                lock,
-                confdir,
-                &conf.profile,
-                &nft_bin,
-                budgets,
-                scope,
-                stderr,
-                stdout,
-            )?,
+            Ok(_) => verify_profile_named(ctx, lock, &conf.profile, &nft_bin)?,
             Err(_) => {
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "verify: profile '{}' could not be checked: could not list Podman containers \
                      (fail closed); check the Podman runtime, then re-run: egresslock verify all",
                     conf.profile.name.as_str()
@@ -169,16 +102,16 @@ pub fn cmd_verify_all<B: RuntimeBackend>(
     if failed > 0 {
         // The frozen tally (`:8586-8592`) — stderr, rc 1.
         if n == 1 {
-            writeln!(stderr, "verify all: 1 profile failed")?;
+            writeln!(ctx.stderr, "verify all: 1 profile failed")?;
         } else {
-            writeln!(stderr, "verify all: {failed} of {n} profiles failed")?;
+            writeln!(ctx.stderr, "verify all: {failed} of {n} profiles failed")?;
         }
         return Ok(ExitCode::FailClosed);
     }
     if n == 1 {
-        writeln!(stdout, "verify all: 1 profile verified")?;
+        writeln!(ctx.stdout, "verify all: 1 profile verified")?;
     } else {
-        writeln!(stdout, "verify all: {n} profiles verified")?;
+        writeln!(ctx.stdout, "verify all: {n} profiles verified")?;
     }
     Ok(ExitCode::Ok)
 }
@@ -190,22 +123,20 @@ pub fn cmd_verify_all<B: RuntimeBackend>(
 /// no chain is the post-reboot drift signal; everything else skips
 /// silently. No ensured profiles and no stale leftovers: rc 0
 /// silently.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_verify_ensured<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    lock: &AccountLock,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     confs: &[ParsedConf],
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
+    lock: &AccountLock,
 ) -> io::Result<ExitCode> {
-    let nft_bin = match verify_preflight(backend, env, budgets, stderr) {
-        Ok(nft_bin) => nft_bin,
-        Err(lines) => return preflight_rc(lines, stderr),
+    let backend = ctx.backend;
+    let env = ctx.env;
+    let confdir = ctx.confdir;
+    let budgets = ctx.budgets;
+    let scope = ctx.scope;
+    let nft_bin = match run_preflight(backend, env, budgets, ctx.stderr) {
+        Preflight::Ready(nft_bin) => nft_bin,
+        Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
+        Preflight::Refusal { lines } => return preflight_rc(lines, ctx.stderr),
     };
     let mut failed = false;
     for conf in confs {
@@ -232,19 +163,19 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
                 Ok(verified) => verified,
                 Err(failure) => {
                     for line in verify_failure_lines(&failure, scope) {
-                        writeln!(stderr, "{line}")?;
+                        writeln!(ctx.stderr, "{line}")?;
                     }
                     writeln!(
-                        stderr,
+                        ctx.stderr,
                         "verify: profile '{name}' FAILED policy verification"
                     )?;
                     failed = true;
                     continue;
                 }
             };
-            if !verify_revoke_pending(confdir, profile, scope, stderr)? {
+            if !verify_revoke_pending(confdir, profile, scope, ctx.stderr)? {
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "verify: profile '{name}' FAILED revocation verification"
                 )?;
                 failed = true;
@@ -252,10 +183,10 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
             }
             if let Err(err) = verify_gateway(backend, profile, None, scope) {
                 for line in err.to_string().split('\n') {
-                    writeln!(stderr, "{line}")?;
+                    writeln!(ctx.stderr, "{line}")?;
                 }
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "verify: profile '{name}' FAILED gateway verification"
                 )?;
                 failed = true;
@@ -266,12 +197,12 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
                 // The Bash prints the problem line bare (no
                 // `verify: ` frame) before the FAILED line.
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "{}",
                     format_caps_problem("anchor", anchor, &caps_state)
                 )?;
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "verify: profile '{name}' FAILED anchor hardening verification"
                 )?;
                 failed = true;
@@ -280,19 +211,11 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
             // A bare call: rotation is maintenance — only an invalid
             // `EGRESSLOCK_GW_LOG_MAX_BYTES` fails the run (`rc 1`,
             // immediate).
-            if !gated_log_cap(
-                backend,
-                env,
-                account,
-                lock,
-                kit.gateway_name(),
-                budgets,
-                stderr,
-            )? {
+            if !gated_log_cap(ctx, lock, kit.gateway_name())? {
                 return Ok(ExitCode::FailClosed);
             }
-            writeln!(stdout, "profile '{name}' verified (ensured)")?;
-            check_dns_drift(profile, &verified, env, stderr)?;
+            writeln!(ctx.stdout, "profile '{name}' verified (ensured)")?;
+            check_dns_drift(profile, &verified, env, ctx.stderr)?;
             continue;
         }
         // EGL-98-D2: anchor dead, network object surviving without
@@ -305,13 +228,17 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
         match check_profile_stale_unpolicied(backend, &nft_bin, &profile.name, network_exists) {
             Err(failure) => {
                 // The hard-probe refusal (the frozen helper prints
-                // its own `Error: ` line, rc 2).
-                writeln!(stderr, "Error: {failure}")?;
+                // its own `Error: ` line, rc 2) — rendered through
+                // the scoped renderer so its recovery command keeps
+                // the account prefix (EGL-705 S3).
+                for line in verify_failure_lines(&failure, ctx.scope) {
+                    writeln!(ctx.stderr, "{line}")?;
+                }
                 failed = true;
             }
             Ok(true) => {
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "verify: network exists but policy does not — run {scope}egresslock ensure \
                      {name}"
                 )?;
@@ -333,20 +260,15 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
 /// live anchor caps (only when running), gateway, gated log cap,
 /// the success echo, then warn-only DNS drift. `false` on a named
 /// failure (its lines are already on stderr).
-#[allow(clippy::too_many_arguments)]
 fn verify_profile_named<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
+    ctx: &mut super::RunCtx<'_, B>,
     lock: &AccountLock,
-    confdir: &Path,
     profile: &ProfileConfig,
     nft_bin: &Path,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<bool> {
+    let backend = ctx.backend;
+    let env = ctx.env;
+    let confdir = ctx.confdir;
     let name = profile.name.as_str();
     let kit = KitObjectNames::for_profile(&profile.name);
     // (1) `verify_policy`.
@@ -361,14 +283,14 @@ fn verify_profile_named<B: RuntimeBackend>(
     ) {
         Ok(verified) => verified,
         Err(failure) => {
-            for line in verify_failure_lines(&failure, scope) {
-                writeln!(stderr, "{line}")?;
+            for line in verify_failure_lines(&failure, ctx.scope) {
+                writeln!(ctx.stderr, "{line}")?;
             }
             return Ok(false);
         }
     };
     // (2) EGL-480-D4: the read-only revocation witness.
-    if !verify_revoke_pending(confdir, profile, scope, stderr)? {
+    if !verify_revoke_pending(confdir, profile, ctx.scope, ctx.stderr)? {
         return Ok(false);
     }
     // (3) EGL-206-D2b: anchor hardening, asserted only when the
@@ -382,7 +304,7 @@ fn verify_profile_named<B: RuntimeBackend>(
         let caps_state = read_live_caps_state(backend, anchor);
         if caps_state != KitCapsState::Ok {
             writeln!(
-                stderr,
+                ctx.stderr,
                 "verify: {}",
                 format_caps_problem("anchor", anchor, &caps_state)
             )?;
@@ -390,30 +312,22 @@ fn verify_profile_named<B: RuntimeBackend>(
         }
     }
     // (4) `verify_gateway`.
-    if let Err(err) = verify_gateway(backend, profile, None, scope) {
+    if let Err(err) = verify_gateway(backend, profile, None, ctx.scope) {
         for line in err.to_string().split('\n') {
-            writeln!(stderr, "{line}")?;
+            writeln!(ctx.stderr, "{line}")?;
         }
         return Ok(false);
     }
     // (5) ARC-32-D1: the gateway is confirmed up — rotate oversize
     // overlay logs under the EGL-315 mutex; rc 1 on invalid env or
     // a hard cap error.
-    if !gated_log_cap(
-        backend,
-        env,
-        account,
-        lock,
-        kit.gateway_name(),
-        budgets,
-        stderr,
-    )? {
+    if !gated_log_cap(ctx, lock, kit.gateway_name())? {
         return Ok(false);
     }
     // (6) The success echo.
-    writeln!(stdout, "profile '{name}' policy and gateway verified")?;
+    writeln!(ctx.stdout, "profile '{name}' policy and gateway verified")?;
     // (7) ARC-12-D1/D3: warn-only, never changes the exit code.
-    check_dns_drift(profile, &verified, env, stderr)?;
+    check_dns_drift(profile, &verified, env, ctx.stderr)?;
     Ok(true)
 }
 
@@ -549,16 +463,13 @@ fn check_dns_drift(
 /// contended mutex skips cleanly — but `EGRESSLOCK_GW_LOG_MAX_BYTES`
 /// is validated either way so an invalid env fails deterministically
 /// rc 1. `false` = the caller fails closed (its line is printed).
-#[allow(clippy::too_many_arguments)]
 fn gated_log_cap<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
+    ctx: &mut super::RunCtx<'_, B>,
     lock: &AccountLock,
     gwname: &str,
-    budgets: &VerbBudgets,
-    stderr: &mut dyn Write,
 ) -> io::Result<bool> {
+    let account = ctx.account;
+    let env = ctx.env;
     let max_env = env.lookup("EGRESSLOCK_GW_LOG_MAX_BYTES");
     let gate = match lock {
         // A degraded run must not mutate gateway state at all.
@@ -567,15 +478,20 @@ fn gated_log_cap<B: RuntimeBackend>(
     };
     match gate {
         Some(_guard) => {
-            match cap_gateway_logs(backend, gwname, max_env.as_deref(), &budgets.log_cap) {
+            match cap_gateway_logs(
+                ctx.backend,
+                gwname,
+                max_env.as_deref(),
+                &ctx.budgets.log_cap,
+            ) {
                 Ok(lines) => {
                     for line in lines {
-                        writeln!(stderr, "{line}")?;
+                        writeln!(ctx.stderr, "{line}")?;
                     }
                     Ok(true)
                 }
                 Err(err) => {
-                    writeln!(stderr, "{}", log_cap_line(&err))?;
+                    writeln!(ctx.stderr, "{}", log_cap_line(&err))?;
                     Ok(false)
                 }
             }
@@ -583,17 +499,11 @@ fn gated_log_cap<B: RuntimeBackend>(
         None => match validate_log_max_bytes(max_env.as_deref()) {
             Ok(()) => Ok(true),
             Err(err) => {
-                writeln!(stderr, "{}", log_cap_line(&err))?;
+                writeln!(ctx.stderr, "{}", log_cap_line(&err))?;
                 Ok(false)
             }
         },
     }
-}
-
-/// One writable-io error line (the engine's own top-level
-/// rendering, inlined so the preflight can carry lines).
-fn io_line(err: &io::Error) -> String {
-    format!("Error: cannot write output: {err}")
 }
 
 /// Render preflight refusal lines and answer the fail-closed rc.

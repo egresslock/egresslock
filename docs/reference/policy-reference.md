@@ -284,8 +284,10 @@ whose allowlist half is missing — is
   exits 0. When it was the last profile and no kit network is in use,
   it removes the shared table (including the shared `p_v6deny` chain)
   too. A network still in use, an unreadable network or nft listing,
-  or a failed removal keeps the firewall state; the run names why and
-  the next step, and never points at an account-wide sweep. A blind
+  or a failed table delete keeps the firewall state; the run names why
+  and the next step, and never points at an account-wide sweep. A
+  failed container removal does not keep the table; a failed chain
+  delete keeps that chain and names the manual recipe. A blind
   container, network, or nft listing prints `incomplete teardown` and
   exits 1 (it never claims `not present` or `nothing left`).
   `teardown v6deny` exits 2: `v6deny` is reserved because it derives
@@ -483,9 +485,12 @@ runtime half; archiving the files is a filesystem step:
    ```
    This stops `egresslock-gateway-<name>` / `egresslock-anchor-<name>`,
    removes the `egresslock-<name>` network, and removes the profile's
-   `p_<name>` firewall chain (with `-` written as `_`). When it was the
-   last profile and no kit network is in use, it also removes the
-   shared `inet egresslock` table (`p_v6deny` included).
+   `p_<name>` firewall chain (with `-` written as `_`). Only when it was
+   the last profile, the network and firewall listings succeeded, no kit
+   network remains, and the table delete succeeds does it also remove the
+   shared `inet egresslock` table (`p_v6deny` included); a keep it reports
+   names its cause (`kept egresslock-<name> (in use)`,
+   `note: could not list …`, or `note: could not remove nft chain …`).
 2. **Archive the files** (safer than rm — reversible):
    ```sh
    mkdir -p ~/.config/egresslock/.bak
@@ -515,8 +520,10 @@ runtime half; archiving the files is a filesystem step:
    Skip the last two commands when the listing does not show the chain.
    `verify` names the exact chain in its message if you are unsure of
    the spelling. If the teardown run reported a network still in use,
-   an unreadable listing, or a failed removal, the firewall state is
-   still there and the run's note carries the manual recipe.
+   an unreadable listing, or a failed table delete, the firewall state
+   is still there and the run's note carries the manual recipe. A
+   failed container removal does not keep the table; a failed chain
+   delete leaves that chain (its note carries the removal command).
 4. **Confirm nothing is left**: `list` on the remaining confs; no
    `egresslock-<name>` in `podman network ls`; no `egresslock-anchor-<name>` /
    `egresslock-gateway-<name>` in `podman ps -a`.

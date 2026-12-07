@@ -32,7 +32,6 @@
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use egl_model::allowlist::scan_allowlist_bytes;
 use egl_model::compiler::{nft_drop_set_name, GW_LIVE_PROBE_DOMAIN, NFT_TABLE};
@@ -41,12 +40,10 @@ use egl_model::diag::ExitCode;
 use egl_model::nft::parse_denied_direct_set;
 use egl_model::policy::{AllowEntry, ProfileName};
 use egl_runtime::backend::RuntimeBackend;
-use egl_runtime::context::ScopePrefix;
 use egl_runtime::kit::KitObjectNames;
 
-use super::common::{read_allowlist_bytes, resolve_tool};
+use super::common::{read_allowlist_bytes, resolve_tool, unix_now};
 use crate::argv::{allow_entry_ok, cfg_is_ipv4, cfg_is_port, nonneg_int, DeniedArgs};
-use crate::preflight::EnvSource;
 use egl_runtime::bins::NetnsTool;
 
 /// The default `EGRESSLOCK_DENIED_MAX_BYTES` (32 MiB, equal to the
@@ -73,20 +70,17 @@ fn denied_shared_note(stderr: &mut dyn Write) -> io::Result<()> {
 /// `--direct` early return (`denied_parse_args` parity): the direct
 /// view never reads the gateway log, so an invalid cap cannot
 /// refuse it.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_denied<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     args: &DeniedArgs,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let backend = ctx.backend;
+    let env = ctx.env;
+    let confdir = ctx.confdir;
     let profile = &conf.profile.name;
     if args.direct {
-        return cmd_denied_direct(backend, env, profile, scope, stderr, stdout);
+        return cmd_denied_direct(ctx, profile);
     }
     // EGL-376-D-ARGV / ARC-32-D1 (EGL-252): the byte cap — unset or
     // empty is the default, `^(0|[1-9][0-9]*)$` or rc 2, `0` uncapped.
@@ -97,7 +91,7 @@ pub fn cmd_denied<B: RuntimeBackend>(
             let text = raw.to_str().unwrap_or_default();
             if !nonneg_int(text) {
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "Error: EGRESSLOCK_DENIED_MAX_BYTES must be a non-negative integer (bytes; 0 \
                      = uncapped)."
                 )?;
@@ -119,16 +113,19 @@ pub fn cmd_denied<B: RuntimeBackend>(
         unix_now().saturating_sub(days.saturating_mul(86_400))
     };
     // The caveat precedes every read note and every stdout entry.
-    denied_shared_note(stderr)?;
+    denied_shared_note(ctx.stderr)?;
     let log = denied_collect(backend, profile, max_bytes, cutoff);
     // ARC-32-D1: `bytes == 0` is the container-down/empty contract.
     if log.read_bytes == 0 {
-        writeln!(stdout, "no gateway log (container down or no denials yet)")?;
+        writeln!(
+            ctx.stdout,
+            "no gateway log (container down or no denials yet)"
+        )?;
         return Ok(ExitCode::Ok);
     }
     if log.truncated {
         writeln!(
-            stderr,
+            ctx.stderr,
             "note: only the newest {max_bytes} bytes of the gateway log were read \
              (EGRESSLOCK_DENIED_MAX_BYTES); older entries were not listed — set \
              EGRESSLOCK_DENIED_MAX_BYTES=0 for the full log"
@@ -141,7 +138,7 @@ pub fn cmd_denied<B: RuntimeBackend>(
         // ARC-41), and never when no denial was seen at all.
         if log.had_denied && days_text != "0" {
             writeln!(
-                stderr,
+                ctx.stderr,
                 "note: no denials in the last {days_text} days (older entries exist; denied \
                  PROFILE --days 0)"
             )?;
@@ -151,7 +148,7 @@ pub fn cmd_denied<B: RuntimeBackend>(
     if args.all {
         // `--all` prints the raw union.
         for entry in &entries {
-            writeln!(stdout, "{entry}")?;
+            writeln!(ctx.stdout, "{entry}")?;
         }
         return Ok(ExitCode::Ok);
     }
@@ -162,7 +159,7 @@ pub fn cmd_denied<B: RuntimeBackend>(
     let allowlist_bytes = match read_allowlist_bytes(confdir, &conf.profile) {
         Ok(bytes) => bytes,
         Err(line) => {
-            writeln!(stderr, "{line}")?;
+            writeln!(ctx.stderr, "{line}")?;
             return Ok(ExitCode::FailClosed);
         }
     };
@@ -174,7 +171,7 @@ pub fn cmd_denied<B: RuntimeBackend>(
                 .display()
                 .to_string();
             writeln!(
-                stderr,
+                ctx.stderr,
                 "{}",
                 err.render_for_ensure(&conf.profile.name, &src_display)
             )?;
@@ -183,7 +180,7 @@ pub fn cmd_denied<B: RuntimeBackend>(
     };
     let uncovered = omit_covered(&entries, &scanned.folded_entries);
     for entry in &uncovered {
-        writeln!(stdout, "{entry}")?;
+        writeln!(ctx.stdout, "{entry}")?;
     }
     Ok(ExitCode::Ok)
 }
@@ -536,14 +533,6 @@ fn omit_covered(denials: &[String], allowlist: &[AllowEntry]) -> Vec<String> {
         .collect()
 }
 
-/// `date +%s` parity — the sweep/cleanup `now`, saturating at 0.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 // --- the direct view (EGL-376) ---------------------------------------
 
 /// The `denied --direct` engine entry (`cmd_denied_direct`,
@@ -554,18 +543,16 @@ fn unix_now() -> u64 {
 /// the set is the pre-feature policy), warn when the record is
 /// full, caveat, and list the sorted `IP:PORT` entries.
 fn cmd_denied_direct<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
+    ctx: &mut super::RunCtx<'_, B>,
     profile: &ProfileName,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let backend = ctx.backend;
+    let env = ctx.env;
     let name = profile.as_str();
     let nft_bin = match resolve_tool(NetnsTool::Nft, env) {
         Ok(bin) => bin,
         Err(err) => {
-            writeln!(stderr, "Error: {err}")?;
+            writeln!(ctx.stderr, "Error: {err}")?;
             return Ok(ExitCode::FailClosed);
         }
     };
@@ -584,15 +571,15 @@ fn cmd_denied_direct<B: RuntimeBackend>(
         // (the rc is not carried into any message; the classify
         // probe owns the distinction, `:9327-9338`).
         _ => {
-            return denied_direct_classify(backend, &nft_bin, name, &set, scope, stderr);
+            return denied_direct_classify(ctx, &nft_bin, name, &set);
         }
     };
     let parsed = parse_denied_direct_set(&listing);
     if parsed.entries.is_empty() {
         // D-OUT: stdout stays EMPTY (the paste loop feeds `allow`).
-        denied_shared_note(stderr)?;
+        denied_shared_note(ctx.stderr)?;
         writeln!(
-            stderr,
+            ctx.stderr,
             "no direct-path TCP drops recorded for profile '{name}' (the list is empty or its \
              entries have expired)"
         )?;
@@ -604,15 +591,15 @@ fn cmd_denied_direct<B: RuntimeBackend>(
     if let Some(size) = parsed.capacity {
         if parsed.entries.len() >= size {
             writeln!(
-                stderr,
+                ctx.stderr,
                 "warning: the direct-path drop record for profile '{name}' is full ({size} \
                  entries); destinations denied after it filled were dropped but are not listed."
             )?;
         }
     }
-    denied_shared_note(stderr)?;
+    denied_shared_note(ctx.stderr)?;
     for (ip, port) in &parsed.entries {
-        writeln!(stdout, "{ip}:{port}")?;
+        writeln!(ctx.stdout, "{ip}:{port}")?;
     }
     Ok(ExitCode::Ok)
 }
@@ -623,15 +610,13 @@ fn cmd_denied_direct<B: RuntimeBackend>(
 /// exists (`denied_direct_read_error`, naming the resolved nft
 /// path — never a bare `nft`); a readable table WITHOUT the set is
 /// the pre-feature policy (name `ensure`).
-#[allow(clippy::too_many_arguments)]
 fn denied_direct_classify<B: RuntimeBackend>(
-    backend: &B,
+    ctx: &mut super::RunCtx<'_, B>,
     nft_bin: &Path,
     name: &str,
     set: &str,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let backend = ctx.backend;
     let read_error = || {
         format!(
             "Error: cannot read the direct-path drop record for profile '{name}' in the rootless \
@@ -653,19 +638,19 @@ fn denied_direct_classify<B: RuntimeBackend>(
     let table_listing = match backend.unshare_netns(&table_argv, None) {
         Ok(out) if out.is_success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
-            writeln!(stderr, "{}", read_error())?;
+            writeln!(ctx.stderr, "{}", read_error())?;
             return Ok(ExitCode::FailClosed);
         }
     };
     if set_header_present(&table_listing, set) {
-        writeln!(stderr, "{}", read_error())?;
+        writeln!(ctx.stderr, "{}", read_error())?;
         return Ok(ExitCode::FailClosed);
     }
     writeln!(
-        stderr,
+        ctx.stderr,
         "Error: the firewall rules installed for profile '{name}' do not keep a direct-path drop \
          record; next action: run {}egresslock ensure {name}",
-        scope.as_str()
+        ctx.scope.as_str()
     )?;
     Ok(ExitCode::FailClosed)
 }

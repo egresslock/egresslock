@@ -81,13 +81,15 @@ Squid has loaded the entry.
   edit between the copy and the rename can be lost. This is not a
   compare-and-swap or a defense against a hostile writer.
 - **Interruptions:** a pre-commit failure removes the stage when it can
-  and reports a cleanup failure otherwise. A `SIGINT`, `SIGTERM`,
-  `SIGHUP`, or `SIGQUIT` during the staging window removes the private
-  stage directory and its candidate, then the process dies by that
-  signal (rc `128 + signal`). A signal around the rename can still
-  leave the commit outcome unknown, so inspect the allowlist before
-  retrying. A `SIGKILL` (or a signal before the handler is armed) may
-  leave an inert private stage directory (see
+  and reports a cleanup failure otherwise. A handled signal (the tracked
+  set is under
+  [Transients](#transients--temp-files-a-killed-run-can-leave-behind))
+  during the staging window removes the private stage directory and its
+  candidate, then the process dies by that signal (rc `128 + signal`). A
+  signal around the rename can still leave the commit outcome unknown,
+  so inspect the allowlist before retrying. A `SIGKILL`, a job-control
+  stop, one of the four trap-less signals, or a signal before the
+  handler is armed may leave an inert private stage directory (see
   [Transients](#transients--temp-files-a-killed-run-can-leave-behind));
   it is safe to delete once no command is running. There is no `fsync`
   power-loss durability promise.
@@ -109,9 +111,9 @@ allowlist path, the pre-image is back — a rename that landed and then
 reported an error is included — and the failure text says the allowlist
 was put back and names the retry. A retained backup means the rewritten
 file is still in place, and the failure text stays the
-could-not-put-back recovery. When publication is unknown or already
-committed, no restore is attempted; the allowlist stays the rewritten
-file and the backup is retained.
+could-not-put-back recovery and names the retained backup path. When
+publication is unknown or already committed, no restore is attempted;
+the allowlist stays the rewritten file and the backup is retained.
 
 - **Read-only refusals first:** a missing allowlist file and an entry
   not present in the chosen path refuse before any write. An absent
@@ -178,8 +180,10 @@ file and the backup is retained.
   proxied session on the profile. A plain `egresslock ensure PROFILE`
   only reloads the running gateway, so established proxied sessions to
   those destinations may keep running until they close. Delete the
-  backup once you no longer need it. A run killed by `SIGINT`,
-  `SIGTERM`, `SIGHUP`, or `SIGQUIT` after the source commit but before
+  backup once you no longer need it. A run killed by a handled signal
+  (the tracked set is under
+  [Transients](#transients--temp-files-a-killed-run-can-leave-behind))
+  after the source commit but before
   the apply commits is not that error: the signal handler renames the
   pre-image back onto the allowlist and prints `disallow: nothing was
   revoked — … state: allowlist restored; gateway container state could
@@ -187,7 +191,8 @@ file and the backup is retained.
   or `removed:` line. A signal before the source commit removes the
   stage and leaves the frozen pre-image backup as the recovery
   artifact. If neither the restore line nor a `removed:` line is
-  present (a `SIGKILL`, or a signal before the handler is armed),
+  present (a `SIGKILL`, a job-control stop, one of the four trap-less
+  signals, or a signal before the handler is armed),
   inspect the source: if the revoked entry is still there, retry the
   same command; if it is gone, apply the removal with
   `egresslock ensure --replace-gateway PROFILE` (this drops every
@@ -197,11 +202,48 @@ file and the backup is retained.
   also leave an inert private stage directory (see
   [Transients](#transients--temp-files-a-killed-run-can-leave-behind)).
 
+### How ensure handles an interrupting signal
+
+`ensure` is idempotent convergence: on success it prints the ready lines
+and disarms its signal lines, so a later signal prints nothing. During
+the run, a handled signal (the tracked set is under
+[Transients](#transients--temp-files-a-killed-run-can-leave-behind))
+does not roll
+containers back — the signal handler cannot run `podman` or `nft` — it
+names the state and then dies by that signal (rc `128 + signal`,
+`WIFSIGNALED`):
+
+- one line per container this run started or replaced:
+  `ensure: a signal stopped this run — container '<name>' (started or
+  replaced by this run) may still be running; next action: re-run
+  egresslock ensure <profile> to converge the profile`;
+- after the `nft` swap but before the `.pins` record commit, the pin
+  line: `ensure: this run applied new firewall rules for profile '<p>'
+  but was stopped by a signal before it updated the pin record (the
+  stored list of allowed addresses) — state: not probed (the run was
+  stopped before it could check); the pin record may not match — note:
+  a later "egresslock verify <p>" names a pin-record mismatch if the
+  stored list differs, and can pass if the stored pins already match or
+  the profile has no allow-hosts — next action: re-run egresslock
+  ensure <p>`. Inside a `disallow` re-ensure (the proxy or `--direct`
+  lane) the next-action tail is dropped (that lane's own recovery
+  instructions lead); a proxy `allow` re-ensure arms no lane and keeps
+  the tail.
+
+No line claims a removal or a probe-derived container/firewall state,
+and none advises `podman rm -f`. Running a plain
+`egresslock ensure PROFILE` afterwards converges over the interrupted
+state: it reuses or replaces this run's containers, rewrites the pin
+record from the live chain, and sweeps stale stages/temps. A `SIGKILL`
+(or a signal before the handler is armed) prints nothing but leaves the
+same on-disk state, so the same next `ensure` is the recovery; a
+`SIGKILL` during that recovery is the same split again.
+
 ## Runtime and state
 
 | File | What it is | Mode | Written by | Removed by |
 |---|---|---|---|---|
-| `~/.local/state/egresslock/engine.lock` | the account-wide lock that serializes `ensure`, `allow`, `disallow` (either path), `drop-unauthorized`, `teardown`, and `init`; the file records the current holder (`pid=… mode=… started=…`); a writer truncates it on acquire, so it stays tiny. The path is anchored to the account's home directory as the system account database records it, not the `HOME` variable. | directory 0700; file under your umask (0644 typical — the directory is what keeps it private) | the writer commands; `verify` shares the lock when it can | nothing — leave it in place. The kernel releases the lock when the holder exits; deleting the file while commands run would let two writers past the lock. The full story: [A concurrent command is in progress](../troubleshooting/concurrent-commands.md) |
+| `~/.local/state/egresslock/engine.lock` | the account-wide lock that serializes `ensure`, `allow`, `disallow` (either path), `drop-unauthorized`, `teardown`, and `init`; the file records the current holder (`pid=… mode=… started=…`); a writer truncates it on acquire, so it stays tiny. The path is anchored to the account's home directory as the system account database records it, not the `HOME` variable. | directory `0700`; the lock file is opened `0600` (your umask can only narrow that, never widen it), and a run as root for an account normalizes an existing file to `0600` — the directory is still what keeps it private in practice | the writer commands; `verify` shares the lock when it can | nothing — leave it in place. The kernel releases the lock when the holder exits; deleting the file while commands run would let two writers past the lock. The full story: [A concurrent command is in progress](../troubleshooting/concurrent-commands.md) |
 | `egresslock-proxy-<profile>.env` | the six proxy assignments (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, both cases) for a profile's gateway | 0600 | `egresslock proxy-env PROFILE --out` (the recommended form; prints the path; `--out=<path>` is a backup that writes elsewhere) | nothing automatic. The default lives under the account's runtime directory (`${XDG_RUNTIME_DIR:-/run/user/<uid>}`), which goes away at reboot — and at logout without linger; regenerate with `--out` after any policy or env change, then recreate the container — [Proxy clients](proxy-clients.md) |
 
 ## Logs
@@ -224,13 +266,32 @@ command reads an old temp file, and the next run makes a fresh one —
 so deleting them is safe, as long as no egresslock command is
 running.
 
+**Handled signals.** The engine's signal handler covers the
+catchable-fatal signals the frozen `0.13.0` `EXIT` trap covered, in
+two tiers. Tier A — `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM` — is
+claimed always, except a signal inherited ignored (the POSIX
+background-job mask). Tier B — `SIGILL`, `SIGTRAP`, `SIGABRT`,
+`SIGBUS`, `SIGFPE`, `SIGSEGV`, `SIGUSR1`, `SIGUSR2`, `SIGPIPE`,
+`SIGALRM`, `SIGXCPU`, `SIGXFSZ`, `SIGVTALRM`, `SIGSYS` — is claimed
+only when the signal is not ignored and carries no foreign handler.
+Not handled: `SIGKILL`/`SIGSTOP` (uncatchable), job-control stops
+(`SIGTSTP`/`SIGTTIN`/`SIGTTOU` — a stop suspends the run without
+cleaning up; continue it, and a `SIGKILL` while stopped leaves the
+usual leftovers), and `SIGSTKFLT`/`SIGPROF`/`SIGIO`/`SIGPWR` (the
+frozen engine skipped them too). Two tracked signals are deliberately
+ignored and therefore never unwind: `SIGPIPE` (the Rust runtime
+ignores it, so a broken pipe is a normal `EPIPE` error, rc 1/2,
+instead of the `0.13.0` death-after-cleanup at rc 141) and `SIGXFSZ`
+(the staged-write guard mirrors the frozen `trap '' XFSZ`, so an
+oversized write is a checked `EFBIG` error, not a signal death).
+
 | File | What it is |
 |---|---|
 | `/tmp/egresslock-policy.*.nft` | the ruleset file a policy install stages before feeding it to `nft -f -` on stdin (nft never opens the file) |
 | `/tmp/egresslock-verify.*` | the working file `verify` builds the expected ruleset in |
 | `/tmp/egresslock-allowlist.*/` | the staging directory for the generated gateway allowlist files |
-| `<allowlist>.egresslock-stage.*/` | the private staging directory beside a proxy-path allowlist while `allow` or `disallow` builds its replacement; contains the staged `candidate` (and, for `disallow`, the `snapshot` it filters from). A `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` during staging removes it; a `SIGKILL` (or a signal before the handler is armed) can leave it inert with the source unchanged. A run that cannot remove it prints a warning naming this directory and whether the live allowlist was replaced (on `disallow`, `inspect the allowlist before retrying`); deleting it does not change the live allowlist |
-| `<allowlist>.egresslock-disallow-backup.*` | the hard-link pre-image proxy `disallow` keeps when the final rename returns nonzero (the S4 error names it) or a run is killed before the source commit (the recovery artifact; no message names it). A `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` after the source commit but before the apply commits restores the pre-image and prints the S-P restore line instead. The frozen engine uses `<pid>`; the Rust port adds a random suffix. Inspect the allowlist: if the revoked entry is still there, retry the same command; if it is gone, apply the removal with `egresslock ensure --replace-gateway PROFILE` (it drops every proxied session on the profile) before deleting the backup. Delete the backup once no egresslock command is running |
+| `<allowlist>.egresslock-stage.*/` | the private staging directory beside a proxy-path allowlist while `allow` or `disallow` builds its replacement; contains the staged `candidate` (and, for `disallow`, the `snapshot` it filters from). A handled signal (see above) during staging removes it; a `SIGKILL`, a job-control stop, one of the four trap-less signals, or a signal before the handler is armed can leave it inert with the source unchanged. A run that cannot remove it prints a warning naming this directory and whether the live allowlist was replaced (on `disallow`, `inspect the allowlist before retrying`); deleting it does not change the live allowlist |
+| `<allowlist>.egresslock-disallow-backup.*` | the hard-link pre-image proxy `disallow` keeps when the final rename returns nonzero (the S4 error names it), when a failed reinstall cannot put the pre-image back (the could-not-put-back text names it), or a run is killed before the source commit (the recovery artifact; in that killed-run case no message names it). A handled signal (see above) after the source commit but before the apply commits restores the pre-image and prints the S-P restore line instead; a `SIGKILL`, a job-control stop, one of the four trap-less signals, or a signal before the handler is armed leaves the backup as the recovery artifact. The frozen engine uses `<pid>`; the Rust port adds a random suffix. Inspect the allowlist: if the revoked entry is still there, retry the same command; if it is gone, apply the removal with `egresslock ensure --replace-gateway PROFILE` (it drops every proxied session on the profile) before deleting the backup. Delete the backup once no egresslock command is running |
 | `<file>.XXXXXX` beside a file being replaced | atomic-write temps beside the conf, pin record, pending-revocation record, and proxy env file (`XXXXXX` is mktemp's random suffix) |
 
 ## Backing up, moving, or removing these files

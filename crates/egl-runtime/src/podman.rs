@@ -298,6 +298,19 @@ fn ensure_root_accessible() -> Result<(), RuntimeError> {
 /// budget, then fail closed as before — a runtime held open for
 /// write indefinitely still fails.
 fn spawn_with_etxtbsy_retry(mut command: Command) -> Result<Child, RuntimeError> {
+    // EGL-701 F9 / EGL-707 D6: reset the inherited termination
+    // dispositions in the child before `execve`, so a cgroup/group
+    // signal in the fork→exec window cannot run this process's armed
+    // cleanup (including the signal-time disclosure writes) twice.
+    egl_sys::signal::reset_child_dispositions_on_exec(&mut command);
+    // EGL-743 P1: the test-only probe registers *second*, so it runs
+    // after the reset above. Deleting the reset call leaves the probe
+    // delivering SIGTERM to a child that still holds this process's
+    // handler and armed slots — the leak the P1 leg must observe.
+    #[cfg(test)]
+    {
+        egl_sys::signal::stage_test_fork_window_sigterm(&mut command);
+    }
     for _ in 0..ETXTBSY_MAX_RETRIES {
         match command.spawn() {
             Ok(spawned) => return Ok(spawned),
@@ -1611,6 +1624,77 @@ exit 0"#,
         for handle in handles {
             handle.join().expect("stress thread panicked");
         }
+    }
+
+    /// EGL-743 P1 (D1): a forked runtime child must never run the
+    /// parent's cleanup in the fork→exec window. The one-shot probe
+    /// delivers `SIGTERM` there — after `spawn_with_etxtbsy_retry`'s
+    /// child-disposition reset, before `execve` — so deleting that
+    /// reset call leaves the child holding the inherited handler and
+    /// armed slots: the leg sees the parent's file unlinked and its
+    /// disclosure written, while the child still dies `128 + 15`
+    /// (shell 143). A control spawn through the same helper proves the
+    /// seam is a real `execve` path, not a mocked `Command`.
+    #[test]
+    fn a_forked_child_never_runs_the_parents_cleanup_before_exec() {
+        let dir = scratch_dir("forkwindow");
+        let armed_file = dir.join("armed-temp");
+        let marker = dir.join("exec-marker");
+        let stderr_path = dir.join("child-stderr");
+        fs::write(&armed_file, b"x").expect("armed file");
+        let disclosure = "egl743-p1: the parent's cleanup leaked into a forked child\n";
+        let stderr = fs::File::create(&stderr_path).expect("stderr capture");
+
+        // Arm a real cleanup slot in THIS process: both the installed
+        // handler and the visible slot are inherited across fork.
+        let _file_guard =
+            egl_sys::signal::SignalCleanup::unlink_file(&armed_file).expect("arm file slot");
+        let _disclose_guard =
+            egl_sys::signal::SignalCleanup::disclose(disclosure).expect("arm disclose slot");
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &format!("printf exec > '{}'", marker.display())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr));
+        egl_sys::signal::arm_test_fork_window_sigterm();
+        let mut child = spawn_with_etxtbsy_retry(command).expect("fork-window spawn");
+        let out = wait_with_pipes(&mut child, None, None).expect("wait for the fork-window child");
+        assert_eq!(
+            out.status_code,
+            Some(143),
+            "the fork-window SIGTERM death is the shell 143"
+        );
+        assert!(
+            armed_file.exists(),
+            "the child must not consume the parent's armed slot"
+        );
+        assert!(
+            !marker.exists(),
+            "the probe fires before execve, so the child never runs the program"
+        );
+        let child_stderr = fs::read_to_string(&stderr_path).expect("child stderr");
+        assert!(
+            !child_stderr.contains(disclosure),
+            "the child must not write the parent's disclosure; got: {child_stderr}"
+        );
+
+        // Control: with no probe armed, the same helper and program
+        // exec normally — the fatal leg above is a real spawn path.
+        let mut control = Command::new("/bin/sh");
+        control
+            .args(["-c", &format!("printf exec > '{}'", marker.display())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = spawn_with_etxtbsy_retry(control)
+            .expect("control spawn")
+            .wait()
+            .expect("control wait");
+        assert!(
+            status.success(),
+            "the control child execve'd and exited 0: {status:?}"
+        );
+        assert!(marker.exists(), "the control child reached execve");
     }
 
     /// R1 regression (EGL-683): a runtime binary held open for write

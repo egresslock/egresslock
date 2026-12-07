@@ -1,0 +1,69 @@
+[
+    {
+        "name": "egresslock-main",
+        "id": "5f0c2d9e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
+        "driver": "bridge",
+        "network_interface": "podman1",
+        "created": "2026-12-04T09:00:00.000000000Z",
+        "subnets": [
+            {
+                "subnet": "10.199.85.0/24",
+                "gateway": "10.199.85.1",
+                "lease_range": {
+                    "start_ip": "10.199.85.10",
+                    "end_ip": "10.199.85.200"
+                }
+            }
+        ],
+        "ipv6_enabled": false,
+        "internal": false,
+        "dns_enabled": true,
+        "ipam_options": {
+            "driver": "host-local"
+        },
+        "containers": {
+            "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9": {
+                "name": "egresslock-anchor-main",
+                "interfaces": {
+                    "eth0": {
+                        "subnets": [
+                            {
+                                "ipnet": "10.199.85.2/24",
+                                "gateway": "10.199.85.1"
+                            }
+                        ],
+                        "mac_address": "02:00:00:00:00:02"
+                    }
+                }
+            },
+            "1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a": {
+                "name": "egresslock-gateway-main",
+                "interfaces": {
+                    "eth0": {
+                        "subnets": [
+                            {
+                                "ipnet": "10.199.85.3/24",
+                                "gateway": "10.199.85.1"
+                            }
+                        ],
+                        "mac_address": "02:00:00:00:00:03"
+                    }
+                }
+            },
+            "2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b": {
+                "name": "workload1",
+                "interfaces": {
+                    "eth0": {
+                        "subnets": [
+                            {
+                                "ipnet": "10.199.85.10/24",
+                                "gateway": "10.199.85.1"
+                            }
+                        ],
+                        "mac_address": "02:00:00:00:00:0a"
+                    }
+                }
+            }
+        }
+    }
+]

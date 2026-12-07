@@ -20,7 +20,7 @@ egl-model = { path = "../egl-model" }
 
 [features]
 # Test-only failure-injection hooks for the egl-cli lifecycle tests
-# (EGL-699: `set_stage_cleanup_fails` / `set_rename_fails`). Enabled
-# only by egl-cli's dev-dependency, so no hook compiles into a release
-# build.
+# (EGL-699: `set_stage_cleanup_fails` / `set_rename_fails`) and the
+# EGL-743 fork→exec spawn-window probe. Enabled only by dev-dependencies,
+# so no hook compiles into a release build.
 test-hooks = []

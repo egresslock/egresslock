@@ -4,6 +4,163 @@ All notable changes between egresslock releases. The public repository
 ships without history (each release is a fresh snapshot tree), so this
 file is the record of what changed since the previous release.
 
+## 0.15.0~dev
+
+### Changed
+- App is faster after rust rewrite. Results on one machine (v0.12 compared to v0.15):
+   - egresslock-setup doctor 1.3s -> 0.4s
+   - egresslock verify 1.6s -> 1.2s
+   - egresslock ensure 4.4s -> 3.4s
+- **Release branches are labelled.** The README now notes (Development /
+  contributing) that `master` carries stabilized releases and
+  `vX.Y.Z-dev` branches are development previews and not stable — they
+  may carry edge-case bugs or deferred polish.
+- **Release version stamps are two-speed.** Dev-line builds carry the
+  `<version>~dev+git<stamp>` pre-release marker; stabilized releases ship
+  the bare version. Branch names keep the `vX.Y.Z-dev` spelling (`~` is
+  not legal in a git refname).
+
+### Fixed
+
+- **The shipped docs now link to files that are actually deployed.** The
+  installed kit and the `.deb` carry `README.md`, `SECURITY.md`, and
+  `LICENSE`; the `.deb`'s docs tree moves to
+  `/usr/share/egresslock/docs/` (`doc/docs` stays as a compatibility
+  symlink); the `.deb` ships the `agent-container-example` recipe
+  directory; and references to checkout-only files (`CHANGELOG.md`,
+  `packaging/README.md`) are plain text instead of dead links. No action
+  is required.
+- **Two failure messages are more precise.** When a policy install could
+  not be confirmed (the installed rules could not be read back, or did
+  not match), `ensure`/`disallow` no longer claim new firewall rules were
+  applied; and when a `disallow` rewrite could not be put back, the
+  message names the file that keeps the previous allowlist
+  (`<allowlist>.egresslock-disallow-backup.*`). Behavior, exit codes, and
+  the fail-closed guarantees are unchanged; no action is required.
+- **A symbolic link at a PATH-wrapper destination is refused, not written
+  through or deleted.** If `/usr/local/bin/egresslock` or
+  `/usr/local/sbin/egresslock-setup` is a symlink, `install-kit.sh` now
+  refuses the run (rc 1) and `uninstall-kit.sh` names the link and keeps
+  it while the rest of the uninstall proceeds. The link and the file it
+  points to are left untouched, as the shipped symlink policy already
+  stated. Remove the link to use that PATH slot.
+- **A mistyped `uninstall-kit.sh --prefix` no longer removes the host-wide
+  verify timer templates.** When the prefix is not a real kit, the two
+  templates are kept and named, so a typo cannot stop every account's drift
+  timer for good; fix the prefix and re-run, then re-enable any stopped
+  timer (`systemctl enable --now egresslock-verify@ACCOUNT.timer`). The
+  timer stop itself is unchanged and still disclosed.
+- **A refused `install-kit.sh` run writes no kit files.** The
+  channel-conflict checks (installed `.deb`, deb-libdir marker, foreign
+  `/usr/bin/egresslock`, another prefix's PATH wrapper) now run before
+  the prefix is created or copied, so an rc-1 refusal leaves `--prefix`
+  as it found it instead of a complete-looking kit with no units or
+  wrappers. Remove the conflicting channel and re-run.
+- **`ensure` names an interrupted run's containers and pin-state
+  window instead of dying silently.** A `SIGINT`/`SIGTERM`/`SIGHUP`/
+  `SIGQUIT` during `ensure` now writes one line per container this run
+  started or replaced, and — after the nft swap but before the `.pins`
+  commit — a `state: not probed` pin line, then dies by the signal
+  (`128 + signal`) without removing anything. The next plain `ensure`
+  converges over the interrupted state (containers reused/replaced,
+  pin record rewritten, stale stages swept); `SIGKILL` still prints
+  nothing and leaves the same recoverable shape. A forked runtime
+  child also resets the inherited termination dispositions before
+  `execve`, so a group signal in the fork→exec window cannot duplicate
+  the handler's output in the child.
+- **An interrupted run unwinds on every signal the frozen engine
+  unwound on, not just four.** `ensure`, `allow`, and `disallow` now
+  install the cleanup handler for the catchable-fatal signals the
+  `v0.13.0` `EXIT` trap covered: Tier A
+  `SIGHUP`/`SIGINT`/`SIGQUIT`/`SIGTERM` always (except an inherited
+  ignore), and Tier B
+  `SIGILL`/`SIGTRAP`/`SIGABRT`/`SIGBUS`/`SIGFPE`/`SIGSEGV`/`SIGUSR1`/
+  `SIGUSR2`/`SIGPIPE`/`SIGALRM`/`SIGXCPU`/`SIGXFSZ`/`SIGVTALRM`/`SIGSYS`
+  only when the signal is not ignored and carries no foreign handler —
+  so a wrapper's own handler is never stolen. A forked runtime child
+  resets exactly the dispositions this process installed. `SIGKILL`,
+  job-control stops, and `SIGSTKFLT`/`SIGPROF`/`SIGIO`/`SIGPWR` behave
+  as in `0.13.0`. `SIGPIPE` and `SIGXFSZ` stay ignored by design (a
+  normal `EPIPE`/`EFBIG` error path, not a cleanup-then-death). The
+  shipped card lists the covered set:
+  [file-locations.md](docs/reference/file-locations.md).
+- **`verify` names an unreadable firewall-chain read instead of
+  reporting a policy diff.** When `nft list chain` cannot answer (a
+  spawn failure or any nonzero exit other than the kernel's
+  "No such file or directory"), `verify` now exits 1 with the named
+  `cannot probe the nft policy …` refusal instead of a
+  chain-mismatch diff. Probe refusals on a spawn failure now carry
+  the runtime's error detail where they used to render `(no output)`
+  (`ensure`, `verify`, and the pin-state disclosure).
+- **Failure-path recovery hints now name the account on every
+  remaining surface.** The residual runtime warnings from `ensure`
+  (chain-probe, install, pending-revocation clear) and `verify`
+  (hard probe, bridge pair) print their recovery command as
+  `as <account>: egresslock …`, so a hint copied from a journal or an
+  admin shell runs as printed. `ensure` also restores the
+  `started anchor <name>` line when a started anchor then fails its
+  hardening check — matching the frozen engine's order.
+
+### Docs
+
+- **The teardown docs quote the keep keys each command actually
+  prints.** [uninstall.md](docs/setup/uninstall.md) now names
+  `kept egresslock-<name> (in use)` and the chain-removal note for a
+  `teardown all --yes` / `teardown NAME` re-run, and keeps
+  `kept network <name> (in use)` with the `--orphans` sweep.
+  [policy-reference.md](docs/reference/policy-reference.md) now scopes
+  the survivors: a failed container removal does not keep the shared
+  table; an unreadable network or nft listing, a failed table delete,
+  or a failed chain delete does. No behavior change and no action is
+  required.
+- **The install requirements show how a fresh host gets the Rust
+  toolchain.** [install.md](docs/setup/install.md#requirements) now
+  carries the Ubuntu/Debian `apt` packages (`curl`, `build-essential`,
+  `musl-tools`), the upstream `rustup` installer, and the one-time
+  `rustup target add "$(uname -m)-unknown-linux-musl"`, so the
+  source-build path works from a host with no Rust. No action is
+  required.
+- **The threat model states the enforced surface is forwarded workload
+  traffic on a profile bridge.** [threat-model.md](docs/reference/threat-model.md)
+  now says a process that speaks from the host network namespace — a
+  systemd daemon, the engine itself, or the account's own shell — is
+  never forwarded and is outside the promise, and that `proxy-env` is a
+  convenience generator, not a trust boundary.
+  [operator-obligations.md](docs/reference/operator-obligations.md)
+  carries the matching obligation to confirm which processes run in the
+  host netns. No behavior change and no action is required.
+- **The delete-profile reference names the reasons `teardown NAME`
+  keeps the shared firewall table.** [policy-reference.md](docs/reference/policy-reference.md)
+  now says the table is removed only for the last profile when the
+  network and firewall listings succeeded, no kit network remains, and
+  the table delete succeeds, and that a reported keep names its cause
+  (`kept egresslock-<name> (in use)`, `note: could not list …`, or
+  `note: could not remove nft chain …`). No behavior change and no
+  action is required.
+- **The netns-inspection page scopes the root-leak symptom to the
+  podman version.** [netns-inspection.md](docs/troubleshooting/netns-inspection.md)
+  now says root-owned files under `/run/user/<uid>/netns/` are a leak
+  signature only on podman 4.x; on podman 5.x that directory holds
+  per-container namespaces by design and the shared netns lives under
+  the runroot. No behavior change and no action is required.
+- **The lock file's documented mode and wait clamp now match the Rust
+  engine.** [file-locations.md](docs/reference/file-locations.md) says
+  the engine lock file is opened `0600` (the umask can only narrow it,
+  never widen it) and that a run as root for an account normalizes an
+  existing file to `0600`, replacing the frozen Bash engine's "file
+  under your umask (0644 typical)". [scripts-and-environment.md](docs/reference/scripts-and-environment.md)
+  adds `EGRESSLOCK_LOCK_WAIT`'s one-year clamp: values above one year
+  are clamped to one year, where 0.13.0 had no year bound. No behavior
+  change and no action is required.
+- **The public docs no longer reference a checkout-only base-pin probe.**
+  [gateway-image.md](docs/reference/gateway-image.md) now states that
+  the base pin advances only with kit releases and that
+  `egresslock doctor` reports whether the built image predates the
+  security rebuild floor; the `scripts/` row is gone from
+  [files-installed.md](docs/reference/files-installed.md). The probe
+  and its package-fix watchlist stay maintainer-internal and are not
+  part of the public snapshot. No action is required.
+
 ## 0.14.0 - 2026-12-04
 
 > **Fresh Rust rewrite (`v0.14.0` MVP):** `v0.14.0` replaces the legacy

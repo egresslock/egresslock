@@ -345,24 +345,58 @@ fn profile_class<B: RuntimeBackend>(
         })
     };
 
+    // EGL-696-D4: one run context for every handler below; residual
+    // specifics stay parameters.
+    let mut ctx = cmds::RunCtx {
+        backend,
+        env,
+        account: &account,
+        confdir: &confdir,
+        budgets,
+        scope: &scope,
+        stderr,
+        stdout,
+    };
+
     // The second-pass dispatch: the read/starter handlers, the
     // implemented verbs of this chunk, and honest stubs for the
     // detect-and-allow/diagnostic chunks.
     match (&verb_args, resolved.as_ref()) {
-        (VerbArgs::Network { profile }, _) => cmds::read::cmd_network(profile, stdout, stderr),
-        (VerbArgs::List, Some(Conf::Aggregate(confs))) => cmds::read::cmd_list(confs, stdout),
-        (VerbArgs::Rules { .. }, Some(Conf::Named(conf))) => {
-            cmds::read::cmd_rules(conf, backend, env, scope.as_str(), stdout, stderr)
+        (VerbArgs::Network { profile }, _) => {
+            cmds::read::cmd_network(profile, &mut *ctx.stdout, &mut *ctx.stderr)
         }
-        (VerbArgs::ProxyEnv { token, .. }, Some(Conf::Named(conf))) => {
-            cmds::read::cmd_proxy_env(&conf.profile, token.as_ref(), env, stdout, stderr)
+        (VerbArgs::List, Some(Conf::Aggregate(confs))) => {
+            cmds::read::cmd_list(confs, &mut *ctx.stdout)
         }
-        (VerbArgs::Allowlist { direct, .. }, Some(Conf::Named(conf))) => {
-            cmds::read::cmd_allowlist(&conf.profile, &confdir, *direct, stdout, stderr)
-        }
-        (VerbArgs::AllowlistDirect { .. }, Some(Conf::Named(conf))) => {
-            cmds::read::cmd_allowlist(&conf.profile, &confdir, true, stdout, stderr)
-        }
+        (VerbArgs::Rules { .. }, Some(Conf::Named(conf))) => cmds::read::cmd_rules(
+            conf,
+            backend,
+            env,
+            scope.as_str(),
+            &mut *ctx.stdout,
+            &mut *ctx.stderr,
+        ),
+        (VerbArgs::ProxyEnv { token, .. }, Some(Conf::Named(conf))) => cmds::read::cmd_proxy_env(
+            &conf.profile,
+            token.as_ref(),
+            env,
+            &mut *ctx.stdout,
+            &mut *ctx.stderr,
+        ),
+        (VerbArgs::Allowlist { direct, .. }, Some(Conf::Named(conf))) => cmds::read::cmd_allowlist(
+            &conf.profile,
+            &confdir,
+            *direct,
+            &mut *ctx.stdout,
+            &mut *ctx.stderr,
+        ),
+        (VerbArgs::AllowlistDirect { .. }, Some(Conf::Named(conf))) => cmds::read::cmd_allowlist(
+            &conf.profile,
+            &confdir,
+            true,
+            &mut *ctx.stdout,
+            &mut *ctx.stderr,
+        ),
         // EGL-685 (1.6b): the lifecycle verbs. The closing
         // operator-obligations note (`:13217`) prints after a
         // SUCCESSFUL explicit ensure only — the internal 1.6c/1.6d
@@ -374,23 +408,16 @@ fn profile_class<B: RuntimeBackend>(
             Some(Conf::Named(conf)),
         ) => {
             let code = cmds::ensure::ensure_profile(
-                backend,
-                env,
-                &account,
-                &confdir,
+                &mut ctx,
                 conf,
                 *replace_gateway,
                 // A plain explicit ensure never arms a lane nor
                 // forces the gateway restart (1.6c's tail owns both).
                 false,
                 None,
-                budgets,
-                &scope,
-                stderr,
-                stdout,
             )?;
             if code == ExitCode::Ok {
-                cmds::ensure::operator_obligations_note(kit_dir, env, stderr)?;
+                cmds::ensure::operator_obligations_note(kit_dir, env, &mut *ctx.stderr)?;
             }
             Ok(code)
         }
@@ -402,54 +429,43 @@ fn profile_class<B: RuntimeBackend>(
             },
             Some(Conf::Aggregate(confs)),
         ) => {
-            let code = cmds::ensure::cmd_ensure_all(
-                backend,
-                env,
-                &account,
-                &confdir,
-                confs,
-                *replace_gateway,
-                *yes,
-                stdin,
-                budgets,
-                &scope,
-                stderr,
-                stdout,
-            )?;
+            let code =
+                cmds::ensure::cmd_ensure_all(&mut ctx, confs, *replace_gateway, *yes, stdin)?;
             if code == ExitCode::Ok {
-                cmds::ensure::operator_obligations_note(kit_dir, env, stderr)?;
+                cmds::ensure::operator_obligations_note(kit_dir, env, &mut *ctx.stderr)?;
             }
             Ok(code)
         }
         (VerbArgs::Verify(VerifyTarget::Profile(_)), Some(Conf::Named(conf))) => {
             let Some(lock) = lock.as_ref() else {
-                return dispatch_invariant_failure(stderr, "verify did not hold the account lock");
+                return dispatch_invariant_failure(
+                    &mut *ctx.stderr,
+                    "verify did not hold the account lock",
+                );
             };
-            cmds::verify::cmd_verify(
-                backend, env, &account, lock, &confdir, conf, budgets, &scope, stderr, stdout,
-            )
+            cmds::verify::cmd_verify(&mut ctx, conf, lock)
         }
         (VerbArgs::Verify(VerifyTarget::All), Some(Conf::Aggregate(confs))) => {
             let Some(lock) = lock.as_ref() else {
-                return dispatch_invariant_failure(stderr, "verify did not hold the account lock");
+                return dispatch_invariant_failure(
+                    &mut *ctx.stderr,
+                    "verify did not hold the account lock",
+                );
             };
-            cmds::verify::cmd_verify_all(
-                backend, env, &account, lock, &confdir, confs, budgets, &scope, stderr, stdout,
-            )
+            cmds::verify::cmd_verify_all(&mut ctx, confs, lock)
         }
         (VerbArgs::Verify(VerifyTarget::Ensured), Some(Conf::Aggregate(confs))) => {
             let Some(lock) = lock.as_ref() else {
-                return dispatch_invariant_failure(stderr, "verify did not hold the account lock");
+                return dispatch_invariant_failure(
+                    &mut *ctx.stderr,
+                    "verify did not hold the account lock",
+                );
             };
-            cmds::verify::cmd_verify_ensured(
-                backend, env, &account, lock, &confdir, confs, budgets, &scope, stderr, stdout,
-            )
+            cmds::verify::cmd_verify_ensured(&mut ctx, confs, lock)
         }
         // EGL-519-D3: teardown loads no conf — the conf-less recovery
         // path, run under the exclusive lock it already holds.
-        (VerbArgs::Teardown(target), _) => {
-            cmds::teardown::cmd_teardown(backend, env, &account, target, stdin, stderr, stdout)
-        }
+        (VerbArgs::Teardown(target), _) => cmds::teardown::cmd_teardown(&mut ctx, target, stdin),
         // EGL-686 (1.6c): the detect-and-allow lane verbs and
         // `denied` / `drop-unauthorized`. The lane verbs own the
         // full mutation + re-ensure tail (the closing
@@ -465,42 +481,52 @@ fn profile_class<B: RuntimeBackend>(
                 ..
             },
             Some(Conf::Named(conf)),
-        ) => cmds::allow::cmd_lane(
-            backend, env, &account, &confdir, conf, verb, *direct, dests, budgets, &scope, stderr,
-            stdout,
-        ),
+        ) => cmds::allow::cmd_lane(&mut ctx, conf, verb, *direct, dests),
         (VerbArgs::LaneDirect { verb, dest, .. }, Some(Conf::Named(conf))) => {
-            cmds::allow::cmd_lane_direct(
-                backend, env, &account, &confdir, conf, verb, dest, budgets, &scope, stderr, stdout,
-            )
+            cmds::allow::cmd_lane_direct(&mut ctx, conf, verb, dest)
         }
         (VerbArgs::Denied(args), Some(Conf::Named(conf))) => {
-            cmds::denied::cmd_denied(backend, env, &confdir, conf, args, &scope, stderr, stdout)
+            cmds::denied::cmd_denied(&mut ctx, conf, args)
         }
         (VerbArgs::DropUnauthorized { port, .. }, Some(Conf::Named(conf))) => {
-            cmds::drop_unauth::cmd_drop_unauthorized(backend, env, conf, port, stderr, stdout)
+            cmds::drop_unauth::cmd_drop_unauthorized(
+                backend,
+                env,
+                conf,
+                port,
+                &mut *ctx.stderr,
+                &mut *ctx.stdout,
+            )
         }
         // The impossible shapes: only `teardown` skips the conf
         // stage; the aggregate/named modes are keyed to the verb
         // forms above (`aggregate_mode`).
         (VerbArgs::Ensure { .. } | VerbArgs::Verify(_), None) => {
-            dispatch_invariant_failure(stderr, "ensure/verify resolved no conf stage")
+            dispatch_invariant_failure(&mut *ctx.stderr, "ensure/verify resolved no conf stage")
         }
         (VerbArgs::Verify(VerifyTarget::Profile(_)), Some(Conf::Aggregate(_))) => {
-            dispatch_invariant_failure(stderr, "verify PROFILE resolved the aggregate mode")
+            dispatch_invariant_failure(
+                &mut *ctx.stderr,
+                "verify PROFILE resolved the aggregate mode",
+            )
         }
         (VerbArgs::Verify(VerifyTarget::All | VerifyTarget::Ensured), Some(Conf::Named(_))) => {
-            dispatch_invariant_failure(stderr, "verify all / --ensured resolved a named probe")
+            dispatch_invariant_failure(
+                &mut *ctx.stderr,
+                "verify all / --ensured resolved a named probe",
+            )
         }
         // `argv_shape_check` types every profile-class verb; the
         // passthrough arm is the non-profile-class verbs' and must
         // never reach the profile-class dispatch.
-        (VerbArgs::Passthrough, _) => {
-            dispatch_invariant_failure(stderr, "a passthrough verb reached the profile dispatch")
-        }
-        (_, _) => {
-            dispatch_invariant_failure(stderr, "argv_shape_check produced an unhandled shape")
-        }
+        (VerbArgs::Passthrough, _) => dispatch_invariant_failure(
+            &mut *ctx.stderr,
+            "a passthrough verb reached the profile dispatch",
+        ),
+        (_, _) => dispatch_invariant_failure(
+            &mut *ctx.stderr,
+            "argv_shape_check produced an unhandled shape",
+        ),
     }
 }
 

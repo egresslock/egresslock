@@ -18,3 +18,9 @@ workspace = true
 [dependencies]
 egl-model = { path = "../egl-model" }
 egl-sys = { path = "../egl-sys" }
+
+[dev-dependencies]
+# EGL-743: the P1 fork→exec spawn-window leg injects its one-shot
+# SIGTERM through egl-sys's test-only hooks. Features from a
+# dev-dependency apply to test builds only, never a release build.
+egl-sys = { path = "../egl-sys", features = ["test-hooks"] }

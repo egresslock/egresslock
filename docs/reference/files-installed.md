@@ -17,10 +17,10 @@ egresslock` lists the real thing:
   `egresslock-start`, `egresslock-verify`, `gateway/`, and `VERSION`
 - `/usr/lib/systemd/system/egresslock-verify@.{service,timer}` — the
   verify unit templates
-- `/usr/share/egresslock/` — shipped support files, incl. the docs
-  tree under `doc/`; `/usr/share/egresslock/docs/` is a relative
-  symlink to `doc/docs`, so the docs path the installed messages print
-  is the same on this layout as on a prefix install
+- `/usr/share/egresslock/` — shipped support files: `README.md`,
+  `SECURITY.md`, `LICENSE`, and the docs tree under `docs/`;
+  `/usr/share/egresslock/doc/docs/` is a relative symlink to `../docs`,
+  so the older `doc/docs/` path keeps resolving
 
 ## Deployed kit (manual prefix install)
 
@@ -37,6 +37,7 @@ The kit is deployed ROOT-owned to `--prefix` (default
 | `apparmor/` | pasta AppArmor snippet + profiles shipped root-owned with the prefix (distribution only — applying stays the explicit `egresslock-setup apparmor add`; see `apparmor/README.md`) |
 | `examples/` | starter conf + empty allowlist for `egresslock-setup --init-conf`; `recipes/` deployed so accounts build from the prefix; `egl-base/` so accounts build the shared example image from the prefix (includes the `build-egl-base` helper) |
 | `docs/` | the shipped docs pages (regular `.md` files, structure preserved; `tickets/` and the generated `BOARD.md` are not copied) — the installed copy the engine and verify messages point at, so a pointer still resolves after the checkout/tarball is gone |
+| `README.md`, `SECURITY.md`, `LICENSE` | the repository front page, security policy, and license — deployed beside `docs/` so the shipped pages' root links resolve |
 | `VERSION` | `commit:` SHA + `deployed:` UTC date (+ `-dirty` marker) of what is installed |
 | `PATH wrappers` | `egresslock` at `/usr/local/bin/egresslock` and `egresslock-setup` at `/usr/local/sbin/egresslock-setup` — small sh wrappers that exec the prefix copies (the `.deb` ships `/usr/bin` / `/usr/sbin` instead) |
 
@@ -69,7 +70,6 @@ repository root:
 | `examples/` | Starter conf + empty allowlist shipped by `install-kit.sh` for `egresslock-setup --init-conf`; recipes under `recipes/`; `egl-base/` (shared example image) (includes `build-egl-base`) |
 | `tests/` | Mock battery: `bash tests/run.sh` runs every `tests/test-*.sh` harness (`test-engine.sh`, `test-kit.sh`, `test-docs.sh`, …; no root/Podman needed; `--track fast` skips the registered slow sections — `bash tests/run.sh` still runs everything) |
 | `packaging/` | `build-deb.sh` (FHS `.deb`, thin `dpkg-deb` build) and `build-tarball.sh` (self-contained manual-install tar.gz incl. `uninstall-kit.sh`); `README.md` (the packaging guide). Builds stage in `/tmp/egresslock-deb.XXXXXX` / `/tmp/egresslock-tarball.XXXXXX` and clean the stage on exit |
-| `scripts/` | Checkout-only maintenance tools (`check-base-pin.sh`, the §5.2 `base-pin-watchlist.tsv`); not installed by the kit or the `.deb` |
 | `docs/` | the shipped docs tree (quickstart / setup / reference / troubleshooting; see the [docs map](../README.md)) |
 
 ## Other paths on the host

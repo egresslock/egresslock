@@ -18,7 +18,7 @@ pointer after the table):
 | `EGRESSLOCK_ALLOW_ROOT=1` | allow running as root (NOT recommended — root's Podman store/netns is not an account) |
 | `EGRESSLOCK_GW_LOG_MAX_BYTES` | gateway log rotation cap in bytes (default 32 MiB; `0` = no cap) |
 | `EGRESSLOCK_DENIED_MAX_BYTES` | `denied` log-read cap in bytes — the newest N bytes are read, partial first line dropped (default 32 MiB — the same default as `EGRESSLOCK_GW_LOG_MAX_BYTES`, but the two are independent; `0` = the full log) |
-| `EGRESSLOCK_LOCK_WAIT` | seconds to wait for the account lock before a writer fails closed (default 30; `verify` waits 5 and then proceeds without it; `0` = don't wait) |
+| `EGRESSLOCK_LOCK_WAIT` | seconds to wait for the account lock before a writer fails closed (default 30; `verify` waits 5 and then proceeds without it; `0` = don't wait; values above one year are clamped to one year; 0.13.0 had no year bound) |
 | `EGRESSLOCK_GW_CLEANUP_GRACE` | seconds an unreferenced gateway config file or private stage directory is kept before a later apply removes it (default 3600; `0` = eligible immediately). Host-side `/tmp/egresslock-allowlist.*` staging directories are kept until they are 10 s older than this window. That margin is age-based, not a liveness check: applies that share the account lock are serialized, but a stage older than the margin remains eligible while another lock domain under the same uid may still be using it |
 
 Every `EGRESSLOCK_*` variable in the engine's process environment is

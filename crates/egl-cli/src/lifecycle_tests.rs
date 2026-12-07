@@ -44,7 +44,7 @@ use egl_runtime::kit::KitObjectNames;
 use egl_runtime::mock::{MockBackend, MockOp, MockValue};
 use egl_sys::fs::{
     set_dirsync_fails, set_rename_fails, set_source_not_writable, set_source_uid_override,
-    set_stage_cleanup_fails,
+    set_stage_cleanup_fails, set_temp_write_fails,
 };
 use egl_sys::lock::try_lock_log_cap;
 use egl_sys::process::AccountIdentity;
@@ -563,6 +563,15 @@ struct Rt {
     /// The deployed-candidate gateway fixture (the ensure green
     /// path's apply + verify answers).
     applied: Option<GreenGw>,
+    /// Every apply's container-stage `mktemp -d` refuses (the
+    /// pre-commit `ContainerStage` arm, `GatewayApplyProgress::
+    /// PreCommit`).
+    gateway_stage_fails: bool,
+    /// The apply's publication is unprovable: the `egl515-publish`
+    /// exec and the stage-sweep `rm -rf` refuse, and the deployed-conf
+    /// read window answers a foreign digest (the S-P4
+    /// `GatewayApplyProgress::PublicationUnknown` arm).
+    publication_unprovable: bool,
     /// The gateway `access.log` bytes (the `denied` proxy-view
     /// fixture): `stat -c %s`, `tail -c N`, and `cat` answer from
     /// them; `None` keeps the mock default (empty output — the
@@ -596,6 +605,8 @@ impl Rt {
             images_ok: false,
             gw_unhealthy: false,
             applied: None,
+            gateway_stage_fails: false,
+            publication_unprovable: false,
             denied_log: None,
             events: None,
         }
@@ -737,6 +748,22 @@ impl Rt {
     /// The gateway health probe stays red (the failed health wait).
     fn gw_unhealthy(mut self) -> Self {
         self.gw_unhealthy = true;
+        self
+    }
+
+    /// Every apply's container-stage `mktemp -d` refuses (the
+    /// pre-commit `ContainerStage` failure).
+    fn gateway_stage_fails(mut self) -> Self {
+        self.gateway_stage_fails = true;
+        self
+    }
+
+    /// The apply's publication is unprovable (the S-P4
+    /// `PublicationUnknown` failure): the publish exec and the
+    /// stage-sweep `rm -rf` refuse, and the deployed-conf read
+    /// answers a foreign generation.
+    fn publication_unprovable(mut self) -> Self {
+        self.publication_unprovable = true;
         self
     }
 
@@ -960,7 +987,12 @@ impl Rt {
         }
         // The container stage dir (`mktemp -d` under the layout
         // cfgdir) — a whitespace-free path past the template prefix.
+        // `gateway_stage_fails` refuses it: the pre-commit
+        // `ContainerStage` arm.
         if head == "mktemp" {
+            if self.gateway_stage_fails {
+                return Some(MockValue::Output(rc1_out("mock mktemp refusal")));
+            }
             let template = argv.get(2).map(String::as_str).unwrap_or_default();
             return Some(MockValue::Output(ok_out(&format!(
                 "{}mock685",
@@ -994,7 +1026,26 @@ impl Rt {
         if container != gw.gwname {
             return None;
         }
+        // The S-P4 seam: the best-effort stage sweep refuses, so a
+        // lost rename can never be proven pre- or post-publication
+        // (`PublicationUnknown`).
+        if self.publication_unprovable
+            && head == "rm"
+            && argv.get(1).map(String::as_str) == Some("-rf")
+            && argv
+                .get(2)
+                .is_some_and(|arg| arg.contains(".egresslock-stage."))
+        {
+            return Some(MockValue::Output(rc1_out("mock stage sweep refusal")));
+        }
         if head == "bash" {
+            // The S-P4 seam: the publication script refuses (the lost
+            // client result); the read window below answers foreign.
+            if self.publication_unprovable
+                && argv.get(3).map(String::as_str) == Some("egl515-publish")
+            {
+                return Some(MockValue::Output(rc1_out("mock publish refusal")));
+            }
             match argv.get(3).map(String::as_str) {
                 Some("egl515-batch") => return self.answer_batch(argv),
                 // The reload witness window (EGL-394 F2/H2): the
@@ -1137,9 +1188,16 @@ impl Rt {
             return Some(MockValue::Output(ok_out(&out)));
         }
         // The publication proof: the deployed generation plus the
-        // stat identity.
+        // stat identity. The S-P4 seam answers a foreign generation
+        // (never the candidate's), so the rename outcome stays
+        // unproven.
         if has("post.h") {
-            out.push_str(&batch_record("post.h", 0, &gw.conf_sha));
+            let generation = if self.publication_unprovable {
+                FOREIGN_GENERATION
+            } else {
+                &gw.conf_sha
+            };
+            out.push_str(&batch_record("post.h", 0, generation));
             out.push_str(&batch_record("post.e", 0, ""));
             out.push_str(&batch_record("post.l", 1, ""));
             out.push_str(&batch_record("post.i", 0, GW_STAT_IDENT));
@@ -1187,6 +1245,10 @@ impl Rt {
 /// answers (the publication proof's `post.i`, the active proof, and
 /// the verify identity window must agree).
 const GW_STAT_IDENT: &str = "6:7 1234 2026-11-30 01:02:03.456789000 +0000";
+
+/// A syntactically valid generation that is never the fixture's own
+/// (the S-P4 unprovable-publication answer).
+const FOREIGN_GENERATION: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The self-consistent green gateway fixture: a synthetic deployed
 /// squid.conf (one content-addressed allowlist group + the EGL-393
@@ -2120,6 +2182,38 @@ fn teardown_orphans_a_dangling_symlink_conf_still_owns_with_the_unreadable_shape
     let _ = fs::remove_dir_all(&home);
 }
 
+#[test]
+fn teardown_orphans_keeps_the_table_for_a_dangling_symlink_conf() {
+    // The two frozen predicates are load-bearing (EGL-519-D8): a
+    // BROKEN SYMLINK conf still owns the profile name, so the shared
+    // table is kept. Flipping `teardown_conf_paths` to `RegularFile`
+    // (M1) drops the conf from the list and removes the table.
+    let home = tempdir("td-orphans-dangling-table");
+    let dir = confdir(&home);
+    fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(dir.join("nope"), dir.join("gone.conf")).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&[], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    // The table is kept silently; the empty stdout is the pin (a
+    // `RegularFile` regression prints `removed nft table …`).
+    assert_eq!(stdout, "");
+    assert!(
+        !nft.ops()
+            .iter()
+            .any(|op| op == "delete table inet egresslock"),
+        "the dangling conf still owns the table: {:?}",
+        nft.ops()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
 // --- teardown: all --------------------------------------------------
 
 #[test]
@@ -2823,8 +2917,8 @@ fn verify_ensured_names_a_hard_probe_failure() {
         stderr,
         format!(
             "{}Error: cannot probe the nft policy for profile 'main' in the rootless netns \
-             (rc=1): mock hard probe refusal; check pasta/podman health — run egresslock \
-             ensure main\n",
+             (rc=1): mock hard probe refusal; check pasta/podman health — run as testuser: \
+             egresslock ensure main\n",
             using_configs(&home, 1)
         )
     );
@@ -3212,6 +3306,215 @@ fn ensure_missing_nft_still_reports_the_rootless_netns_diagnosis_first() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-705 D4: the EGL-702 network-drift hint keeps the caller-owned
+/// account prefix on the full ensure path (the frozen `:1736-1763`
+/// rendering).
+#[test]
+fn ensure_network_drift_hint_carries_the_account_scope() {
+    let home = tempdir("es-net-scope");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    // A macvlan network with the expected subnet: the driver is the
+    // only drift (the R-003-7 finding-4 shape).
+    let rt = Rc::new(Rt::new().net_json(
+        "[{\"name\":\"egresslock-main\",\"driver\":\"macvlan\",\"ipv6_enabled\":false,\
+         \"subnets\":[{\"subnet\":\"10.100.0.0/24\",\"gateway\":\"10.100.0.1\"}]}]",
+    ));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: network 'egresslock-main' exists but is not a bridge network; restricted \
+             profiles require driver bridge. Remove and recreate it:\n  as testuser: podman \
+             network rm 'egresslock-main' && egresslock ensure 'main'\n",
+            using_config(&home)
+        )
+    );
+    // The refusal precedes the anchor: nothing was started/owned.
+    assert!(!backend
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("run_detached")));
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-705 F2/D3/D4: a started anchor that fails its live caps
+/// assertion still announced `started anchor <name>` on stdout (the
+/// frozen `:2355` order), never only the hardening error.
+#[test]
+fn ensure_announces_a_started_anchor_that_fails_the_caps_assertion() {
+    let home = tempdir("es-caps-announce");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .caps_bad(),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    // The announcement precedes the failure and survives on stdout.
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: anchor container 'egresslock-anchor-main' CapEff is '0000000000000001' \
+             (expected all-zero) — the launch-time --cap-drop=all did not take effect \
+             (CVE-2026-94603 flag-discard class); replace the container/image; removed \
+             container 'egresslock-anchor-main' (rm -f)\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-705 S1/D4: the step-3 chain-probe refusal carries the scoped
+/// `then re-run` hint, and the earlier start announcement survives.
+#[test]
+fn ensure_names_a_chain_probe_refusal_with_the_scoped_hint() {
+    let home = tempdir("es-chain-probe");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok(),
+    );
+    rt.install(&backend);
+    // The chain probe fails without the kernel's "No such file or
+    // directory" string: the step-3 refusal (EGL-695-D1).
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).hard_probe());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: cannot probe the nft chain 'p_main' for profile 'main' in the rootless \
+             netns (rc=1): mock hard probe refusal; the firewall was not changed — check \
+             pasta/podman health, then re-run as testuser: egresslock ensure main\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-705 F3 / EGL-751 P2: the step-7 install-time chain-probe
+/// refusal also carries the scoped `then re-run` hint. The step-3
+/// profile-chain probe is green; the install's shared `p_v6deny`
+/// probe refuses without the kernel's "No such file or directory"
+/// string (the transient-fault shape).
+#[test]
+fn ensure_names_an_install_probe_refusal_with_the_scoped_hint() {
+    let home = tempdir("es-install-probe");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok(),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).fail("list chain inet egresslock p_v6deny"));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: cannot probe the nft chain 'p_v6deny' for profile 'main' in the rootless \
+             netns (rc=1): mock nft refusal; the firewall was not changed — check \
+             pasta/podman health, then re-run as testuser: egresslock ensure main\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-696 F5 / EGL-751 D3/R1: `resolve_hint_state` maps an empty
+/// rc-0 `nft list chain` read to `Unknown` (the unproved branch),
+/// never the zero-pin `NeverInstalled` claim. The install resolves
+/// the host before its own chain probes, so the resolve-failure hint
+/// is the surface that reads the chain here.
+#[test]
+fn ensure_resolve_hints_treat_an_empty_chain_read_as_unproved() {
+    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
+                               api.example.test:443\ngateway 10.100.0.2 3128 main-allowlist\n";
+    let home = tempdir("es-resolve-empty");
+    write_conf(&home, "main", DOMAIN_CONF);
+    fs::write(confdir(&home).join("main-allowlist"), b"api.example.test\n").unwrap();
+    let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "other.example.test=192.0.2.1");
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok(),
+    );
+    rt.install(&backend);
+    // Step 3 sees a present-but-empty profile chain; the install then
+    // fails to resolve the host before its own chain probes, so the
+    // resolve hint reads that same empty rc-0 answer.
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]).chain("p_main", String::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: cannot resolve api.example.test\n\
+             hint: the name did not resolve. Whether a firewall grant for this host:port is \
+             live is not proved.\n\
+             hint: inspect: egresslock verify main\n\
+             hint: do not delete the conf line and re-ensure — that can drop a live grant \
+             without ending its flows. Do not run disallow --direct unless verify shows a \
+             matching pin record.\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[test]
 fn ensure_starts_anchor_then_policy_then_gateway_and_unwinds_on_a_later_failure() {
     let home = tempdir("es-order");
@@ -3357,7 +3660,8 @@ fn ensure_discloses_the_uncommitted_pin_state_when_the_readback_fails() {
     // The post-swap readback answers an empty listing: the install
     // fails AFTER the ruleset swap (SwappedPinsUncommitted), the
     // unwind removes this run's anchor, and the EGL-391 disclosure
-    // states the proved window.
+    // states the unproven window (EGL-737 D1: the readback is the only
+    // evidence, and it failed).
     let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.10");
     let backend = MockBackend::new();
     let rt = Rc::new(
@@ -3385,13 +3689,13 @@ fn ensure_discloses_the_uncommitted_pin_state_when_the_readback_fails() {
              Error: cannot record the installed pins for profile 'main' (the just-installed \
              firewall rules could not be read back — fail closed)\n\
              removed container 'egresslock-anchor-main' (rm -f)\n\
-             ensure: this run applied new firewall rules for profile 'main' but did not \
-             update the pin record (the stored list of allowed addresses) — state: \
-             firewall rules are present (holder container running); the pin record may not \
-             match — note: a later \"egresslock verify main\" names a pin-record mismatch if \
-             the stored list differs, and can pass if the stored pins already match or the \
-             profile has no allow-hosts — next action: fix the underlying failure, then \
-             inspect and re-run as testuser: egresslock ensure main\n",
+             ensure: this run could not confirm it applied new firewall rules for profile \
+             'main' and did not update the pin record (the stored list of allowed addresses) \
+             — state: firewall rules are present (holder container running); the pin record \
+             may not match — note: a later \"egresslock verify main\" names a pin-record \
+             mismatch if the stored list differs, and can pass if the stored pins already \
+             match or the profile has no allow-hosts — next action: fix the underlying \
+             failure, then inspect and re-run as testuser: egresslock ensure main\n",
             using_config(&home)
         )
     );
@@ -3568,6 +3872,57 @@ fn ensure_green_heals_and_confirms_a_pending_revocation() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-705 F3 / EGL-751 P2: the step-11b pending-revocation clear
+/// refusal carries the scoped `retry later` hint. The record is
+/// confirmed and flushed, but the final clear cannot unlink it from
+/// a now-read-only confdir; it stays for the next ensure.
+#[test]
+fn ensure_names_a_pending_clear_refusal_with_the_scoped_hint() {
+    let home = tempdir("es-pending-clear");
+    write_conf(&home, "main", MAIN_CONF);
+    let pending = confdir(&home).join("main.revoke-pending");
+    fs::write(&pending, "203.0.113.7|443 192.0.2.10\n").unwrap();
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    // Root bypasses the permission check; the suite runs non-root, but
+    // keep the leg honest under a root developer shell.
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    // The clear's `remove_file` must fail: the record is readable, but
+    // the directory no longer admits writes (the atomic-apply and pin
+    // targets are all earlier steps, and this profile writes no pins).
+    fs::set_permissions(confdir(&home), fs::Permissions::from_mode(0o500)).unwrap();
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    fs::set_permissions(confdir(&home), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        stdout,
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "{}\
+             Error: cannot clear the finished revocation from the pending-revocation record \
+             ({}) for profile 'main': the connections were proven ended, but the record \
+             could not be updated — retry later as testuser: egresslock ensure main\n\
+             removed container 'egresslock-anchor-main' (rm -f)\n\
+             removed container 'egresslock-gateway-main' (rm -f)\n",
+            using_config(&home),
+            pending.display()
+        )
+    );
+    assert_eq!(
+        fs::read(&pending).unwrap(),
+        b"203.0.113.7|443 192.0.2.10\n",
+        "a failed clear leaves the record for the next ensure"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[test]
 fn ensure_green_announces_a_refreshed_dns_pin() {
     let home = tempdir("es-refresh");
@@ -3643,8 +3998,51 @@ fn ensure_green_announces_a_refreshed_dns_pin() {
     let _ = fs::remove_dir_all(&home);
 }
 
-// --- the detect-and-allow lanes (Chunk 1.6c, EGL-686) -----------------
+#[test]
+fn ensure_fails_rc1_when_an_unexpected_chain_cannot_be_removed_with_no_empty_block() {
+    let home = tempdir("es-removal-fail");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let profile = main_profile();
+    let allowlist: &[u8] = b"example.org\n";
+    let allowlist_path = confdir(&home).join(&profile.gateway.allowlist_filename);
+    fs::write(&allowlist_path, allowlist).unwrap();
+    let src_display = allowlist_path.display().to_string();
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .with_applied_gateway(&profile, &src_display, allowlist),
+    );
+    rt.install(&backend);
+    // A leftover sibling chain the confdir does not define; its
+    // delete is refused, so the heal names it and the run fails.
+    let chain = compile_expected_profile_chain(&profile, "podman9", &BTreeMap::new()).unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny", "p_stale"], &[])
+            .swap_installs(chain)
+            .fail("delete chain"),
+    );
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert!(!stdout.contains("profile 'main' ready"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "ensure: could not remove unexpected chain 'p_stale' from the egresslock firewall \
+             table"
+        ),
+        "{stderr}"
+    );
+    // EGL-696-D3: the typed AlreadyReported path adds no empty block;
+    // every stderr line is one printed line (the unwind's own lines
+    // included).
+    assert!(!stderr.contains("\n\n"), "no blank block: {stderr:?}");
+    let _ = fs::remove_dir_all(&home);
+}
 
+// --- the detect-and-allow lanes (Chunk 1.6c, EGL-686) -----------------
 /// One conf's IP-literal direct pin (the 1.6c lane fixture).
 const PIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host 10.0.0.5:8443\ngateway \
                         10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
@@ -3671,6 +4069,43 @@ fn ip_pins() -> BTreeMap<DirectHost, Vec<StrictIpv4>> {
     pins
 }
 
+/// The two-rule direct conf (the post-swap install-failure fixture:
+/// deleting one rule must leave a live rule, otherwise the
+/// zero-rule install skips the readback; kept in lockstep with
+/// [`two_pin_profile`]).
+const TWO_PIN_CONF: &str =
+    "profile main 10.100.0.0/24\n    rule allow-host 10.0.0.5:8443\n    rule \
+                            allow-host 10.0.0.6:8443\ngateway 10.100.0.2 3128 main-allowlist\n\
+                            read-timeout 30\n";
+
+/// The `main` profile with two IP-literal direct pins (kept in
+/// lockstep with [`TWO_PIN_CONF`]).
+fn two_pin_profile() -> ProfileConfig {
+    ProfileConfig {
+        direct_rules: vec![
+            DirectRule {
+                host: DirectHost::Ip("10.0.0.5".parse().unwrap()),
+                port: Port::try_from(8443u16).unwrap(),
+            },
+            DirectRule {
+                host: DirectHost::Ip("10.0.0.6".parse().unwrap()),
+                port: Port::try_from(8443u16).unwrap(),
+            },
+        ],
+        ..main_profile()
+    }
+}
+
+/// The resolved-pin map of the two IP-literal pins.
+fn two_ip_pins() -> BTreeMap<DirectHost, Vec<StrictIpv4>> {
+    let mut pins = ip_pins();
+    pins.insert(
+        DirectHost::Ip("10.0.0.6".parse().unwrap()),
+        vec!["10.0.0.6".parse().unwrap()],
+    );
+    pins
+}
+
 /// chmod a path (the fixtures' explicit modes).
 fn chmod_path(path: &Path, mode: u32) {
     let mut perms = fs::metadata(path).unwrap().permissions();
@@ -3692,14 +4127,27 @@ fn green_lane(
     disk: &[u8],
     bundle: &[u8],
 ) -> MockBackend {
+    green_lane_with_rt(home, profile, pins, disk, bundle, Rt::new())
+}
+
+/// The [`green_lane`] fixture with a pre-configured runtime seam —
+/// the apply-failure knobs (`gateway_stage_fails`,
+/// `publication_unprovable`) are set before the fixture wires it.
+fn green_lane_with_rt(
+    home: &Path,
+    profile: &ProfileConfig,
+    pins: &BTreeMap<DirectHost, Vec<StrictIpv4>>,
+    disk: &[u8],
+    bundle: &[u8],
+    rt: Rt,
+) -> MockBackend {
     let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
     fs::write(&allowlist_path, disk).unwrap();
     chmod_path(&allowlist_path, 0o600);
     let src_display = allowlist_path.display().to_string();
     let backend = MockBackend::new();
     let rt = Rc::new(
-        Rt::new()
-            .net_inspect_missing(&["egresslock-main"])
+        rt.net_inspect_missing(&["egresslock-main"])
             .images_ok()
             .with_applied_gateway(profile, &src_display, bundle),
     );
@@ -4065,6 +4513,218 @@ fn disallow_missing_nft_refusal_also_restores_the_pre_image() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-731 leg 1: a proxy `disallow` whose reinstall fails at the
+/// container-stage `mktemp` (the apply's `PreCommit` `ContainerStage`
+/// arm) must replay the EXIT trap — the hard-link pre-image back
+/// byte-exact on the allowlist, no `removed:` claim, and the S-P
+/// restore disclosure plus the proxy anchor note.
+#[test]
+fn disallow_proxy_pre_commit_apply_failure_restores_the_pre_image_and_discloses() {
+    let home = tempdir("dl-pre-commit");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    let pre_bytes: &[u8] = b"example.com\napi.example:8443\n";
+    let backend = green_lane_with_rt(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        pre_bytes,
+        b"api.example:8443\n",
+        Rt::new().gateway_stage_fails(),
+    );
+    let pre_inode = fs::metadata(&src).unwrap().ino();
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: proxy — gateway allowlist {}\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n",
+            src.display()
+        )
+    );
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    // The hard-link restore puts the pre-image back on its inode,
+    // with the source's own mode, and leaves no stage or backup.
+    assert_eq!(fs::read(&src).unwrap(), pre_bytes);
+    assert_eq!(fs::metadata(&src).unwrap().ino(), pre_inode);
+    assert_eq!(
+        fs::metadata(&src).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    // The stable apply key precedes the full S-P restore sentence
+    // and the proxy anchor note.
+    let error_at = stderr
+        .find("Error: gateway allowlist staging failed (podman exec mktemp;")
+        .expect("the ContainerStage refusal names its key");
+    let restore = "disallow: nothing was revoked — the reinstall failed before the new allowlist \
+                   was applied and the allowlist was put back — state: allowlist restored; \
+                   gateway container 'egresslock-gateway-main' removed by the failed apply's \
+                   cleanup (connections through it ended) — next action: fix the underlying \
+                   failure, then retry: egresslock disallow main example.com\n";
+    assert!(stderr.contains(restore), "stderr: {stderr}");
+    let note = "disallow: note: the failed reinstall removed containers it had started for \
+                profile 'main' — if the profile is not running now, start it again as testuser: \
+                egresslock ensure main\n";
+    assert!(stderr.contains(note), "stderr: {stderr}");
+    assert!(
+        error_at < stderr.find(restore).expect("restore line"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-731 leg 2: a proxy `disallow` whose publication is unprovable
+/// (the S-P4 arm) must keep the rewritten allowlist and its pre-image
+/// backup, never claim `removed:`, and disclose the
+/// unknown-publication state plus the proxy anchor note.
+#[test]
+fn disallow_proxy_publication_unknown_keeps_the_removal_and_discloses() {
+    let home = tempdir("dl-pub-unknown");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    let pre_bytes: &[u8] = b"example.com\napi.example:8443\n";
+    let backend = green_lane_with_rt(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        pre_bytes,
+        b"api.example:8443\n",
+        Rt::new().publication_unprovable(),
+    );
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: proxy — gateway allowlist {}\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n",
+            src.display()
+        )
+    );
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    // S-P4 never restores: the rewritten allowlist stays, and the
+    // pre-image backup is kept beside it as the recovery artifact.
+    assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
+    let leftovers = mutation_leftovers(&home);
+    assert_eq!(leftovers.len(), 1, "leftovers: {leftovers:?}");
+    let backup = &leftovers[0];
+    assert!(
+        backup
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .contains("egresslock-disallow-backup"),
+        "backup: {}",
+        backup.display()
+    );
+    assert_eq!(fs::read(backup).unwrap(), pre_bytes);
+    // The stable apply key, the full S-P4 sentence, and the anchor
+    // note.
+    let error_at = stderr
+        .find("Error: gateway config publication could not be confirmed")
+        .expect("the PublicationUnknown refusal names its key");
+    let disclosure = format!(
+        "disallow: the reinstall could not confirm whether the new configuration was published \
+         — state: the requested entries are no longer in {src}; gateway container \
+         'egresslock-gateway-main' was removed (it is not serving anything) — next action: \
+         inspect the gateway, then apply the current configuration as testuser: egresslock \
+         ensure main\n",
+        src = src.display()
+    );
+    assert!(stderr.contains(&disclosure), "stderr: {stderr}");
+    let note = "disallow: note: the failed reinstall removed containers it had started for \
+                profile 'main' — if the profile is not running now, start it again as testuser: \
+                egresslock ensure main\n";
+    assert!(stderr.contains(note), "stderr: {stderr}");
+    assert!(
+        error_at < stderr.find(&disclosure).expect("S-P4 line"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-723: the direct-lane twin of the proxy pin above — a
+/// `disallow --direct` whose re-ensure preflight refuses must consume
+/// the armed host lane and replay the EXIT trap: the 116-byte conf
+/// pre-image back byte-exact, this run's `.revoke-pending` entry
+/// rewound, no stage/backup leftovers, and the S1 restore disclosure
+/// after the frozen ARC-26 refusal block.
+#[test]
+fn direct_disallow_preflight_refusal_restores_the_rule_and_discloses() {
+    let home = tempdir("dd-preflight-restore");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let backend = MockBackend::new();
+    // Only the bare `true` probe refuses: the chain read before it
+    // still answers the pinned set, so the revocation commits before
+    // the refusal lands inside the ensure preflight.
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny"], &[])
+            .chain(
+                "p_main",
+                compile_expected_profile_chain(&profile, "podman9", &ip_pins()).unwrap(),
+            )
+            .netns_probe_fails(),
+    );
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    // The lane discloses its target before the re-ensure; no later
+    // `removed:` claim reaches stdout.
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {} (does not change client proxy settings)\n",
+            conf.display()
+        )
+    );
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    // The pre-removal bytes are back on the conf (the direct S1
+    // restore is one atomic write, so the inode is not asserted);
+    // this run's fresh pending entry — the only one — was rewound to
+    // empty and unlinked; no stage or backup is left behind.
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&conf).unwrap().len(), 116);
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    // The frozen ARC-26 refusal block precedes the S1 restore line.
+    assert!(
+        stderr.contains("Error: podman rootless-netns is broken for this user (probe:"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "disallow --direct: nothing was revoked — the reinstall failed before the policy \
+             was replaced and the rule was put back — state: rule restored, ruleset not \
+             replaced (the rule is back in the config; the revocation ended no connection) — \
+             next action: fix the underlying failure, then retry: egresslock disallow main \
+             10.0.0.5:8443 --direct\n"
+        ),
+        "stderr: {stderr}"
+    );
+    let refusal_at = stderr.find("Error: podman rootless-netns").unwrap();
+    let restore_at = stderr
+        .find("disallow --direct: nothing was revoked")
+        .unwrap();
+    assert!(refusal_at < restore_at, "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// The `.egresslock-stage.*` / `.egresslock-disallow-backup.*`
 /// leftovers in the account confdir (EGL-699).
 fn mutation_leftovers(home: &Path) -> Vec<PathBuf> {
@@ -4089,6 +4749,7 @@ impl Drop for ClearInjectedFailures {
         set_rename_fails(false);
         set_dirsync_fails(false);
         set_stage_cleanup_fails(false);
+        set_temp_write_fails(false);
         set_source_not_writable(false);
         set_source_uid_override(None);
     }
@@ -4166,6 +4827,53 @@ fn disallow_prints_the_inspect_before_retrying_stage_cleanup_warning() {
         fs::read(confdir(&home).join("main-allowlist")).unwrap(),
         b"api.example:8443\n"
     );
+    fs::remove_dir_all(&leftovers[0]).unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-726: the `Unchanged` cleanup arm at the CLI. A `disallow`
+/// whose staged rewrite fails at the candidate write (before any
+/// rename) with the stage removal also failing must exit 1 with the
+/// "the allowlist was not changed, but …" disclosure naming the
+/// surviving stage, leave the source byte-exact, and leave no
+/// pre-image backup (the failure is pre-commit).
+#[test]
+fn disallow_pre_commit_refusal_surfaces_the_unchanged_stage_cleanup_warning() {
+    let home = tempdir("dl-precommit-stage-warn");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let src = confdir(&home).join("main-allowlist");
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_temp_write_fails(true);
+    set_stage_cleanup_fails(true);
+    let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    // Exactly one leftover: the surviving stage directory. The
+    // candidate is unlinked on its guard's drop and no pre-image
+    // backup is frozen on a pre-commit refusal.
+    let leftovers = mutation_leftovers(&home);
+    assert_eq!(leftovers.len(), 1, "leftovers: {leftovers:?}");
+    let stage = leftovers[0].display();
+    assert!(
+        stderr.contains(&format!(
+            "warning: the allowlist was not changed, but the private staging directory '{stage}' \
+             could not be removed (it may hold staged copies of the allowlist; deleting it does \
+             not change the live allowlist; delete it by hand)\n"
+        )),
+        "stderr: {stderr}"
+    );
+    // The refusal left the source byte-exact and never reached the
+    // commit/apply disclosure.
+    assert_eq!(fs::read(&src).unwrap(), b"example.com\napi.example:8443\n");
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    assert!(!stderr.contains("re-ensuring profile"), "stderr: {stderr}");
     fs::remove_dir_all(&leftovers[0]).unwrap();
     let _ = fs::remove_dir_all(&home);
 }
@@ -4606,6 +5314,168 @@ fn direct_disallow_proves_the_kill_and_clears_the_pending_record() {
     assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
     assert!(!confdir(&home).join("main.revoke-pending").exists());
     assert!(!confdir(&home).join("main.pins").exists());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-731 leg 3: a direct `disallow` whose reinstall refuses the
+/// literal `nft -f -` swap (the `PreSwap` install failure) must run
+/// the S1 restore — the conf pre-image back byte-exact, this run's
+/// `.revoke-pending` entry unwound, `.pins` untouched, no leftovers,
+/// and the S1 disclosure plus the direct anchor note.
+#[test]
+fn direct_disallow_pre_swap_install_failure_restores_the_rule_and_discloses() {
+    let home = tempdir("dd-pre-swap");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    // The re-ensure sees the rule-free conf (the only rule was
+    // revoked).
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let old_chain = compile_expected_profile_chain(&profile, "podman9", &ip_pins()).unwrap();
+    let new_chain =
+        compile_expected_profile_chain(&main_profile(), "podman9", &BTreeMap::new()).unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny"], &[])
+            .chain("p_main", old_chain)
+            .swap_installs(new_chain)
+            .fail("-f"),
+    );
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {} (does not change client proxy settings)\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n",
+            conf.display()
+        )
+    );
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    // The S1 restore: the pre-image back byte-exact, the pending
+    // record unwound (unlinked), the witness untouched.
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    // The stable install key precedes the full S1 sentence and the
+    // direct anchor note.
+    let error_at = stderr
+        .find("Error: nft policy install failed for profile 'main'")
+        .expect("the PreSwap refusal names its key");
+    let restore = "disallow --direct: nothing was revoked — the reinstall failed before the \
+                   policy was replaced and the rule was put back — state: rule restored, \
+                   ruleset not replaced (the rule is back in the config; the revocation ended \
+                   no connection) — next action: fix the underlying failure, then retry: \
+                   egresslock disallow main 10.0.0.5:8443 --direct\n";
+    assert!(stderr.contains(restore), "stderr: {stderr}");
+    let note = "disallow --direct: note: the failed reinstall removed containers it had started \
+                for profile 'main' — if the profile is not running now, start it again as \
+                testuser: egresslock ensure main\n";
+    assert!(stderr.contains(note), "stderr: {stderr}");
+    assert!(
+        error_at < stderr.find(restore).expect("S1 line"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-731 leg 4: a direct `disallow` whose swap commits but whose
+/// readback cannot prove the installed pins (the
+/// `SwappedPinsUncommitted` install failure) must keep the conf
+/// removal, the `.revoke-pending` record and `.pins`, and disclose
+/// the half-done f1-ii state.
+#[test]
+fn direct_disallow_post_swap_install_failure_keeps_the_removal_and_discloses() {
+    let home = tempdir("dd-post-swap");
+    write_conf(&home, "main", TWO_PIN_CONF);
+    let profile = two_pin_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &two_ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    // The re-ensure sees the one-rule conf (10.0.0.5 stays).
+    let backend = green_lane(
+        &home,
+        &pinned_profile(),
+        &ip_pins(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    // The swap "succeeds" but keeps the OLD two-accept chain, so the
+    // one-rule install's readback sees 2 accepts against 1 expected.
+    let old_chain = compile_expected_profile_chain(&profile, "podman9", &two_ip_pins()).unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny"], &[])
+            .chain("p_main", old_chain.clone())
+            .swap_installs(old_chain),
+    );
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.6:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {} (does not change client proxy settings)\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n",
+            conf.display()
+        )
+    );
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    // The half-done state: the revoked line is out of the conf, the
+    // pending record and the pre-run witness stay byte-exact.
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.6|8443 10.0.0.6\n");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    // The stable pin-readback key precedes the f1-ii disclosure; the
+    // pin-record line itself is EGL-737's wording, deliberately
+    // unpinned here.
+    let error_at = stderr
+        .find(
+            "Error: cannot record the installed pins for profile 'main' (conf entries consume 1 \
+             pin accepts, chain has 2",
+        )
+        .expect("the SwappedPinsUncommitted refusal names its key");
+    let disclosure = "disallow --direct: the revocation is only half done — the rule is out of \
+                      the firewall, but the connections that were open were not ended — state: \
+                      conf line removed, ruleset swapped, conntrack not proven clean; next \
+                      action: end the leftover connections: egresslock drop-unauthorized main \
+                      8443 (drops the connections on port 8443 the policy no longer allows, \
+                      keeps the connections the policy still allows, then checks none remain; \
+                      safe to run again)\n";
+    assert!(stderr.contains(disclosure), "stderr: {stderr}");
+    assert!(
+        error_at < stderr.find(disclosure).expect("f1-ii line"),
+        "stderr: {stderr}"
+    );
     let _ = fs::remove_dir_all(&home);
 }
 

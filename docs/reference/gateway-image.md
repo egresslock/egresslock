@@ -179,13 +179,9 @@ you do not hand-edit the deployed Containerfile. A rebuild with the
 same pin (`--force`) refreshes only the unpinned packages (the squid
 apt package takes distro security updates this way); the frozen
 Debian base itself moves only when a kit release refreshes the pin.
-The probe is `bash scripts/check-base-pin.sh` (run it from a checkout
-or the manual tarball; it is not installed by the kit): it resolves
-the pin and the live `13-slim` index, reads both amd64 layers'
-`var/lib/dpkg/status`, and prints `pin=`, `live=`, `drift=` plus one
-row per watched package. Exit 0 is current, 1 is drift or a watched
-fix in live but not the pin, and 2 is cannot tell — the script never
-moves the pin.
+The base pin advances only with kit releases (see `CHANGELOG.md`), and
+`egresslock doctor` reports whether the built image predates the
+security rebuild floor.
 The pin freezes what the kit **asks for** — the base reference the
 build pulls — and the digest match is only as strong as the host's
 digest checking: on some Podman versions a digest can resolve to

@@ -23,7 +23,7 @@ members = [
 default-members = ["crates/egl-cli"]
 
 [workspace.package]
-version = "0.14.0-dev"   # mirrors the repo VERSION_BASE stamp
+version = "0.15.0-dev"   # mirrors the repo VERSION_BASE stamp
 edition = "2021"
 rust-version = "1.85"
 
@@ -37,11 +37,11 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# The crate DAG (D2) is fixed ahead of the chunks that consume it:
-# egl-sys -> egl-model now (diagnostics), egl-runtime -> egl-sys and
-# egl-cli -> egl-runtime for Chunk 1.3's engine lock and Chunk 1.5's
-# PodmanBackend. Until those land, cargo's new unused-dependency lint
-# would nag on every build — allow it workspace-wide rather than
-# deleting a designed seam (revisit at the Chunk 1.5 handoff).
+# The crate DAG (D2) is fixed and every crate is wired: egl-sys ->
+# egl-model (diagnostics), egl-runtime -> egl-sys, egl-cli ->
+# egl-runtime. The Chunk 1.5 `unused_dependencies = "allow"` scaffold
+# is gone (EGL-751 D4); `cargo clippy --workspace --all-targets` is
+# clean without it, so a newly unused dependency now fails the lint.
+# The (empty) table stays defined for the per-crate
+# `[lints] workspace = true` inheritance.
 [workspace.lints.cargo]
-unused_dependencies = "allow"

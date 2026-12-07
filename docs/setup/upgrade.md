@@ -82,8 +82,9 @@ Use this same `PREFIX` in step 4.
 
 ### 3. Read the release notes between the two versions
 
-Open [CHANGELOG.md](../../CHANGELOG.md) and read the entries between
-your deployed commit (step 2) and the version you are upgrading to.
+Open `CHANGELOG.md` (in the checkout from step 1) and read the entries
+between your deployed commit (step 2) and the version you are upgrading
+to.
 Most upgrades have nothing special — you are looking for
 **action-required** items (e.g. a conf format change), which come
 with their instructions. The image rebuilds in the next step are

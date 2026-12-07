@@ -1,0 +1,10 @@
+table inet egresslock {
+	set d_main {
+		type ipv4_addr . inet_service
+		size 65536
+		flags timeout
+		elements = { 203.0.113.10 . 443 timeout 1h expires 59m58s,
+			     192.0.2.53 . 53 timeout 1h expires 59m57s,
+			     198.51.100.7 . 8443 timeout 1h expires 59m56s }
+	}
+}

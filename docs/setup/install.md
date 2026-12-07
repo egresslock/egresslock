@@ -95,11 +95,79 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    - `egresslock-setup` does **not** create the account — this step
      is the only account-creation step.
 
-4. **Rust 1.85+ with the matching `musl` target** — `rustup target add
-   x86_64-unknown-linux-musl` on `amd64`, `rustup target add
-   aarch64-unknown-linux-musl` on `arm64` — plus `dpkg-deb` (any
+4. **Rust 1.85+ with the matching `musl` target** and `dpkg-deb` (any
    Debian with dpkg >= 1.19). The workspace has zero external crates,
    so the build runs `--offline --locked` and downloads no crates.
+   **Install the Rust toolchain (Ubuntu/Debian):** a fresh host needs it
+   before [step 1](#1-get-the-kit)'s build. Other distros: install
+   `curl` and a C toolchain (`gcc`/`make`) with the distro's package
+   manager, then run the `rustup` block below.
+
+   ```sh
+   # root — via sudo from your own shell
+   # prompt: $ (your own prompt)
+
+   sudo apt-get update
+   sudo apt-get install -y curl build-essential musl-tools
+   ```
+
+   ```sh
+   # your own user — no sudo needed to build
+   # prompt: $ (your own prompt)
+
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   . "$HOME/.cargo/env"
+   rustup target add "$(uname -m)-unknown-linux-musl"   # once
+   ```
+
+   <details><summary>Expected output:</summary>
+   package versions vary by distro — the three names are what matters.
+   The `rustup` installer fetches the stable toolchain into
+   `$HOME/.cargo` and `$HOME/.rustup`; sourcing its `env` file makes
+   this shell find `rustup`/`cargo`. The target line is the one-time
+   musl target: `uname -m` maps `x86_64` ->
+   `x86_64-unknown-linux-musl` on `amd64` and `aarch64` ->
+   `aarch64-unknown-linux-musl` on `arm64`; the host tuple and
+   versions vary, and later `rustup` versions word these lines
+   differently. `rustc --version` proves a 1.85+ toolchain.
+
+   <pre>
+   $ sudo apt-get update
+   Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease
+   ...
+   $ sudo apt-get install -y curl build-essential musl-tools
+   ...
+   Setting up musl-tools (1.2.4-1) ...
+   $ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   info: downloading installer
+   info: profile set to default
+   info: default host tuple is x86_64-unknown-linux-gnu
+   info: syncing channel updates for 'stable-x86_64-unknown-linux-gnu'
+   info: latest update on <date> for version <VERSION> (<hash> <date>)
+   info: downloading 6 components
+   info: default toolchain set to stable-x86_64-unknown-linux-gnu
+
+     stable-x86_64-unknown-linux-gnu installed - rustc <VERSION> (<hash> <date>)
+
+   Rust is installed now. Great!
+
+   To get started you may need to restart your current shell.
+   This would reload your PATH environment variable to include
+   Cargo's bin directory ($HOME/.cargo/bin).
+
+   To configure your current shell, you need to source the
+   corresponding env file under $HOME/.cargo.
+
+   Consider running the right command for your shell (note the leading DOT):
+   . "$HOME/.cargo/env" # For sh/ash/dash/pdksh
+
+   $ . "$HOME/.cargo/env"
+   $ rustup target add "$(uname -m)-unknown-linux-musl"
+   info: downloading component rust-std
+   $ rustc --version
+   rustc <VERSION> (<hash> <date>)
+   </pre>
+   </details>
 
 ## Install the kit
 
@@ -108,6 +176,10 @@ prefix deploy) appear inline in collapsed blocks where they differ.
 To switch install methods later, uninstall the current one first
 ([Uninstall](uninstall.md)) — never install both: the `.deb` postinst
 refuses the install (exit 1) if `/opt/egresslock/egresslock` exists.
+The prefix installer applies the same rule from its side: it refuses
+(exit 1) when the `.deb` (or another prefix's PATH wrapper) is
+present, and a refused install writes no kit files — remove the
+conflicting channel and re-run.
 
 ### 1. Get the kit
 
@@ -117,8 +189,8 @@ The workspace has no external crates, so the build is offline and
 `--locked`; a built `.deb` installs on another host with no Rust
 toolchain. In your own shell (building needs no root), get the
 checkout (cloned only if missing; `git pull` updates a re-run) and
-build the `.deb` ([Packaging](../../packaging/README.md) has the
-build details):
+build the `.deb` (the packaging guide, `packaging/README.md` in the
+checkout, has the build details):
 
 ```sh
 # your own user — no sudo needed to build
@@ -426,7 +498,10 @@ $ dpkg -L egresslock
 /usr/lib/systemd/system/egresslock-verify@.service
 /usr/lib/systemd/system/egresslock-verify@.timer
 /usr/share/egresslock
-/usr/share/egresslock/doc/README.md
+/usr/share/egresslock/README.md
+/usr/share/egresslock/SECURITY.md
+/usr/share/egresslock/LICENSE
+/usr/share/egresslock/docs/README.md
 ...
 $ systemctl list-timers 'egresslock-verify@*'
 NEXT                       LEFT     LAST PASSED UNIT                                  ACTIVATES
@@ -446,7 +521,8 @@ Troubleshooting:
 
 <details><summary>Alternative: tarball install — confirm what was installed</summary>
 Same checks, different listing: `ls "$PREFIX"` (`egresslock`,
-`gateway/`, `examples/`, `VERSION`) instead of `dpkg -L`. The bare
+`gateway/`, `examples/`, `docs/`, `README.md`, `SECURITY.md`, `LICENSE`,
+`VERSION`) instead of `dpkg -L`. The bare
 `egresslock`/`egresslock-setup` commands work via the PATH wrappers
 (`/usr/local/...`) — full path (`$PREFIX/egresslock`) if the
 wrappers were skipped.

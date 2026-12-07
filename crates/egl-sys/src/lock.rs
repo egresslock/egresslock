@@ -857,11 +857,13 @@ pub fn acquire_verify_lock_for_account(
 /// `flock` on `log-cap.lock`. `None` on contention or any open/lock
 /// error — best-effort maintenance, never a `verify` failure mode.
 ///
-/// Public (EGL-685): the CLI's ensure path must attempt the same
-/// mutex while it holds `AccountLock::Shared` — a shared account lock
-/// holder cannot use the `VerifyLockOutcome::try_acquire_log_cap`
-/// method (that requires the engine's `Held` state), so it calls this
-/// directly and applies the same skip-on-contention semantics.
+/// Public (EGL-685): the CLI's verify path must attempt the same
+/// mutex while it holds `AccountLock::Shared` (`gated_log_cap`) — a
+/// shared account lock holder cannot use the
+/// `VerifyLockOutcome::try_acquire_log_cap` method (that requires
+/// the engine's `Held` state), so it calls this directly and applies
+/// the same skip-on-contention semantics. Ensure holds `Exclusive`
+/// and caps unconditionally, without this mutex.
 pub fn try_lock_log_cap(account: &AccountIdentity) -> Option<LogCapLockGuard> {
     let path = process::log_cap_lock_path(&account.home);
     let file = open_lock_file(&path).ok()?;

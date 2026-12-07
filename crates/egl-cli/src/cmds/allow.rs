@@ -64,13 +64,10 @@ use egl_sys::fs::{
     atomic_write, commit_staged_allowlist, commit_staged_allowlist_with_backup,
     AllowlistRewritePolicy, AtomicWriteSpec, FsError, StagedAllowlistError, StagedAllowlistFailure,
 };
-use egl_sys::process::AccountIdentity;
 
 use super::common::{apply_scope_hints, resolve_tool, scan_revoke_pending_file, PendingScan};
 use super::ensure::ensure_profile;
 use crate::argv::{cfg_is_ipv4, validate_host_port, DirectDest};
-use crate::preflight::EnvSource;
-use crate::stdio::VerbBudgets;
 
 // --- the shared lane output helpers (`egresslock:9703-9736`) ----------
 
@@ -204,39 +201,27 @@ fn usage_dest(dest: &str, stderr: &mut dyn Write) -> io::Result<Option<DirectDes
 /// DEST...` (`cmd_allow` / `cmd_disallow`, `egresslock:10053-10443`):
 /// `--direct` routes to the direct lane, otherwise the proxy lane
 /// keyed by the verb.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_lane<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     verb: &'static str,
     direct: bool,
     dests: &[String],
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
     if direct {
         // `lane_cmd_parse` guarantees exactly one destination.
-        let Some(dest) = usage_dest(&dests[0], stderr)? else {
+        let Some(dest) = usage_dest(&dests[0], ctx.stderr)? else {
             return Ok(ExitCode::Usage);
         };
         match verb {
-            "allow" => direct_allow_mutation(
-                backend, env, account, confdir, conf, &dest, budgets, scope, stderr, stdout,
-            ),
-            "disallow" => direct_disallow_mutation(
-                backend, env, account, confdir, conf, &dest, budgets, scope, stderr, stdout,
-            ),
+            "allow" => direct_allow_mutation(ctx, conf, &dest),
+            "disallow" => direct_disallow_mutation(ctx, conf, &dest),
             // `lane_cmd_parse` types the verb; a miss is a dispatch
             // invariant bug, never a panic (`panic = "abort"` would
             // skip every cleanup guard — EGL-701 D2).
             _ => {
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "Error: internal: dispatch invariant violated (argv_shape_check typed an \
                      unknown direct lane verb '{verb}'); the lane did not run"
                 )?;
@@ -245,18 +230,14 @@ pub fn cmd_lane<B: RuntimeBackend>(
         }
     } else {
         match verb {
-            "allow" => proxy_allow_mutation(
-                backend, env, account, confdir, conf, dests, budgets, scope, stderr, stdout,
-            ),
-            "disallow" => proxy_disallow_mutation(
-                backend, env, account, confdir, conf, dests, budgets, scope, stderr, stdout,
-            ),
+            "allow" => proxy_allow_mutation(ctx, conf, dests),
+            "disallow" => proxy_disallow_mutation(ctx, conf, dests),
             // `lane_cmd_parse` types the verb; a miss is a dispatch
             // invariant bug, never a panic (`panic = "abort"` would
             // skip every cleanup guard — EGL-701 D2).
             _ => {
                 writeln!(
-                    stderr,
+                    ctx.stderr,
                     "Error: internal: dispatch invariant violated (argv_shape_check typed an \
                      unknown proxy lane verb '{verb}'); the lane did not run"
                 )?;
@@ -270,35 +251,23 @@ pub fn cmd_lane<B: RuntimeBackend>(
 /// allow-host|disallow-host PROFILE HOST:PORT`
 /// (`cmd_direct_allow` / `cmd_direct_disallow`, `:10445-10456`): the
 /// identical direct mutations behind the EGL-365-D9 shortcut shapes.
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_lane_direct<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     verb: &'static str,
     dest: &str,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
-    let Some(dest) = usage_dest(dest, stderr)? else {
+    let Some(dest) = usage_dest(dest, ctx.stderr)? else {
         return Ok(ExitCode::Usage);
     };
     match verb {
-        "allow" => direct_allow_mutation(
-            backend, env, account, confdir, conf, &dest, budgets, scope, stderr, stdout,
-        ),
-        "disallow" => direct_disallow_mutation(
-            backend, env, account, confdir, conf, &dest, budgets, scope, stderr, stdout,
-        ),
+        "allow" => direct_allow_mutation(ctx, conf, &dest),
+        "disallow" => direct_disallow_mutation(ctx, conf, &dest),
         // `lane_direct_parse` types the verb; a miss is a dispatch
         // invariant bug, never a panic (EGL-701 D2).
         _ => {
             writeln!(
-                stderr,
+                ctx.stderr,
                 "Error: internal: dispatch invariant violated (argv_shape_check typed an \
                  unknown shortcut verb '{verb}'); the lane did not run"
             )?;
@@ -313,33 +282,26 @@ pub fn cmd_lane_direct<B: RuntimeBackend>(
 /// append through the `Strict0600` window (BUG-002 heal and
 /// cross-batch dedup inside [`plan_allowlist_add`]), print the
 /// per-entry lines, hint, and re-ensure warm (EGL-392-D2/D4).
-#[allow(clippy::too_many_arguments)]
 fn proxy_allow_mutation<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     dests: &[String],
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let confdir = ctx.confdir;
     let profile = &conf.profile.name;
     let src = confdir.join(&conf.profile.gateway.allowlist_filename);
     let src_display = src.display().to_string();
     // R-007-1 F5: never silently create the allowlist file.
     if !src.is_file() {
         return die_line(
-            stderr,
+            ctx.stderr,
             format!(
                 "Error: proxy path: allowlist file missing: {src_display} (check the profile's \
                  'gateway' directive)"
             ),
         );
     }
-    lane_disclose_proxy(&src_display, stdout)?;
+    lane_disclose_proxy(&src_display, ctx.stdout)?;
     let entries: Vec<&str> = dests.iter().map(String::as_str).collect();
     // EGL-392-D2: decide from the source whether a rewrite is needed
     // at all — the clean no-op never stages and never opens the
@@ -348,7 +310,7 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
         Ok(bytes) => bytes,
         Err(_) => {
             return die_line(
-                stderr,
+                ctx.stderr,
                 format!("Error: cannot read {src_display} (the allowlist was not changed)"),
             );
         }
@@ -358,7 +320,7 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
         // The clean no-op: the full read proved every requested entry
         // an exact line and the source needs no heal — no write.
         for entry in dests {
-            writeln!(stdout, "entry already present: {entry}")?;
+            writeln!(ctx.stdout, "entry already present: {entry}")?;
         }
     } else {
         // The staging window: the symlink / strict-`0600` gates refuse
@@ -382,11 +344,11 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
                     cleanup_warning,
                     ..
                 } = failure;
-                writeln!(stderr, "Error: {error}")?;
+                writeln!(ctx.stderr, "Error: {error}")?;
                 // The frozen EXIT trap prints the cleanup warning
                 // after the die line (EGL-699).
                 if let Some(warning) = cleanup_warning {
-                    writeln!(stderr, "warning: {warning}")?;
+                    writeln!(ctx.stderr, "warning: {warning}")?;
                 }
                 return Ok(ExitCode::FailClosed);
             }
@@ -394,7 +356,7 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
                 // The rename is the source commit; a stage-directory
                 // that cannot be removed afterward is a warning.
                 if let Some(warning) = outcome.cleanup_warning {
-                    writeln!(stderr, "warning: {warning}")?;
+                    writeln!(ctx.stderr, "warning: {warning}")?;
                 }
             }
         }
@@ -403,10 +365,10 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
         for status in &statuses {
             match status {
                 AllowAddItemStatus::Added(entry) => {
-                    writeln!(stdout, "added: {entry} to {src_display}")?;
+                    writeln!(ctx.stdout, "added: {entry} to {src_display}")?;
                 }
                 AllowAddItemStatus::AlreadyPresent(entry) => {
-                    writeln!(stdout, "entry already present: {entry}")?;
+                    writeln!(ctx.stdout, "entry already present: {entry}")?;
                 }
             }
         }
@@ -414,14 +376,14 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
     // EGL-365-D8: the advice prints after the entry lines, before
     // the re-ensure, in both paths.
     for entry in dests {
-        lane_port_hint(profile.as_str(), entry, stderr)?;
+        lane_port_hint(profile.as_str(), entry, ctx.stderr)?;
     }
-    re_ensuring(profile.as_str(), stderr)?;
+    re_ensuring(profile.as_str(), ctx.stderr)?;
     ensure_profile(
-        backend, env, account, confdir, conf, false,
+        ctx, conf, false,
         // A proxy allow never forces the gateway restart — the warm
         // reload applies the broader allowlist (EGL-394).
-        false, None, budgets, scope, stderr, stdout,
+        false, None,
     )
 }
 
@@ -485,25 +447,19 @@ fn disallow_durability_failure_disclosure(
 /// Proxy `disallow`: read-only presence pre-check, freeze the
 /// [`HardLinkBackup`], filter through the `PreserveRegularMetadata`
 /// window, disclose, and re-ensure COLD (EGL-351/EGL-394/EGL-402).
-#[allow(clippy::too_many_arguments)]
 fn proxy_disallow_mutation<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     dests: &[String],
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let confdir = ctx.confdir;
+    let scope = ctx.scope;
     let profile = &conf.profile.name;
     let src = confdir.join(&conf.profile.gateway.allowlist_filename);
     let src_display = src.display().to_string();
     if !src.is_file() {
         return die_line(
-            stderr,
+            ctx.stderr,
             format!(
                 "Error: proxy path: allowlist file missing: {src_display} (check the profile's \
                  'gateway' directive)"
@@ -517,10 +473,10 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
         Ok(bytes) => bytes,
         // The frozen grep dies rc 1 on an unreadable source with the
         // first entry's not-present message.
-        Err(_) => return die_line(stderr, proxy_not_present_die(&dests[0])),
+        Err(_) => return die_line(ctx.stderr, proxy_not_present_die(&dests[0])),
     };
     if let Err(missing) = plan_allowlist_remove(&bytes, &entries) {
-        return die_line(stderr, format!("Error: {missing}"));
+        return die_line(ctx.stderr, format!("Error: {missing}"));
     }
     // EGL-715: the pre-image backup is frozen inside the staged-commit
     // window — after every pre-staging gate (including the
@@ -572,11 +528,11 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
                 }
                 _ => format!("Error: {error}"),
             };
-            writeln!(stderr, "{line}")?;
+            writeln!(ctx.stderr, "{line}")?;
             // The frozen EXIT trap prints the cleanup warning after
             // the die line (EGL-699).
             if let Some(warning) = cleanup_warning {
-                writeln!(stderr, "warning: {warning}")?;
+                writeln!(ctx.stderr, "warning: {warning}")?;
             }
             return Ok(ExitCode::FailClosed);
         }
@@ -587,25 +543,18 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
     state.mark_source_committed();
     if let Some(warning) = outcome.cleanup_warning {
         // EGL-402-D4: the S3 stage warning, neutral.
-        writeln!(stderr, "warning: {warning}")?;
+        writeln!(ctx.stderr, "warning: {warning}")?;
     }
-    lane_disclose_proxy(&src_display, stdout)?;
-    re_ensuring(profile.as_str(), stderr)?;
+    lane_disclose_proxy(&src_display, ctx.stdout)?;
+    re_ensuring(profile.as_str(), ctx.stderr)?;
     let code = ensure_profile(
-        backend,
-        env,
-        account,
-        confdir,
+        ctx,
         conf,
         false,
         // EGL-394: revocation must still sever established tunnels —
         // force the apply's container-restart path.
         true,
         Some(DisallowLane::Proxy(&mut state)),
-        budgets,
-        scope,
-        stderr,
-        stdout,
     )?;
     if code != ExitCode::Ok {
         // The pre-image restore or the S-P disclosure already ran
@@ -617,7 +566,7 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
     state.mark_completed();
     state.remove_backup_on_success();
     for entry in dests {
-        writeln!(stdout, "removed: {entry} from {src_display}")?;
+        writeln!(ctx.stdout, "removed: {entry} from {src_display}")?;
     }
     Ok(ExitCode::Ok)
 }
@@ -627,37 +576,31 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
 /// The direct `allow` mutation (shared by `allow --direct`,
 /// `allow-direct`, and `allow-host`): insert the rule, disclose,
 /// hint on IPv4 (EGL-18-D2), and re-ensure.
-#[allow(clippy::too_many_arguments)]
 fn direct_allow_mutation<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     dest: &DirectDest,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let confdir = ctx.confdir;
+    let scope = ctx.scope;
     let profile = &conf.profile.name;
     let name = profile.as_str();
     let conf_path = confdir.join(format!("{name}.conf"));
     let conf_display = conf_path.display().to_string();
     let rule = match direct_rule(dest) {
         Ok(rule) => rule,
-        Err(line) => return die_line(stderr, line),
+        Err(line) => return die_line(ctx.stderr, line),
     };
     let host = &dest.host;
     let port = dest.port;
     if !conf_path.is_file() {
         return die_line(
-            stderr,
+            ctx.stderr,
             format!("Error: direct path: config file missing: {conf_display}"),
         );
     }
     // The disclosure precedes the insert attempt (`:9865`).
-    lane_disclose_direct(&conf_display, stdout)?;
+    lane_disclose_direct(&conf_display, ctx.stdout)?;
     // The frozen editor scans `<"$conf"` — an unreadable conf scans
     // empty and dies block-not-found inside.
     let bytes = fs::read(&conf_path).unwrap_or_default();
@@ -669,14 +612,14 @@ fn direct_allow_mutation<B: RuntimeBackend>(
         &rule,
     ) {
         Ok(ConfInsertOutcome::AlreadyPresent) => {
-            writeln!(stdout, "entry already present: {host}:{port}")?;
+            writeln!(ctx.stdout, "entry already present: {host}:{port}")?;
         }
         Ok(ConfInsertOutcome::Inserted(new_bytes)) => {
             // EGL-539-D1: only a write that would actually happen
             // classifies the destination — after the presence scan,
             // before any temp exists.
             if let Some(refusal) = conf_refuse_symlink(&conf_path, name, scope) {
-                return die_line(stderr, format!("Error: {refusal}"));
+                return die_line(ctx.stderr, format!("Error: {refusal}"));
             }
             let mode = conf_mode(&conf_path);
             if let Err(err) = atomic_write(
@@ -687,43 +630,30 @@ fn direct_allow_mutation<B: RuntimeBackend>(
                 },
                 &new_bytes,
             ) {
-                return die_line(stderr, format!("Error: {err}"));
+                return die_line(ctx.stderr, format!("Error: {err}"));
             }
             writeln!(
-                stdout,
+                ctx.stdout,
                 "added: rule allow-host {host}:{port} to {conf_display}"
             )?;
         }
-        Err(err) => return die_line(stderr, format!("Error: {err}")),
+        Err(err) => return die_line(ctx.stderr, format!("Error: {err}")),
     }
     // EGL-18-D2: the mutation-time hint, IPv4 only — a duplicate
     // still hints (the operator may have missed the recreate).
     if cfg_is_ipv4(host) {
         writeln!(
-            stderr,
+            ctx.stderr,
             "note: IPv4 direct pins are included in proxy-env NO_PROXY; recreate running \
              workloads to pick up the new env."
         )?;
     }
-    re_ensuring(name, stderr)?;
+    re_ensuring(name, ctx.stderr)?;
     let fresh_conf = match reparse_conf(&conf_path, confdir) {
         Ok(conf) => conf,
-        Err(rendered) => return die_line(stderr, rendered),
+        Err(rendered) => return die_line(ctx.stderr, rendered),
     };
-    ensure_profile(
-        backend,
-        env,
-        account,
-        confdir,
-        &fresh_conf,
-        false,
-        false,
-        None,
-        budgets,
-        scope,
-        stderr,
-        stdout,
-    )
+    ensure_profile(ctx, &fresh_conf, false, false, None)
 }
 
 /// The conf mode a `--direct` write preserves (`chmod "$(stat -c %a
@@ -752,19 +682,15 @@ fn pending_record_refusal(pending: &Path, name: &str, host: &str, port: Port) ->
 /// revocation gate, then the re-ensure with the armed lane, the
 /// kill-proof assert, and the success tail (EGL-139/EGL-296/
 /// EGL-305/EGL-460/EGL-480/EGL-539/EGL-679).
-#[allow(clippy::too_many_arguments)]
 fn direct_disallow_mutation<B: RuntimeBackend>(
-    backend: &B,
-    env: &dyn EnvSource,
-    account: &AccountIdentity,
-    confdir: &Path,
+    ctx: &mut super::RunCtx<'_, B>,
     conf: &ParsedConf,
     dest: &DirectDest,
-    budgets: &VerbBudgets,
-    scope: &ScopePrefix,
-    stderr: &mut dyn Write,
-    stdout: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    let backend = ctx.backend;
+    let env = ctx.env;
+    let confdir = ctx.confdir;
+    let scope = ctx.scope;
     let profile = &conf.profile.name;
     let name = profile.as_str();
     let conf_path = confdir.join(format!("{name}.conf"));
@@ -774,13 +700,13 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     let pending_path = confdir.join(format!("{name}.revoke-pending"));
     let rule = match direct_rule(dest) {
         Ok(rule) => rule,
-        Err(line) => return die_line(stderr, line),
+        Err(line) => return die_line(ctx.stderr, line),
     };
     let host = &dest.host;
     let port = dest.port;
     if !conf_path.is_file() {
         return die_line(
-            stderr,
+            ctx.stderr,
             format!("Error: direct path: config file missing: {conf_display}"),
         );
     }
@@ -789,7 +715,7 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     let bytes = fs::read(&conf_path).unwrap_or_default();
     if !has_direct_rule(&bytes, profile, &rule) {
         return die_line(
-            stderr,
+            ctx.stderr,
             format!(
                 "Error: rule not present in profile '{name}': rule allow-host {host}:{port} \
                  (direct path)"
@@ -800,7 +726,7 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     //     probe or any pending-revocation record — a refusal writes
     //     no state and leaves no temp.
     if let Some(refusal) = conf_refuse_symlink(&conf_path, name, scope) {
-        return die_line(stderr, format!("Error: {refusal}"));
+        return die_line(ctx.stderr, format!("Error: {refusal}"));
     }
     // (3) EGL-139-D2/EGL-679 F1: the capability probe before any
     //     mutation — a resolution failure or a failed probe aborts
@@ -809,9 +735,9 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     let conntrack_bin = match resolve_tool(NetnsTool::Conntrack, env) {
         Ok(bin) => bin,
         Err(err) => {
-            writeln!(stderr, "Error: {err}")?;
+            writeln!(ctx.stderr, "Error: {err}")?;
             writeln!(
-                stderr,
+                ctx.stderr,
                 "  disallow --direct must prove flow severance after the revocation; nothing was \
                  changed."
             )?;
@@ -819,21 +745,21 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
         }
     };
     if let Err(err) = probe_conntrack_capable(backend, &conntrack_bin) {
-        writeln!(stderr, "Error: {err}")?;
+        writeln!(ctx.stderr, "Error: {err}")?;
         writeln!(
-            stderr,
+            ctx.stderr,
             "  disallow --direct must prove flow severance after the revocation; nothing was \
              changed."
         )?;
         writeln!(
-            stderr,
+            ctx.stderr,
             "  Install the tool and retry: sudo apt install conntrack"
         )?;
         return Ok(ExitCode::FailClosed);
     }
     let nft_bin = match resolve_tool(NetnsTool::Nft, env) {
         Ok(bin) => bin,
-        Err(err) => return die_line(stderr, format!("Error: {err}")),
+        Err(err) => return die_line(ctx.stderr, format!("Error: {err}")),
     };
     // (4) EGL-296: the revoked pin's whole live daddr set, captured
     //     from the chain before the conf line is gone.
@@ -842,7 +768,7 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
         Ok(ips) => ips,
         Err(err) => {
             return die_line(
-                stderr,
+                ctx.stderr,
                 format!("Error: {}", apply_scope_hints(&err.to_string(), scope)),
             )
         }
@@ -855,16 +781,14 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     state.set_pin_ips(pin_ips.clone());
     if pin_ips.is_empty() {
         return direct_lane_fail(
-            backend,
+            ctx,
             &nft_bin,
             profile,
-            scope,
             &mut state,
             format!(
                 "Error: internal: cannot record the pending revocation for profile '{name}': the \
                  revoked rule's address set is empty"
             ),
-            stderr,
         );
     }
     let existing = match scan_revoke_pending_file(&pending_path) {
@@ -872,13 +796,11 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
         PendingScan::Absent => None,
         PendingScan::Corrupt => {
             return direct_lane_fail(
-                backend,
+                ctx,
                 &nft_bin,
                 profile,
-                scope,
                 &mut state,
                 pending_record_refusal(&pending_path, name, host, port),
-                stderr,
             );
         }
     };
@@ -891,16 +813,14 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
             Ok(triple) => triple,
             Err(RevokeRecordError::EmptyCapture) => {
                 return direct_lane_fail(
-                    backend,
+                    ctx,
                     &nft_bin,
                     profile,
-                    scope,
                     &mut state,
                     format!(
                     "Error: internal: cannot record the pending revocation for profile '{name}': \
                      the revoked rule's address set is empty"
                 ),
-                    stderr,
                 );
             }
         };
@@ -915,13 +835,11 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     .is_err()
     {
         return direct_lane_fail(
-            backend,
+            ctx,
             &nft_bin,
             profile,
-            scope,
             &mut state,
             pending_record_refusal(&pending_path, name, host, port),
-            stderr,
         );
     }
     // Same-key writes union: the flush/confirmation scope below is
@@ -937,13 +855,11 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
         Ok(bytes) => bytes,
         Err(_) => {
             return direct_lane_fail(
-                backend,
+                ctx,
                 &nft_bin,
                 profile,
-                scope,
                 &mut state,
                 format!("Error: cannot read config {conf_display} for the direct-rule removal"),
-                stderr,
             );
         }
     };
@@ -959,68 +875,47 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
                 &new_bytes,
             ) {
                 return direct_lane_fail(
-                    backend,
+                    ctx,
                     &nft_bin,
                     profile,
-                    scope,
                     &mut state,
                     format!("Error: {err}"),
-                    stderr,
                 );
             }
             state.mark_conf_deleted(pre_bytes);
         }
         Ok(ConfDeleteOutcome::NotPresent) => {
             return direct_lane_fail(
-                backend,
+                ctx,
                 &nft_bin,
                 profile,
-                scope,
                 &mut state,
                 format!(
                     "Error: rule not present in profile '{name}': rule allow-host {host}:{port} \
                      (direct path)"
                 ),
-                stderr,
             );
         }
         Err(err) => {
-            return direct_lane_fail(
-                backend,
-                &nft_bin,
-                profile,
-                scope,
-                &mut state,
-                format!("Error: {err}"),
-                stderr,
-            );
+            return direct_lane_fail(ctx, &nft_bin, profile, &mut state, format!("Error: {err}"));
         }
     }
     // (7) Disclose, then the re-ensure with the armed lane — its
     //     EGL-460 slots flush the revoked flows and confirm the kill.
-    lane_disclose_direct(&conf_display, stdout)?;
-    re_ensuring(name, stderr)?;
+    lane_disclose_direct(&conf_display, ctx.stdout)?;
+    re_ensuring(name, ctx.stderr)?;
     let fresh_conf = match reparse_conf(&conf_path, confdir) {
         Ok(conf) => conf,
         Err(rendered) => {
-            return direct_lane_fail(
-                backend, &nft_bin, profile, scope, &mut state, rendered, stderr,
-            );
+            return direct_lane_fail(ctx, &nft_bin, profile, &mut state, rendered);
         }
     };
     let code = ensure_profile(
-        backend,
-        env,
-        account,
-        confdir,
+        ctx,
         &fresh_conf,
         false,
         false,
         Some(DisallowLane::Host(&mut state)),
-        budgets,
-        scope,
-        stderr,
-        stdout,
     )?;
     if code != ExitCode::Ok {
         // The EXIT-trap replay (the S1 restore or the EGL-460
@@ -1032,20 +927,18 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     //     the successful ensure and the tail.
     if !state.is_kill_proven() {
         return direct_lane_fail(
-            backend,
+            ctx,
             &nft_bin,
             profile,
-            scope,
             &mut state,
             "Error: internal: direct-lane revocation returned without the post-verification \
              confirmation (the kill is not proven)"
                 .to_owned(),
-            stderr,
         );
     }
     state.mark_completed();
     writeln!(
-        stdout,
+        ctx.stdout,
         "removed: rule allow-host {host}:{port} from {conf_display}"
     )?;
     Ok(ExitCode::Ok)
@@ -1058,26 +951,23 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
 /// silent pending-record rewind at [`DisallowHostState`]`::PreDelete`,
 /// the S1/S2 pair for a committed conf delete, or the post-swap
 /// ladder for the belt assert).
-#[allow(clippy::too_many_arguments)]
 fn direct_lane_fail<B: RuntimeBackend>(
-    backend: &B,
+    ctx: &mut super::RunCtx<'_, B>,
     nft_bin: &Path,
     profile: &ProfileName,
-    scope: &ScopePrefix,
     state: &mut DisallowHostState,
     line: String,
-    stderr: &mut dyn Write,
 ) -> io::Result<ExitCode> {
-    writeln!(stderr, "{line}")?;
+    writeln!(ctx.stderr, "{line}")?;
     let mut tracker = EnsureUnwindTracker::new();
     for unwind_line in tracker.run_failure_unwind(
-        backend,
+        ctx.backend,
         nft_bin,
         profile,
-        scope,
+        ctx.scope,
         Some(DisallowLane::Host(state)),
     ) {
-        writeln!(stderr, "{unwind_line}")?;
+        writeln!(ctx.stderr, "{unwind_line}")?;
     }
     Ok(ExitCode::FailClosed)
 }

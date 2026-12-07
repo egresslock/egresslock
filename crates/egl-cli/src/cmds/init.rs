@@ -10,7 +10,7 @@
 
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use egl_model::diag::ExitCode;
@@ -288,24 +288,9 @@ fn init_cidr_taken<B: RuntimeBackend>(
 
 /// The confdir's `*.conf` files in `LC_ALL=C` byte order, regular
 /// files only (the aggregate glob parity, no dotfiles).
-fn sorted_conf_files(confdir: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(confdir) else {
-        return Vec::new();
-    };
-    let mut confs: Vec<std::path::PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.as_encoded_bytes().ends_with(b".conf"))
-                && !path
-                    .file_name()
-                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
-                && path.is_file()
-        })
-        .collect();
-    confs.sort();
-    confs
+fn sorted_conf_files(confdir: &Path) -> Vec<PathBuf> {
+    super::common::confdir_entries(confdir, super::common::ConfdirEntry::RegularFile)
+        .unwrap_or_default()
 }
 
 /// Match the frozen scan regex

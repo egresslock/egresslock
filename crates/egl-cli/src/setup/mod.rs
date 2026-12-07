@@ -20,7 +20,7 @@ pub mod paths;
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -85,13 +85,6 @@ impl SetupContext {
     pub fn examples_dir(&self) -> PathBuf {
         self.share_dir.join("examples")
     }
-}
-
-/// The frozen `run_as_account` display prefix for messages
-/// (`egresslock-setup` uses the bare account name).
-#[must_use]
-pub fn account_label(account: &AccountIdentity) -> &str {
-    &account.name
 }
 
 /// One engine run as the account, with stdout/stderr captured
@@ -308,17 +301,6 @@ fn ensure_component(
             format!("cannot inspect {}: {e}", path.display()),
         )),
     }
-}
-
-/// Return `true` when `path` is a directory `0700` owned by the
-/// current process (used by the tests and post-create assertions).
-#[must_use]
-pub fn is_private_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
-        meta.is_dir()
-            && meta.permissions().mode() & 0o777 == 0o700
-            && meta.uid() == egl_sys::process::effective_uid()
-    })
 }
 
 /// Render a path for a copy-paste shell line exactly like Bash

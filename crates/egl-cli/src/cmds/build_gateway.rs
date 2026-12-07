@@ -27,7 +27,7 @@ use egl_runtime::containers::{probe_gateway_image_state, read_security_floor_dat
 use egl_runtime::context::IgnoredHookTracker;
 use egl_runtime::hardening::{resolve_kit_image, KitImageKind};
 
-use crate::cmds::common::kit_test_mode;
+use crate::cmds::common::{kit_test_mode, short_digest};
 use crate::preflight::EnvSource;
 use crate::version;
 
@@ -273,16 +273,6 @@ fn is_iso_date(value: &str) -> bool {
             .iter()
             .enumerate()
             .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-}
-
-/// Strip `sha256:` and keep the first 12 characters.
-fn short_digest(value: &str) -> String {
-    value
-        .strip_prefix("sha256:")
-        .unwrap_or(value)
-        .chars()
-        .take(12)
-        .collect()
 }
 
 #[cfg(test)]
