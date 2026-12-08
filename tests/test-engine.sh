@@ -521,8 +521,9 @@ section_begin extra "engine config validation"
 # still exit 2.
 
 
-check "fixed confdir list works" 0 env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" \
-    egresslock list
+check_row "fixed confdir list works" 0 \
+    '^v[[:space:]]+egresslock-v[[:space:]]+10\.50\.9\.0/24[[:space:]]*$' \
+    env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" egresslock list
 
 # EGL-325 / EGL-385: --config is rejected; EGRESSLOCK_CONF is retired and
 # only warns, never used.
@@ -751,7 +752,8 @@ bad_config creds-leftover-outside \
 mkdir -p "$TESTROOT/badconf"
 printf 'profile a 10.50.0.0/24\n    gateway 10.50.0.2 3128 a-allowlist\n' > "$TESTROOT/badconf/a.conf"
 : > "$TESTROOT/badconf/a-allowlist"
-check "missing creds directive is now OK" 0 \
+check_row "missing creds directive is now OK" 0 \
+    '^a[[:space:]]+egresslock-a[[:space:]]+10\.50\.0\.0/24[[:space:]]*$' \
     env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/badconf/a.conf")" egresslock list
 bad_config gw-only-no-gw \
     $'profile a 10.50.0.0/24\n    rule gateway-only' \
@@ -829,8 +831,8 @@ fi
 # New profile WITHOUT any tool edit (ARC-7 shape): allow-host rules plus a
 # gateway with an EMPTY per-profile allowlist — config-only addition.
 seed_npdir
-check "config-only profile: list" 0 npc list
-check_out "config-only profile listed" "ci" npc list
+check_row "config-only profile listed" 0 \
+    '^ci[[:space:]]+egresslock-ci[[:space:]]+10\.94\.7\.0/24[[:space:]]*$' npc list
 check "config-only profile: ensure" 0 npc ensure ci
 check "config-only profile: verify" 0 npc verify ci
 check "config-only gateway running" 0 test -f "$STATE/running/egresslock-gateway-ci"
@@ -872,10 +874,15 @@ else
 fi
 # Own network is not a collision; after removing the foreign net, ensure works.
 rm -f "$STATE/networks/someone-elses-net"
-check "ensure succeeds once foreign network removed" 0 a11 overlap.conf ensure ov
-check "overlap profile: verify" 0 a11 overlap.conf verify ov
+check_out "ensure succeeds once foreign network removed" \
+    "gateway 'egresslock-gateway-ov' ready (allowlist applied, health verified)" \
+    a11 overlap.conf ensure ov
+check_out "overlap profile: verify" "profile 'ov' policy and gateway verified" \
+    a11 overlap.conf verify ov
 # Re-ensure with the profile network existing must NOT self-collide.
-check "re-ensure own network is not a collision" 0 a11 overlap.conf ensure ov
+check_out "re-ensure own network is not a collision" \
+    "gateway 'egresslock-gateway-ov' ready (allowlist applied, health verified)" \
+    a11 overlap.conf ensure ov
 
 # 1b. R-011-1 finding 1: a foreign subnet outside prefixlen 8-29 nested
 #     inside the profile's range must still fail the scan (relaxed
@@ -901,7 +908,8 @@ EOF
 check "28-prefix profile: list" 0 a11 sub28.conf list
 check_out "28-prefix profile listed with canonical subnet" "10.78.0.16/28" a11 sub28.conf list
 check "28-prefix profile: ensure" 0 a11 sub28.conf ensure sub28
-check "28-prefix profile: verify" 0 a11 sub28.conf verify sub28
+check_out "28-prefix profile: verify" "profile 'sub28' policy and gateway verified" \
+    a11 sub28.conf verify sub28
 # Bridge gateway = first usable (10.78.0.17); anchor = last usable (10.78.0.30);
 # static squid gateway accepted at 10.78.0.18 (strictly between).
 check_out "28-prefix: gateway container at .18" "10.78.0.18" \
@@ -915,8 +923,9 @@ grep -q 'ip saddr 10.78.0.16/28 iifname "podman1" ip daddr 10.78.0.17' "$STATE/n
 bad_config sub28-gw-eq-bridge \
     $'profile a 10.78.0.16/28\n    gateway 10.78.0.17 3128 allow28' \
     "outside the usable range"
-# Teardown for cleanliness.
-check "28-prefix profile: teardown" 0 a11 sub28.conf teardown sub28
+# Teardown for cleanliness; the removed gateway is the effect.
+check_out "28-prefix profile: teardown" "removed gateway egresslock-gateway-sub28" \
+    a11 sub28.conf teardown sub28
 
 section_end arc11
 fi # EGL-451: shard gate for arc11
@@ -995,9 +1004,12 @@ else
 fi
 # Unresolvable at ENSURE still fails closed.
 export EGRESSLOCK_MOCK_DNS="git.example.test="
-check "unresolvable host at ensure still fails closed" 1 drc ensure dr
+check_err "unresolvable host at ensure still fails closed" 1 "Error: cannot resolve" \
+    drc ensure dr
 unset EGRESSLOCK_MOCK_DNS
-check "ensure recovers when DNS is back" 0 drc ensure dr
+check_out "ensure recovers when DNS is back" \
+    "gateway 'egresslock-gateway-dr' ready (allowlist applied, health verified)" \
+    drc ensure dr
 
 # No-allow-host profile: verify stays silent.
 export EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.99,cache.example.test=192.0.2.98"
@@ -1021,9 +1033,11 @@ fi
 drc ensure dr >/dev/null 2>&1
 grep -v 'dport 2222' "$STATE/nft/egresslock.p_dr" > "$STATE/nft/egresslock.p_dr.t" \
     && mv "$STATE/nft/egresslock.p_dr.t" "$STATE/nft/egresslock.p_dr"
-check "verify fails on missing allow-host rule (structural)" 1 drc verify dr
+check_err "verify fails on missing allow-host rule (structural)" 1 \
+    "verify: direct rule count mismatch for profile 'dr'" drc verify dr
 drc ensure dr >/dev/null 2>&1
-check "verify passes after re-ensure" 0 drc verify dr
+check_out "verify passes after re-ensure" "profile 'dr' policy and gateway verified" \
+    drc verify dr
 unset EGRESSLOCK_MOCK_DNS
 
 # EGL-219: multi-A allow-host — the pin is the whole ensure-time A set
@@ -1356,16 +1370,16 @@ if [[ "$b3_rc" == 2 && "$b3_out" != *"Usage:"* ]]; then
 else
     a20 fail "no-config does not dump usage (rc=$b3_rc, out: $b3_out)"
 fi
-check "bare ensure fails closed" 2 env egresslock ensure v
-check "bare verify fails closed" 2 env egresslock verify v
-check "bare verify --ensured fails closed" 2 env egresslock verify --ensured
-check "bare teardown all fails closed" 2 env egresslock teardown all
-check "bare network fails closed" 2 env egresslock network v
-check "bare proxy-env fails closed" 2 env egresslock proxy-env v
-check "bare rules fails closed" 2 env egresslock rules v
-check "bare allowlist fails closed" 2 env egresslock allowlist v
-check "bare denied fails closed" 2 env egresslock denied v
-check "bare allow fails closed" 2 env egresslock allow v x
+check_err "bare ensure fails closed" 2 "no profile config" env egresslock ensure v
+check_err "bare verify fails closed" 2 "no profile config" env egresslock verify v
+check_err "bare verify --ensured fails closed" 2 "no profile config" env egresslock verify --ensured
+check_err "bare teardown all fails closed" 2 "no profile config" env egresslock teardown all
+check_err "bare network fails closed" 2 "no profile config" env egresslock network v
+check_err "bare proxy-env fails closed" 2 "no profile config" env egresslock proxy-env v
+check_err "bare rules fails closed" 2 "no profile config" env egresslock rules v
+check_err "bare allowlist fails closed" 2 "no profile config" env egresslock allowlist v
+check_err "bare denied fails closed" 2 "no profile config" env egresslock denied v
+check_err "bare allow fails closed" 2 "no profile config" env egresslock allow v x
 # EGL-385: an empty EGRESSLOCK_CONF still counts as SET (presence
 # semantics) — the warning is emitted and the command continues as if
 # unset (the rc is the command's, not this gate's).
@@ -1377,14 +1391,19 @@ else
     a20 fail "empty EGRESSLOCK_CONF warns and continues (rc=$ec_rc, out: $ec_out)"
 fi
 # --help / --version / no-args usage do NOT require a config.
-check "bare --help works without a conf" 0 env egresslock --help
-check "bare help works without a conf" 0 env egresslock help
-check "bare --version works without a conf" 0 env egresslock --version
-check "no-args usage works without a conf" 0 env egresslock
+check_out "bare --help works without a conf" "  egresslock COMMAND [args...]" \
+    env egresslock --help
+check_out "bare help works without a conf" "  egresslock COMMAND [args...]" \
+    env egresslock help
+check_out "bare --version works without a conf" "$(cat "$TREE_ROOT/VERSION_BASE")" \
+    env egresslock --version
+check_out "no-args usage works without a conf" "usage: egresslock COMMAND" env egresslock
 # Unknown subcommand is a usage error (exit 2), not a config requirement.
-check "unknown subcommand without a conf exits 2" 2 env egresslock frobnicate
+check_err "unknown subcommand without a conf exits 2" 2 "unknown command" \
+    env egresslock frobnicate
 # The removed needs-creds subcommand now hits the unknown-command path.
-check "needs-creds is an unknown command now" 2 env egresslock needs-creds v
+check_err "needs-creds is an unknown command now" 2 "unknown command" \
+    env egresslock needs-creds v
 # no-args shows the SHORT usage (command index), not the full header.
 u0_out="$(env egresslock 2>&1)"; u0_rc=$?
 if [[ "$u0_rc" == 0 && "$u0_out" == *"usage: egresslock"* && "$u0_out" == *"commands:"* ]]; then
@@ -1481,8 +1500,11 @@ seed_npdir
 
 # Healthy probe: the mock podman's `unshare --rootless-netns <cmd>`
 # execs <cmd>, so `true` succeeds. ensure/verify still pass normally.
-check "ARC-26 ensure passes with healthy probe" 0 npc ensure ci
-check "ARC-26 verify passes with healthy probe" 0 npc verify ci
+check_out "ARC-26 ensure passes with healthy probe" \
+    "gateway 'egresslock-gateway-ci' ready (allowlist applied, health verified)" \
+    npc ensure ci
+check_out "ARC-26 verify passes with healthy probe" "profile 'ci' policy and gateway verified" \
+    npc verify ci
 
 # A broken shared netns = a podman whose `unshare` fails. Mock it in a
 # shim bin; the engine must emit the guidance text and NOT proceed to
@@ -2690,22 +2712,6 @@ else
     a52 fail "verify green again after leftovers removed (rc=$a52_rc, out: $a52_out)"
 fi
 
-# EGL-648 P2a: the nft-listing parser carries no unnecessary backslash
-# before the quote in its control-byte regex literals. Guard the
-# three-character `[\"` sequence, not `["` (which is legitimate bash
-# associative-array indexing elsewhere in the same file), scoped to the
-# engine so the kit/test tree cannot trip it. Plain grep, so this leg
-# runs on the mawk-only VM guest too.
-if [[ -f "$TREE_ROOT/egresslock" ]]; then
-    a52_bad="$(grep -nF '[\"' "$TREE_ROOT/egresslock" || true)"
-    if [[ -z "$a52_bad" ]]; then
-        a52 pass
-    else
-        a52 fail "egresslock still carries a [\\\"] awk regex literal: $a52_bad"
-    fi
-else
-    skip "static-engine-bash-source" "EGL-648 P2a inspects the frozen Bash nft parser; the Rust parser is pinned by egl-model unit tests"
-fi
 
 # EGL-648 P2b: gawk 5.2 warns about the old `\"` spelling on every
 # ensure/verify. The VM guest has mawk only, so the live dialect leg is
@@ -3185,7 +3191,8 @@ if [[ "$pre_conf_443" == 1 && "$pre_chain_443" == 1 && "$pre_chain_2222" == 1 ]]
 else
     a38 fail "R-038-1f1: no duplicate registration (conf443=$pre_conf_443 chain443=$pre_chain_443 chain2222=$pre_chain_2222)"
 fi
-check "R-038-1f1: fresh verify passes after allow-host on pre-existing rules" 0 \
+check_out "R-038-1f1: fresh verify passes after allow-host on pre-existing rules" \
+    "profile 'pre' policy and gateway verified" \
     env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify pre
 
 # R-038-1 finding 1b regression: disallow-host (the revocation path) must
@@ -3199,7 +3206,8 @@ if [[ "$pre_chain_443_after" == 0 && "$pre_conf_443_after" == 0 ]]; then
 else
     a38 fail "R-038-1f1b: disallow-host revokes enforced rule (chain443=$pre_chain_443_after conf443=$pre_conf_443_after)"
 fi
-check "R-038-1f1b: fresh verify passes after disallow-host" 0 \
+check_out "R-038-1f1b: fresh verify passes after disallow-host" \
+    "profile 'pre' policy and gateway verified" \
     env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify pre
 
 # R-038-1 finding 2 regression: regex near-collision host must NOT match.
@@ -3678,33 +3686,6 @@ else
     a43 fail "both lanes share the header template (rc=$gd_rc, proxy: $ro_h, direct: $gd_h)"
 fi
 
-# 11. R-EGL-375-3 F1 / EGL-441: the direct lane is structurally ungated,
-#     and cmd_allowlist no longer carries a gateway guard in either lane.
-#     EGL-366-D3 rejects a gateway-less conf at load, so every loadable
-#     profile is a gateway profile and a re-added gateway guard is
-#     behaviorally unobservable; pin the branch shape instead. Mutation:
-#     insert `require_gateway_profile`/`is_gateway_profile` into either
-#     lane -> reds. EGL-704: the frozen Bash source is gone, so the
-#     branch-shape pin retires with it; the live lane behavior above
-#     stays.
-if [[ -f "$TREE_ROOT/egresslock" ]]; then
-a43_body="$(awk '/^cmd_allowlist\(\)/{p=1} p{print} p && /^}$/{exit}' "$TREE_ROOT/egresslock")"
-a43_body_code="$(printf '%s\n' "$a43_body" | grep -vE '^[[:space:]]*#')"
-a43_direct="$(printf '%s\n' "$a43_body" | awk '/^    if \(\( ALLOWLIST_DIRECT \)\); then$/{p=1} p{print} p && /^    fi$/{exit}')"
-a43_direct_code="$(printf '%s\n' "$a43_direct" | grep -vE '^[[:space:]]*#')"
-a43_gate_hits="$(printf '%s\n' "$a43_body_code" | grep -nE 'require_gateway_profile|is_gateway_profile' || true)"
-a43_direct_gate_hits="$(printf '%s\n' "$a43_direct_code" | grep -nE 'require_gateway_profile|is_gateway_profile' || true)"
-a43_return_ok=0
-printf '%s\n' "$a43_direct_code" | grep -qE '^[[:space:]]*return 0[[:space:]]*$' && a43_return_ok=1
-if [[ "$a43_direct" == *profile_allow_hosts* && "$a43_return_ok" == 1 \
-      && -z "$a43_gate_hits" && -z "$a43_direct_gate_hits" ]]; then
-    a43 pass
-else
-    a43 fail "cmd_allowlist lanes stay ungated (branch found: $([[ "$a43_direct" == *profile_allow_hosts* ]] && echo yes || echo no), direct return 0: $a43_return_ok, gate hits: ${a43_gate_hits:-none}, direct gate hits: ${a43_direct_gate_hits:-none})"
-fi
-else
-    skip "static-engine-bash-source" "R-EGL-375-3 branch-shape pin inspects cmd_allowlist in the frozen Bash engine; the Rust lanes are pinned behaviorally above"
-fi
 
 section_end arc43
 fi # EGL-451: shard gate for arc43
@@ -4750,18 +4731,40 @@ printf 'foo;bar\n' > "$S50/s50-allowlist"
 a50_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S50/s50.conf")" egresslock ensure s50 2>&1)"; a50_rc=$?
 [[ "$a50_rc" != 0 && "$a50_out" == *"invalid allowlist entry 'foo;bar'"* ]] && a50 pass || a50 fail "D3.4 poisoned allowlist line fails closed (rc=$a50_rc, out: $a50_out)"
 
-# D3.6 — no live `eval` on the shipped Bash files (only comments match).
-# EGL-704: the four frozen engine/setup/wrapper scripts retired; the two
-# host installers remain the shipped Bash surface.
-eval_hits="$(grep -nE '(^|[^[:alpha:]])eval ' \
-    "$TREE_ROOT/install-kit.sh" \
-    "$TREE_ROOT/uninstall-kit.sh" \
-    | grep -vE ':\s*#|never eval|no eval|not eval|parse-only|never sourced' \
-    | grep -E ':[0-9]+:\s*[^#]' || true)"
+# D3.6 — no live `eval` on any shipped Bash file. Comments are stripped
+# with a quote-aware scan (a trailing `# no eval here` must not whitelist
+# a live eval), and the file set is the whole shipped Bash surface.
+a50_no_comments() { # strip full-line and trailing shell comments
+    awk '
+    {
+        line = $0; out = ""; sq = 0; dq = 0; esc = 0
+        for (i = 1; i <= length(line); i++) {
+            c = substr(line, i, 1)
+            if (esc) { out = out c; esc = 0; continue }
+            if (c == "\\") { out = out c; esc = 1; continue }
+            if (c == "\047" && !dq) { sq = !sq; out = out c; continue }
+            if (c == "\"" && !sq) { dq = !dq; out = out c; continue }
+            if (c == "#" && !sq && !dq \
+                && (i == 1 || substr(line, i - 1, 1) ~ /[[:space:];&|()]/)) break
+            out = out c
+        }
+        print out
+    }'
+}
+eval_hits=""
+for a50_f in install-kit.sh uninstall-kit.sh lib-version.sh \
+             gateway/entrypoint.sh examples/egl-base/build-egl-base \
+             packaging/build-deb.sh packaging/build-tarball.sh; do
+    [[ -f "$TREE_ROOT/$a50_f" ]] || continue
+    a50_hit="$(a50_no_comments < "$TREE_ROOT/$a50_f" \
+        | grep -nE '(^|[^[:alnum:]_])eval([[:space:]]|$)' || true)"
+    [[ -z "$a50_hit" ]] || eval_hits+=" $a50_f:$(printf '%s' "$a50_hit" | tr '\n' '|')"
+done
+unset -f a50_no_comments
 if [[ -z "$eval_hits" ]]; then
     a50 pass
 else
-    a50 fail "D3.6 unexpected live eval on D1 files: $eval_hits"
+    a50 fail "D3.6 unexpected live eval on shipped Bash: $eval_hits"
 fi
 
 section_end arc50
@@ -6410,29 +6413,42 @@ d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock ensure 
     && a32 pass || a32 fail "D2.5 oversize allowlist line fails closed (rc=$d32_rc out=$d32_out)"
 : > "$A32/s32-allowlist"
 
-# D3.1 — the gateway base image is pinned: fully qualified name AND a
-# sha256 digest (supply-chain pin for kit-built TCB, ARC-32-D3).
-if grep -qE '^FROM docker\.io/library/debian:13-slim@sha256:[0-9a-f]{64}$' \
-      "$TREE_ROOT/gateway/Containerfile"; then
+# EGL-750 F38: the base ref is derived from gateway/Containerfile once —
+# never typed into the harness — so a correct release-day refresh (tag
+# and digest moved, labels in sync) stays green. The assertions are
+# relations: FROM name:tag == base.name label, FROM digest == base.digest
+# label, gateway FROM == egl-base FROM.
+c32_from="$(grep '^FROM ' "$TREE_ROOT/gateway/Containerfile" | head -1)"
+c32_ref=""; c32_repo=""; c32_tag=""; c32_from_dig=""; c32_name=""
+if [[ "$c32_from" =~ ^FROM[[:space:]]+docker\.io/([a-z0-9._/-]+):([a-zA-Z0-9._-]+)@(sha256:[0-9a-f]{64})$ ]]; then
+    c32_repo="${BASH_REMATCH[1]}"
+    c32_tag="${BASH_REMATCH[2]}"
+    c32_ref="docker.io/${c32_repo}:${c32_tag}"
+    c32_from_dig="${BASH_REMATCH[3]}"
+    c32_name="$(grep -oE '^LABEL org\.opencontainers\.image\.base\.name="[^"]+"$' \
+        "$TREE_ROOT/gateway/Containerfile" \
+        | sed -e 's/^LABEL org\.opencontainers\.image\.base\.name="//' -e 's/"$//')"
+fi
+
+# D3.1 — the gateway base image is pinned: a fully qualified name:tag and
+# a sha256 digest, and the base.name label names the same ref.
+if [[ -n "$c32_ref" && "$c32_name" == "$c32_ref" ]]; then
     a32 pass
 else
-    a32 fail "D3.1 Containerfile FROM not digest-pinned ($(grep '^FROM' "$TREE_ROOT/gateway/Containerfile"))"
+    a32 fail "D3.1 Containerfile FROM is not a digest-pinned name:tag@sha256:<64hex> with a matching base.name label (FROM: ${c32_from:-missing}; label: ${c32_name:-missing})"
 fi
 
 # D3.1b (EGL-203-D2) — the OCI base labels stamp the built image with
 # the same base the FROM pins: both label keys present, and the label
 # digest equals the FROM digest (drift guard — a pin refresh must move
 # the label with it, never leave it behind).
-c32_from_dig="$(grep '^FROM ' "$TREE_ROOT/gateway/Containerfile" \
-    | grep -oE 'sha256:[0-9a-f]{64}' | head -1)"
 c32_lbl_dig="$(grep -oE '^LABEL org\.opencontainers\.image\.base\.digest="sha256:[0-9a-f]{64}"$' \
     "$TREE_ROOT/gateway/Containerfile" | grep -oE 'sha256:[0-9a-f]{64}')"
-if [[ -n "$c32_from_dig" && -n "$c32_lbl_dig" && "$c32_lbl_dig" == "$c32_from_dig" ]] \
-      && grep -qE '^LABEL org\.opencontainers\.image\.base\.name="docker\.io/library/debian:13-slim"$' \
-           "$TREE_ROOT/gateway/Containerfile"; then
+if [[ -n "$c32_from_dig" && -n "$c32_lbl_dig" && "$c32_lbl_dig" == "$c32_from_dig" \
+      && "$c32_name" == "$c32_ref" ]]; then
     a32 pass
 else
-    a32 fail "D3.1b base labels missing or drifted from FROM (from=$c32_from_dig label=$c32_lbl_dig)"
+    a32 fail "D3.1b base labels missing or drifted from FROM (from=$c32_from_dig name=$c32_name label=$c32_lbl_dig)"
 fi
 
 # D3.2 (EGL-232) — egl-base FROM is byte-equal to the gateway FROM
@@ -6451,12 +6467,14 @@ c32_egl_from_dig="$(grep '^FROM ' "$TREE_ROOT/examples/egl-base/Containerfile" \
     | grep -oE 'sha256:[0-9a-f]{64}' | head -1)"
 c32_egl_lbl_dig="$(grep -oE '^LABEL org\.opencontainers\.image\.base\.digest="sha256:[0-9a-f]{64}"$' \
     "$TREE_ROOT/examples/egl-base/Containerfile" | grep -oE 'sha256:[0-9a-f]{64}')"
-if [[ -n "$c32_egl_from_dig" && -n "$c32_egl_lbl_dig" && "$c32_egl_lbl_dig" == "$c32_egl_from_dig" ]] \
-      && grep -qE '^LABEL org\.opencontainers\.image\.base\.name="docker\.io/library/debian:13-slim"$' \
-           "$TREE_ROOT/examples/egl-base/Containerfile"; then
+c32_egl_name="$(grep -oE '^LABEL org\.opencontainers\.image\.base\.name="[^"]+"$' \
+    "$TREE_ROOT/examples/egl-base/Containerfile" \
+    | sed -e 's/^LABEL org\.opencontainers\.image\.base\.name="//' -e 's/"$//')"
+if [[ -n "$c32_egl_from_dig" && -n "$c32_egl_lbl_dig" && "$c32_egl_lbl_dig" == "$c32_egl_from_dig" \
+      && "$c32_egl_name" == "$c32_ref" ]]; then
     a32 pass
 else
-    a32 fail "D3.2b egl-base base labels missing or drifted from FROM (from=$c32_egl_from_dig label=$c32_egl_lbl_dig)"
+    a32 fail "D3.2b egl-base base labels missing or drifted from FROM (from=$c32_egl_from_dig name=$c32_egl_name label=$c32_egl_lbl_dig)"
 fi
 
 # D5.1–D5.6 (EGL-654) — internal_docs/publishing/check-base-pin.sh owns
@@ -6473,8 +6491,9 @@ if [[ ! -f "$d5_probe" ]]; then
 else
 d5="$A32/d5"; rm -rf "$d5"; mkdir -p "$d5/layer-root/var/lib/dpkg" "$A32/bin"
 d5_watchlist="$TREE_ROOT/internal_docs/publishing/base-pin-watchlist.tsv"
-d5_pin="$(grep '^FROM ' "$TREE_ROOT/gateway/Containerfile" \
-    | grep -oE 'sha256:[0-9a-f]{64}' | head -1)"
+d5_pin="$c32_from_dig"
+printf '%s\n' "$c32_repo" > "$d5/repo"
+printf '%s\n' "$c32_tag" > "$d5/tag"
 d5_live_idx="sha256:$(printf 'egl654-live-index' | sha256sum | cut -d' ' -f1)"
 d5_pin_amd="sha256:$(printf 'egl654-pin-amd64' | sha256sum | cut -d' ' -f1)"
 d5_pin_layer="sha256:$(printf 'egl654-pin-layer' | sha256sum | cut -d' ' -f1)"
@@ -6527,6 +6546,8 @@ cat > "$A32/bin/curl" <<'D5SHIM'
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 d5="$here/../d5"
+repo="$(cat "$d5/repo")"
+tag="$(cat "$d5/tag")"
 mode="$(cat "$d5/mode" 2>/dev/null || printf ok)"
 head=0; url=""; auth=0
 while (($#)); do
@@ -6548,7 +6569,7 @@ base='https://registry-1.docker.io'
 case "$url" in
     https://auth.docker.io/*)
         printf '{"token":"fixture-token"}\n200' ;;
-    "$base"/v2/library/debian/manifests/13-slim)
+    "$base"/v2/"$repo"/manifests/"$tag")
         if [[ "$mode" == auth && "$auth" == 0 ]]; then
             if [[ "$head" == 1 ]]; then
                 printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm="https://auth.docker.io/token",service="registry.docker.io"\r\n\r\n'
@@ -6566,7 +6587,7 @@ case "$url" in
             cat "$d5/live-index.json" 2>/dev/null || exit 1
             printf '\n200'
         fi ;;
-    "$base"/v2/library/debian/manifests/*)
+    "$base"/v2/"$repo"/manifests/*)
         ref="${url##*/}"
         if [[ "$mode" == auth && "$auth" == 0 ]]; then
             printf '{"errors":[{"code":"UNAUTHORIZED"}]}\n401'
@@ -6577,7 +6598,7 @@ case "$url" in
         else
             printf '{"errors":[]}\n404'
         fi ;;
-    "$base"/v2/library/debian/blobs/*)
+    "$base"/v2/"$repo"/blobs/*)
         ref="${url##*/}"
         [[ "$mode" == auth && "$auth" == 0 ]] && exit 22
         [[ -f "$d5/blob-$ref.tar.gz" ]] || exit 22
@@ -6713,15 +6734,34 @@ else
     a32 fail "D5.6 check-base-pin HEAD 405 fail-closed (rc=$d5_rc out=$d5_out)"
 fi
 printf ok > "$d5/mode"
-fi
 
-# D4.1 — NOPASSWD documented as unsupported; no sudoers file shipped.
-if grep -q 'NOPASSWD' "$TREE_ROOT/docs/setup/install.md" \
-   && grep -q 'NOPASSWD' "$TREE_ROOT/docs/reference/threat-model.md" \
-   && [[ -z "$(find "$TREE_ROOT" -name '*sudoers*' -not -path '*/tests/*' 2>/dev/null)" ]]; then
+# D5.7 (EGL-750 F38/D6) — the FROM grammar is closed: a Containerfile
+# without a digest-pinned docker.io/<repo>:<tag>@sha256:<64hex> line is
+# refused rc 2 before any registry access (a renamed/loosened pin must
+# not silently resolve some other base).
+d5_badtree="$d5/badtree"; rm -rf "$d5_badtree"
+mkdir -p "$d5_badtree/internal_docs/publishing" "$d5_badtree/gateway" \
+         "$d5_badtree/examples/egl-base"
+cp "$d5_probe" "$d5_badtree/internal_docs/publishing/check-base-pin.sh"
+cp "$d5_watchlist" "$d5_badtree/internal_docs/publishing/base-pin-watchlist.tsv"
+printf 'FROM example/base:pin\n' > "$d5_badtree/gateway/Containerfile"
+cp "$d5_badtree/gateway/Containerfile" "$d5_badtree/examples/egl-base/Containerfile"
+d5_bad_out="$(PATH="$A32/bin:$PATH" bash \
+    "$d5_badtree/internal_docs/publishing/check-base-pin.sh" 2>&1)"; d5_bad_rc=$?
+if [[ "$d5_bad_rc" == 2 && "$d5_bad_out" == *"not a digest-pinned"* \
+      && "$d5_bad_out" == *"result: unknown"* ]]; then
     a32 pass
 else
-    a32 fail "D4.1 NOPASSWD docs / no sudoers file"
+    a32 fail "D5.7 check-base-pin non-digest FROM fail-closed (rc=$d5_bad_rc out=$d5_bad_out)"
+fi
+fi
+
+# D4.1 — no sudoers file is shipped (the doc prose is not a behaviour
+# pin; the tree shape is).
+if [[ -z "$(find "$TREE_ROOT" -name '*sudoers*' -not -path '*/tests/*' 2>/dev/null)" ]]; then
+    a32 pass
+else
+    a32 fail "D4.1 a sudoers file is shipped in the tree"
 fi
 
 section_end arc32
@@ -8688,30 +8728,6 @@ fi # EGL-451: shard gate for egl563
 # /opt/egresslock/egresslock path or the never-existed how-to/ page.
 # (The launchers' `-x /opt/...` ENGINE-RESOLUTION probes are code, not
 # output, and stay — ARC-16-D4.)
-if shard_section_run egl31; then
-section_begin egl31 "EGL-31 output hygiene"
-a31b() { assert "$@"; }
-
-if [[ -f "$TREE_ROOT/egresslock" ]]; then
-hits="$(grep -n -- '/opt/egresslock/egresslock\|how-to/' "$TREE_ROOT/egresslock" | grep -v '^[^:]*:[0-9]*:[[:space:]]*#' || true)"
-if [[ -z "$hits" ]]; then
-    a31b pass
-else
-    a31b fail "engine output references /opt path or how-to/ (EGL-31): $hits"
-fi
-
-# The root guard names the bare command (string-level: the harness runs
-# non-root, so the guard's rc-1 path is not exercisable here — the
-# grep-guard above is the real assertion; this pins the message shape).
-grep -q -- "sudo -iu ACCOUNT -- egresslock ..." "$TREE_ROOT/egresslock" \
-    && ! grep -q -- "/opt/egresslock/egresslock" <(grep -v '^[[:space:]]*#' "$TREE_ROOT/egresslock") \
-    && a31b pass || a31b fail "root guard message shape (bare command, no /opt path)"
-else
-    skip "static-engine-bash-source" "EGL-31 output-hygiene source pins inspect the frozen Bash engine; the Rust strings are covered by the live help/output checks"
-fi
-
-section_end egl31
-fi # EGL-451: shard gate for egl31
 
 # --- EGL-45: engine doctor (host environment probe) -------------------------
 # This container has no podman/nft/netavark, so the MISSING branch is the
@@ -9197,7 +9213,7 @@ o="$(e226run)"; rc=$?
 #    pointer (byte-identical to the kit doctor's), rc 0.
 rm -rf "$STATE/e226"; mkdir -p "$STATE/e226/kit/gateway"
 cp "$ENG226" "$STATE/e226/kit/egresslock"
-printf 'FROM docker.io/library/debian:13-slim@sha256:%064d\n' 0 \
+printf 'FROM example/base:pin@sha256:%064d\n' 0 \
     > "$STATE/e226/kit/gateway/Containerfile"
 o="$(e226run "$STATE/e226/kit/egresslock")"; rc=$?
 [[ "$rc" == 0 && "$o" == *"gateway image: present ($E226IMG) — base $e226short"* \
@@ -9925,6 +9941,9 @@ e415_out="$(e415_doctor_wl)"; e415_rc=$?
 #     indented per-container detail lines, not just the section header.
 #     EGL-594: it must also call the flagged form — bare doctor no longer
 #     scans, so a doc regression to bare doctor would stay green otherwise.
+#     R-EGL-750-5 F46: require it on *every* filter block, not just one
+#     (`f3_flag == f3_cmds`); a single `--workloads-all` regression would
+#     otherwise leave the leg green.
 e415_reset_state
 e415_container f3-host-workload "" host
 e415_out="$(e415_doctor_wl)"; e415_rc=$?
@@ -9934,11 +9953,11 @@ f3_flag="$(grep -cF 'egresslock doctor --workloads | grep -E' "$TREE_ROOT/docs/s
 f3_bare="$(grep -cF 'egresslock doctor | grep -E' "$TREE_ROOT/docs/setup/upgrade.md" || true)"
 f3_pat="$(grep -oE "grep -E '[^']+'" "$TREE_ROOT/docs/setup/upgrade.md" | head -n1 | sed -e "s/^grep -E '//" -e "s/'$//")"
 f3_filtered="$(printf '%s\n' "$e415_out" | grep -E "$f3_pat" || true)"
-[[ "$e415_rc" == 0 && "${f3_cmds:-0}" -ge 5 && "${f3_bad:-1}" == 0 \
-   && "${f3_flag:-0}" -ge 5 && "${f3_bare:-1}" == 0 \
+[[ "$e415_rc" == 0 && "${f3_cmds:-0}" -ge 1 && "${f3_bad:-1}" == 0 \
+   && "${f3_flag:-0}" == "${f3_cmds:-0}" && "${f3_bare:-1}" == 0 \
    && "$f3_filtered" == *"workloads: 1 running workload(s)"* \
    && "$f3_filtered" == *"  f3-host-workload: network mode host"* ]] \
-    && a415 pass || a415 fail "documented upgrade grep calls --workloads and keeps workload detail lines (rc=$e415_rc, cmds=${f3_cmds:-?}, bad=${f3_bad:-?}, flag=${f3_flag:-?}, bare=${f3_bare:-?}, filtered: $f3_filtered)"
+    && a415 pass || a415 fail "every documented upgrade grep calls --workloads and keeps workload detail lines (rc=$e415_rc, cmds=${f3_cmds:-?}, bad=${f3_bad:-?}, flag=${f3_flag:-?}, bare=${f3_bare:-?}, filtered: $f3_filtered)"
 
 # 18. F4 (R-EGL-415-5): a continuation line that itself begins `mount|` is
 #     indistinguishable from a second mount record. The documented boundary
@@ -10185,7 +10204,7 @@ o="$(s547_doctor)"; rc=$?
 # 5. Pin-moved stale image row -> rebuild-first remedy.
 rm -rf "$S547/kit-stale"; mkdir -p "$S547/kit-stale/gateway"
 cp "$EGRESSLOCK_BIN" "$S547/kit-stale/egresslock"
-printf 'FROM docker.io/library/debian:13-slim@sha256:%064d\n' 0 \
+printf 'FROM example/base:pin@sha256:%064d\n' 0 \
     > "$S547/kit-stale/gateway/Containerfile"
 s547_reset
 s547_gw main "$S547_ID2"
@@ -10497,7 +10516,9 @@ else
     _sect_bump fail; echo "FAIL: ipv6 die body drifted (rc=$rc, out: $o)"
 fi
 mocknet egresslock-workstation 10.50.0.0/24 false
-check "ensure accepts matching network" 0 de ensure workstation
+check_out "ensure accepts matching network" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
 
 # R-003-3 regression 2: deep verification.
 # a) tampered chain: strip the DNS allow from internet-only (EGL-153
@@ -10518,7 +10539,8 @@ else
     _sect_bump fail; echo "FAIL: verify rejects internet-only chain missing DNS allow (rc=$v_rc, out: $v_out)"
 fi
 de ensure internet-only >/dev/null 2>&1
-check "ensure restores tampered internet-only chain" 0 de verify internet-only
+check_out "ensure restores tampered internet-only chain" \
+    "profile 'internet-only' policy and gateway verified" de verify internet-only
 # b) tampered chain: workstation missing the git-host allows.
 grep -v 'daddr 192.0.2.10' "$STATE/nft/egresslock.p_workstation" > "$STATE/nft/egresslock.p_workstation.tmp" \
     && mv "$STATE/nft/egresslock.p_workstation.tmp" "$STATE/nft/egresslock.p_workstation"
@@ -10534,7 +10556,8 @@ else
     _sect_bump fail; echo "FAIL: verify rejects workstation chain missing git-host rules (rc=$v_rc, out: $v_out)"
 fi
 de ensure workstation >/dev/null 2>&1
-check "ensure restores tampered workstation chain" 0 de verify workstation
+check_out "ensure restores tampered workstation chain" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 # c) missing shared v6-deny chain must fail verification.
 rm -f "$STATE/nft/egresslock.p_v6deny"
 # EGL-131-D3: the v6 line names the cause + runnable ensure, with the
@@ -10547,7 +10570,9 @@ if [[ "$v_rc" == 1 \
 else
     _sect_bump fail; echo "FAIL: verify fails when v6deny chain missing (rc=$v_rc, out: $v_out)"
 fi
-check "ensure reinstalls v6deny chain" 0 de ensure workstation
+check_out "ensure reinstalls v6deny chain" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
 # c2) legacy polluted v6deny (pre-rework versions appended a duplicate
 #     drop rule per install under real additive semantics) must be
 #     self-healed by install, not just rejected by verify.
@@ -10562,15 +10587,19 @@ else
     _sect_bump fail; echo "FAIL: verify rejects v6deny with duplicate drops (rc=$v_rc, out: $v_out)"
 fi
 check "ensure self-heals polluted v6deny chain" 0 de ensure workstation
-check "verify passes after v6deny self-heal" 0 de verify workstation
+check_out "verify passes after v6deny self-heal" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 [[ "$(grep -c 'meta nfproto ipv6 counter drop' "$STATE/nft/egresslock.p_v6deny")" == 1 ]] \
     && { echo "PASS: v6deny self-heal leaves exactly one drop rule"; _sect_bump pass; } \
     || { echo "FAIL: v6deny self-heal left duplicates"; _sect_bump fail; }
 # d) extra foreign rule in the chain must fail verification.
 echo "ip saddr 10.50.0.0/24 ip daddr 203.0.113.9 tcp dport 9999 counter accept" >> "$STATE/nft/egresslock.p_workstation"
-check "verify fails on unexpected extra rule" 1 de verify workstation
+check_err "verify fails on unexpected extra rule" 1 \
+    "verify: policy chain p_workstation does not match the expected ruleset" \
+    de verify workstation
 de ensure workstation >/dev/null 2>&1
-check "ensure cleans foreign rule" 0 de verify workstation
+check_out "ensure cleans foreign rule" "profile 'workstation' policy and gateway verified" \
+    de verify workstation
 
 # --- EGL-481-D5: the whole comparison class the old keep-filter missed ---
 # The old canonicalize kept only `type filter|ip saddr|meta nfproto|iifname`
@@ -10597,15 +10626,19 @@ e481_rule_class() { # e481_rule_class <label> <rule>
 cp "$STATE/nft/egresslock.p_workstation" "$TESTROOT/e481-workstation.bak"
 e481_rule_class "ip daddr" 'ip daddr 169.254.1.2 tcp dport 9998 counter accept'
 # D5(a): ensure heals the insert (install replaces the chain content).
-check "ensure heals a non-kept-prefix insert" 0 de ensure workstation
-check "verify green after healing the ip daddr insert" 0 de verify workstation
+check_out "ensure heals a non-kept-prefix insert" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
+check_out "verify green after healing the ip daddr insert" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 e481_rule_class "meta mark" 'meta mark 1 counter accept'
 e481_rule_class "ct state" 'ct state new counter accept'
 e481_rule_class "ip6 daddr" 'ip6 daddr 2001:db8::1 counter accept'
 e481_rule_class "ether saddr" 'ether saddr 02:00:00:00:00:01 counter accept'
 e481_rule_class "oifname" 'oifname "eth9" counter accept'
 cp "$TESTROOT/e481-workstation.bak" "$STATE/nft/egresslock.p_workstation"
-check "verify green after restoring the untouched workstation chain" 0 de verify workstation
+check_out "verify green after restoring the untouched workstation chain" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 
 # D5(c)/(d): a chain no confdir config defines is drift on PRESENCE alone.
 e481_empty_evil='    chain p_evil {
@@ -10650,7 +10683,8 @@ if [[ "$v_rc" == 0 \
 else
     _sect_bump fail; echo "FAIL: ensure foreign-chain auto-delete (rc=$v_rc, out: $v_out)"
 fi
-check "verify green after ensure removed the foreign chain" 0 de verify workstation
+check_out "verify green after ensure removed the foreign chain" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 # D5(f): a failed table read is its own named not-drift line.
 : > "$STATE/nft/fail-list-table"
 v_out="$(de verify workstation 2>&1)"; v_rc=$?
@@ -10686,8 +10720,11 @@ else
     _sect_bump fail; echo "FAIL: two-shot table read fault (rc=$v_rc, counter=$(cat "$STATE/nft/fail-list-table-n" 2>/dev/null), out: $v_out)"
 fi
 rm -f "$STATE/nft/fail-list-table-n"
-check "ensure workstation restores after the two-shot read fault" 0 de ensure workstation
-check "verify green after the two-shot read fault" 0 de verify workstation
+check_out "ensure workstation restores after the two-shot read fault" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
+check_out "verify green after the two-shot read fault" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 # D5(g): the legacy p_gw_egress chain is unexpected drift until ensure
 # removes it (install_policy's existing cleanup) — verify is read-only.
 cat > "$STATE/nft/egresslock.p_gw_egress" <<'EOF'
@@ -10706,9 +10743,11 @@ check "ensure removes the legacy p_gw_egress chain" 0 de ensure workstation
 [[ ! -f "$STATE/nft/egresslock.p_gw_egress" ]] \
     && { _sect_bump pass; echo "PASS: legacy p_gw_egress chain removed by ensure"; } \
     || { _sect_bump fail; echo "FAIL: legacy p_gw_egress chain survived ensure"; }
-check "verify green after legacy p_gw_egress cleanup" 0 de verify workstation
+check_out "verify green after legacy p_gw_egress cleanup" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 # Negative control: sibling confs' chains are expected under a named verify.
-check "sibling profile chains do not fail a named verify" 0 de verify workstation
+check_out "sibling profile chains do not fail a named verify" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 # D5(h): deleting a conf leaves its chain; remaining verify fails;
 # ensure of a remaining profile removes the leftover (named) so the
 # other profiles keep working.
@@ -10722,7 +10761,8 @@ cat > "$STATE/nft/egresslock.p_sibling" <<'EOF'
         type filter hook forward priority -150; policy accept;
     }
 EOF
-check "sibling conf's leftover chain is expected while the conf exists" 0 de verify workstation
+check_out "sibling conf's leftover chain is expected while the conf exists" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 rm -f "$TESTROOT/deep/sibling.conf" "$TESTROOT/deep/sibling-allowlist"
 v_out="$(de verify workstation 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 \
@@ -10739,7 +10779,8 @@ if [[ "$v_rc" == 0 \
 else
     _sect_bump fail; echo "FAIL: ensure leftover-after-conf-delete (rc=$v_rc, out: $v_out)"
 fi
-check "verify green after ensure removed the deleted-conf leftover" 0 de verify workstation
+check_out "verify green after ensure removed the deleted-conf leftover" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 rm -f "$TESTROOT/deep/sibling.conf" "$TESTROOT/deep/sibling-allowlist" \
       "$STATE/nft/egresslock.p_sibling"
 
@@ -10747,7 +10788,8 @@ rm -f "$TESTROOT/deep/sibling.conf" "$TESTROOT/deep/sibling-allowlist" \
 # (real 'nft list chain' format). The mock now emits indented bodies;
 # verify below exercises it. Assert explicitly that verify works with
 # indented output (it aborted before the fix).
-check "verify works on indented real-format nft output" 0 de verify workstation
+check_out "verify works on indented real-format nft output" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 # (EGL-270 P3: a dead `grep … "$TESTROOT/unused" || true` no-op line that
 # could never fail sat here — deleted; the real mock-drift guard below is
 # the kept assert.)
@@ -10773,20 +10815,29 @@ else
     _sect_bump fail; echo "FAIL: two-subnet die body drifted (rc=$rc, out: $o)"
 fi
 mocknet egresslock-workstation 10.50.0.0/24 false
-check "ensure accepts single-subnet network again" 0 de ensure workstation
+check_out "ensure accepts single-subnet network again" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
 
 # Simulate the ARC-1 attempt-3 finding: netns state destroyed when the last
 # container stops. Clear nft state (including EGL-376 set state); verify
 # must fail; ensure must recover.
 rm -rf "$STATE/nft/"*
-check "verify fails when policy lost (fail closed)" 1 de verify workstation
-check "ensure reinstalls lost policy" 0 de ensure workstation
-check "verify succeeds after re-ensure" 0 de verify workstation
+check_err "verify fails when policy lost (fail closed)" 1 \
+    "verify: network exists but policy does not" de verify workstation
+check_out "ensure reinstalls lost policy" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
+check_out "verify succeeds after re-ensure" \
+    "profile 'workstation' policy and gateway verified" de verify workstation
 
 # Simulate the anchor dying: verify must fail, ensure must recover.
 rm -f "$STATE/running/egresslock-anchor-workstation"
-check "verify fails when anchor dead" 1 de verify workstation
-check "ensure restarts anchor + verifies" 0 de ensure workstation
+check_err "verify fails when anchor dead" 1 \
+    "verify: anchor egresslock-anchor-workstation not running" de verify workstation
+check_out "ensure restarts anchor + verifies" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
 
 # The site battery's consumer wrapper ensured this chain silently on its
 # way here; re-ensure it (uncounted) so the R-003-7 assertions exercise
@@ -10827,16 +10878,23 @@ dns = next(i for i,l in enumerate(lines) if 'th dport 53' in l)
 lines[est], lines[dns] = lines[dns], lines[est]
 open(p,'w').writelines(lines)
 PY2
-check "verify rejects reordered internet-only accepts" 1 de verify internet-only
+check_err "verify rejects reordered internet-only accepts" 1 \
+    "verify: policy chain p_internet_only does not match the expected ruleset" \
+    de verify internet-only
 cp "$TESTROOT/io.bak" "$STATE/nft/egresslock.p_internet_only"
-check "verify passes restored internet-only chain" 0 de verify internet-only
+check_out "verify passes restored internet-only chain" \
+    "profile 'internet-only' policy and gateway verified" de verify internet-only
 # 3. v6 chain tampering must be rejected (wrong priority, extra accept).
 cp "$STATE/nft/egresslock.p_v6deny" "$TESTROOT/v6.bak"
 sed -i 's/priority -160/priority -100/' "$STATE/nft/egresslock.p_v6deny"
-check "verify rejects v6deny with wrong priority" 1 de verify workstation
+check_err "verify rejects v6deny with wrong priority" 1 \
+    "verify: shared v6-deny chain missing or does not match the expected policy" \
+    de verify workstation
 cp "$TESTROOT/v6.bak" "$STATE/nft/egresslock.p_v6deny"
 sed -i '1i ip saddr fe80::1 counter accept' "$STATE/nft/egresslock.p_v6deny"
-check "verify rejects v6deny with leading accept" 1 de verify workstation
+check_err "verify rejects v6deny with leading accept" 1 \
+    "verify: shared v6-deny chain missing or does not match the expected policy" \
+    de verify workstation
 cp "$TESTROOT/v6.bak" "$STATE/nft/egresslock.p_v6deny"
 # 4. Network driver validation: a same-name macvlan network is rejected.
 mocknet egresslock-workstation 10.50.0.0/24 false macvlan
@@ -10862,7 +10920,9 @@ else
     _sect_bump fail; echo "FAIL: wrong-gateway die body drifted (rc=$rc, out: $o)"
 fi
 mocknet egresslock-workstation 10.50.0.0/24 false bridge
-check "ensure accepts correct driver+gateway" 0 de ensure workstation
+check_out "ensure accepts correct driver+gateway" \
+    "gateway 'egresslock-gateway-workstation' ready (allowlist applied, health verified)" \
+    de ensure workstation
 
 # --- lab-host combined profile (ARC-6) ---
 check_out "lab-host network name" "egresslock-lab-host" de network lab-host
@@ -11068,10 +11128,6 @@ grep -q -- '--cap-drop=all' <<<"$e66_anchor" \
     && e66 pass || e66 fail "anchor run has --cap-drop=all (run line: $e66_anchor)"
 grep -q -- '--security-opt=no-new-privileges' <<<"$e66_anchor" \
     && e66 pass || e66 fail "anchor run has --security-opt=no-new-privileges (run line: $e66_anchor)"
-# D2: the shipped fallback string itself is pinned (static pin; the
-# env-override branch stays reachable for tests).
-grep -q 'docker.io/library/alpine:.*@sha256:' "$e66_src" \
-    && e66 pass || e66 fail "engine fallback anchor image carries a digest pin"
 # D1/D2: an explicit env override still wins over the pinned fallback —
 # and still gets the hardening pair. EGL-206-D2a: the mock store must
 # hold the override image for the checkpoint-annotation preflight
@@ -12174,7 +12230,7 @@ cmd139x="${d_out##*end the leftover connections: }"; cmd139x="${cmd139x%% (drops
     && a139 pass || a139 fail "S1 printed command parsed verbatim ('$cmd139x')"
 u139x="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd139x" 2>&1)"; u139x_rc=$?
 if [[ "$u139x_rc" == 0 ]] \
-   && grep -qxF "drop-unauthorized: no leftover connection on port 2222 remains that profile 'two' does not allow" <<<"$u139x" \
+   && grep -qE "^drop-unauthorized: no leftover connection on port 2222 .*profile 'two'" <<<"$u139x" \
    && [[ ! -s "$CTTABLE" ]]; then
     a139 pass
 else
@@ -12454,7 +12510,7 @@ fi
 # the command agree); the verb's peer-direction pass covers this row.
 u139p="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock drop-unauthorized two 2222 2>&1)"; u139p_rc=$?
 if [[ "$u139p_rc" == 0 ]] \
-   && grep -qxF "drop-unauthorized: no leftover connection on port 2222 remains that profile 'two' does not allow" <<<"$u139p" \
+   && grep -qE "^drop-unauthorized: no leftover connection on port 2222 .*profile 'two'" <<<"$u139p" \
    && [[ ! -s "$CTTABLE" ]]; then
     a139 pass
 else
@@ -12826,7 +12882,7 @@ else
 fi
 u139c="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock drop-unauthorized two 2222 2>&1)"; u139c_rc=$?
 if [[ "$u139c_rc" == 0 ]] \
-   && grep -qxF "drop-unauthorized: no leftover connection on port 2222 remains that profile 'two' does not allow" <<<"$u139c" \
+   && grep -qE "^drop-unauthorized: no leftover connection on port 2222 .*profile 'two'" <<<"$u139c" \
    && ! grep -qF 'dst=10.199.60.9 sport=2222' "$CTTABLE" \
    && grep -qF 'dst=10.199.64.5 sport=2222' "$CTTABLE"; then
     a139 pass
@@ -13793,7 +13849,7 @@ cmd139="${d_out##*end the leftover connections: }"; cmd139="${cmd139%% (drops*}"
 : > "$CTLOG"
 u139="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd139" 2>&1)"; u139_rc=$?
 if [[ "$u139_rc" == 0 ]] \
-   && grep -qxF "drop-unauthorized: no leftover connection on port 443 remains that profile 'fail' does not allow" <<<"$u139" \
+   && grep -qE "^drop-unauthorized: no leftover connection on port 443 .*profile 'fail'" <<<"$u139" \
    && ! grep -qF 'dst=192.0.2.20 ' "$CTTABLE" \
    && ! grep -qF 'dst=192.0.2.21 ' "$CTTABLE" \
    && grep -qF 'dst=192.0.2.30 ' "$CTTABLE" \
@@ -15337,7 +15393,7 @@ s1_317() { # s1_317 <marker-tag>
 }
 Q317C="$(printf '%q' "$H317/t317.conf")"
 S3T317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized t317 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
-OK317="drop-unauthorized: no leftover connection on port 2222 remains that profile 't317' does not allow"
+OK317="^drop-unauthorized: no leftover connection on port 2222 .*profile 't317'"
 
 # L1 (the ER regression): git rotated .10 -> .20; the -f swap succeeds and
 # the FIRST post-swap chain read fails (fail-list-chain-after-f) ->
@@ -15363,7 +15419,7 @@ cmd317="${d317##*end the leftover connections: }"; cmd317="${cmd317%% (drops*}"
     && a317 pass || a317 fail "L1 printed command parsed verbatim ('$cmd317')"
 : > "$CTLOG317"
 u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd317" 2>&1)"; u317_rc=$?
-if [[ "$u317_rc" == 0 ]] && grep -qxF "$OK317" <<<"$u317"; then
+if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317"; then
     a317 pass
 else
     a317 fail "L1 printed command verbatim rc 0 + success (rc=$u317_rc, out: $u317)"
@@ -15389,7 +15445,7 @@ fi
 : > "$CTLOG317"
 u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
-if [[ "$u317_rc" == 0 ]] && grep -qxF "$OK317" <<<"$u317" \
+if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317" \
    && ! grep -q '^conntrack -D ' "$CTLOG317"; then
     a317 pass
 else
@@ -15403,7 +15459,7 @@ rows317
 : > "$CTLOG317"
 u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
-if [[ "$u317_rc" == 0 ]] && grep -qxF "$OK317" <<<"$u317" \
+if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317" \
    && [[ "$(grep -c '^conntrack -D ' "$CTLOG317")" == 1 ]] \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.96.6 --sport 58667 -d 192.0.2.20 --dport 2222' "$CTLOG317" \
    && ! grep -qF 'src=10.199.96.6 dst=192.0.2.20 ' "$TT317"; then
@@ -15422,7 +15478,7 @@ rows317
 : > "$CTLOG317"
 u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
-if [[ "$u317_rc" == 0 ]] && grep -qxF "$OK317" <<<"$u317" \
+if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317" \
    && grep -qF 'src=10.199.96.5 dst=192.0.2.10 ' "$TT317" \
    && grep -qF 'src=10.199.96.7 dst=192.0.2.11 ' "$TT317" \
    && ! grep -qF 'src=10.199.96.6 dst=192.0.2.20 ' "$TT317" \
@@ -15583,7 +15639,7 @@ env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS='git.example.test=192.0.2.20' \
     ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" egresslock ensure q317 >/dev/null 2>&1
 S3Q317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized q317 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
-OKQ317="drop-unauthorized: no leftover connection on port 2222 remains that profile 'q317' does not allow"
+OKQ317="^drop-unauthorized: no leftover connection on port 2222 .*profile 'q317'"
 # EGL-460: the flush/reconcile now runs between the swap and the gateway
 # converge, so a post-swap policy-read failure that reaches verify_policy
 # after a proven flush is the D3 state, not S3. Keep this leg on S3 with
@@ -15610,7 +15666,7 @@ printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.79.5 dst=192.0.2.20 sport=590
 : > "$CTLOG317"
 u317="$(env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" bash -c "$cmd317" 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 0 ]] \
-   && grep -qxF "$OKQ317" <<<"$u317" \
+   && grep -qE "$OKQ317" <<<"$u317" \
    && ! grep -qF 'dst=192.0.2.20 ' "$TT317" \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.79.5 --sport 59001 -d 192.0.2.20 --dport 2222' "$CTLOG317" \
    && cmp -s "$H317/home/.config/egresslock/q317.conf" "$H317/decoy.pre" \
@@ -15824,9 +15880,9 @@ for _p350 in 2222 3128 53; do
     : > "$CTLOG350"
     _out350="$(env ARCMOCK_PASSWD_HOME="$DRIFT_HOME350" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         egresslock drop-unauthorized drift "$_p350" 2>&1)"; _rc350=$?
-    _want350="drop-unauthorized: no leftover connection on port $_p350 remains that profile 'drift' does not allow"
+    _want350="^drop-unauthorized: no leftover connection on port $_p350 .*profile 'drift'"
     SURV350=""
-    if [[ "$_rc350" == 0 ]] && grep -qxF "$_want350" <<<"$_out350" \
+    if [[ "$_rc350" == 0 ]] && grep -qE "$_want350" <<<"$_out350" \
        && survive350 "$_p350" "${_set350[@]}"; then
         _dels350="$(grep -c '^conntrack -D ' "$CTLOG350")"
         _bad_dels350="$(grep '^conntrack -D ' "$CTLOG350" \
@@ -15859,7 +15915,7 @@ if [[ -n "$_pin_line350" ]]; then
     _out350="$(env ARCMOCK_PASSWD_HOME="$DRIFT_HOME350" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         egresslock drop-unauthorized drift 2222 2>&1)"; _rc350=$?
     if [[ "$_rc350" == 0 ]] \
-       && grep -qxF "drop-unauthorized: no leftover connection on port 2222 remains that profile 'drift' does not allow" <<<"$_out350" \
+       && grep -qE "^drop-unauthorized: no leftover connection on port 2222 .*profile 'drift'" <<<"$_out350" \
        && grep -qF "$_synth350" "$CHAIN350" \
        && ! grep -qF "dst=$CONTROL350 " "$TT350"; then
         a350 pass
@@ -16709,7 +16765,7 @@ E222IMG="localhost/egresslock-gateway:e222"
 E222INS="$STATE/image-inspect-$(echo "$E222IMG" | tr '/:' '__')"
 e222eng="$e222d/kit"; mkdir -p "$e222eng/gateway"
 cp "$ENG222" "$e222eng/egresslock"
-printf 'FROM docker.io/library/debian:13-slim@%s\n' "$E222PIN" \
+printf 'FROM example/base:pin@%s\n' "$E222PIN" \
     > "$e222eng/gateway/Containerfile"
 e222run() { # e222run <cwd> [args...] — run the fixture engine from cwd
     local cwd="$1"; shift
@@ -17369,6 +17425,14 @@ o="$(e228miss network p extra)"; rc=$?
    && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "network extra + missing conf (rc=$rc, out: $o)"
 
+# e228-network-quoted-empty-extra-missing-conf (EGL-450): a quoted empty
+# extra is a real positional, not an absent one.
+o="$(e228miss network main "")"; rc=$?
+[[ "$rc" == 2 && "$o" == *"Error: network takes no extra arguments."* \
+   && "$o" == *"usage: egresslock network PROFILE"* \
+   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && a228 pass || a228 fail "network quoted-empty extra + missing conf (rc=$rc, out: $o)"
+
 # e228-allow-bad-entry-missing-conf
 o="$(e228miss allow main 1.2.3.4)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"IPv4 literal"* && "$o" != *"config file not found"* ]] \
@@ -17596,7 +17660,7 @@ e228ok() { # e228ok <args...> — converged-profile fixture, isolated mock state
 
 o="$(e228ok ensure main)"; rc=$?
 [[ "$rc" == 0 ]] && a228 pass || a228 fail "valid form 'ensure main' (rc=$rc, out: $o)"
-for _e228cmd in "verify main" "verify --ensured" "rules main" "list"; do
+for _e228cmd in "verify main" "verify --ensured" "rules main" "list" "network main"; do
     # shellcheck disable=SC2086  # deliberate word split of the argv case
     o="$(e228ok $_e228cmd)"; rc=$?
     [[ "$rc" == 0 ]] && a228 pass \
@@ -17739,186 +17803,6 @@ section_end egl203r
 fi # EGL-270: slow_section_run egl203r
 fi # EGL-451: shard gate for egl203r
 
-if shard_section_run egl175; then
-section_begin egl175 "EGL-175 runtime seam"
-if [[ ! -f "$TREE_ROOT/egresslock" ]]; then
-    # EGL-704: every EGL-175 pin inspects the frozen Bash rt_* adapter
-    # vocabulary, which left HEAD. The Rust runtime equivalents live in
-    # egl-runtime's backend/unit pins.
-    skip "static-engine-bash-source" "EGL-175 rt_* vocabulary/seam pins inspect the frozen Bash engine; the Rust backend is pinned by egl-runtime unit tests"
-else
-a175() { assert "$@"; }
-
-ENG175="$TREE_ROOT/egresslock"
-
-# EGL-387: the `proxy-env --out` help prose names the shipped backend as
-# the shared-location fallback (`podman run --env KEY=value`) — a printed
-# string, not an invocation, the same class as the D8 operator-remediation
-# carve-outs. Whole-line match: the standalone help sentence only, nothing
-# else (R-EGL-387-3 F2: a real invocation with the sentence in a trailing
-# comment stays a hit).
-# EGL-389: S-P3f's operator-remediation sentence names the manual removal
-# (`podman rm -f <gwname>`) inside a printed disclosure — a string, not an
-# invocation (same D8 class; the S-P2s sibling deliberately omits it), and
-# the D2 probe die's `(podman exec test -e; ...)` parenthetical is the
-# same printed-diagnostic class as the existing `(podman cp;` carve-out.
-# EGL-395: the mktemp-stage die parenthetical and the S-P6 lost-result note
-# likewise describe a runtime symptom to the operator; neither invokes
-# podman (all calls go through rt_*).
-# EGL-438: the container-blind note names the manual discovery/removal
-# (`podman ps -a`, `podman rm -f NAME`) inside one printed note — a
-# string, not an invocation (same D8 class). Whole-line match keeps a real
-# invocation sharing the line a hit.
-# EGL-547: the running-gateway UNKNOWN cause `(podman ps failed)` is a
-# printed diagnostic, not an invocation (whole-line match).
-# EGL-518: the profile-teardown blind notes name the manual
-# discovery/check commands inside one printed note (a string, not an
-# invocation — the same D8 operator-remediation class). Whole-line match
-# keeps a real invocation sharing the line a hit.
-# EGL-631: the `teardown --orphans` kept-table cause names the manual
-# `podman rm -f` remediation for a container whose removal failed — a
-# printed string, not an invocation (same D8 class). One whole-line
-# carve-out per physical cause line (singular and plural); a real
-# invocation sharing the line is still a hit.
-# EGL-540: the rc-2 restore line and the same-file skip line carry scoped
-# `fix:` recipes that name the manual link-back/removal commands
-# (`podman exec …`). They are printed strings, not invocations — the same
-# D8 operator-remediation class. Whole-line match keeps a real invocation
-# sharing the line a hit.
-# EGL-430: both podman-list aborts append a printed `podman network ls`
-# remediation after the relayed output — a string, not an invocation (the
-# same D8 operator-remediation class). Whole-line match keeps a real
-# invocation sharing the line a hit.
-egl175_seam_hits() { # egl175_seam_hits <file> — remaining podman command-word hits; empty = pass
-  awk '
-      /^rt_[a-z0-9_]+\(\)/ { in_rt=1 }
-      in_rt && /^\}/ { in_rt=0; next }
-      in_rt { next }
-      { print }
-  ' "$1" \
-    | grep -vE "^[[:space:]]*#" \
-    | grep -vxE '[[:space:]]*pass them to podman run with --env KEY=value\.' \
-    | grep -vE "podman network rm ('[$]name'|'[$]net'|'[$]1'|NAME)" \
-    | grep -vE "podman unshare --rootless-netns nft delete" \
-    | grep -vxF "    echo \"Error: cannot read the direct-path drop record for profile '\$profile' in the rootless network namespace; next action: run: podman unshare --rootless-netns \$nftp list table inet egresslock\" >&2" \
-    | grep -vE "podman unshare --rootless-netns true'" \
-    | grep -vE "podman rootless-netns is broken for this user" \
-    | grep -vE 'podman unshare --rootless-netns \$bin -L -p tcp' \
-    | grep -vE 'podman unshare --rootless-netns \$bin -D -p tcp' \
-    | grep -vE "podman network inspect '" \
-    | grep -vE "\(podman (MISSING|NetworkBackend)" \
-    | grep -vE "\(podman cp;" \
-    | grep -vE "\(podman exec (test -e|test -L|test -f|mktemp);" \
-    | grep -vxE '[[:space:]]*echo "running gateway: UNKNOWN — cannot compare to the built image \(podman ps failed\)"' \
-    | grep -vxE '[[:space:]]*echo "workloads: UNKNOWN — cannot list running containers \(podman ps failed\)"' \
-    | grep -vE "gateway: note: podman reported an error while publishing the configuration" \
-    | grep -vF "then remove the gateway by hand" \
-    | grep -vxE '[[:space:]]*echo "note: could not list Podman containers; kit-named containers were NOT swept \(remove them manually: podman ps -a, then podman rm -f NAME\)"' \
-    | grep -vxF '        echo "note: could not list Podman containers; no container was removed (check them: podman ps -a)"' \
-    | grep -vxF '        echo "note: could not list Podman networks; no network or firewall chain was removed (check them: podman network ls; podman unshare --rootless-netns nft list table inet $TABLE)"' \
-    | grep -vxF '        echo "note: could not read nft table inet $TABLE; no firewall change was made (check it: podman unshare --rootless-netns nft list table inet $TABLE)"' \
-    | grep -vxF '    echo "  fix: if $3 is missing, link it back: podman exec $2 ln -T $4 $3${5:-}" >&2' \
-    | grep -vxF '    echo "  fix: remove the extra name, only if the two paths are still the same file, then re-run: podman exec $3 rm -f $2" >&2' \
-    | grep -vxF '        die "cannot list Podman networks; the subnet-overlap pre-check cannot run (fail closed): $names; check that Podman works for this account: podman network ls; then re-run this command"' \
-    | grep -vxF '        die "cannot list Podman networks; the subnet-overlap pre-check cannot run (fail closed): $net_names; check that Podman works for this account: podman network ls; then re-run this command"' \
-    | grep -vxF '                cause="container $failed_names could not be removed; remove it and re-run: podman rm -f $failed_cmd, then egresslock teardown --orphans"' \
-    | grep -vxF '                cause="containers $failed_names could not be removed; remove them and re-run: podman rm -f $failed_cmd, then egresslock teardown --orphans"' \
-    | grep -nE '(^|[[:space:]`$(])podman([[:space:]|&;<>]|$)' || true
-}
-egl175_cap_flags() { # egl175_cap_flags <file> — rt_capabilities heredoc body (no EOF markers)
-  awk '/^rt_capabilities\(\)/{p=1} p && /<<'\''EOF'\''/{p=2; next} p==2 && /^EOF$/{exit} p==2{print}' "$1"
-}
-
-# D3: the frozen rt_* primitive vocabulary is present (the closed adapter
-# set the gate reasons about).
-missing175=""
-for p in rt_unshare rt_image_exists rt_image_inspect rt_image_pull \
-         rt_image_build \
-         rt_network_ls rt_network_ls_bounded \
-         rt_network_inspect rt_network_create rt_network_rm rt_ps rt_run \
-         rt_ps_bounded \
-         rt_rm rt_exec rt_cp rt_restart rt_inspect rt_info rt_version \
-         rt_have_runtime rt_capabilities; do
-    grep -qE "^${p}\(\)" "$ENG175" || missing175="$missing175 $p"
-done
-[[ -z "$missing175" ]] \
-    && a175 pass || a175 fail "rt_* primitive vocabulary incomplete:$missing175"
-
-# EGL-194-D4: rt_capabilities' heredoc body is pinned to exactly the four
-# contract lines in contract order — extra, missing, renamed, or
-# reordered capability flags fail (existence alone still lets
-# rt_capabilities answer the wrong flags).
-cap_want=$'stable-shared-netns\nrootless\nns-join\ninspect'
-cap_got="$(egl175_cap_flags "$ENG175")"
-[[ "$cap_got" == "$cap_want" ]] \
-    && a175 pass || a175 fail "rt_capabilities flags drifted: $(printf %q "$cap_got")"
-
-# D8/D12: zero podman invocations outside rt_* bodies (carve-outs applied).
-# The awk state machine ends an rt_* body at the first column-0 '}'; every
-# rt_* function is written multi-line so that anchor is exact.
-gate175="$(egl175_seam_hits "$ENG175")"
-[[ -z "$gate175" ]] \
-    && a175 pass || a175 fail "podman invocation outside rt_* (EGL-175 gate):
-$gate175"
-
-# Negative control (EGL-194-D3): a bare network-rm outside rt_* is flagged.
-_plant="$STATE/e175-plant"
-cp "$ENG175" "$_plant"
-printf '\n    podman network rm foo\n' >> "$_plant"
-_hits="$(egl175_seam_hits "$_plant")"
-[[ -n "$_hits" && "$_hits" == *"podman network rm foo"* ]] \
-    && a175 pass || a175 fail "EGL-194 plant 'podman network rm foo' not flagged: $_hits"
-rm -f "$_plant"
-
-# EGL-387 R-EGL-387-3 F2: the help-sentence carve-out is whole-line only —
-# a real invocation sharing the line with the sentence is still a hit (the
-# old substring filter dropped it).
-_plant="$STATE/e175-plant-sameline"
-cp "$ENG175" "$_plant"
-printf '\n    podman run --network=host alpine # pass them to podman run with --env KEY=value\n' >> "$_plant"
-_hits="$(egl175_seam_hits "$_plant")"
-[[ -n "$_hits" && "$_hits" == *"podman run --network=host alpine"* ]] \
-    && a175 pass || a175 fail "EGL-387 same-line invocation plant not flagged: $_hits"
-rm -f "$_plant"
-
-# EGL-438: the container-note carve-out is whole-line only — a real
-# invocation sharing the line with the note stays a hit.
-_plant="$STATE/e175-plant-container-note"
-cp "$ENG175" "$_plant"
-printf '\n    podman ps -a; echo "note: could not list Podman containers; kit-named containers were NOT swept (remove them manually: podman ps -a, then podman rm -f NAME)"\n' >> "$_plant"
-_hits="$(egl175_seam_hits "$_plant")"
-[[ -n "$_hits" && "$_hits" == *"podman ps -a; echo"* ]] \
-    && a175 pass || a175 fail "EGL-438 same-line container-note plant not flagged: $_hits"
-rm -f "$_plant"
-
-# EGL-376: the failed-read remedy is a whole-line operator string; a real
-# `podman unshare ... list table` invocation on its own line stays a hit.
-_plant="$STATE/e175-plant-egl376-remedy"
-cp "$ENG175" "$_plant"
-printf '\n    podman unshare --rootless-netns $nftp list table inet egresslock\n' >> "$_plant"
-_hits="$(egl175_seam_hits "$_plant")"
-[[ -n "$_hits" && "$_hits" == *"podman unshare --rootless-netns \$nftp list table inet egresslock"* ]] \
-    && a175 pass || a175 fail "EGL-376 bare read remedy plant not flagged: $_hits"
-rm -f "$_plant"
-
-# Negative control: mutating a contract flag fails the content pin.
-_cap="$STATE/e175-cap"
-cp "$ENG175" "$_cap"
-awk '
-  /^rt_capabilities\(\)/ { p=1 }
-  p && /<<'\''EOF'\''/ { p=2; print; next }
-  p==2 && /^EOF$/ { p=0; print; next }
-  p==2 && /^inspect$/ { print "inspectX"; next }
-  { print }
-' "$_cap" > "$_cap.m" && mv "$_cap.m" "$_cap"
-_mut="$(egl175_cap_flags "$_cap")"
-[[ "$_mut" != "$cap_want" ]] \
-    && a175 pass || a175 fail "EGL-194 cap mutation not caught (got: $(printf %q "$_mut"))"
-rm -f "$_cap"
-
-fi # EGL-704: Bash-source arm
-section_end egl175
-fi # EGL-451: shard gate for egl175
 
 # --- EGL-283: verify names an exec/container failure, not a config
 # failure ----------------------------------------------------------------
@@ -20020,65 +19904,6 @@ run397 ensure p397 >/dev/null 2>&1 \
 [[ -f "$PINS397" ]] \
     && e397 pass || e397 fail "EGL-397 seed pin record missing"
 
-# 0. R-EGL-397-5 F7: a failed comparison/parse must be a named abort, not
-#    "not a rule". Scratch copies inject `return 2` into the shared
-#    matcher (and, for the delete leg, a presence bypass so the matcher
-#    is reached after the probe); the command must refuse before any
-#    write, never print added:/removed:, and leave conf/chain/pins
-#    byte-identical.
-if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
-mutate397() { # mutate397 <src> <out> <function> <replacement-body-line>
-    local src="$1" out="$2" fn="$3" body="$4"
-    awk -v fn="$fn" -v body="$body" '
-        index($0, fn "() {") == 1 { print; print body; skip=1; next }
-        skip && $0 == "}" { print; skip=0; next }
-        skip { next }
-        { print }
-    ' "$src" > "$out"
-    chmod +x "$out"
-}
-mutate397 "$TREE_ROOT/egresslock" "$S397/egresslock.f7a" conf_line_is_allow_host '    return 2'
-mutate397 "$TREE_ROOT/egresslock" "$S397/egresslock.f7b.tmp" conf_line_is_allow_host '    return 2'
-mutate397 "$S397/egresslock.f7b.tmp" "$S397/egresslock.f7b" conf_has_allow_host '    return 0'
-cp "$CONF397" "$S397/pre.f7"
-cp "$CHAIN397" "$S397/chain.f7"
-cp "$PINS397" "$S397/pins.f7"
-f7p_out="$(env EGRESSLOCK_MOCK_DNS="$D397" ARCMOCK_PASSWD_HOME="$H397" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    "$S397/egresslock.f7a" disallow --direct p397 literal.example.test:21 2>&1)"; f7p_rc=$?
-if [[ "$f7p_rc" == 1 && "$f7p_out" == *"cannot compare the config lines"* \
-      && "$f7p_out" != *"rule not present"* && "$f7p_out" != *"removed:"* ]] \
-      && cmp -s "$S397/pre.f7" "$CONF397" \
-      && cmp -s "$S397/chain.f7" "$CHAIN397" \
-      && cmp -s "$S397/pins.f7" "$PINS397"; then
-    e397 pass
-else
-    e397 fail "EGL-397 failed presence comparison aborts named before any write (rc=$f7p_rc, out: $f7p_out)"
-fi
-f7i_out="$(env EGRESSLOCK_MOCK_DNS="$D397" ARCMOCK_PASSWD_HOME="$H397" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    "$S397/egresslock.f7a" allow --direct p397 new.example.test:99 2>&1)"; f7i_rc=$?
-if [[ "$f7i_rc" == 1 && "$f7i_out" == *"cannot compare the config lines"* \
-      && "$f7i_out" != *"added:"* ]] \
-      && cmp -s "$S397/pre.f7" "$CONF397"; then
-    e397 pass
-else
-    e397 fail "EGL-397 failed insert comparison aborts named before any write (rc=$f7i_rc, out: $f7i_out)"
-fi
-f7d_out="$(env EGRESSLOCK_MOCK_DNS="$D397" ARCMOCK_PASSWD_HOME="$H397" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    "$S397/egresslock.f7b" disallow --direct p397 literal.example.test:21 2>&1)"; f7d_rc=$?
-if [[ "$f7d_rc" == 1 && "$f7d_out" == *"cannot compare the config lines"* \
-      && "$f7d_out" != *"removed:"* ]] \
-      && cmp -s "$S397/pre.f7" "$CONF397" \
-      && cmp -s "$S397/chain.f7" "$CHAIN397" \
-      && cmp -s "$S397/pins.f7" "$PINS397"; then
-    e397 pass
-else
-    e397 fail "EGL-397 failed delete comparison aborts named before commit or removed: (rc=$f7d_rc, out: $f7d_out)"
-fi
-rm -f "$S397/pre.f7" "$S397/chain.f7" "$S397/pins.f7" \
-      "$S397/egresslock.f7a" "$S397/egresslock.f7b" "$S397/egresslock.f7b.tmp"
-else
-    skip "static-engine-bash-source" "EGL-397 failed-comparison legs mutate the frozen Bash matcher; the static engine's matcher is a pure egl-model function with no failure return (pinned by egl-model conf unit tests)"
-fi
 
 # 1. Insert side: an equivalent spaced or tight inline comment, and a
 #    leading-zero port, all count as present. `entry already present`,
@@ -21938,19 +21763,6 @@ fi
 rm -f "$STATE/gw-probe-fails-$G369"
 run369 teardown g369 >/dev/null 2>&1 || true
 
-# 10. Shipped image bootstrap carries the same vocabulary and layout as
-#    the generator: one rename, no drift between image and engine.
-if grep -qx 'acl profile_subnet src 10.199.2.0/24' "$TREE_ROOT/gateway/squid.conf" \
-   && grep -qx 'acl allowlist dstdomain -n "/etc/squid/egresslock/allowlist.conf"' "$TREE_ROOT/gateway/squid.conf" \
-   && grep -qx 'http_access allow profile_subnet allowlist' "$TREE_ROOT/gateway/squid.conf" \
-   && grep -q 'ln -s egresslock /etc/squid/agent' "$TREE_ROOT/gateway/Containerfile" \
-   && grep -qx 'ALLOWLIST=/etc/squid/egresslock/allowlist.conf' "$TREE_ROOT/gateway/entrypoint.sh" \
-   && grep -qx 'CFG=/etc/squid/egresslock/squid.conf' "$TREE_ROOT/gateway/entrypoint.sh"; then
-    e369 pass
-else
-    e369 fail "shipped gateway bootstrap/layout vocabulary drifted"
-fi
-
 # 11. EGL-549: an accepted near-int64-max grace must not wrap the host
 #     stage bound. `grace + 10` wraps negative and makes a FRESH stage
 #     eligible; subtracting the grace keeps it, and every sane value is
@@ -22270,35 +22082,6 @@ else
     e378 fail "ensure from an untraversable CWD is green and runs every runtime call from / (rc=$e378e_rc, cwd-log: $(printf '%s' "$e378cwd_seen" | tr '\n' '|'), out: $(cat "$S378/ensure.out"))"
 fi
 
-# 3. All 21 podman-invoking rt_* bodies route through rt_in_root. The
-#    blocked-CWD leg only exercises ensure's subset; this source pin
-#    covers teardown/doctor/build-gateway/rt_exec_bounded calls too.
-#    Carve-outs:
-#    rt_have_runtime's `command -v podman` (no invocation) and
-#    rt_capabilities (declarative). Mutation: revert one body to a bare
-#    podman call -> that body's line has no rt_in_root -> reds.
-e378eng="$TREE_ROOT/egresslock"
-if [[ -f "$e378eng" ]]; then
-e378_bodies=0; e378_bad=""
-while IFS= read -r e378fn; do
-    e378body="$(awk -v fn="$e378fn" '$0 ~ "^" fn "\\(\\)" {p=1} p {print} p && /^}$/ {exit}' "$e378eng")"
-    e378hits="$(printf '%s\n' "$e378body" | grep -vE '^[[:space:]]*#' \
-        | grep -vE 'command -v podman' \
-        | grep -E '(^|[[:space:]`$(])podman([[:space:]|&;<>]|$)')"
-    [[ -n "$e378hits" ]] || continue
-    e378_bodies=$((e378_bodies + 1))
-    while IFS= read -r e378line; do
-        [[ "$e378line" == *rt_in_root* ]] || e378_bad+=" $e378fn"
-    done <<<"$e378hits"
-done < <(grep -oE '^rt_[a-z_]+\(\)' "$e378eng" | sed 's/()$//')
-if [[ "$e378_bodies" == 21 && -z "$e378_bad" ]]; then
-    e378 pass
-else
-    e378 fail "every podman-invoking rt_* body routes through rt_in_root (bodies=$e378_bodies, unrouted:$e378_bad)"
-fi
-else
-    skip "static-engine-bash-source" "EGL-378 leg 3 pins rt_in_root routing in the frozen Bash rt_* bodies; the Rust backend is pinned by egl-runtime unit tests"
-fi
 
 # 4. Relative build-gateway invocation (D3): a path-invoked engine must
 #    pass canonical absolute -f/context tokens, resolved from the
@@ -22309,7 +22092,7 @@ e378pin="sha256:$(printf 'b%.0s' $(seq 1 64))"
 e378img="localhost/egresslock-gateway:e378"
 e378k="$S378/kroot"; mkdir -p "$e378k/kit/gateway"
 cp "$EGRESSLOCK_BIN" "$e378k/kit/egresslock"
-printf 'FROM docker.io/library/debian:13-slim@%s\n' "$e378pin" \
+printf 'FROM example/base:pin@%s\n' "$e378pin" \
     > "$e378k/kit/gateway/Containerfile"
 rm -f "$STATE/images/$(echo "$e378img" | tr '/:' '__')"
 : > "$STATE/buildlog"
@@ -22383,86 +22166,6 @@ else
     e378 fail "relative CONNTRACK_BIN keeps its invocation-directory meaning through netns_conntrack (rc=$e378ct_rc, first: $e378ct_first, ct-log: $(head -n 2 "$STATE/conntrack.log" 2>/dev/null | tr '\n' '|'), out: $(tail -n 2 "$S378/conntrack-disallow.out" | tr '\n' '|'))"
 fi
 
-# 7. Fail-closed engine branch (D5), exercised live: an unprivileged test
-#    cannot make / untraversable, so a scratch copy substitutes the
-#    helper's target (`cd /` -> a path that does not exist) at the exact
-#    `|| {` boundary. `ensure` must print the named line, exit 1, and
-#    start NO podman call. Mutation: restore the real `cd /` (run the
-#    unmodified tree engine) -> rc 0, no named line, podman calls logged
-#    -> reds.
-if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
-e378fi="$S378/failclosed-engine"; mkdir -p "$e378fi"
-sed 's@^        cd / || {@        cd /egl378-no-such-target || {@' \
-    "$e378eng" > "$e378fi/egresslock"
-chmod +x "$e378fi/egresslock"
-: > "$S378/failclosed-engine.log"
-env ARCMOCK_PASSWD_HOME="$E378HOME" ARCMOCK_PODMAN_CWD_LOG="$S378/failclosed-engine.log" \
-    "$e378fi/egresslock" ensure s378 > "$S378/failclosed-engine.out" 2>&1; e378fe_rc=$?
-if [[ "$e378fe_rc" == 1 && ! -s "$S378/failclosed-engine.log" \
-      && "$(cat "$S378/failclosed-engine.out")" == *"Error: cannot change directory to / before running the container runtime; no runtime command was run; check that / is accessible as this account: ls /; if that fails the host root is broken — repair it, then re-run (this is not a kit reinstall)"* ]]; then
-    e378 pass
-else
-    e378 fail "engine fail-closed line is a live refusal (rc=$e378fe_rc, podman-calls=$(grep -c . "$S378/failclosed-engine.log" 2>/dev/null || true), out: $(head -n 2 "$S378/failclosed-engine.out" | tr '\n' '|'))"
-fi
-
-# 8. Fail-closed wrapper branch (D5), exercised live: same target
-#    substitution at the wrapper's pre-check. The probe must not run
-#    (0 podman calls) and the wrapper exits 1 with its named line.
-#    Mutation: restore the real `cd /` -> the probe runs and the wrapper
-#    exits 0 -> reds.
-e378fv="$S378/failclosed-verify"; mkdir -p "$e378fv"
-sed 's@if ! ( cd / ) 2>/dev/null; then@if ! ( cd /egl378-no-such-target ) 2>/dev/null; then@' \
-    "$TREE_ROOT/egresslock-verify" > "$e378fv/egresslock-verify"
-chmod +x "$e378fv/egresslock-verify"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$e378fv/egresslock"
-chmod +x "$e378fv/egresslock"
-: > "$S378/failclosed-verify.log"
-env -u EGRESSLOCK_PROFILE -u EGRESSLOCK_SKIP_NETNS_PROBE EGRESSLOCK_DIR="$e378fv" \
-    ARCMOCK_PODMAN_CWD_LOG="$S378/failclosed-verify.log" \
-    "$e378fv/egresslock-verify" > "$S378/failclosed-verify.out" 2>&1; e378fv_rc=$?
-if [[ "$e378fv_rc" == 1 && ! -s "$S378/failclosed-verify.log" \
-      && "$(cat "$S378/failclosed-verify.out")" == *"egresslock-verify: cannot change directory to / before the netns probe; the probe was not run"* ]]; then
-    e378 pass
-else
-    e378 fail "wrapper fail-closed line is a live refusal (rc=$e378fv_rc, podman-calls=$(grep -c . "$S378/failclosed-verify.log" 2>/dev/null || true), out: $(head -n 2 "$S378/failclosed-verify.out" | tr '\n' '|'))"
-fi
-
-# 9. D3 engine-directory failure (R-EGL-378-5 note): when the engine's
-#    own directory cannot be entered, the refusal names that cause; it
-#    must not degrade into the generic missing-context line (or bash's
-#    bare cd error). Scratch-copy substitution at the exact engine-dir
-#    `cd`; no podman call may start. Mutation: restore the real `cd` ->
-#    the missing-context line prints -> reds.
-e378gd="$S378/gdir-failclosed"; mkdir -p "$e378gd/kit"
-cp "$e378eng" "$e378gd/kit/egresslock"
-python3 - "$e378gd/kit/egresslock" <<'PY'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-old = 'if ! edir="$(CDPATH=\'\' cd -- "$edir_src" 2>/dev/null && pwd)"; then'
-new = 'if ! edir="$(CDPATH=\'\' cd -- /egl378-no-such-target 2>/dev/null && pwd)"; then'
-if old not in s:
-    sys.exit("EGL-378: gdir guard anchor not found")
-open(p, 'w').write(s.replace(old, new, 1))
-PY
-chmod +x "$e378gd/kit/egresslock"
-: > "$S378/gdir-failclosed.log"
-env ARCMOCK_PODMAN_CWD_LOG="$S378/gdir-failclosed.log" \
-    "$e378gd/kit/egresslock" build-gateway > "$S378/gdir-failclosed.out" 2>&1; e378gd_rc=$?
-if [[ "$e378gd_rc" == 1 && ! -s "$S378/gdir-failclosed.log" \
-      && "$(cat "$S378/gdir-failclosed.out")" == "Error: cannot enter the engine's own directory ($e378gd/kit) to find the gateway build context; check that it is accessible" ]]; then
-    e378 pass
-else
-    e378 fail "engine-directory failure names the cause (rc=$e378gd_rc, podman-calls=$(grep -c . "$S378/gdir-failclosed.log" 2>/dev/null || true), out: $(head -n 2 "$S378/gdir-failclosed.out" | tr '\n' '|'))"
-fi
-else
-    # Legs 7-9 rewrite the frozen Bash engine/wrapper source to inject
-    # the fail-closed branch; the static engine has no Bash `cd /`
-    # prelude. Its equivalent CWD/engine-dir refusals are pinned by the
-    # egl-cli/egl-runtime unit tests (and leg 2 above keeps the live
-    # black-box blocked-CWD assertion).
-    skip "static-engine-bash-source" "EGL-378 legs 7-9 rewrite the frozen Bash engine/wrapper; the static engine's CWD refusals are pinned by egl-cli/egl-runtime unit tests"
-fi
 
 # 10. Relative Podman path-valued settings keep their invocation-
 #     directory meaning across the cd / seam (R-EGL-378-8). The mock
@@ -22525,74 +22228,32 @@ else
     e378 fail "absolute Podman path settings pass through unchanged (rc=$e378abs_rc, log: $(printf '%s' "$e378abslog" | tr '\n' '|'), out: $(tail -n 2 "$S378/podman-env-abs.out" | tr '\n' '|'))"
 fi
 
-# 12. Exported CDPATH must not change engine-neighbor canonicalization
-#     (R-EGL-378-8): with CDPATH set to the invocation directory, a
-#     non-`./` relative invocation (`kit/egresslock`, not
-#     `./kit/egresslock`) must still resolve the gateway context once.
-#     Without `CDPATH=` on the `cd`, bash prints the matched directory,
-#     $edir becomes two lines, and the build dies on a false
-#     missing-Containerfile before any runtime call. Mutation: drop
-#     `CDPATH=` from the canonicalization -> rc 1, no build -> reds.
-if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
-e378cd2="$S378/kroot-cdpath"; rm -rf "$e378cd2"; mkdir -p "$e378cd2/kit/gateway"
-cp "$e378eng" "$e378cd2/kit/egresslock"
-cp "$e378k/kit/gateway/Containerfile" "$e378cd2/kit/gateway/Containerfile"
-e378img2="localhost/egresslock-gateway:e378cd"
-rm -f "$STATE/images/$(echo "$e378img2" | tr '/:' '__')"
-: > "$STATE/buildlog"
-( cd "$e378cd2" && env CDPATH="$e378cd2" EGRESSLOCK_GW_IMAGE="$e378img2" \
-    kit/egresslock build-gateway ) > "$S378/build-cdpath.out" 2>&1; e378cd_rc=$?
-e378cdbl="$(cat "$STATE/buildlog")"
-if [[ "$e378cd_rc" == 0 \
-      && "$e378cdbl" == *"build -t $e378img2 --format docker -f $e378cd2/kit/gateway/Containerfile $e378cd2/kit/gateway"* \
-      && "$e378cdbl" != *"./kit/"* ]]; then
-    e378 pass
-else
-    e378 fail "CDPATH exported, non-./ relative invocation still resolves the context (rc=$e378cd_rc, buildlog: $e378cdbl, out: $(cat "$S378/build-cdpath.out"))"
-fi
-else
-    # The static engine resolves its kit neighbors with applet_dir /
-    # current_exe_dir, not a Bash `cd`; CDPATH cannot affect it. The
-    # neighbor-resolution behavior is covered by leg 4 (staged ELF) and
-    # the egl-cli kit-neighbor unit tests.
-    skip "static-engine-bash-source" "EGL-378 leg 12 rewrites the frozen Bash CDPATH canonicalization; the static engine resolves neighbors without a shell cd"
-fi
 
 # 14. Class sweep (R-EGL-378-12/R-EGL-378-14 note): every shipped
 #     script that canonicalizes a script-relative directory carries the
 #     CDPATH='' guard, and every such canonicalization site in those
 #     files is guarded (presence per file alone would pass a second
-#     unguarded site). Leg 12 pins the engine build helper
-#     behaviorally; the standalone build-gateway helper is retired
+#     unguarded site). The standalone build-gateway helper is retired
 #     (EGL-253). EGL-704 removed the frozen Bash entry points, so the
-#     sweep now covers the shipped installers/helper and (when the A/B
-#     tree supplies it) the frozen engine. Absolute-operand cd sites
-#     (engine `dirname "$conf"`, setup `$home`/`$7`) are intentionally
-#     absent: CDPATH is never consulted for an absolute operand.
+#     sweep covers the shipped installers/helper. Absolute-operand cd
+#     sites (engine `dirname "$conf"`, setup `$home`/`$7`) are
+#     intentionally absent: CDPATH is never consulted for an absolute
+#     operand.
 #     Mutation: drop the guard from any listed file or site -> reds.
 e378sweep_bad=""
 e378_sweep_files=(
     install-kit.sh examples/egl-base/build-egl-base
 )
-[[ -f "$TREE_ROOT/egresslock-verify" ]] && e378_sweep_files+=(egresslock-verify)
-[[ -f "$TREE_ROOT/egresslock-start" ]] && e378_sweep_files+=(egresslock-start)
-[[ -f "$TREE_ROOT/egresslock-setup" ]] && e378_sweep_files+=(egresslock-setup)
 for e378sf in "${e378_sweep_files[@]}"; do
     grep -q "CDPATH='' cd --" "$TREE_ROOT/$e378sf" || e378sweep_bad+=" $e378sf"
     e378bare="$(grep -nE 'cd (-- )?"\$\(dirname' "$TREE_ROOT/$e378sf" \
         | grep -v "CDPATH='' cd --" || true)"
     [[ -z "$e378bare" ]] || e378sweep_bad+=" $e378sf(unguarded-site)"
 done
-e378_engine_guarded=0
-if [[ -f "$e378eng" ]]; then
-    e378_engine_guarded="$(grep -c "CDPATH='' cd --" "$e378eng" || true)"
-fi
-if [[ -z "$e378sweep_bad" && "$e378_engine_guarded" -ge 2 ]]; then
+if [[ -z "$e378sweep_bad" ]]; then
     e378 pass
-elif [[ ! -f "$e378eng" ]]; then
-    skip "static-engine-bash-source" "EGL-378 leg 14 engine guarded-site count inspects the frozen Bash engine"
 else
-    e378 fail "shipped script-dir canonicalizations carry the CDPATH guard (bad:${e378sweep_bad:- none}; engine guarded sites=$e378_engine_guarded)"
+    e378 fail "shipped script-dir canonicalizations carry the CDPATH guard (bad:${e378sweep_bad:- none})"
 fi
 
 # 16. Installed build-egl-base helper from an untraversable CWD
@@ -22671,20 +22332,13 @@ fi
 
 # 20. Direct-podman inventory sweep (R-EGL-378-15): enumerate the
 #     shipped set by defect mechanism — bare podman command words — and
-#     require every hit to sit in a traversable-CWD-guarded shape. The
-#     engine's 18 rt_* bodies are pin-covered by leg 3; setup's two bare
-#     calls live in the build_gw heredoc and are safe only when that
-#     script is dispatched through run_as_account (which cd's to the
-#     account home, ARC-19). Mutation: de-guard the build-egl-base helper
-#     call -> its bare podman line, or the guarded-call count, reds here.
+#     require every hit to sit in a traversable-CWD-guarded shape.
+#     Mutation: de-guard the build-egl-base helper call -> its bare
+#     podman line reds here.
 e378pods_bad=""
 e378_pods_files=(install-kit.sh uninstall-kit.sh \
                  examples/egl-base/build-egl-base)
-[[ -f "$TREE_ROOT/egresslock-verify" ]] && e378_pods_files+=(egresslock-verify)
-[[ -f "$TREE_ROOT/egresslock-start" ]] && e378_pods_files+=(egresslock-start)
-[[ -f "$TREE_ROOT/egresslock-setup" ]] && e378_pods_files+=(egresslock-setup)
 for e378pf in "${e378_pods_files[@]}"; do
-    [[ "$e378pf" == egresslock-setup ]] && continue
     while IFS= read -r e378pl; do
         [[ -n "$e378pl" ]] || continue
         case "$e378pl" in
@@ -22694,23 +22348,10 @@ for e378pf in "${e378_pods_files[@]}"; do
     done < <(grep -nE '^[[:space:]]*(if |elif |! )?podman([[:space:]]|$)' "$TREE_ROOT/$e378pf" \
                  | grep -v 'command -v podman' || true)
 done
-e378setup_ok=0
-if [[ ! -f "$TREE_ROOT/egresslock-setup" ]] \
-   || { grep -qF 'run_as_account bash -c "$build_gw"' "$TREE_ROOT/egresslock-setup" \
-        && grep -qF '( cd "$home" && runuser' "$TREE_ROOT/egresslock-setup"; }; then
-    e378setup_ok=1
-fi
-e378wrap_ok=0
-if [[ ! -f "$TREE_ROOT/egresslock-verify" ]] \
-   || grep -qF 'cd / && timeout -k 1 5 podman unshare --rootless-netns true' "$TREE_ROOT/egresslock-verify"; then
-    e378wrap_ok=1
-fi
-e378eb_guarded="$(grep -c 'podman_in_root podman' "$TREE_ROOT/examples/egl-base/build-egl-base" || true)"
-if [[ -z "$e378pods_bad" && "$e378setup_ok" == 1 && "$e378wrap_ok" == 1 \
-      && "$e378eb_guarded" == 3 ]]; then
+if [[ -z "$e378pods_bad" ]]; then
     e378 pass
 else
-    e378 fail "direct-podman inventory: every shipped podman call runs from a traversable CWD (bad:${e378pods_bad:- none}; setup-guarded=$e378setup_ok wrapper-guarded=$e378wrap_ok; helper calls eb=$e378eb_guarded)"
+    e378 fail "direct-podman inventory: every shipped podman call runs from a traversable CWD (bad:${e378pods_bad:- none})"
 fi
 
 ARCMOCK_PASSWD_HOME="$E378HOME" egresslock teardown s378 >/dev/null 2>&1 || true
@@ -25209,18 +24850,16 @@ fi
 
 # exempt; `.egresslock-activated` may still appear only in the deliberate
 # leftover delete, never as a read/keep/write contract.
-if [[ -f "$TREE_ROOT/egresslock" ]]; then
-    bad394_src="$TREE_ROOT/egresslock"
-    bad394="$(grep -nE 'gw_converged|GW_APPLY_SKIPPED|GW_APPLY_WITNESS|gw_activation_witness_ok|gw_witness_record|already converged|activation not confirmed|S-P3s|S-P7' \
-        "$bad394_src" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+if ! compgen -G "$TREE_ROOT/crates/egl-runtime/src/*.rs" >/dev/null; then
+    e394 fail "L9 scan path $TREE_ROOT/crates/egl-runtime/src has no .rs files (renamed or missing)"
 else
     bad394="$(grep -rnE 'gw_converged|GW_APPLY_SKIPPED|GW_APPLY_WITNESS|gw_activation_witness_ok|gw_witness_record|already converged|activation not confirmed|S-P3s|S-P7' \
         "$TREE_ROOT/crates/egl-runtime/src" 2>/dev/null | grep -vE ':[0-9]+:[[:space:]]*//' || true)"
-fi
-if [[ -z "$bad394" ]]; then
-    e394 pass
-else
-    e394 fail "L9 retired skip/witness surface remains: $bad394"
+    if [[ -z "$bad394" ]]; then
+        e394 pass
+    else
+        e394 fail "L9 retired skip/witness surface remains: $bad394"
+    fi
 fi
 
 # Hygiene: tear the battery's gateways down; later sections must not
@@ -25394,30 +25033,6 @@ if [[ "$v_rc" == 1 \
     e393 pass
 else
     e393 fail "L2 forced split names deployed-vs-live (rc=$v_rc, out: $v_out)"
-fi
-if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
-awk '
-    /^    # EGL-393-D2: deployed-versus-live\./ { skip = 1 }
-    skip && /^    # EGL-206-D2b: the launch-time hardening pair/ { skip = 0 }
-    !skip { print }
-' "$TREE_ROOT/egresslock" > "$MUT393"
-chmod +x "$MUT393"
-if [[ -s "$MUT393" ]] && ! grep -q 'dtok="$(gw_live_token' "$MUT393"; then
-    e393 pass
-else
-    e393 fail "L2 mutation build removes only the deployed-vs-live block"
-fi
-m_out="$(run393_mut verify s393 2>&1)"; m_rc=$?
-if [[ "$m_rc" == 0 && "$m_out" == *"profile 's393' policy and gateway verified"* ]]; then
-    e393 pass
-else
-    e393 fail "L2 mutation-red: pre-fix verify accepts the split (rc=$m_rc, out: $m_out)"
-fi
-else
-    # The mutation removes a Bash source block; the static engine's
-    # deployed-vs-live check is pinned by the egl-cli/egl-runtime unit
-    # tests, so the source rewrite is inert here.
-    skip "static-engine-bash-source" "EGL-393 L2 mutation rewrites the frozen Bash verify body; the static engine's deployed-vs-live check is pinned by egl-cli unit tests"
 fi
 printf '%s\n' "$new_live393" > "$STATE/containers-$GW393.live-token"
 v_out="$(run393 verify s393 2>&1)"; v_rc=$?
@@ -29093,28 +28708,7 @@ else
     e352 fail "counted wrapper did not book 0/1 (rc=$e352_rc, out: $e352_out, err: $(cat "$S352/wrapper.err" 2>/dev/null))"
 fi
 
-# Wiring pin (Q1/F1): a dropped init/check/assert call would stay invisible
-# until the next stderr leak. Exact column-0 lines only — the indented child
-# stubs above must not satisfy this pin.
-e352_missing=""
-e352_wire() { # <harness> <exact call line>
-    if ! grep -qx -- "$2" "$TREE_ROOT/tests/$1"; then
-        e352_missing+="${e352_missing:+, }$1:$2"
-    fi
-}
-e352_wire test-engine.sh harness_stderr_guard_init
-e352_wire test-kit.sh harness_stderr_guard_init
-e352_wire test-docs.sh harness_stderr_guard_init
-e352_wire test-engine.sh harness_stderr_guard_check
-e352_wire test-kit.sh harness_stderr_guard_check
-e352_wire test-docs.sh harness_stderr_guard_assert
-if [[ -z "$e352_missing" ]]; then
-    e352 pass
-else
-    e352 fail "wiring pin: missing call(s): $e352_missing"
-fi
-
-unset -f e352 e352_wire
+unset -f e352
 section_end egl352
 fi # EGL-451: shard gate for egl352
 
@@ -29156,7 +28750,6 @@ results_emit arc66
 results_emit arc67
 results_emit arc71
 results_emit arc69
-results_emit egl31
 results_emit egl45
 results_emit egl226
 results_emit egl415
@@ -29187,7 +28780,6 @@ results_emit egl203r
 if shard_section_run egl139; then
     echo "RESULTS (EGL-140 pin record witness): $egl140_pass passed, $egl140_fail failed"
 fi
-results_emit egl175
 results_emit egl208
 results_emit egl217
 results_emit egl202

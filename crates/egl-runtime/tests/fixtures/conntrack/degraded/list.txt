@@ -1,5 +1,2 @@
-conntrack v1.4.7 (conntrack-tools): Operation not permitted
-tcp      6 x ESTABLISHED src=10.199.85.10 dst=203.0.113.10 sport=40122 dport=443
-ipv4     6 431999 ESTABLISHED src=10.199.85.10 dst=203.0.113.10 sport=40122 dport=443
-tcp      6 20 ESTABLISHED src=10.199.85.10
-udp      17 29 src=10.199.85.13 dst=192.0.2.53 sport=53144 dport=53 [UNREPLIED]
+udp      17 29 src=127.0.0.1 dst=127.0.0.1 sport=40932 dport=39043 [UNREPLIED] src=127.0.0.1 dst=127.0.0.1 sport=39043 dport=40932 mark=0 use=1
+udp      17 29 src=127.0.0.1 dst=127.0.0.1 sport=47889 dport=39043 [UNREPLIED] src=127.0.0.1 dst=127.0.0.1 sport=39043 dport=47889 mark=0 use=1

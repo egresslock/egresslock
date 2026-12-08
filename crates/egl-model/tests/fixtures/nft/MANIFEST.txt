@@ -1,14 +1,15 @@
-# EGL-712 multi-state nft fixtures — provisional-synthetic until the VM capture refresh.
+# EGL-712 multi-state nft fixtures — captured by capture-tool-fixtures.sh.
 # columns: file	tool	state	provenance	tool_version	distro	captured_date
-cold/chain.txt	nft	cold	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-cold/table.txt	nft	cold	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-cold/set.txt	nft	cold	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-cold/ruleset.txt	nft	cold	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-active/chain.txt	nft	active	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-active/table.txt	nft	active	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-active/set.txt	nft	active	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-active/ruleset.txt	nft	active	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-degraded/chain.txt	nft	degraded	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-degraded/table.txt	nft	degraded	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-degraded/set.txt	nft	degraded	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
-degraded/ruleset.txt	nft	degraded	provisional-synthetic	1.1.0	Debian 13 (trixie)	2026-12-04
+active/chain.txt	nft	active	captured-vm	v1.1.3	debian 13	2026-12-08
+active/ruleset.txt	nft	active	captured-vm	v1.1.3	debian 13	2026-12-08
+active/set.txt	nft	active	captured-vm	v1.1.3	debian 13	2026-12-08
+active/table.txt	nft	active	captured-vm	v1.1.3	debian 13	2026-12-08
+cold/chain.txt	nft	cold	captured-vm	v1.1.3	debian 13	2026-12-08
+cold/ruleset.txt	nft	cold	captured-vm	v1.1.3	debian 13	2026-12-08
+cold/set.txt	nft	cold	captured-vm	v1.1.3	debian 13	2026-12-08
+cold/table.txt	nft	cold	captured-vm	v1.1.3	debian 13	2026-12-08
+degraded/chain.txt	nft	degraded	captured-vm	v1.1.3	debian 13	2026-12-08
+degraded/ruleset.txt	nft	degraded	captured-vm	v1.1.3	debian 13	2026-12-08
+degraded/set.txt	nft	degraded	captured-vm	v1.1.3	debian 13	2026-12-08
+degraded/table.txt	nft	degraded	captured-vm	v1.1.3	debian 13	2026-12-08
+# note: captured from scratch table `egl712-scratch` (private netns); the table name is normalized to `egresslock`.

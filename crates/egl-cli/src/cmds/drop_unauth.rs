@@ -96,7 +96,7 @@ pub fn cmd_drop_unauthorized<B: RuntimeBackend>(
             writeln!(
                 stdout,
                 "drop-unauthorized: no leftover connection on port {port} remains that profile \
-                 '{}' does not allow",
+                 '{}' does not allow, for the connections this run could observe",
                 profile.as_str()
             )?;
             Ok(ExitCode::Ok)

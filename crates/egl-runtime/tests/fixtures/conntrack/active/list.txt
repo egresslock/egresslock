@@ -1,4 +1,3 @@
-tcp      6 431999 ESTABLISHED src=10.199.85.10 dst=203.0.113.10 sport=40122 dport=443 src=203.0.113.10 dst=10.199.85.2 sport=443 dport=40122 [ASSURED] mark=0 use=1
-tcp      6 117 SYN_SENT2 src=10.199.85.11 dst=198.51.100.7 sport=52210 dport=8443 mark=0 use=1
-tcp      6 113 TIME_WAIT src=10.199.85.12 dst=192.0.2.53 sport=33812 dport=443 src=192.0.2.53 dst=10.199.85.2 sport=443 dport=33812 [ASSURED] mark=0 use=1
-udp      17 29 src=10.199.85.13 dst=192.0.2.53 sport=53144 dport=53 [UNREPLIED] src=192.0.2.53 dst=10.199.85.2 sport=53 dport=53144 mark=0 use=1
+tcp      6 120 TIME_WAIT src=127.0.0.1 dst=127.0.0.1 sport=57472 dport=38231 src=127.0.0.1 dst=127.0.0.1 sport=38231 dport=57472 [ASSURED] mark=0 use=1
+tcp      6 119 TIME_WAIT src=127.0.0.1 dst=127.0.0.1 sport=57458 dport=38231 src=127.0.0.1 dst=127.0.0.1 sport=38231 dport=57458 [ASSURED] mark=0 use=1
+tcp      6 119 TIME_WAIT src=127.0.0.1 dst=127.0.0.1 sport=57448 dport=38231 src=127.0.0.1 dst=127.0.0.1 sport=38231 dport=57448 [ASSURED] mark=0 use=1

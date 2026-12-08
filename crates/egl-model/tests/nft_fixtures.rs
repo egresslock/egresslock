@@ -4,8 +4,9 @@
 //! Every fixture is compiled in with `include_str!`, so the suite runs
 //! from any CWD and inside the git-less `egresslock_public` snapshot:
 //! `cargo test --workspace --offline --locked` stays self-contained.
-//! The corpus is `provisional-synthetic` until the tracked VM-capture
-//! follow-up replaces it with `captured-vm` transcripts.
+//! The corpus is a verbatim scrubbed Debian 13 `captured-vm` session,
+//! refreshed only through `vm-capture-fixtures.sh` (EGL-752); the
+//! `provisional-synthetic` token is retired for this corpus.
 
 use egl_model::nft::{
     canonicalize_nft_chain, find_early_foreign_forward_hooks, nft_table_chain_names,
@@ -87,7 +88,11 @@ fn set_entries(raw: &str) -> Vec<String> {
 #[test]
 fn manifest_covers_every_state_and_fixture_file() {
     let rows = manifest_rows(MANIFEST);
-    assert!(!rows.is_empty(), "MANIFEST has no rows");
+    assert_eq!(
+        rows.len(),
+        FIXTURES.len(),
+        "MANIFEST row count must equal the compiled fixture list"
+    );
 
     for state in ["cold", "active", "degraded"] {
         assert!(
@@ -98,14 +103,10 @@ fn manifest_covers_every_state_and_fixture_file() {
 
     for row in &rows {
         assert_eq!(row.tool, "nft", "wrong tool for {}", row.file);
-        assert!(
-            matches!(
-                row.provenance.as_str(),
-                "captured-vm" | "provisional-synthetic"
-            ),
-            "provenance outside the closed vocabulary for {}: {:?}",
-            row.file,
-            row.provenance
+        assert_eq!(
+            row.provenance, "captured-vm",
+            "provenance must be captured-vm for {}",
+            row.file
         );
         assert!(
             !row.tool_version.is_empty(),
@@ -205,13 +206,23 @@ fn degraded_state_parses_drift_and_edge_shapes() {
     assert_eq!(
         set_entries(fixture_text("degraded/set.txt")),
         vec!["10.199.85.9:8443".to_owned(), "203.0.113.20:443".to_owned()],
-        "malformed elements are skipped and the duplicate collapses"
+        "the captured drop set carries exactly these two elements"
     );
 
     let scan = scan_early_foreign_forward_hooks(fixture_text("degraded/ruleset.txt"));
     assert!(!scan.attribution_failed);
     assert_eq!(
         scan.hooks,
+        vec![ForeignForwardHook {
+            family: "inet".to_owned(),
+            table: "foreign".to_owned(),
+            chain: "early".to_owned(),
+            raw_priority: "-200".to_owned(),
+            priority_val: -200,
+        }]
+    );
+    assert_eq!(
+        find_early_foreign_forward_hooks(fixture_text("degraded/ruleset.txt")).unwrap(),
         vec![ForeignForwardHook {
             family: "inet".to_owned(),
             table: "foreign".to_owned(),

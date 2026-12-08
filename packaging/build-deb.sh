@@ -588,7 +588,7 @@ fi
 systemctl daemon-reload || true
 echo "postinst: systemd daemon-reload"
 echo "egresslock installed. next step:"
-echo "  sudo egresslock-setup init ACCT --init-conf --enable"
+echo "  sudo egresslock-setup init ACCOUNT --init-conf --enable"
 echo "  sudo egresslock-setup apparmor check  # confirm pasta AppArmor compatibility on this host"
 exit 0
 EOF

@@ -1,5 +1,5 @@
-# EGL-712 multi-state conntrack fixtures — provisional-synthetic until the VM capture refresh.
+# EGL-712 multi-state conntrack fixtures — captured by capture-tool-fixtures.sh.
 # columns: file	tool	state	provenance	tool_version	distro	captured_date
-cold/list.txt	conntrack	cold	provisional-synthetic	1.4.7	Debian 13 (trixie)	2026-12-04
-active/list.txt	conntrack	active	provisional-synthetic	1.4.7	Debian 13 (trixie)	2026-12-04
-degraded/list.txt	conntrack	degraded	provisional-synthetic	1.4.7	Debian 13 (trixie)	2026-12-04
+active/list.txt	conntrack	active	captured-vm	v1.4.8	debian 13	2026-12-08
+cold/list.txt	conntrack	cold	captured-vm	v1.4.8	debian 13	2026-12-08
+degraded/list.txt	conntrack	degraded	captured-vm	v1.4.8	debian 13	2026-12-08

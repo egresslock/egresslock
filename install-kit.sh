@@ -919,7 +919,7 @@ if [[ -r "$_aa_profiles" ]]; then
 fi
 echo
 echo "next step — per-account setup (from the installed kit):"
-echo "  sudo $prefix/egresslock-setup init ACCT --init-conf --enable"
+echo "  sudo $prefix/egresslock-setup init ACCOUNT --init-conf --enable"
 echo "  (or --from CONF to import a pair; import never overwrites a"
 echo "  differing/torn dest — use import --force deliberately; the starter"
 echo "  ships from examples/ only when the dest conf is missing)"

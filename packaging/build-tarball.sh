@@ -298,7 +298,7 @@ egresslock $version — manual install tarball
 Quick install (prefix deploy, root):
   tar -xzf $(basename "$out") && cd egresslock
   sudo ./install-kit.sh --prefix /opt/egresslock
-  sudo /opt/egresslock/egresslock-setup init ACCT --init-conf --enable
+  sudo /opt/egresslock/egresslock-setup init ACCOUNT --init-conf --enable
   sudo /opt/egresslock/egresslock-setup apparmor check  # confirm pasta AppArmor compatibility on this host
 
 On-box uninstall (root):

@@ -90,29 +90,188 @@ fn text(output: &Output) -> StepResult {
     )
 }
 
+/// The anchor for the one recorded summary divergence (EGL-566): the
+/// frozen `v0.13.0-bash-final` tag still prints the old atomicity
+/// wording for the `import` line, and the tag is immutable. When both
+/// outputs carry the line, [`align_import_summary_line`] swaps the
+/// frozen line for the port's printed line; the wording stays owned by
+/// the `setup/help.rs` unit pin and is never duplicated here.
+const IMPORT_SUMMARY_ANCHOR: &str = "copy one profile pair into the account confdir";
+
+/// Align the frozen `import` summary line to the port's printed line.
+///
+/// Only the first line carrying [`IMPORT_SUMMARY_ANCHOR`] is replaced,
+/// and only while both sides print one; any other input is returned
+/// unchanged, so a missing anchor (on either side) falls back to the raw
+/// byte comparison and reds — fail-closed both ways.
+fn align_import_summary_line(frozen: &str, port: &str) -> String {
+    let Some(port_line) = port
+        .lines()
+        .find(|line| line.contains(IMPORT_SUMMARY_ANCHOR))
+    else {
+        return frozen.to_owned();
+    };
+    let Some(anchor) = frozen.find(IMPORT_SUMMARY_ANCHOR) else {
+        return frozen.to_owned();
+    };
+    let start = frozen[..anchor].rfind('\n').map_or(0, |i| i + 1);
+    let end = frozen[anchor..]
+        .find('\n')
+        .map_or(frozen.len(), |i| anchor + i);
+    format!("{}{port_line}{}", &frozen[..start], &frozen[end..])
+}
+
+/// The standalone contract a help/usage vector must satisfy when no Bash
+/// oracle is present (F23). The oracle comparison, when enabled, still
+/// runs byte-for-byte afterwards.
+#[derive(Clone, Copy)]
+enum Expect {
+    /// The one-page index: rc 0, `Usage:` on stdout, clean stderr.
+    IndexHelp,
+    /// A verb/topic page: rc 0, the named synopsis on stdout, clean stderr.
+    TopicHelp(&'static str),
+    /// A successful exec/alias: rc 0, clean stderr; the caller pins stdout.
+    Success,
+    /// Only the public 0/1/2 contract (the census matrix: the same help
+    /// vectors run under hook environments whose warnings/refusals are
+    /// the subject, and are byte-compared to the oracle when present).
+    Contract,
+    /// An invalid help topic: rc 2, empty stdout, `Error:` on stderr.
+    HelpError,
+    /// A usage/conflict/reserved-name refusal: rc 2, empty stdout,
+    /// `egresslock-setup:` on stderr.
+    UsageError,
+    /// The non-root root gate: rc 1, empty stdout, `must be run as root`.
+    /// Under euid 0 the vector reaches the root stubs by design.
+    RootGate,
+    /// A named preflight refusal: rc 1, empty stdout, the needle on stderr.
+    Preflight(&'static str),
+}
+
 /// Compare one vector. `env` values are formatted with `{root}` for the
 /// fixture vectors so the two runs see the identical absolute paths.
-/// The Rust applet always runs and its rc is asserted to be one of the
-/// applet contract's three codes; the frozen script is run and compared
-/// byte-for-byte only when `EGRESSLOCK_BASH_ORACLE_DIR` supplies it.
+/// The Rust applet always runs and its rc/output class is asserted even
+/// when `EGRESSLOCK_BASH_ORACLE_DIR` is unset; the frozen script is run
+/// and compared byte-for-byte only when the oracle supplies it.
 fn assert_rust_and_optional_oracle_parity(
     applets: &Path,
     oracle: Option<&Path>,
     args: &[&str],
     env: &[(&str, String)],
     context: &str,
+    expect: Expect,
 ) -> StepResult {
     let port = text(&run_port(applets, args, env));
-    assert!(
-        (0..=2).contains(&port.0),
-        "rc for {context}: {args:?} left the 0/1/2 contract (rc={})",
-        port.0
-    );
+    match expect {
+        Expect::IndexHelp => {
+            assert_eq!(port.0, 0, "rc for {context}: {args:?}");
+            assert!(
+                port.1.contains("Usage:"),
+                "stdout for {context}: {args:?}: {}",
+                port.1
+            );
+            assert!(
+                port.2.is_empty(),
+                "stderr for {context}: {args:?}: {}",
+                port.2
+            );
+        }
+        Expect::TopicHelp(needle) => {
+            assert_eq!(port.0, 0, "rc for {context}: {args:?}");
+            assert!(
+                port.1.contains(needle),
+                "stdout for {context}: {args:?} missing {needle:?}: {}",
+                port.1
+            );
+            assert!(
+                port.2.is_empty(),
+                "stderr for {context}: {args:?}: {}",
+                port.2
+            );
+        }
+        Expect::Success => {
+            assert_eq!(port.0, 0, "rc for {context}: {args:?}");
+            assert!(
+                port.2.is_empty(),
+                "stderr for {context}: {args:?}: {}",
+                port.2
+            );
+        }
+        Expect::Contract => {
+            assert!(
+                (0..=2).contains(&port.0),
+                "rc for {context}: {args:?} left the 0/1/2 contract (rc={})",
+                port.0
+            );
+        }
+        Expect::HelpError => {
+            assert_eq!(port.0, 2, "rc for {context}: {args:?}");
+            assert!(
+                port.1.is_empty(),
+                "stdout for {context}: {args:?}: {}",
+                port.1
+            );
+            assert!(
+                port.2.contains("Error:"),
+                "stderr class for {context}: {args:?}: {}",
+                port.2
+            );
+        }
+        Expect::UsageError => {
+            assert_eq!(port.0, 2, "rc for {context}: {args:?}");
+            assert!(
+                port.1.is_empty(),
+                "stdout for {context}: {args:?}: {}",
+                port.1
+            );
+            assert!(
+                port.2.contains("egresslock-setup:"),
+                "stderr class for {context}: {args:?}: {}",
+                port.2
+            );
+        }
+        Expect::RootGate => {
+            if egl_sys::process::effective_uid() != 0 {
+                assert_eq!(port.0, 1, "rc for {context}: {args:?}");
+                assert!(
+                    port.1.is_empty(),
+                    "stdout for {context}: {args:?}: {}",
+                    port.1
+                );
+                assert!(
+                    port.2.contains("must run as root"),
+                    "stderr class for {context}: {args:?}: {}",
+                    port.2
+                );
+            }
+        }
+        Expect::Preflight(needle) => {
+            assert_eq!(port.0, 1, "rc for {context}: {args:?}");
+            assert!(
+                port.1.is_empty(),
+                "stdout for {context}: {args:?}: {}",
+                port.1
+            );
+            assert!(
+                port.2.contains(needle),
+                "stderr for {context}: {args:?} missing {needle:?}: {}",
+                port.2
+            );
+        }
+    }
     if let Some(script) = oracle {
         let frozen = text(&run_bash(script, args, env));
         assert_eq!(port.0, frozen.0, "rc for {context}: {args:?}");
-        assert_eq!(port.1, frozen.1, "stdout for {context}: {args:?}");
-        assert_eq!(port.2, frozen.2, "stderr for {context}: {args:?}");
+        assert_eq!(
+            port.1,
+            align_import_summary_line(&frozen.1, &port.1),
+            "stdout for {context}: {args:?}"
+        );
+        assert_eq!(
+            port.2,
+            align_import_summary_line(&frozen.2, &port.2),
+            "stderr for {context}: {args:?}"
+        );
     }
     port
 }
@@ -130,51 +289,94 @@ fn the_whole_help_and_usage_surface_is_byte_identical() {
     // `--version` arm, but Chunk 1.2a (EGL-666) gave every multicall
     // applet one; the Rust applet answers it (rc 0), so it is the one
     // intentional surface difference from the frozen script.
-    let vectors: &[&[&str]] = &[
-        &[],
-        &["-h"],
-        &["--help"],
-        &["help"],
-        &["help", "init"],
-        &["help", "import"],
-        &["help", "doctor"],
-        &["help", "build-gateway"],
-        &["help", "apparmor"],
-        &["help", "env"],
-        &["help", "env", "test"],
-        &["help", "wat"],
-        &["help", "init", "extra"],
-        &["help", "env", "extra"],
-        &["help", "env", "test", "extra"],
-        &["init", "--help"],
-        &["import", "-h"],
-        &["doctor", "--help"],
-        &["build-gateway", "--help"],
-        &["apparmor", "--help"],
-        &["apparmor", "add", "--help"],
-        &["apparmor", "remove", "-h"],
-        &["apparmor", "check", "--help"],
-        &["apparmor"],
-        &["apparmor", "wat"],
-        &["wat"],
-        &["--wat"],
-        &["--enable-timer"],
-        &["--disable-timer"],
-        &["init", "--from"],
-        &["--account"],
-        &["--conf"],
-        &["--from"],
-        &["--allowlist"],
-        &["--profile"],
-        &["--prefix"],
+    let vectors: &[(&[&str], Expect)] = &[
+        (&[], Expect::IndexHelp),
+        (&["-h"], Expect::IndexHelp),
+        (&["--help"], Expect::IndexHelp),
+        (&["help"], Expect::IndexHelp),
+        (
+            &["help", "init"],
+            Expect::TopicHelp("egresslock-setup init ACCOUNT"),
+        ),
+        (
+            &["help", "import"],
+            Expect::TopicHelp("egresslock-setup import ACCOUNT"),
+        ),
+        (
+            &["help", "doctor"],
+            Expect::TopicHelp("egresslock-setup doctor"),
+        ),
+        (
+            &["help", "build-gateway"],
+            Expect::TopicHelp("egresslock-setup build-gateway"),
+        ),
+        (
+            &["help", "apparmor"],
+            Expect::TopicHelp("egresslock-setup apparmor"),
+        ),
+        (&["help", "env"], Expect::TopicHelp("Kit data locations")),
+        (
+            &["help", "env", "test"],
+            Expect::TopicHelp("Test-harness overrides"),
+        ),
+        (&["help", "wat"], Expect::HelpError),
+        (&["help", "init", "extra"], Expect::HelpError),
+        (&["help", "env", "extra"], Expect::HelpError),
+        (&["help", "env", "test", "extra"], Expect::HelpError),
+        (
+            &["init", "--help"],
+            Expect::TopicHelp("egresslock-setup init ACCOUNT"),
+        ),
+        (
+            &["import", "-h"],
+            Expect::TopicHelp("egresslock-setup import ACCOUNT"),
+        ),
+        (
+            &["doctor", "--help"],
+            Expect::TopicHelp("egresslock-setup doctor"),
+        ),
+        (
+            &["build-gateway", "--help"],
+            Expect::TopicHelp("egresslock-setup build-gateway"),
+        ),
+        (
+            &["apparmor", "--help"],
+            Expect::TopicHelp("egresslock-setup apparmor"),
+        ),
+        (
+            &["apparmor", "add", "--help"],
+            Expect::TopicHelp("egresslock-setup apparmor"),
+        ),
+        (
+            &["apparmor", "remove", "-h"],
+            Expect::TopicHelp("egresslock-setup apparmor"),
+        ),
+        (
+            &["apparmor", "check", "--help"],
+            Expect::TopicHelp("egresslock-setup apparmor"),
+        ),
+        (&["apparmor"], Expect::UsageError),
+        (&["apparmor", "wat"], Expect::UsageError),
+        (&["wat"], Expect::UsageError),
+        (&["--wat"], Expect::UsageError),
+        (&["--enable-timer"], Expect::UsageError),
+        (&["--disable-timer"], Expect::UsageError),
+        (&["init", "--from"], Expect::UsageError),
+        (&["--account"], Expect::UsageError),
+        (&["--conf"], Expect::UsageError),
+        (&["--from"], Expect::UsageError),
+        (&["--allowlist"], Expect::UsageError),
+        (&["--profile"], Expect::UsageError),
+        (&["--prefix"], Expect::UsageError),
     ];
-    for args in vectors {
+    for (args, expect) in vectors {
         assert_rust_and_optional_oracle_parity(
             &applets,
             oracle.as_deref(),
             args,
             &base_env(),
             "help/usage",
+            *expect,
         );
     }
     let _ = std::fs::remove_dir_all(&applets);
@@ -184,76 +386,108 @@ fn the_whole_help_and_usage_surface_is_byte_identical() {
 fn the_conflict_matrix_and_root_gates_are_byte_identical() {
     let oracle = oracle_script();
     let applets = applet_dir();
-    let vectors: &[&[&str]] = &[
+    let mut vectors: Vec<(&[&str], Expect)> = vec![
         // verb x legacy mode flag, in SETUP_VERBS order.
-        &["init", "acct", "--doctor"],
-        &["import", "acct", "--from", "x", "--apparmor-add"],
-        &["doctor", "--build-gateway"],
-        &["build-gateway", "--apparmor-check"],
-        &["apparmor", "add", "--apparmor-remove"],
-        &["apparmor", "add", "--doctor"],
+        (&["init", "acct", "--doctor"], Expect::UsageError),
+        (
+            &["import", "acct", "--from", "x", "--apparmor-add"],
+            Expect::UsageError,
+        ),
+        (&["doctor", "--build-gateway"], Expect::UsageError),
+        (&["build-gateway", "--apparmor-check"], Expect::UsageError),
+        (
+            &["apparmor", "add", "--apparmor-remove"],
+            Expect::UsageError,
+        ),
+        (&["apparmor", "add", "--doctor"], Expect::UsageError),
         // --profile presence gates (EGL-333-F4).
-        &["init", "acct", "--profile", ""],
-        &["build-gateway", "--profile", "p"],
-        &["apparmor", "add", "--profile", "p"],
+        (&["init", "acct", "--profile", ""], Expect::UsageError),
+        (&["build-gateway", "--profile", "p"], Expect::UsageError),
+        (&["apparmor", "add", "--profile", "p"], Expect::UsageError),
         // mutual exclusions and build-gateway bundle flags.
-        &["--apparmor-add", "--apparmor-remove"],
-        &["--doctor", "--apparmor-check"],
-        &["--build-gateway", "--account", "acct"],
-        &["--build-gateway", "--enable"],
-        &["--build-gateway", "--init-conf"],
-        &["--build-gateway", "--conf", ""],
-        &["--build-gateway", "--from", "x"],
-        &["--build-gateway", "--allowlist", "a"],
-        &["--build-gateway", "--apparmor-add"],
-        &["--build-gateway", "--doctor"],
-        &["--force"],
-        &["--doctor", "--force"],
-        &["import", "acct", "--force", "--conf", "c"],
+        (&["--apparmor-add", "--apparmor-remove"], Expect::UsageError),
+        (&["--doctor", "--apparmor-check"], Expect::UsageError),
+        (
+            &["--build-gateway", "--account", "acct"],
+            Expect::UsageError,
+        ),
+        (&["--build-gateway", "--enable"], Expect::UsageError),
+        (&["--build-gateway", "--init-conf"], Expect::UsageError),
+        // Explicit missing prefix keeps the engine probe hermetic.
+        (
+            &[
+                "--build-gateway",
+                "--conf",
+                "",
+                "--prefix",
+                "/nonexistent/egresslock-egl750",
+            ],
+            Expect::Preflight("build-gateway: no engine at"),
+        ),
+        (&["--build-gateway", "--from", "x"], Expect::UsageError),
+        (&["--build-gateway", "--allowlist", "a"], Expect::UsageError),
+        (&["--build-gateway", "--apparmor-add"], Expect::UsageError),
+        (&["--build-gateway", "--doctor"], Expect::UsageError),
+        (&["--force"], Expect::UsageError),
+        (&["--doctor", "--force"], Expect::UsageError),
+        (
+            &["import", "acct", "--force", "--conf", "c"],
+            Expect::UsageError,
+        ),
         // import vs init surface.
-        &["import", "acct", "--conf", "c"],
-        &["import", "acct", "--profile", "p"],
-        &["import", "acct", "--init-conf"],
-        &["import", "acct", "--enable"],
-        &["import", "acct"],
-        &["init", "acct", "--allowlist", "a"],
-        &["doctor", "--allowlist", "a"],
-        &["doctor", "--from", "x"],
-        &["apparmor", "add", "--from", "x"],
-        &["init", "acct", "--from", "x", "--init-conf"],
+        (&["import", "acct", "--conf", "c"], Expect::UsageError),
+        (&["import", "acct", "--profile", "p"], Expect::UsageError),
+        (&["import", "acct", "--init-conf"], Expect::UsageError),
+        (&["import", "acct", "--enable"], Expect::UsageError),
+        (&["import", "acct"], Expect::UsageError),
+        (&["init", "acct", "--allowlist", "a"], Expect::UsageError),
+        (&["doctor", "--allowlist", "a"], Expect::UsageError),
+        (&["doctor", "--from", "x"], Expect::UsageError),
+        (&["apparmor", "add", "--from", "x"], Expect::UsageError),
+        (
+            &["init", "acct", "--from", "x", "--init-conf"],
+            Expect::UsageError,
+        ),
         // account naming (EGL-581).
-        &["init", "acct", "--account", "other"],
-        &["init", "all"],
-        &["doctor", "all"],
-        &["--account", "all", "--doctor"],
-        &["init"],
-        &["import"],
-        &["--conf", "c"],
-        &["--build-gateway"],
-        // --conf on init (the retired alias).
-        &["init", "acct", "--conf", "c"],
+        (&["init", "acct", "--account", "other"], Expect::UsageError),
+        (&["init", "all"], Expect::UsageError),
+        (&["doctor", "all"], Expect::UsageError),
+        (&["--account", "all", "--doctor"], Expect::UsageError),
+        (&["init"], Expect::UsageError),
+        (&["import"], Expect::UsageError),
+        (&["--conf", "c"], Expect::UsageError),
+        (
+            &[
+                "--build-gateway",
+                "--prefix",
+                "/nonexistent/egresslock-egl750",
+            ],
+            Expect::Preflight("build-gateway: no engine at"),
+        ),
+        // --conf on init (the retired alias): reaches the root gate.
+        (&["init", "acct", "--conf", "c"], Expect::RootGate),
         // profile grammar/reserved words on doctor.
-        &["doctor", "--profile", "../x"],
-        &["doctor", "--profile", "ALL"],
-        &["doctor", "--profile", "all"],
-        &["doctor", "--profile", "v6deny"],
+        (&["doctor", "--profile", "../x"], Expect::UsageError),
+        (&["doctor", "--profile", "ALL"], Expect::UsageError),
+        (&["doctor", "--profile", "all"], Expect::UsageError),
+        (&["doctor", "--profile", "v6deny"], Expect::UsageError),
         // The non-root root gate and the `doctor ACCOUNT` quirk. These
         // only exercise the root gate from a non-root test runner; as
         // root they reach the EGL-693 doctor/init stubs (deliberate).
-        &["init", "acct"],
+        (&["init", "acct"], Expect::RootGate),
     ];
-    let mut vectors: Vec<&[&str]> = vectors.to_vec();
     if egl_sys::process::effective_uid() != 0 {
-        vectors.push(&["doctor", "acct"]);
-        vectors.push(&["doctor", "acct", "--profile", "p"]);
+        vectors.push((&["doctor", "acct"], Expect::RootGate));
+        vectors.push((&["doctor", "acct", "--profile", "p"], Expect::RootGate));
     }
-    for args in &vectors {
+    for (args, expect) in &vectors {
         assert_rust_and_optional_oracle_parity(
             &applets,
             oracle.as_deref(),
             args,
             &base_env(),
             "conflict/root",
+            *expect,
         );
     }
     let _ = std::fs::remove_dir_all(&applets);
@@ -263,7 +497,12 @@ fn the_conflict_matrix_and_root_gates_are_byte_identical() {
 fn the_egl491_startup_census_and_arc59_refusal_are_byte_identical() {
     let oracle = oracle_script();
     let applets = applet_dir();
-    let vectors: &[&[&str]] = &[&[], &["-h"], &["help", "env"], &["help", "env", "test"]];
+    let vectors: &[(&[&str], Expect)] = &[
+        (&[], Expect::Contract),
+        (&["-h"], Expect::Contract),
+        (&["help", "env"], Expect::Contract),
+        (&["help", "env", "test"], Expect::Contract),
+    ];
     let environments: Vec<Vec<(&str, String)>> = vec![
         {
             let mut env = base_env();
@@ -305,13 +544,14 @@ fn the_egl491_startup_census_and_arc59_refusal_are_byte_identical() {
         },
     ];
     for env in &environments {
-        for args in vectors {
+        for (args, expect) in vectors {
             assert_rust_and_optional_oracle_parity(
                 &applets,
                 oracle.as_deref(),
                 args,
                 env,
                 "startup census",
+                *expect,
             );
         }
     }
@@ -733,16 +973,22 @@ fn assert_final_apparmor_state(scenario: Scenario, root: &Path) {
     let profile = root.join("aa/usr.bin.pasta");
     let local_body = std::fs::read_to_string(&local)
         .unwrap_or_else(|e| panic!("{scenario:?}: local include missing: {e}"));
-    assert!(
-        !local_body.contains(PATCH_BEGIN),
-        "{scenario:?}: compatibility marker survived the remove"
-    );
-    assert!(
-        !local_body.contains("# added by egresslock-setup --apparmor"),
-        "{scenario:?}: legacy marker survived the remove"
-    );
+    // The compat marker lives in the distro profile; the legacy marker
+    // lives in the local include. Check both files for both markers, so
+    // the absence assertion can never pass against the wrong file (F24).
+    let profile_body = std::fs::read_to_string(&profile)
+        .unwrap_or_else(|e| panic!("{scenario:?}: distro profile missing: {e}"));
+    for (name, body) in [("local include", &local_body), ("profile", &profile_body)] {
+        assert!(
+            !body.contains(PATCH_BEGIN),
+            "{scenario:?}: compatibility marker survived the remove in the {name}"
+        );
+        assert!(
+            !body.contains("# added by egresslock-setup --apparmor"),
+            "{scenario:?}: legacy marker survived the remove in the {name}"
+        );
+    }
     if scenario == Scenario::LegacyBlock {
-        let profile_body = std::fs::read_to_string(&profile).expect("distro profile exists");
         assert!(
             profile_body.contains("#include <local/usr.bin.pasta>"),
             "{scenario:?}: distro profile lost its native local include"
@@ -960,6 +1206,7 @@ fn the_standalone_build_gateway_recovers_or_execs_the_engine() {
             args,
             &env,
             "gw missing",
+            Expect::Preflight("build-gateway: no engine at"),
         );
         assert_eq!(port.0, 1, "rc for {args:?}");
         assert!(port.1.is_empty(), "stdout for {args:?}: {}", port.1);
@@ -1012,6 +1259,7 @@ fn the_standalone_build_gateway_recovers_or_execs_the_engine() {
             args,
             &env,
             "gw present",
+            Expect::Success,
         );
         let expected = if force {
             "engine:build-gateway --force\n"
@@ -1023,4 +1271,26 @@ fn the_standalone_build_gateway_recovers_or_execs_the_engine() {
         let _ = std::fs::remove_dir_all(&root);
     }
     let _ = std::fs::remove_dir_all(&applets);
+}
+
+#[test]
+fn the_import_summary_alignment_is_line_scoped_and_fail_closed() {
+    let frozen = "head\n  copy one profile pair into the account confdir (frozen tail)\ntail\n";
+    let port = "head\n  copy one profile pair into the account confdir (port tail)\ntail\n";
+    assert_eq!(align_import_summary_line(frozen, port), port);
+
+    // A missing anchor on either side leaves the frozen bytes untouched,
+    // so the raw comparison still reds instead of silently passing.
+    assert_eq!(align_import_summary_line(frozen, "head\ntail\n"), frozen);
+    assert_eq!(
+        align_import_summary_line("head\ntail\n", port),
+        "head\ntail\n"
+    );
+
+    // Only the first anchored line moves; a second one stays frozen and
+    // therefore still compares.
+    assert_eq!(
+        align_import_summary_line(&format!("{frozen}{frozen}"), &format!("{port}{port}")),
+        format!("{port}{frozen}")
+    );
 }

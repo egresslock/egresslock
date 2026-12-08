@@ -695,8 +695,9 @@ enforced independently of the HTTP gateway.
   have survived — for example, because something else changed the
   firewall during the run — run that `ensure` first, then
   `egresslock drop-unauthorized PROFILE PORT`: it ends the
-  connections on that port the policy no longer allows and keeps the
-  connections the policy still allows.
+  connections on that port the policy no longer allows, for the
+  connections this run could observe, and keeps the connections the
+  policy still allows.
   A `disallow --direct` that cannot prove severance
   fails loudly with the state disclosed, and it requires the `conntrack`
   tool. When the profile's installed firewall rules cannot be read, or

@@ -104,6 +104,27 @@ fn stub_kit(tag: &str, body: &str) -> PathBuf {
     kit
 }
 
+/// A shipped-kit-shaped directory for the `--version` contract: the
+/// multicall ELF copied next to its applet links with a `VERSION` stamp
+/// beside it (ARC-16-D5). The copy — not a symlink — keeps both
+/// `argv[0]` and `/proc/self/exe` inside the staged kit, so the answer
+/// cannot depend on where cargo put the build tree (EGL-750 F39).
+fn kit_dir(tag: &str, stamp: &str) -> PathBuf {
+    let dir = scratch(tag);
+    std::fs::copy(env!("CARGO_BIN_EXE_egresslock"), dir.join("egresslock"))
+        .expect("copy the multicall ELF");
+    std::fs::write(dir.join("VERSION"), format!("{stamp}\n")).expect("write the kit VERSION");
+    for name in [
+        "egresslock-setup",
+        "egresslock-verify",
+        "egresslock-start",
+        "wrapper-tool",
+    ] {
+        symlink(dir.join("egresslock"), dir.join(name)).expect("symlink");
+    }
+    dir
+}
+
 fn euid() -> u32 {
     egl_sys::process::effective_uid()
 }
@@ -117,6 +138,10 @@ fn euid() -> u32 {
 macro_rules! non_root_test {
     () => {
         if euid() == 0 {
+            // libtest has no runtime dynamic-skip counter on stable Rust:
+            // disclose the skip on stderr so a root-venue run cannot look
+            // like a silent pass. EGL-729 covers the euid == 0 counterpart.
+            eprintln!("SKIP non-root-kit-seam: requires effective_uid() != 0");
             return;
         }
     };
@@ -200,18 +225,27 @@ fn engine_env_census_and_gate_warn_on_stderr_only() {
 
 #[test]
 fn engine_version_and_help() {
-    let dir = applet_dir();
+    // F39: `--version` is the shipped kit stamp (ARC-16-D5), so stage
+    // the kit contract — the ELF copied beside its `VERSION` — instead
+    // of trusting the cargo target layout. CI pins CARGO_TARGET_DIR
+    // outside the tree, where the exe-relative fallback is `"dev"`.
+    // The suffix keeps the expected answer out of every repo-layout
+    // candidate, so a stale fallback cannot satisfy the pin either.
+    let version_base =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../VERSION_BASE"))
+            .expect("read the repo VERSION_BASE");
+    let version_base = version_base.trim();
+    assert!(!version_base.is_empty(), "VERSION_BASE is empty");
+    let stamp = format!("{version_base}-staged-kit");
+    let dir = kit_dir("version-kit", &stamp);
     let (code, stdout, stderr) = run(spawn(&dir, "egresslock", &["--version"]));
     assert_eq!(code, 0);
     assert!(stderr.is_empty());
-    // From target/<...>/ the repo layout is not a fixed depth across
-    // cargo layouts, so pin only the shape: one trimmed line, non-empty,
-    // no trailing junk — the stamp resolves to a real file or "dev".
-    assert!(!stdout.trim().is_empty());
     assert_eq!(stdout.lines().count(), 1, "one version line: {stdout:?}");
-    assert!(
-        stdout.trim() == "dev" || stdout.trim().starts_with("0."),
-        "dev fallback or the VERSION_BASE stamp: {stdout:?}"
+    assert_eq!(
+        stdout.trim(),
+        stamp,
+        "version output must be the kit VERSION staged beside the ELF"
     );
 
     // -h / --help / bare `help` print the FULL one-page usage
@@ -1326,7 +1360,9 @@ fn engine_build_gateway_security_floor_and_age_lines() {
     );
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(
-        calls.contains("build ") && calls.contains(" --no-cache"),
+        calls
+            .lines()
+            .any(|line| line.starts_with("build ") && line.contains(" --no-cache")),
         "{calls}"
     );
 
@@ -1465,7 +1501,12 @@ fn engine_build_gateway_answers_up_to_date_and_force_rebuilds() {
         "{stdout}"
     );
     let calls = std::fs::read_to_string(&log).unwrap();
-    assert!(calls.contains(" --no-cache"), "forced build argv: {calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("build ") && line.contains(" --no-cache")),
+        "forced build argv: {calls}"
+    );
     cleanup(&bin);
     cleanup(&home);
     cleanup(&kit);

@@ -875,6 +875,28 @@ mod tests {
         dir
     }
 
+    /// EGL-751 F1 / R4: a normal-exit single-test child must prove it ran
+    /// the named leg. Libtest exits 0 after running zero tests when the
+    /// `--exact` filter matches nothing, so the exit status alone is not
+    /// evidence; the summary must name the test and report one pass.
+    fn assert_child_ran_test(output: &std::process::Output, test_name: &str, context: &str) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{context} failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(&format!("test {test_name} ... ok")),
+            "{context}: child did not run {test_name}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "{context}: child reported no passing leg\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
     /// EGL-707 F5 / EGL-751 D1: the cap leg asserts on the
     /// process-global slot table, so it runs in its own child process.
     /// Sibling `fs::tests` arm `TempFileGuard` slots in the parent test
@@ -906,14 +928,14 @@ mod tests {
             return;
         }
 
-        let status = Command::new(std::env::current_exe().expect("current_exe"))
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env("EGL751_SLOTS_CHILD", "1")
             .env("EGL751_SLOTS_DIR", &dir)
-            .status()
+            .output()
             .expect("spawn slot-cap child");
         let _ = fs::remove_dir_all(&dir);
-        assert!(status.success(), "child slot-cap probe: {status:?}");
+        assert_child_ran_test(&output, TEST_NAME, "child slot-cap probe");
     }
 
     /// EGL-743 P2 (D2): `disarm()` must clear handler visibility before
@@ -1196,6 +1218,7 @@ mod tests {
     /// untouched.
     #[test]
     fn the_child_reset_restores_sig_dfl_and_keeps_sig_ign() {
+        const TEST_NAME: &str = "signal::tests::the_child_reset_restores_sig_dfl_and_keeps_sig_ign";
         if std::env::var_os("EGL701_RESET_CHILD").is_some() {
             let _serial = serial();
             // The inherited ignore the POSIX background-job shell sets.
@@ -1218,16 +1241,12 @@ mod tests {
             }
             return;
         }
-        let status = Command::new(std::env::current_exe().expect("current_exe"))
-            .args([
-                "--exact",
-                "signal::tests::the_child_reset_restores_sig_dfl_and_keeps_sig_ign",
-                "--nocapture",
-            ])
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
             .env("EGL701_RESET_CHILD", "1")
-            .status()
+            .output()
             .expect("spawn child test");
-        assert!(status.success(), "child helper probe: {status:?}");
+        assert_child_ran_test(&output, TEST_NAME, "child helper probe");
     }
 
     fn disposition(sig: c_int) -> Option<usize> {
@@ -1303,17 +1322,14 @@ mod tests {
     /// the fault-signal parity is lost.
     #[test]
     fn install_claims_the_tracked_set_and_preserves_skips() {
+        const TEST_NAME: &str = "signal::tests::install_claims_the_tracked_set_and_preserves_skips";
         if std::env::var_os("EGL742_CENSUS_CHILD").is_none() {
-            let status = Command::new(std::env::current_exe().expect("current_exe"))
-                .args([
-                    "--exact",
-                    "signal::tests::install_claims_the_tracked_set_and_preserves_skips",
-                    "--nocapture",
-                ])
+            let output = Command::new(std::env::current_exe().expect("current_exe"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
                 .env("EGL742_CENSUS_CHILD", "1")
-                .status()
+                .output()
                 .expect("spawn child test");
-            assert!(status.success(), "child census probe: {status:?}");
+            assert_child_ran_test(&output, TEST_NAME, "child census probe");
             return;
         }
 
@@ -1413,17 +1429,15 @@ mod tests {
     /// handler is left alone. Runs in a child process.
     #[test]
     fn the_child_reset_clears_our_tier_b_handler_and_keeps_a_foreign_one() {
+        const TEST_NAME: &str =
+            "signal::tests::the_child_reset_clears_our_tier_b_handler_and_keeps_a_foreign_one";
         if std::env::var_os("EGL742_RESET_CHILD").is_none() {
-            let status = Command::new(std::env::current_exe().expect("current_exe"))
-                .args([
-                    "--exact",
-                    "signal::tests::the_child_reset_clears_our_tier_b_handler_and_keeps_a_foreign_one",
-                    "--nocapture",
-                ])
+            let output = Command::new(std::env::current_exe().expect("current_exe"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
                 .env("EGL742_RESET_CHILD", "1")
-                .status()
+                .output()
                 .expect("spawn child test");
-            assert!(status.success(), "child reset probe: {status:?}");
+            assert_child_ran_test(&output, TEST_NAME, "child reset probe");
             return;
         }
 

@@ -10,12 +10,15 @@
 //! rc 2 whether the confdir, passwd, or lock state is broken. This
 //! module ports those parsers byte-for-byte: every rejection emits the
 //! exact frozen stderr lines (rc 2), and every success returns the
-//! typed argv the handler (this chunk and 1.6b/c/d) consumes.
+//! typed argv the handler (this chunk and 1.6b/c/d) consumes — with one
+//! deliberate acceptance divergence, the `network` count check
+//! (EGL-450, see the quirks below).
 //!
 //! Quirks kept on purpose (each pinned by a test):
-//! - `network`/`drop-unauthorized` judge extra tokens by the SECOND
-//!   argument's emptiness only (`egresslock network p "" x` passes
-//!   shape; the count-based `rules`/`list` forms reject it).
+//! - `network` counts positionals (EGL-450), so a quoted empty extra is
+//!   rejected with the named usage error; this is one deliberate
+//!   acceptance divergence from the frozen Bash engine, which tested the
+//!   second token's emptiness only and accepted `network p ""`.
 //! - A quoted empty positional `""` is a real token for
 //!   `ensure`/`allowlist` (usage error) but is silently skipped by the
 //!   lane parsers' `[[ -z "$profile" ]]` assignment
@@ -553,9 +556,10 @@ fn parse_verify(rest: &[String]) -> Result<VerbArgs, ShapeError> {
     Ok(VerbArgs::Verify(target))
 }
 
-/// The `network` arm (`egresslock:98-109`) — extras are judged by the
-/// SECOND token's emptiness only (the EGL-246 count/presence split:
-/// a quoted `""` second token passes shape).
+/// The `network` arm (`egresslock:98-109`) — the profile is required and
+/// every extra token is rejected by count (EGL-450; the EGL-379
+/// convention). Deliberate divergence from the frozen Bash, which
+/// accepted the quoted-empty extra (`network p ""`).
 fn parse_network(rest: &[String]) -> Result<VerbArgs, ShapeError> {
     const USAGE: &str = "usage: egresslock network PROFILE";
     let Some(profile) = rest.first().filter(|s| !s.is_empty()) else {
@@ -564,7 +568,7 @@ fn parse_network(rest: &[String]) -> Result<VerbArgs, ShapeError> {
             USAGE.to_string(),
         ]));
     };
-    if rest.get(1).is_some_and(|s| !s.is_empty()) {
+    if rest.len() > 1 {
         return Err(ShapeError::new([
             "Error: network takes no extra arguments.".to_string(),
             USAGE.to_string(),
@@ -632,8 +636,9 @@ fn parse_proxy_env(rest: &[String]) -> Result<VerbArgs, ShapeError> {
     })
 }
 
-/// The `rules` arm (`egresslock:146-157`) — count checks, so a quoted
-/// `""` extra is rejected here (unlike `network`).
+/// The `rules` arm (`egresslock:146-157`) — count checks, the same
+/// convention `network` uses (EGL-379, extended by EGL-450), so a
+/// quoted `""` extra is rejected.
 fn parse_rules(rest: &[String]) -> Result<VerbArgs, ShapeError> {
     const USAGE: &str = "usage: egresslock rules PROFILE";
     let Some(profile) = rest.first().filter(|s| !s.is_empty()) else {
@@ -1275,19 +1280,26 @@ mod tests {
     // --- network / rules / list: the presence-vs-count split ---------
 
     #[test]
-    fn network_allows_an_empty_second_token_but_rules_do_not() {
-        // EGL-246 F3: network judges only the second token's emptiness.
+    fn network_rejects_every_extra_token_like_rules() {
+        // EGL-450: network uses the EGL-379 count convention, so a quoted
+        // empty extra is a real token and is rejected like any other.
         assert_eq!(
-            shape("network", &["p", ""]).unwrap(),
+            shape("network", &["p"]).unwrap(),
             VerbArgs::Network {
                 profile: "p".into()
             }
         );
-        assert_eq!(
-            shape("network", &["p", "", "x"]).unwrap(),
-            VerbArgs::Network {
-                profile: "p".into()
-            }
+        expect_lines(
+            "network",
+            &["p", ""],
+            "Error: network takes no extra arguments.\n\
+             usage: egresslock network PROFILE\n",
+        );
+        expect_lines(
+            "network",
+            &["p", "", "x"],
+            "Error: network takes no extra arguments.\n\
+             usage: egresslock network PROFILE\n",
         );
         expect_lines(
             "network",
@@ -1298,6 +1310,13 @@ mod tests {
         expect_lines(
             "network",
             &[],
+            "Error: network requires a profile name.\n\
+             usage: egresslock network PROFILE\n",
+        );
+        // The presence error keeps priority over the count error.
+        expect_lines(
+            "network",
+            &["", "x"],
             "Error: network requires a profile name.\n\
              usage: egresslock network PROFILE\n",
         );

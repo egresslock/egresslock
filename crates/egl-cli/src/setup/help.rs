@@ -20,7 +20,7 @@ Verbs:
   egresslock-setup init ACCOUNT [--from CONF or --init-conf]
                                         wire one account: validate conf(s), linger, gateway image, timer
   egresslock-setup import ACCOUNT --from CONF [--allowlist PATH] [--force]
-                                        copy one profile pair into the account confdir (atomic, never clobbers)
+                                        copy one profile pair into the account confdir (staged, conf-last; a differing or torn pair needs --force)
   egresslock-setup doctor [ACCOUNT] [--profile PROFILE]
                                         read-only kit/account state check with fix commands; --profile narrows inspection
   egresslock-setup build-gateway [--force]     account-shell gateway image build
@@ -501,5 +501,23 @@ mod tests {
         unknown_topic("wat", &mut buf).unwrap();
         let text = String::from_utf8(buf).unwrap();
         assert!(text.starts_with("Error: unknown help topic 'wat'.\nUsage:\n"));
+    }
+
+    #[test]
+    fn the_import_summary_states_the_real_pair_commit() {
+        // EGL-566: the summary is the one-line gist of `help import`'s
+        // pair rules — staged, committed conf-last, and `--force` is the
+        // only replacement path — not the old atomicity/never-clobber
+        // oversell (the commit is per-file renames, and a crash can leave
+        // a torn half).
+        let line = "copy one profile pair into the account confdir (staged, conf-last; a differing or torn pair needs --force)";
+        assert!(
+            SETUP_USAGE.lines().any(|l| l.trim_start() == line),
+            "the import summary line is present exactly:\n{SETUP_USAGE}"
+        );
+        assert!(
+            !SETUP_USAGE.contains("never clobbers"),
+            "the old atomic/never-clobbers oversell is gone:\n{SETUP_USAGE}"
+        );
     }
 }

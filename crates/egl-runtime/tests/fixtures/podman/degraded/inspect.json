@@ -1,36 +1,26 @@
 [
-    {
-        "name": "egresslock-main",
-        "id": "5f0c2d9e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d",
-        "driver": "bridge",
-        "subnets": [
-            {
-                "subnet": "10.199.85.0/24",
-                "gateway": "10.199.85.1"
-            },
-            {
-                "subnet": "10.199.86.0/24",
-                "gateway": "10.199.86.1"
-            }
-        ],
-        "ipv6_enabled": true,
-        "ipam_options": {
-            "driver": "host-local"
-        },
-        "containers": {
-            "3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c": {
-                "name": "workload1",
-                "interfaces": {
-                    "eth0": {
-                        "subnets": [
-                            {
-                                "ipnet": "10.199.85.10/24",
-                                "gateway": "10.199.85.1"
-                            }
-                        ]
-                    }
-                }
-            }
-        }
-    }
+     {
+          "name": "egl712-capture-1470-net",
+          "id": "9232bfaf6be8af9892b9b8642175eb110047c60334d531ed57204534f560023f",
+          "driver": "bridge",
+          "network_interface": "podman1",
+          "created": "2026-12-08T01:49:06.309772592Z",
+          "subnets": [
+               {
+                    "subnet": "10.199.85.0/24",
+                    "gateway": "10.199.85.1"
+               },
+               {
+                    "subnet": "fd00:10:199:85::/64",
+                    "gateway": "fd00:10:199:85::1"
+               }
+          ],
+          "ipv6_enabled": true,
+          "internal": false,
+          "dns_enabled": true,
+          "ipam_options": {
+               "driver": "host-local"
+          },
+          "containers": {}
+     }
 ]

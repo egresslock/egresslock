@@ -4699,7 +4699,6 @@ fn direct_disallow_preflight_refusal_restores_the_rule_and_discloses() {
     // this run's fresh pending entry — the only one — was rewound to
     // empty and unlinked; no stage or backup is left behind.
     assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
-    assert_eq!(fs::read(&conf).unwrap().len(), 116);
     assert!(!pending.exists(), "pending record left behind");
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     // The frozen ARC-26 refusal block precedes the S1 restore line.
@@ -5594,7 +5593,7 @@ fn drop_unauthorized_canonicalizes_and_reconciles_the_port() {
     assert_eq!(
         stdout,
         "drop-unauthorized: no leftover connection on port 443 remains that profile 'main' \
-         does not allow\n"
+         does not allow, for the connections this run could observe\n"
     );
     // A clean reconcile is silent beyond the disclosure, and the
     // canonicalized port (0443 -> 443) named every -L read.

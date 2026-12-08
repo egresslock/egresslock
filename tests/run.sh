@@ -333,6 +333,32 @@ if [[ -n "${EGL434_ROOT_GUARD_PROBE:-}" ]]; then
     exit 0
 fi
 
+# EGL-738: refuse a test tree that resolves under /tmp, before harness
+# discovery or any cargo work. egl391 L15c mounts a private tmpfs over
+# /tmp inside its `unshare -rm` namespace; a tree that lives there is
+# hidden when the mount lands, `egresslock` leaves PATH, and the leg
+# reds `env: 'egresslock': No such file or directory` (rc 127) for an
+# environment reason. Both the logical tree root and its physical
+# resolution are checked: a worktree physically under /tmp fails the
+# physical leg, and a /tmp symlink pointing at a tree elsewhere carries
+# the /tmp spelling into the harness's TREE_ROOT (the logical leg). A
+# warning would be missable in a long battery log and the false red
+# would stay; fail closed with the remedy named, like the EGL-451
+# environment preflights.
+_egl738_logical="$(cd "$tests_dir/.." && pwd)"
+_egl738_physical="$(cd "$tests_dir/.." && pwd -P)"
+_egl738_bad=""
+if [[ "$_egl738_logical" == /tmp || "$_egl738_logical" == /tmp/* ]]; then
+    _egl738_bad="$_egl738_logical"
+elif [[ "$_egl738_physical" == /tmp || "$_egl738_physical" == /tmp/* ]]; then
+    _egl738_bad="$_egl738_physical"
+fi
+if [[ -n "$_egl738_bad" ]]; then
+    echo "run.sh: FAIL the test tree resolves under /tmp: $_egl738_bad (EGL-738)" >&2
+    echo "run.sh: egl391 L15c mounts a private tmpfs over /tmp, so a tree there disappears; move the checkout/worktree under /var/tmp or /workspace and re-run" >&2
+    exit 2
+fi
+
 # EGL-702 D2: resolve (and, on a clean tree, build) the compiled Rust
 # engine ONCE here, before any harness or shard starts — otherwise every
 # concurrent shard child would race the same cargo build. Harnesses stage

@@ -580,20 +580,29 @@ if [[ -f "$docs_root/CHANGELOG.md" ]]; then
     fi
 fi
 
-# EGL-714-F9: on a dev line, the shipped changelog's top heading must
-# match VERSION_BASE exactly — standing publish gate 1, whose `~dev`
-# marker is the artifact's maturity signal. A stabilize cut drops `~dev`
-# and ships a dated heading, so the pin applies only while it is present.
+# EGL-714-F9/F16: the shipped changelog's top heading must satisfy
+# standing publish gate 1 — the `~dev` marker is the artifact's maturity
+# signal on the dev line, and a stabilize cut ships the bare base with an
+# optional UTC date. A stale `~dev` heading must not pass once
+# VERSION_BASE drops the marker.
 if [[ -f "$docs_root/VERSION_BASE" ]]; then
     f9_base="$(tr -d '[:space:]' < "$docs_root/VERSION_BASE")"
+    f9_heading="$(grep -m1 '^## ' "$docs_root/CHANGELOG.md" 2>/dev/null || true)"
+    f9_heading="${f9_heading%$'\r'}"
     if [[ "$f9_base" == *'~dev'* ]]; then
-        f9_heading="$(grep -m1 '^## ' "$docs_root/CHANGELOG.md" 2>/dev/null || true)"
-        f9_heading="${f9_heading%$'\r'}"
         if [[ "$f9_heading" == "## $f9_base" ]]; then
             docs_pass=$(( docs_pass + 1 ))
         else
             docs_fail=$(( docs_fail + 1 ))
             echo "FAIL: CHANGELOG.md: top heading '$f9_heading' != '## $f9_base' (gate 1, dev line)"
+        fi
+    else
+        f9_base_re="${f9_base//./\\.}"
+        if [[ "$f9_heading" =~ ^##\ ${f9_base_re}( - [0-9]{4}-[0-9]{2}-[0-9]{2})?$ ]]; then
+            docs_pass=$(( docs_pass + 1 ))
+        else
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: CHANGELOG.md: top heading '$f9_heading' is not '## $f9_base' or '## $f9_base - YYYY-MM-DD' (gate 1, stabilize cut)"
         fi
     fi
 fi

@@ -1,7 +1,7 @@
 table inet egresslock {
 	chain p_main {
 		type filter hook forward priority mangle - 10; policy drop;
-		ct state established,related counter packets 7 bytes 400 accept
-		ip saddr 10.199.85.0/24 iifname "egl-main0" ip daddr 203.0.113.10 tcp dport 443 counter packets 1 bytes 60 accept
+		ct state established,related counter packets 0 bytes 0 accept
+		ip saddr 10.199.85.0/24 iifname "egl-main0" ip daddr 203.0.113.10 tcp dport 443 counter packets 0 bytes 0 accept
 	}
 }

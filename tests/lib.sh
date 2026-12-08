@@ -3958,6 +3958,26 @@ check_out() { # check_out <desc> <expected-substring> <cmd...>
         _sect_bump fail; echo "FAIL: $desc (output missing '$want')"
     fi
 }
+check_err() { # check_err <desc> <rc-expected> <stderr-substring> <cmd...>
+    local desc="$1" want="$2" needle="$3"; shift 3
+    local got=0 err
+    err="$("$@" 2>&1 >/dev/null)" || got=$?
+    if [[ "$got" == "$want" && "$err" == *"$needle"* ]]; then
+        _sect_bump pass; echo "PASS: $desc"
+    else
+        _sect_bump fail; echo "FAIL: $desc (want rc=$want + stderr '$needle', got rc=$got, stderr: $err)"
+    fi
+}
+check_row() { # check_row <desc> <rc-expected> <ERE> <cmd...>
+    local desc="$1" want="$2" re="$3"; shift 3
+    local got=0 out
+    out="$("$@" 2>/dev/null)" || got=$?
+    if [[ "$got" == "$want" ]] && grep -qE -- "$re" <<<"$out"; then
+        _sect_bump pass; echo "PASS: $desc"
+    else
+        _sect_bump fail; echo "FAIL: $desc (want rc=$want + row /$re/, got rc=$got, output: $out)"
+    fi
+}
 assert() { # assert pass|fail [fail-message]
     if [[ "$1" == pass ]]; then
         _sect_bump pass

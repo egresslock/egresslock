@@ -22,6 +22,20 @@ file is the record of what changed since the previous release.
 
 ### Fixed
 
+- **The installer and packaging next-step hints now spell the account
+  placeholder `ACCOUNT`.** The installed-kit hint, the `.deb` postinst
+  hint, and the tarball `README.txt` now print
+  `egresslock-setup init ACCOUNT --init-conf --enable`, and
+  `uninstall-kit.sh`'s verify-timer warning now prints
+  `egresslock-verify@ACCOUNT.timer`, matching `egresslock-setup`'s help
+  and the docs. The lines are paste-inert templates; no behavior
+  changed and no action is required.
+- **The `drop-unauthorized` success line now states its scope.** The
+  recovery verb's completion line and the two revocation docs now say
+  the check covers the connections the run could observe, rather than
+  implying completeness beyond what the kernel's confirmed conntrack
+  rows can show. Behavior, exit codes, and the fail-closed guarantees
+  are unchanged; no action is required.
 - **The shipped docs now link to files that are actually deployed.** The
   installed kit and the `.deb` carry `README.md`, `SECURITY.md`, and
   `LICENSE`; the `.deb`'s docs tree moves to
@@ -100,9 +114,21 @@ file is the record of what changed since the previous release.
   admin shell runs as printed. `ensure` also restores the
   `started anchor <name>` line when a started anchor then fails its
   hardening check — matching the frozen engine's order.
+- **A quoted-empty extra argument on `network` is rejected.** `egresslock
+  network PROFILE ""` now fails with `Error: network takes no extra
+  arguments.` plus the usage line (rc 2) before any config is read,
+  matching `verify`/`rules`/`list`/`teardown`. Valid forms are
+  unchanged; no action is required.
 
 ### Docs
 
+- **The `egresslock-setup` help now states how `import` commits the
+  pair.** The usage summary says `import` stages the pair and moves it
+  into place conf-last, and that a differing or torn destination pair
+  needs `--force`; `help import` and
+  [the torn-pair page](docs/troubleshooting/torn-conf-pair.md) keep the
+  full commit and recovery detail. No behavior change and no action is
+  required.
 - **The teardown docs quote the keep keys each command actually
   prints.** [uninstall.md](docs/setup/uninstall.md) now names
   `kept egresslock-<name> (in use)` and the chain-removal note for a

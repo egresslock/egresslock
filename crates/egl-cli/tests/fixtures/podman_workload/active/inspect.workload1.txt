@@ -1,3 +1,4 @@
-egresslock-main
-net|egresslock-main
-net|egresslock-extra
+bridge
+net|egresslock-egl712-capture-1470-wl-a
+net|egresslock-egl712-capture-1470-wl-b
+

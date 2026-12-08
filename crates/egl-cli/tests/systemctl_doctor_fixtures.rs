@@ -6,8 +6,9 @@
 //! CWD independent) and replayed through a stub `systemctl`
 //! (`EGRESSLOCK_SYSTEMCTL`) and a stub `podman` on `PATH`; the suite
 //! asserts the cold/active/degraded rows each state produces. The corpus
-//! is `provisional-synthetic` until the tracked VM-capture follow-up
-//! replaces it with `captured-vm` transcripts.
+//! is a verbatim scrubbed Debian 13 `captured-vm` session, refreshed only
+//! through `vm-capture-fixtures.sh` (EGL-752); the `provisional-synthetic`
+//! token is retired for this corpus.
 
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -160,15 +161,6 @@ const PODMAN_WORKLOAD_FIXTURES: &[(&str, &str)] = &[
 const SYSTEMCTL_MANIFEST: &str = include_str!("fixtures/systemctl/MANIFEST.txt");
 const PODMAN_WORKLOAD_MANIFEST: &str = include_str!("fixtures/podman_workload/MANIFEST.txt");
 
-/// True while the committed systemctl corpus is still the synthetic
-/// seed (no VM capture has refreshed it). The degraded seed pins the
-/// failed+masked row; a captured-vm refresh may only be masked.
-fn systemctl_seed_corpus() -> bool {
-    manifest_rows(SYSTEMCTL_MANIFEST)
-        .iter()
-        .all(|row| row.provenance == "provisional-synthetic")
-}
-
 fn assert_manifest(manifest: &str, fixtures: &[(&str, &str)], tool: &str) {
     let rows = manifest_rows(manifest);
     assert_eq!(
@@ -184,14 +176,10 @@ fn assert_manifest(manifest: &str, fixtures: &[(&str, &str)], tool: &str) {
     }
     for row in &rows {
         assert_eq!(row.tool, tool, "wrong tool for {}", row.file);
-        assert!(
-            matches!(
-                row.provenance.as_str(),
-                "captured-vm" | "provisional-synthetic"
-            ),
-            "provenance outside the closed vocabulary for {}: {:?}",
-            row.file,
-            row.provenance
+        assert_eq!(
+            row.provenance, "captured-vm",
+            "provenance must be captured-vm for {}",
+            row.file
         );
         assert!(
             !row.tool_version.is_empty(),
@@ -424,14 +412,15 @@ fn text(output: &Output) -> String {
 
 #[test]
 fn systemctl_timer_rows_follow_the_fixture_state() {
-    // cold: the fresh-install template is not loaded yet.
+    // cold: the captured disarmed state (the capture disables the timer,
+    // snapshots, then re-arms it) — a never-enabled instance reports
+    // `disabled`, not the seeded `not-found`.
     let cold = Kit::new("systemctl-cold", &materialize("cold"));
     let out = run_setup_doctor(&cold);
     let rendered = text(&out);
     assert!(
-        rendered
-            .contains("PROBLEM: timer: not enabled (not-found: egresslock-verify@egltest.timer)"),
-        "cold state must report the unloaded template: {rendered}"
+        rendered.contains("PROBLEM: timer: not enabled (egresslock-verify@egltest.timer)"),
+        "cold state must report the disarmed timer: {rendered}"
     );
     assert!(
         !rendered.contains("OK: timer: enabled"),
@@ -456,10 +445,8 @@ fn systemctl_timer_rows_follow_the_fixture_state() {
         "active state must not report a failed timer: {rendered}"
     );
 
-    // degraded: a masked/failed timer must be reported, not skipped.
-    // The seed corpus pins the failed+masked row; a captured-vm refresh
-    // can only guarantee the runtime-mask (a masked timer is not
-    // necessarily failed), so it accepts either spelling.
+    // degraded: the captured runtime-masked timer is also failed (the
+    // mask of an enabled instance), so the exact captured row names both.
     let degraded = Kit::new("systemctl-degraded", &materialize("degraded"));
     let out = run_setup_doctor(&degraded);
     let rendered = text(&out);
@@ -468,19 +455,12 @@ fn systemctl_timer_rows_follow_the_fixture_state() {
         Some(1),
         "degraded state must fail closed: {rendered}"
     );
-    if systemctl_seed_corpus() {
-        assert!(
-            rendered.contains(
-                "PROBLEM: egresslock-verify@egltest.timer: FAILED and masked — systemd will not start it until it is unmasked"
-            ),
-            "degraded seed state must report the masked, failed timer: {rendered}"
-        );
-    } else {
-        assert!(
-            rendered.contains("egresslock-verify@egltest.timer") && rendered.contains("masked"),
-            "degraded state must report the masked timer: {rendered}"
-        );
-    }
+    assert!(
+        rendered.contains(
+            "PROBLEM: egresslock-verify@egltest.timer: FAILED and masked — systemd will not start it until it is unmasked"
+        ),
+        "degraded state must report the masked, failed timer: {rendered}"
+    );
     assert!(
         rendered.contains("  fix: sudo systemctl unmask "),
         "degraded state must name the unmask remedy: {rendered}"
@@ -566,6 +546,8 @@ fn workload_rows_follow_the_fixture_state() {
     let cold = WorkloadKit::new("workload-cold", &materialize_workload("cold"));
     let out = run_doctor(&cold);
     let rendered = text(&out);
+    // Wiring pin (not a product decision): the stub's own version string
+    // proves the doctor reached the podman stub before any row assertion.
     assert!(
         rendered.contains("podman: podman version 5.4.2"),
         "the cold replay must reach the podman stub: {rendered}"

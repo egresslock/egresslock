@@ -72,14 +72,9 @@ if [[ -n "${EGRESSLOCK_BIN:-}" && -f "$EGRESSLOCK_BIN" ]] \
     EGRESSLOCK_BIN=""
 fi
 
-# EGL-704: setup is the static multicall applet by default. A handful of
-# legacy legs inject failures by shimming the shell tools the frozen Bash
-# `egresslock-setup` used (`cp`, `mv`, `ln`, `id`); the Rust applet uses
-# syscalls, so those legs only apply to the frozen A/B run. Mark the mode
-# once; each such leg skips with a named cause and points at the Rust
-# unit/integration pins.
-EGL704_RUST_SETUP=1
-[[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]] && EGL704_RUST_SETUP=0
+# EGL-750: the frozen-Bash-only legs that shimmed `cp`/`mv`/`ln`/`id`
+# were retired; the Rust applet's syscall paths are pinned by the
+# egl-cli/egl-sys unit and integration tests.
 
 # EGL-491-D7: the no-flag strict controls compare full output against an
 # unset-hook run. The new ignored-hook warning is the one permitted delta,
@@ -108,19 +103,6 @@ assert_kit_lines_paste_safe() { # <label> <transcript> <ERE>
         assert pass
         echo "PASS: $1 lines are paste-safe (no '>')"
     fi
-}
-
-# EGL-555: --init-conf now publishes with `ln -T`. The legacy EGL-433
-# legs exercise the documented `mv -T` fallback (a filesystem without
-# hard links); an `ln` that fails for a non-EEXIST reason selects that
-# path without changing the race each leg injects at the rename.
-force_mv_publish_fallback() { # <shim-dir>
-    cat > "$1/ln" <<'EOF'
-#!/usr/bin/env bash
-# Simulate a filesystem without hard links; the publisher falls back.
-exit 1
-EOF
-    chmod +x "$1/ln"
 }
 
 # EGL-517: setup help/usage text is paste-inert. Same shape as the engine
@@ -1650,7 +1632,7 @@ w121_i="install-kit: WARNING - systemd did not confirm the unit-file reload; the
 w121_u="uninstall-kit: WARNING - systemd did not confirm the unit-file reload; the verify timer templates were removed, but a running systemd may still have them loaded."
 next121_i="  An already-enabled verify timer may still run the previous unit definition; when systemd is available, run: systemctl daemon-reload"
 next121_u="  An enabled verify timer may still be active; when systemd is available, run: systemctl daemon-reload"
-stop121_u="  If a verify timer is still active, stop it: systemctl disable --now egresslock-verify@ACCT.timer"
+stop121_u="  If a verify timer is still active, stop it: systemctl disable --now egresslock-verify@ACCOUNT.timer"
 unconfirmed121="timer stop not confirmed"
 
 n121="$TESTROOT/bin-kit-nosystemctl"
@@ -3404,234 +3386,7 @@ for force in "" "--force"; do
     fi
 done
 
-if (( ! EGL704_RUST_SETUP )); then
-# 6g. EGL-418-D3: the final pre-commit classification sees a destination
-#     that appeared (non-forced, S5b) or became non-regular during
-#     staging (forced, S5a); staging is removed and the destination is
-#     left as the race left it.
-e418_real_cp="$(type -P cp)"
-e418_h47="$e328d/home/e418-u47"
-rm -rf "$e418_h47"; mkdir -p "$e418_h47"
-e418_cp_appeared="$e328d/cp-shim-e418-appeared"
-mkdir -p "$e418_cp_appeared"
-cat > "$e418_cp_appeared/cp" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-"$e418_real_cp" "\$@" || exit \$?
-if [[ "\$dst" == *"/.import."*"/ci.conf" ]]; then
-    printf 'appeared\n' > "$e418_h47/.config/egresslock/ci-allowlist"
-fi
-exit 0
-EOF
-chmod +x "$e418_cp_appeared/cp"
-o="$(PATH="$e418_cp_appeared:$PATH" e328_run "$e418_h47" import --account e418u47 --from "$e418d/ci.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 \
-      && "$o" == *"refusing: destination allowlist appeared during the import: $e418_h47/.config/egresslock/ci-allowlist"* \
-      && "$o" == *"fix: re-run this import to apply the normal pair rules; nothing from this run was kept"* \
-      && "$(cat "$e418_h47/.config/egresslock/ci-allowlist" 2>/dev/null)" == "appeared" \
-      && ! -e "$e418_h47/.config/egresslock/ci.conf" \
-      && -z "$(find "$e418_h47/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
-    e328 pass
-else
-    e328 fail "non-forced import refuses a destination that appeared (rc=$rc, out: $o)"
-fi
-e418_h48="$e328d/home/e418-u48"
-rm -rf "$e418_h48"; mkdir -p "$e418_h48/.config/egresslock"
-printf 'prior conf\n' > "$e418_h48/.config/egresslock/ci.conf"
-printf 'prior allowlist\n' > "$e418_h48/.config/egresslock/ci-allowlist"
-cp -p "$e418_h48/.config/egresslock/ci-allowlist" "$e328d/e418-prior.allowlist"
-e418_cp_changed="$e328d/cp-shim-e418-changed"
-mkdir -p "$e418_cp_changed"
-cat > "$e418_cp_changed/cp" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-"$e418_real_cp" "\$@" || exit \$?
-if [[ "\$dst" == *"/.import."*"/ci.conf" ]]; then
-    rm -f "$e418_h48/.config/egresslock/ci.conf"
-    mkdir "$e418_h48/.config/egresslock/ci.conf"
-    printf 'race-dir\n' > "$e418_h48/.config/egresslock/ci.conf/marker"
-fi
-exit 0
-EOF
-chmod +x "$e418_cp_changed/cp"
-o="$(PATH="$e418_cp_changed:$PATH" e328_run "$e418_h48" import --account e418u48 --from "$e418d/ci.conf" --force 2>&1)"; rc=$?
-if [[ "$rc" == 1 \
-      && "$o" == *"refusing: destination conf changed during the import and is now a directory: $e418_h48/.config/egresslock/ci.conf"* \
-      && "$o" == *"fix: move it aside (only that path moves), then re-run this import; nothing from this run was kept"* \
-      && -d "$e418_h48/.config/egresslock/ci.conf" \
-      && "$(cat "$e418_h48/.config/egresslock/ci.conf/marker")" == "race-dir" \
-      && -z "$(find "$e418_h48/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
-   && cmp -s "$e328d/e418-prior.allowlist" "$e418_h48/.config/egresslock/ci-allowlist"; then
-    e328 pass
-else
-    e328 fail "forced import refuses a half that became non-regular (rc=$rc, out: $o)"
-fi
-
-# 6h. EGL-418-D3: a directory that races in between the final check and
-#     the install rename is refused by mv -T, not absorbed; the staged
-#     file is not left inside it.
-e418_h49="$e328d/home/e418-u49"
-rm -rf "$e418_h49"; mkdir -p "$e418_h49"
-e418_real_mv="$(type -P mv)"
-e418_mv_dir="$e328d/mv-shim-e418-commit-dir"
-mkdir -p "$e418_mv_dir"
-cat > "$e418_mv_dir/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.import."* && "\$dst" == */ci-allowlist ]]; then
-    mkdir -p "\$dst"
-    printf 'race-dir\n' > "\$dst/marker"
-fi
-exec "$e418_real_mv" "\$@"
-EOF
-chmod +x "$e418_mv_dir/mv"
-o="$(PATH="$e418_mv_dir:$PATH" e328_run "$e418_h49" import --account e418u49 --from "$e418d/ci.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 \
-      && "$o" == *"could not commit the pair; destination restored"* \
-      && -d "$e418_h49/.config/egresslock/ci-allowlist" \
-      && "$(cat "$e418_h49/.config/egresslock/ci-allowlist/marker")" == "race-dir" \
-      && ! -e "$e418_h49/.config/egresslock/ci-allowlist/ci-allowlist" \
-      && ! -e "$e418_h49/.config/egresslock/ci.conf" \
-      && -z "$(find "$e418_h49/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
-    e328 pass
-else
-    e328 fail "mv -T refuses a directory at commit instead of absorbing it (rc=$rc, out: $o)"
-fi
-
-# 6i. EGL-418-D3/S6: cleanup removes only known names. An unexpected file
-#     in the stage (or backup) directory is left in place and named; a
-#     successful install still returns 0.
-e418_h50="$e328d/home/e418-u50"
-rm -rf "$e418_h50"; mkdir -p "$e418_h50"
-e418_mv_stage="$e328d/mv-shim-e418-leftover-stage"
-mkdir -p "$e418_mv_stage"
-cat > "$e418_mv_stage/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.import."* && "\$dst" == */ci-allowlist ]]; then
-    printf 'unexpected\n' > "\${src%/*}/unexpected"
-fi
-exec "$e418_real_mv" "\$@"
-EOF
-chmod +x "$e418_mv_stage/mv"
-o="$(PATH="$e418_mv_stage:$PATH" e328_run "$e418_h50" import --account e418u50 --from "$e418d/ci.conf" 2>&1)"; rc=$?
-e418_leftover_stage="$(find "$e418_h50/.config/egresslock" -maxdepth 1 -name '.import.*' -print -quit 2>/dev/null)"
-if [[ "$rc" == 0 \
-      && "$o" == *"leftover not empty: $e418_h50/.config/egresslock/.import."* \
-      && "$o" == *"inspect it, then remove it; the destination pair was installed"* \
-      && -f "$e418_h50/.config/egresslock/ci.conf" \
-      && -f "$e418_h50/.config/egresslock/ci-allowlist" \
-      && -n "$e418_leftover_stage" \
-      && "$(cat "$e418_leftover_stage/unexpected" 2>/dev/null)" == "unexpected" ]]; then
-    e328 pass
-else
-    e328 fail "non-empty stage is left and named after a successful install (rc=$rc, out: $o)"
-fi
-rm -rf "$e418_leftover_stage"
-
-e418_h51="$e328d/home/e418-u51"
-rm -rf "$e418_h51"; mkdir -p "$e418_h51/.config/egresslock"
-printf 'prior conf\n' > "$e418_h51/.config/egresslock/ci.conf"
-printf 'prior allowlist\n' > "$e418_h51/.config/egresslock/ci-allowlist"
-e418_mv_backup="$e328d/mv-shim-e418-leftover-backup"
-mkdir -p "$e418_mv_backup"
-cat > "$e418_mv_backup/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-"$e418_real_mv" "\$@"; rc=\$?
-if (( rc == 0 )) && [[ "\$dst" == *"/.import-backup."*"/conf" ]]; then
-    printf 'unexpected\n' > "\${dst%/*}/unexpected"
-fi
-exit \$rc
-EOF
-chmod +x "$e418_mv_backup/mv"
-o="$(PATH="$e418_mv_backup:$PATH" e328_run "$e418_h51" import --account e418u51 --from "$e418d/ci.conf" --force 2>&1)"; rc=$?
-e418_leftover_backup="$(find "$e418_h51/.config/egresslock" -maxdepth 1 -name '.import-backup.*' -print -quit 2>/dev/null)"
-if [[ "$rc" == 0 \
-      && "$o" == *"leftover not empty: $e418_h51/.config/egresslock/.import-backup."* \
-      && "$o" == *"inspect it, then remove it; the destination pair was installed"* \
-      && -n "$e418_leftover_backup" \
-      && "$(cat "$e418_leftover_backup/unexpected" 2>/dev/null)" == "unexpected" \
-      && ! -e "$e418_leftover_backup/conf" && ! -e "$e418_leftover_backup/allowlist" ]] \
-   && cmp -s "$e418d/ci.conf" "$e418_h51/.config/egresslock/ci.conf" \
-   && cmp -s "$e418d/ci-allowlist" "$e418_h51/.config/egresslock/ci-allowlist"; then
-    e328 pass
-else
-    e328 fail "non-empty backup is left and named after a successful install (rc=$rc, out: $o)"
-fi
-rm -rf "$e418_leftover_backup"
-
-# A failed validation path also names a non-empty stage, with the
-# destination-unchanged wording, and installs nothing.
-e418_bad_src="$e328d/e418bad"
-mkdir -p "$e418_bad_src"
-printf 'profile e418bad 10.98.31.0/24\n    gateway 10.98.31.2 3128 e418bad-allowlist\n' \
-    > "$e418_bad_src/e418bad.conf"
-printf '+ .bad.example.test\n' > "$e418_bad_src/e418bad-allowlist"
-e418_h52="$e328d/home/e418-u52"
-rm -rf "$e418_h52"; mkdir -p "$e418_h52"
-e418_cp_fail="$e328d/cp-shim-e418-leftover-fail"
-mkdir -p "$e418_cp_fail"
-cat > "$e418_cp_fail/cp" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-"$e418_real_cp" "\$@" || exit \$?
-if [[ "\$dst" == *"/.import."*"/e418bad.conf" ]]; then
-    printf 'unexpected\n' > "\${dst%/*}/unexpected"
-fi
-exit 0
-EOF
-chmod +x "$e418_cp_fail/cp"
-o="$(PATH="$e418_cp_fail:$PATH" e328_run "$e418_h52" import --account e418u52 --from "$e418_bad_src/e418bad.conf" 2>&1)"; rc=$?
-e418_leftover_fail="$(find "$e418_h52/.config/egresslock" -maxdepth 1 -name '.import.*' -print -quit 2>/dev/null)"
-if [[ "$rc" == 1 \
-      && "$o" == *"staged pair failed validation"* \
-      && "$o" == *"leftover not empty: $e418_h52/.config/egresslock/.import."* \
-      && "$o" == *"inspect it, then remove it; the destination was not changed"* \
-      && ! -e "$e418_h52/.config/egresslock/e418bad.conf" \
-      && ! -e "$e418_h52/.config/egresslock/e418bad-allowlist" \
-      && -n "$e418_leftover_fail" \
-      && "$(cat "$e418_leftover_fail/unexpected" 2>/dev/null)" == "unexpected" ]]; then
-    e328 pass
-else
-    e328 fail "non-empty stage is left and named on validation failure (rc=$rc, out: $o)"
-fi
-rm -rf "$e418_leftover_fail"
-
-# The harness validation temp home is removed without recursion.
-e418_h53="$e328d/home/e418-u53"
-rm -rf "$e418_h53"; mkdir -p "$e418_h53" "$e328d/tmp418"
-o="$(TMPDIR="$e328d/tmp418" e328_run "$e418_h53" import --account e418u53 --from "$e418d/ci.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 0 && -f "$e418_h53/.config/egresslock/ci.conf" \
-      && -z "$(find "$e328d/tmp418" -mindepth 1 -print -quit)" ]]; then
-    e328 pass
-else
-    e328 fail "staged-validation temp home is cleaned without recursion (rc=$rc, out: $o)"
-fi
-
-else
-    skip "static-engine-bash-source" "EGL-418 import race legs inject cp/mv shell shims into the frozen Bash pair writer; the Rust writer's pre-commit rechecks and cleanup are pinned by egl-cli/egl-sys unit tests"
-fi
-
-# Shared by the 6b shim legs and the 6b-rev torn-destination control.
+# Shared by the 6b-rev torn-destination control.
 rb_src="$e328d/rb.conf"
 cat > "$rb_src" <<'EOF'
 profile rbci 10.98.4.0/24
@@ -3639,106 +3394,6 @@ profile rbci 10.98.4.0/24
 EOF
 printf '.new.example.test\n' > "$e328d/rbci-allowlist"
 
-if (( ! EGL704_RUST_SETUP )); then
-# 6b. Commit-failure restore: fail the install-half renames with an mv
-#     shim. The prior pair must come back byte-identically and no staging
-#     or backup directory may survive; an absent destination must not be
-#     left with a torn half. F1/R-EGL-328-3.
-rb_conf="$e328_h/.config/egresslock/rbci.conf"
-rb_al="$e328_h/.config/egresslock/rbci-allowlist"
-printf 'profile rbci 10.98.5.0/24\n' > "$rb_conf"
-printf '# prior\n.prior.example.test\n' > "$rb_al"
-rb_conf_sum="$(sha256sum "$rb_conf" | cut -d' ' -f1)"
-rb_al_sum="$(sha256sum "$rb_al" | cut -d' ' -f1)"
-
-real_mv="$(type -P mv)"
-imp_shim="$e328d/mv-shim-import"
-mkdir -p "$imp_shim"
-cat > "$imp_shim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.import."* && ( "\$dst" == */rbci.conf || "\$dst" == */rbci-allowlist ) ]]; then
-    echo "mv-shim: refusing install-half rename" >&2
-    exit 1
-fi
-exec "$real_mv" "\$@"
-EOF
-chmod +x "$imp_shim/mv"
-o="$(PATH="$imp_shim:$PATH" e328_run "$e328_h" import --account u1 --from "$rb_src" --force 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"could not commit the pair; destination restored"* \
-    && "$(sha256sum "$rb_conf" | cut -d' ' -f1)" == "$rb_conf_sum" \
-    && "$(sha256sum "$rb_al" | cut -d' ' -f1)" == "$rb_al_sum" \
-    && -z "$(find "$e328_h/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
-    && e328 pass || e328 fail "failed commit restores the prior pair, no leftovers (rc=$rc, out: $o)"
-
-conf_shim="$e328d/mv-shim-import-conf"
-order_marker="$e328d/commit-order.marker"
-mkdir -p "$conf_shim"
-cat > "$conf_shim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.import."* && "\$dst" == */rbci.conf ]]; then
-    # F1/R-EGL-328-9: witness the commit order at the conf rename. The
-    # allowlist must already be installed (byte-identical to the source)
-    # or a conf-first commit would leave a live conf with no allowlist
-    # after a crash in the window (A2).
-    d="\${dst%/*}"
-    if [[ -f "\$d/rbci-allowlist" ]] && cmp -s "\$d/rbci-allowlist" "$e328d/rbci-allowlist"; then
-        printf 'allowlist-installed-before-conf\n' > "$order_marker"
-    else
-        printf 'allowlist-missing-or-differs-before-conf\n' > "$order_marker"
-    fi
-    echo "mv-shim: refusing conf rename" >&2
-    exit 1
-fi
-exec "$real_mv" "\$@"
-EOF
-chmod +x "$conf_shim/mv"
-o="$(PATH="$conf_shim:$PATH" e328_run "$e328_h" import --account u1 --from "$rb_src" --force 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"could not commit the pair; destination restored"* \
-    && "$(sha256sum "$rb_conf" | cut -d' ' -f1)" == "$rb_conf_sum" \
-    && "$(sha256sum "$rb_al" | cut -d' ' -f1)" == "$rb_al_sum" \
-    && -z "$(find "$e328_h/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
-    && e328 pass || e328 fail "conf-half failure removes the newly installed allowlist (rc=$rc, out: $o)"
-
-rb_h2="$e328d/home/u13"
-mkdir -p "$rb_h2"
-o="$(PATH="$imp_shim:$PATH" e328_run "$rb_h2" import --account u13 --from "$rb_src" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"could not commit the pair; destination restored"* \
-    && ! -e "$rb_h2/.config/egresslock/rbci.conf" \
-    && ! -e "$rb_h2/.config/egresslock/rbci-allowlist" \
-    && -z "$(find "$rb_h2/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
-    && e328 pass || e328 fail "failed commit into an absent dest leaves no torn pair (rc=$rc, out: $o)"
-
-# The absent-dest case above fails the allowlist rename, so it never
-# reaches the new_al rollback. Exercise the same absent dest with the
-# conf-only shim: the allowlist installs first, the conf rename fails,
-# and the newly-installed allowlist must be removed. F1/R-EGL-328-5.
-rb_h4="$e328d/home/u15"
-mkdir -p "$rb_h4"
-rm -f "$order_marker"
-o="$(PATH="$conf_shim:$PATH" e328_run "$rb_h4" import --account u15 --from "$rb_src" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"could not commit the pair; destination restored"* \
-    && ! -e "$rb_h4/.config/egresslock/rbci.conf" \
-    && ! -e "$rb_h4/.config/egresslock/rbci-allowlist" \
-    && -z "$(find "$rb_h4/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
-    && e328 pass || e328 fail "failed conf rename into an absent dest removes the installed allowlist (rc=$rc, out: $o)"
-# F1/R-EGL-328-9: the same run's shim also witnesses the commit order.
-# The allowlist dest must exist, byte-identical to the source, when the
-# conf rename is attempted; a conf-first commit leaves it absent there
-# (the crash window would be conf-present/allowlist-missing, A2).
-[[ "$(cat "$order_marker" 2>/dev/null)" == "allowlist-installed-before-conf" ]] \
-    && e328 pass || e328 fail "commit installs the allowlist before the conf (marker: $(cat "$order_marker" 2>/dev/null || echo missing))"
-
-else
-    skip "static-engine-bash-source" "EGL-328 commit-failure restore/order legs inject mv shell shims into the frozen Bash pair writer; the Rust writer's rollback/order pins live in egl-cli unit tests"
-fi
 
 # 6b-rev. Reverse torn destination (stray allowlist, no conf) is refused
 #     before any dest write; the stray allowlist is untouched. F2/
@@ -3757,42 +3412,6 @@ o="$(e328_run "$rb_h5" import --account u16 --from "$rb_src" 2>&1)"; rc=$?
 cmp -s "$e328d/rbci-allowlist.prior" "$rb_h5/.config/egresslock/rbci-allowlist" \
     && e328 pass || e328 fail "reverse torn refusal leaves the stray allowlist untouched"
 
-if (( ! EGL704_RUST_SETUP )); then
-# 6c. init --init-conf rename failure: the starter allowlist is created
-#     first, then the conf rename fails. EGL-433-D5: the published
-#     allowlist is never unlinked (a deny-all starter is reused on
-#     re-run); only a temp file may be cleaned up. F1/R-EGL-328-3.
-init_shim="$e328d/mv-shim-init"
-mkdir -p "$init_shim"
-cat > "$init_shim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    echo "mv-shim: refusing starter conf rename" >&2
-    exit 1
-fi
-exec "$real_mv" "\$@"
-EOF
-chmod +x "$init_shim/mv"
-force_mv_publish_fallback "$init_shim"
-rb_h3="$e328d/home/u14"
-mkdir -p "$rb_h3"
-o="$(PATH="$init_shim:$PATH" e328_run "$rb_h3" init --account u14 --init-conf 2>&1)"; rc=$?
-if [[ "$rc" == 1 \
-    && ! -e "$rb_h3/.config/egresslock/main.conf" \
-    && -f "$rb_h3/.config/egresslock/main-allowlist" \
-    && -z "$(find "$rb_h3/.config/egresslock" -maxdepth 1 \( -name '.main.conf.init.*' -o -name '.main-allowlist.init.*' \) -print -quit)" ]] \
-      && cmp -s "$SKITP/examples/main-allowlist" "$rb_h3/.config/egresslock/main-allowlist"; then
-    e328 pass
-else
-    e328 fail "failed init-conf rename leaves the published allowlist in place (rc=$rc, out: $o)"
-fi
-else
-    skip "static-engine-bash-source" "EGL-328 init-conf rename-failure leg injects an mv shell shim into the frozen Bash starter writer; the Rust publish path is pinned by egl-sys/egl-cli unit tests"
-fi
 
 # 7. Import usage surface: --from required; no --conf/--profile/--init-conf.
 o="$(e328_run "$e328_h2" import --account u2 2>&1)"; rc=$?
@@ -4568,9 +4187,6 @@ e433_init() { # <home>
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$1" \
         $SKIT --prefix "$a19p" --account iacct --init-conf
 }
-e433_real_cp="$(type -P cp)"
-e433_real_mv="$(type -P mv)"
-e433_real_ln="$(type -P ln)"
 e433_dh="$STATE/a19/e433-dangling-conf"
 rm -rf "$e433_dh"; mkdir -p "$e433_dh/.config/egresslock"
 ln -s "$e433_dh/missing-conf" "$e433_dh/.config/egresslock/main.conf"
@@ -4683,673 +4299,6 @@ a19_out="$(e433_init "$e433_okh" 2>&1)"; a19_rc=$?
     && "$(stat -c %a "$e433_okh/.config/egresslock/main-allowlist")" == 600 ]] \
     && a19 pass || a19 fail "empty home still writes a regular 0600 starter pair (rc=$a19_rc, out: $a19_out)"
 
-if (( ! EGL704_RUST_SETUP )); then
-# 3c. EGL-433-D5: mv -T at both starter renames. A directory that races in
-#     at the conf path during the rename is refused, not absorbed; the
-#     published allowlist stays (never unlinked) and no temp file survives.
-e433_mvshim="$STATE/a19/e433-mv-conf-dir"
-rm -rf "$e433_mvshim"; mkdir -p "$e433_mvshim"
-cat > "$e433_mvshim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    mkdir -p "\$dst"
-    printf 'race-dir\n' > "\$dst/marker"
-fi
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e433_mvshim/mv"
-force_mv_publish_fallback "$e433_mvshim"
-e433_rh="$STATE/a19/e433-race-conf-dir"
-rm -rf "$e433_rh"; mkdir -p "$e433_rh"
-a19_out="$(PATH="$e433_mvshim:$PATH" e433_init "$e433_rh" 2>&1)"; a19_rc=$?
-if [[ "$a19_rc" == 1 \
-    && -d "$e433_rh/.config/egresslock/main.conf" \
-    && "$(cat "$e433_rh/.config/egresslock/main.conf/marker")" == "race-dir" \
-    && ! -e "$e433_rh/.config/egresslock/main.conf/main.conf" \
-    && -f "$e433_rh/.config/egresslock/main-allowlist" \
-    && -z "$(find "$e433_rh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main-allowlist" "$e433_rh/.config/egresslock/main-allowlist"; then
-    a19 pass
-else
-    a19 fail "mv -T refuses a directory at the conf commit, allowlist left in place (rc=$a19_rc, out: $a19_out)"
-fi
-
-# The allowlist rename is -T too: a directory racing in at the allowlist
-# path is refused, not entered; the conf is not written.
-e433_mval_shim="$STATE/a19/e433-mv-allowlist-dir"
-rm -rf "$e433_mval_shim"; mkdir -p "$e433_mval_shim"
-cat > "$e433_mval_shim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    mkdir -p "\$dst"
-    printf 'race-al\n' > "\$dst/marker"
-fi
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e433_mval_shim/mv"
-force_mv_publish_fallback "$e433_mval_shim"
-e433_rah="$STATE/a19/e433-race-al-dir"
-rm -rf "$e433_rah"; mkdir -p "$e433_rah"
-a19_out="$(PATH="$e433_mval_shim:$PATH" e433_init "$e433_rah" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 \
-    && -d "$e433_rah/.config/egresslock/main-allowlist" \
-    && "$(cat "$e433_rah/.config/egresslock/main-allowlist/marker")" == "race-al" \
-    && ! -e "$e433_rah/.config/egresslock/main.conf" \
-    && -z "$(find "$e433_rah/.config/egresslock/main-allowlist" -maxdepth 1 -name '.main-allowlist.init.*' -print -quit)" \
-    && -z "$(find "$e433_rah/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "mv -T refuses a directory at the allowlist commit, no conf written (rc=$a19_rc, out: $a19_out)"
-
-# 3d. EGL-433-D5 (defense in depth): the outer classification runs before
-#     the account-side script, so a half that appears in between is caught
-#     again inside init_conf_script. A dangling conf appearing after the
-#     outer check is not replaced; a dangling allowlist appearing there is
-#     refused by name before the conf is committed.
-e433_cpshim="$STATE/a19/e433-cp-dangling-conf"
-rm -rf "$e433_cpshim"; mkdir -p "$e433_cpshim"
-cat > "$e433_cpshim/cp" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-dst="\${args[n-1]:-}"
-if [[ "\$dst" == *"/.main.conf.init."* ]]; then
-    ln -s "$STATE/a19/e433-race-conf-missing" "\$(dirname "\$dst")/main.conf"
-fi
-exec "$e433_real_cp" "\$@"
-EOF
-chmod +x "$e433_cpshim/cp"
-e433_rch="$STATE/a19/e433-race-conf-link"
-rm -rf "$e433_rch"; mkdir -p "$e433_rch"
-a19_out="$(PATH="$e433_cpshim:$PATH" e433_init "$e433_rch" 2>&1)"; a19_rc=$?
-if [[ "$a19_rc" == 1 \
-    && -L "$e433_rch/.config/egresslock/main.conf" \
-    && ! -e "$e433_rch/.config/egresslock/main.conf" \
-    && -f "$e433_rch/.config/egresslock/main-allowlist" \
-    && ! -L "$e433_rch/.config/egresslock/main-allowlist" \
-    && -z "$(find "$e433_rch/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main-allowlist" "$e433_rch/.config/egresslock/main-allowlist"; then
-    a19 pass
-else
-    a19 fail "inner guard refuses a conf link that appears after the outer check, allowlist left in place (rc=$a19_rc, out: $a19_out)"
-fi
-
-e433_cpalshim="$STATE/a19/e433-cp-dangling-al"
-rm -rf "$e433_cpalshim"; mkdir -p "$e433_cpalshim"
-cat > "$e433_cpalshim/cp" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-dst="\${args[n-1]:-}"
-if [[ "\$dst" == *"/.main.conf.init."* ]]; then
-    ln -s "$STATE/a19/e433-race-al-missing" "\$(dirname "\$dst")/main-allowlist"
-fi
-exec "$e433_real_cp" "\$@"
-EOF
-chmod +x "$e433_cpalshim/cp"
-e433_ralh="$STATE/a19/e433-race-al-link"
-rm -rf "$e433_ralh"; mkdir -p "$e433_ralh"
-a19_out="$(PATH="$e433_cpalshim:$PATH" e433_init "$e433_ralh" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"refusing: destination allowlist is a symbolic link to a missing file: $e433_ralh/.config/egresslock/main-allowlist"* \
-    && -L "$e433_ralh/.config/egresslock/main-allowlist" \
-    && ! -e "$e433_ralh/.config/egresslock/main-allowlist" \
-    && ! -e "$e433_ralh/.config/egresslock/main.conf" \
-    && ! -L "$e433_ralh/.config/egresslock/main.conf" \
-    && -z "$(find "$e433_ralh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "inner guard refuses an allowlist link that appears after the outer check, no conf committed (rc=$a19_rc, out: $a19_out)"
-
-# 3e. EGL-433-D7/B3: the S4 remedy is non-clobbering. An occupied
-#     main.conf.bak survives the printed `mv -n -T --` line (the link
-#     stays dangling); once the backup is gone, the same line moves only
-#     the link.
-e433_b3h="$STATE/a19/e433-bak-occupied"
-rm -rf "$e433_b3h"; mkdir -p "$e433_b3h/.config/egresslock"
-ln -s "$e433_b3h/.config/egresslock/missing-conf" "$e433_b3h/.config/egresslock/main.conf"
-printf 'backup sentinel\n' > "$e433_b3h/.config/egresslock/main.conf.bak"
-a19_out="$(e433_init "$e433_b3h" 2>&1)"; a19_rc=$?
-e433_b3line="$(printf '%s\n' "$a19_out" | sed -n 's/^    \(mv -n -T -- .*\)$/\1/p' | head -n 1)"
-( cd "$e433_b3h" && eval "$e433_b3line" )
-[[ "$a19_rc" == 1 && -n "$e433_b3line" \
-    && -L "$e433_b3h/.config/egresslock/main.conf" \
-    && "$(cat "$e433_b3h/.config/egresslock/main.conf.bak")" == "backup sentinel" \
-    && ! -L "$e433_b3h/.config/egresslock/main.conf.bak" ]] \
-    && a19 pass || a19 fail "S4 remedy leaves an occupied .bak untouched (rc=$a19_rc, line: $e433_b3line)"
-rm -f "$e433_b3h/.config/egresslock/main.conf.bak"
-( cd "$e433_b3h" && eval "$e433_b3line" )
-[[ -L "$e433_b3h/.config/egresslock/main.conf.bak" \
-    && ! -e "$e433_b3h/.config/egresslock/main.conf" \
-    && "$(readlink "$e433_b3h/.config/egresslock/main.conf.bak")" == "$e433_b3h/.config/egresslock/missing-conf" ]] \
-    && a19 pass || a19 fail "S4 remedy moves only the link when the backup name is free"
-
-# 3f. EGL-433-D7/B4: an apostrophe plus shell metacharacters in the
-#     confdir are %q-rendered; executing the captured line in an inert
-#     shell creates no canary and still moves only the link.
-e433_b4h="$STATE/a19/e433-meta-apos'\$(touch\${IFS}CANARY)"
-rm -rf "$e433_b4h"; mkdir -p "$e433_b4h/.config/egresslock"
-ln -s "$e433_b4h/.config/egresslock/missing-conf" "$e433_b4h/.config/egresslock/main.conf"
-a19_out="$(e433_init "$e433_b4h" 2>&1)"; a19_rc=$?
-e433_b4line="$(printf '%s\n' "$a19_out" | sed -n 's/^    \(mv -n -T -- .*\)$/\1/p' | head -n 1)"
-e433_b4cwd="$STATE/a19/e433-meta-cwd"; rm -rf "$e433_b4cwd"; mkdir -p "$e433_b4cwd"
-( cd "$e433_b4cwd" && eval "$e433_b4line" )
-[[ "$a19_rc" == 1 && -n "$e433_b4line" \
-    && ! -e "$e433_b4cwd/CANARY" \
-    && -L "$e433_b4h/.config/egresslock/main.conf.bak" \
-    && ! -e "$e433_b4h/.config/egresslock/main.conf" ]] \
-    && a19 pass || a19 fail "S4 %q path with apostrophe/metacharacters is inert when pasted (rc=$a19_rc, line: $e433_b4line)"
-
-# 3g. EGL-433-D5/B2: a sibling initializer that completes the pair after
-#     this run publishes the allowlist must not lose that allowlist. A
-#     regular conf appears at the conf-rename point: S5 leaves both
-#     halves in place, rc 1, one cause line (no generic wrapper).
-e433_b2shim="$STATE/a19/e433-mv-sibling"
-rm -rf "$e433_b2shim"; mkdir -p "$e433_b2shim"
-cat > "$e433_b2shim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-"$e433_real_mv" "\$@"; st=\$?
-if [[ \$st -eq 0 && "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    printf 'profile main 10.199.0.0/24\n    gateway 10.199.0.2 3128 main-allowlist\n' > "\$(dirname "\$dst")/main.conf"
-fi
-exit \$st
-EOF
-chmod +x "$e433_b2shim/mv"
-force_mv_publish_fallback "$e433_b2shim"
-e433_b2h="$STATE/a19/e433-sibling-pair"
-rm -rf "$e433_b2h"; mkdir -p "$e433_b2h"
-a19_out="$(PATH="$e433_b2shim:$PATH" e433_init "$e433_b2h" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: refusing: destination conf appeared while the starter pair was being written (another initializer may have completed it): $e433_b2h/.config/egresslock/main.conf"* \
-    && "$a19_out" == *"the allowlist at $e433_b2h/.config/egresslock/main-allowlist was left in place and may have been changed or replaced since this run started; inspect it before reusing it:"* \
-    && "$a19_out" == *"    cat -- $e433_b2h/.config/egresslock/main-allowlist"* \
-    && "$a19_out" == *"    mv -n -T -- $e433_b2h/.config/egresslock/main-allowlist $e433_b2h/.config/egresslock/main-allowlist.bak"* \
-    && "$a19_out" == *"if that name already exists, nothing moves; pick another name. re-run --init-conf to check the pair. this run did not write the conf."* \
-    && "$a19_out" != *"the starter allowlist was left in place"* \
-    && "$a19_out" != *"could not write the starter pair"* \
-    && "$(grep -c 'destination conf appeared while the starter pair was being written' <<<"$a19_out")" == 1 \
-    && -f "$e433_b2h/.config/egresslock/main.conf" && ! -L "$e433_b2h/.config/egresslock/main.conf" \
-    && -f "$e433_b2h/.config/egresslock/main-allowlist" && ! -L "$e433_b2h/.config/egresslock/main-allowlist" \
-    && "$(head -n 1 "$e433_b2h/.config/egresslock/main.conf")" == "profile main 10.199.0.0/24" ]] \
-    && a19 pass || a19 fail "concurrent initializer (S5) leaves the completed pair intact, one cause line + guidance (rc=$a19_rc, out: $a19_out)"
-a19_out="$(e433_init "$e433_b2h" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 0 \
-    && -f "$e433_b2h/.config/egresslock/main.conf" \
-    && -f "$e433_b2h/.config/egresslock/main-allowlist" \
-    && "$(head -n 1 "$e433_b2h/.config/egresslock/main.conf")" == "profile main 10.199.0.0/24" ]] \
-    && a19 pass || a19 fail "re-run after S5 leaves the completed pair and succeeds (rc=$a19_rc, out: $a19_out)"
-
-# 3h. EGL-433-D5: a failed conf rename leaves the allowlist this run
-#     published in place (no unlink — a deny-all starter is reused on
-#     re-run). No conf is written; the re-run writes only the conf and
-#     the pair completes.
-e433_failshim="$STATE/a19/e433-mv-conffail"
-rm -rf "$e433_failshim"; mkdir -p "$e433_failshim"
-cat > "$e433_failshim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    exit 1
-fi
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e433_failshim/mv"
-force_mv_publish_fallback "$e433_failshim"
-e433_failh="$STATE/a19/e433-conffail"
-rm -rf "$e433_failh"; mkdir -p "$e433_failh"
-a19_out="$(PATH="$e433_failshim:$PATH" e433_init "$e433_failh" 2>&1)"; a19_rc=$?
-if [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: could not write the starter pair as iacct"* \
-    && "$a19_out" == *"the allowlist at $e433_failh/.config/egresslock/main-allowlist was left in place and may have been changed or replaced since this run started; inspect it before reusing it:"* \
-    && "$a19_out" == *"    cat -- $e433_failh/.config/egresslock/main-allowlist"* \
-    && "$a19_out" == *"    mv -n -T -- $e433_failh/.config/egresslock/main-allowlist $e433_failh/.config/egresslock/main-allowlist.bak"* \
-    && "$(grep -c 'could not write the starter pair' <<<"$a19_out")" == 1 \
-    && -f "$e433_failh/.config/egresslock/main-allowlist" \
-    && ! -L "$e433_failh/.config/egresslock/main-allowlist" \
-    && ! -e "$e433_failh/.config/egresslock/main.conf" \
-    && -z "$(find "$e433_failh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main-allowlist" "$e433_failh/.config/egresslock/main-allowlist"; then
-    a19 pass
-else
-    a19 fail "failed conf rename leaves the published allowlist in place + guidance (rc=$a19_rc, out: $a19_out)"
-fi
-a19_out="$(e433_init "$e433_failh" 2>&1)"; a19_rc=$?
-if [[ "$a19_rc" == 0 \
-    && -f "$e433_failh/.config/egresslock/main.conf" \
-    && -z "$(find "$e433_failh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main.conf" "$e433_failh/.config/egresslock/main.conf" \
-      && cmp -s "$a19p/examples/main-allowlist" "$e433_failh/.config/egresslock/main-allowlist"; then
-    a19 pass
-else
-    a19 fail "re-run after a failed conf rename writes only the conf (rc=$a19_rc, out: $a19_out)"
-fi
-
-# 3i. EGL-433-D5: a concurrent replacement of the allowlist (atomic
-#     rename, as a real initializer does) plus a failed conf rename
-#     survives: nothing unlinks the path after publish. The old
-#     inode-owned rollback could not keep this promise on ext4 reuse.
-e433_repshim="$STATE/a19/e433-mv-replace"
-rm -rf "$e433_repshim"; mkdir -p "$e433_repshim"
-cat > "$e433_repshim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    cfgdir="\$(dirname "\$dst")"
-    printf 'foreign replacement\n' > "\$cfgdir/.main-allowlist.other.\$\$"
-    "$e433_real_mv" -f -- "\$cfgdir/.main-allowlist.other.\$\$" "\$cfgdir/main-allowlist"
-    stat -c '%d:%i' "\$cfgdir/main-allowlist" > "$STATE/a19/e433-replace-inode"
-    exit 1
-fi
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e433_repshim/mv"
-force_mv_publish_fallback "$e433_repshim"
-e433_reph="$STATE/a19/e433-replace"
-rm -rf "$e433_reph"; mkdir -p "$e433_reph"
-rm -f "$STATE/a19/e433-replace-inode"
-a19_out="$(PATH="$e433_repshim:$PATH" e433_init "$e433_reph" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 \
-    && -f "$e433_reph/.config/egresslock/main-allowlist" \
-    && ! -L "$e433_reph/.config/egresslock/main-allowlist" \
-    && "$(cat "$e433_reph/.config/egresslock/main-allowlist")" == "foreign replacement" \
-    && "$(stat -c '%d:%i' "$e433_reph/.config/egresslock/main-allowlist")" == "$(cat "$STATE/a19/e433-replace-inode" 2>/dev/null)" \
-    && ! -e "$e433_reph/.config/egresslock/main.conf" \
-    && -z "$(find "$e433_reph/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "atomic allowlist replacement survives a failed conf rename (rc=$a19_rc, out: $a19_out)"
-
-# 3j. EGL-433-D5: the delete+recreate replacement shape also survives,
-#     because the product no longer unlinks a published allowlist at all.
-#     This leg cannot observe ext4 inode reuse (TESTROOT is tmpfs): it
-#     proves the replacement bytes and type survive after the failed conf
-#     rename, and records the pre-delete vs replacement identity as
-#     evidence only — equal identities on ext4 are not a product signal.
-e433_rmshim="$STATE/a19/e433-mv-replace-rm"
-rm -rf "$e433_rmshim"; mkdir -p "$e433_rmshim"
-cat > "$e433_rmshim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    cfgdir="\$(dirname "\$dst")"
-    stat -c '%d:%i' "\$cfgdir/main-allowlist" > "$STATE/a19/e433-rm-published-inode"
-    rm -f -- "\$cfgdir/main-allowlist"
-    printf 'foreign rm replacement\n' > "\$cfgdir/main-allowlist"
-    stat -c '%d:%i' "\$cfgdir/main-allowlist" > "$STATE/a19/e433-rm-inode"
-    exit 1
-fi
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e433_rmshim/mv"
-force_mv_publish_fallback "$e433_rmshim"
-e433_rmh="$STATE/a19/e433-replace-rm"
-rm -rf "$e433_rmh"; mkdir -p "$e433_rmh"
-rm -f "$STATE/a19/e433-rm-inode" "$STATE/a19/e433-rm-published-inode"
-a19_out="$(PATH="$e433_rmshim:$PATH" e433_init "$e433_rmh" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 \
-    && -f "$e433_rmh/.config/egresslock/main-allowlist" \
-    && ! -L "$e433_rmh/.config/egresslock/main-allowlist" \
-    && "$(cat "$e433_rmh/.config/egresslock/main-allowlist")" == "foreign rm replacement" \
-    && -s "$STATE/a19/e433-rm-published-inode" \
-    && -s "$STATE/a19/e433-rm-inode" \
-    && ! -e "$e433_rmh/.config/egresslock/main.conf" \
-    && -z "$(find "$e433_rmh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "delete+recreate allowlist replacement survives a failed conf rename (rc=$a19_rc, out: $a19_out)"
-
-# 3k. EGL-433-F4: the retained allowlist is described as possibly changed
-#     (never as the starter or deny-all), with `cat --` inspect and a
-#     non-clobbering `mv -n -T` move-aside. An occupied `.bak` (regular
-#     file, directory, dangling symlink, live symlink) survives the printed
-#     command; once the name is free, only the allowlist moves.
-e433_f4shim="$STATE/a19/e433-f4-s5shim"
-rm -rf "$e433_f4shim"; mkdir -p "$e433_f4shim"
-cat > "$e433_f4shim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-"$e433_real_mv" "\$@"; st=\$?
-if [[ \$st -eq 0 && "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    cfgdir="\$(dirname "\$dst")"
-    printf 'allowed.example.test\n' > "\$cfgdir/.f4-other.\$\$"
-    "$e433_real_mv" -f -- "\$cfgdir/.f4-other.\$\$" "\$cfgdir/main-allowlist"
-    printf 'profile main 10.199.0.0/24\n    gateway 10.199.0.2 3128 main-allowlist\n' > "\$cfgdir/main.conf"
-fi
-exit \$st
-EOF
-chmod +x "$e433_f4shim/mv"
-force_mv_publish_fallback "$e433_f4shim"
-e433_f4h="$STATE/a19/e433-f4-s5"
-rm -rf "$e433_f4h"; mkdir -p "$e433_f4h"
-a19_out="$(PATH="$e433_f4shim:$PATH" e433_init "$e433_f4h" 2>&1)"; a19_rc=$?
-e433_f4_al="$e433_f4h/.config/egresslock/main-allowlist"
-e433_f4_bak="$e433_f4_al.bak"
-printf -v e433_f4_qal '%q' "$e433_f4_al"
-printf -v e433_f4_qbak '%q' "$e433_f4_bak"
-e433_f4line="$(printf '%s\n' "$a19_out" | sed -n 's/^    \(mv -n -T -- .*\)$/\1/p' | head -n 1)"
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"destination conf appeared while the starter pair was being written"* \
-    && "$a19_out" == *"the allowlist at $e433_f4_qal was left in place and may have been changed or replaced since this run started; inspect it before reusing it:"* \
-    && "$a19_out" == *"    cat -- $e433_f4_qal"* \
-    && "$a19_out" == *"    mv -n -T -- $e433_f4_qal $e433_f4_qbak"* \
-    && "$a19_out" != *"the starter allowlist was left in place"* \
-    && "$a19_out" != *"deny-all"* \
-    && "$(grep -c 'destination conf appeared while the starter pair was being written' <<<"$a19_out")" == 1 \
-    && -n "$e433_f4line" \
-    && "$(cat "$e433_f4_al")" == "allowed.example.test" \
-    && -f "$e433_f4h/.config/egresslock/main.conf" ]] \
-    && a19 pass || a19 fail "F4 S5 names the possibly-changed retained allowlist, one cause + guidance (rc=$a19_rc, out: $a19_out)"
-printf 'bak sentinel\n' > "$e433_f4_bak"
-( cd "$STATE/a19" && eval "$e433_f4line" )
-[[ "$(cat "$e433_f4_bak")" == "bak sentinel" \
-    && "$(cat "$e433_f4_al")" == "allowed.example.test" ]] \
-    && a19 pass || a19 fail "F4 remedy leaves an occupied regular .bak untouched"
-rm -f "$e433_f4_bak"; mkdir -p "$e433_f4_bak"; printf 'bak dir\n' > "$e433_f4_bak/marker"
-( cd "$STATE/a19" && eval "$e433_f4line" )
-[[ -d "$e433_f4_bak" && "$(cat "$e433_f4_bak/marker")" == "bak dir" \
-    && "$(cat "$e433_f4_al")" == "allowed.example.test" ]] \
-    && a19 pass || a19 fail "F4 remedy leaves an occupied directory .bak untouched"
-rm -rf "$e433_f4_bak"; ln -s "$e433_f4h/missing-bak" "$e433_f4_bak"
-( cd "$STATE/a19" && eval "$e433_f4line" )
-[[ -L "$e433_f4_bak" && ! -e "$e433_f4_bak" \
-    && "$(cat "$e433_f4_al")" == "allowed.example.test" ]] \
-    && a19 pass || a19 fail "F4 remedy leaves an occupied dangling .bak untouched"
-rm -f "$e433_f4_bak"; printf 'live bak\n' > "$e433_f4h/live-bak"
-ln -s "$e433_f4h/live-bak" "$e433_f4_bak"
-( cd "$STATE/a19" && eval "$e433_f4line" )
-[[ -L "$e433_f4_bak" && "$(cat "$e433_f4h/live-bak")" == "live bak" \
-    && "$(cat "$e433_f4_al")" == "allowed.example.test" ]] \
-    && a19 pass || a19 fail "F4 remedy leaves an occupied live-symlink .bak untouched"
-rm -f "$e433_f4_bak"
-( cd "$STATE/a19" && eval "$e433_f4line" )
-[[ -f "$e433_f4_bak" && ! -L "$e433_f4_bak" \
-    && "$(cat "$e433_f4_bak")" == "allowed.example.test" \
-    && ! -e "$e433_f4_al" ]] \
-    && a19 pass || a19 fail "F4 remedy moves only the allowlist when the backup name is free"
-
-# 3l. EGL-433-F4: the generic failed-conf-write case prints one cause line
-#     and the same guidance; a concurrent replacement of the retained
-#     allowlist keeps its bytes, and a re-run writes only the conf and
-#     keeps that allowlist.
-e433_f4gshim="$STATE/a19/e433-f4-failshim"
-rm -rf "$e433_f4gshim"; mkdir -p "$e433_f4gshim"
-cat > "$e433_f4gshim/mv" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    cfgdir="\$(dirname "\$dst")"
-    printf 'allowed.example.test\n' > "\$cfgdir/.f4-other.\$\$"
-    "$e433_real_mv" -f -- "\$cfgdir/.f4-other.\$\$" "\$cfgdir/main-allowlist"
-    exit 1
-fi
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e433_f4gshim/mv"
-force_mv_publish_fallback "$e433_f4gshim"
-e433_f4gh="$STATE/a19/e433-f4-generic"
-rm -rf "$e433_f4gh"; mkdir -p "$e433_f4gh"
-a19_out="$(PATH="$e433_f4gshim:$PATH" e433_init "$e433_f4gh" 2>&1)"; a19_rc=$?
-e433_f4g_al="$e433_f4gh/.config/egresslock/main-allowlist"
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: could not write the starter pair as iacct"* \
-    && "$a19_out" == *"the allowlist at $e433_f4g_al was left in place and may have been changed or replaced since this run started; inspect it before reusing it:"* \
-    && "$a19_out" == *"    cat -- $e433_f4g_al"* \
-    && "$a19_out" == *"    mv -n -T -- $e433_f4g_al $e433_f4g_al.bak"* \
-    && "$a19_out" != *"the starter allowlist was left in place"* \
-    && "$a19_out" != *"deny-all"* \
-    && "$(grep -c 'could not write the starter pair' <<<"$a19_out")" == 1 \
-    && "$(cat "$e433_f4g_al")" == "allowed.example.test" \
-    && ! -e "$e433_f4gh/.config/egresslock/main.conf" ]] \
-    && a19 pass || a19 fail "F4 generic failed-conf-write prints one cause + guidance, allowlist bytes kept (rc=$a19_rc, out: $a19_out)"
-a19_out="$(e433_init "$e433_f4gh" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 0 \
-    && -f "$e433_f4gh/.config/egresslock/main.conf" \
-    && "$(cat "$e433_f4g_al")" == "allowed.example.test" \
-    && -z "$(find "$e433_f4gh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "F4 re-run after a failed conf write keeps the retained allowlist and writes the conf (rc=$a19_rc, out: $a19_out)"
-
-# 3m. EGL-555-D3/P2: H4 publishes with `ln -T` (one link(2), dest is a
-#     leaf). A regular allowlist that appears between the outer check and
-#     the link is left in place; the conf is published, the pair completes
-#     rc 0, and the success line does not claim this run wrote the
-#     allowlist. A live link to a regular file is the same shape.
-e555_alregshim="$STATE/a19/e555-ln-allowlist-regular"
-rm -rf "$e555_alregshim"; mkdir -p "$e555_alregshim"
-cat > "$e555_alregshim/ln" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    printf '# racing allowlist\n.racing.example.test\n' > "\$dst"
-fi
-exec "$e433_real_ln" "\$@"
-EOF
-chmod +x "$e555_alregshim/ln"
-e555_alregh="$STATE/a19/e555-allowlist-regular"
-rm -rf "$e555_alregh"; mkdir -p "$e555_alregh"
-a19_out="$(PATH="$e555_alregshim:$PATH" e433_init "$e555_alregh" 2>&1)"; a19_rc=$?
-e555_alreg_al="$e555_alregh/.config/egresslock/main-allowlist"
-e555_alreg_conf="$e555_alregh/.config/egresslock/main.conf"
-if [[ "$a19_rc" == 0 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: wrote starter $e555_alreg_conf (the allowlist at $e555_alreg_al was already present and was left in place)"* \
-    && "$a19_out" != *"wrote starter $e555_alreg_conf (+ "* \
-    && "$(cat "$e555_alreg_al")" == $'# racing allowlist\n.racing.example.test' \
-    && -f "$e555_alreg_conf" && ! -L "$e555_alreg_conf" \
-    && -z "$(find "$e555_alregh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main.conf" "$e555_alreg_conf"; then
-    a19 pass
-else
-    a19 fail "ln EEXIST on a racing regular allowlist completes the pair honestly (rc=$a19_rc, out: $a19_out)"
-fi
-
-e555_allnkshim="$STATE/a19/e555-ln-allowlist-live-link"
-rm -rf "$e555_allnkshim"; mkdir -p "$e555_allnkshim"
-e555_allnktarget="$STATE/a19/e555-allowlist-live-target"
-printf '# live allowlist\n.live.example.test\n' > "$e555_allnktarget"
-cat > "$e555_allnkshim/ln" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    ln -s "$e555_allnktarget" "\$dst"
-fi
-exec "$e433_real_ln" "\$@"
-EOF
-chmod +x "$e555_allnkshim/ln"
-e555_allnkh="$STATE/a19/e555-allowlist-live-link"
-rm -rf "$e555_allnkh"; mkdir -p "$e555_allnkh"
-a19_out="$(PATH="$e555_allnkshim:$PATH" e433_init "$e555_allnkh" 2>&1)"; a19_rc=$?
-e555_allnk_al="$e555_allnkh/.config/egresslock/main-allowlist"
-e555_allnk_conf="$e555_allnkh/.config/egresslock/main.conf"
-if [[ "$a19_rc" == 0 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: wrote starter $e555_allnk_conf (the allowlist at $e555_allnk_al was already present and was left in place)"* \
-    && "$a19_out" != *"wrote starter $e555_allnk_conf (+ "* \
-    && -L "$e555_allnk_al" \
-    && "$(cat "$e555_allnktarget")" == $'# live allowlist\n.live.example.test' \
-    && -f "$e555_allnk_conf" && ! -L "$e555_allnk_conf" ]]; then
-    a19 pass
-else
-    a19 fail "ln EEXIST on a racing live allowlist link leaves it and completes the pair (rc=$a19_rc, out: $a19_out)"
-fi
-
-# 3n. A dangling allowlist that appears at the link keeps S4: name the
-#     link, write no conf, leave it intact, no generic wrapper.
-e555_aldangshim="$STATE/a19/e555-ln-allowlist-dangling"
-rm -rf "$e555_aldangshim"; mkdir -p "$e555_aldangshim"
-cat > "$e555_aldangshim/ln" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    ln -s "$STATE/a19/e555-racing-missing-allowlist" "\$dst"
-fi
-exec "$e433_real_ln" "\$@"
-EOF
-chmod +x "$e555_aldangshim/ln"
-e555_aldangh="$STATE/a19/e555-allowlist-dangling"
-rm -rf "$e555_aldangh"; mkdir -p "$e555_aldangh"
-a19_out="$(PATH="$e555_aldangshim:$PATH" e433_init "$e555_aldangh" 2>&1)"; a19_rc=$?
-e555_aldang_al="$e555_aldangh/.config/egresslock/main-allowlist"
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: refusing: destination allowlist is a symbolic link to a missing file: $e555_aldang_al"* \
-    && "$a19_out" != *"could not write the starter pair"* \
-    && -L "$e555_aldang_al" && ! -e "$e555_aldang_al" \
-    && ! -e "$e555_aldangh/.config/egresslock/main.conf" \
-    && -z "$(find "$e555_aldangh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "ln EEXIST on a racing dangling allowlist keeps S4, no conf (rc=$a19_rc, out: $a19_out)"
-
-# 3o. A directory, a live directory-symlink, or a special file that
-#     appears at the link fails closed with the generic cause (never S4's
-#     dangling wording, never a write through the shape).
-e555_aldirshim="$STATE/a19/e555-ln-allowlist-dir"
-rm -rf "$e555_aldirshim"; mkdir -p "$e555_aldirshim"
-cat > "$e555_aldirshim/ln" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    mkdir -p "\$dst"
-    printf 'racing-dir\n' > "\$dst/marker"
-fi
-exec "$e433_real_ln" "\$@"
-EOF
-chmod +x "$e555_aldirshim/ln"
-e555_aldirh="$STATE/a19/e555-allowlist-dir"
-rm -rf "$e555_aldirh"; mkdir -p "$e555_aldirh"
-a19_out="$(PATH="$e555_aldirshim:$PATH" e433_init "$e555_aldirh" 2>&1)"; a19_rc=$?
-e555_aldir_al="$e555_aldirh/.config/egresslock/main-allowlist"
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: could not write the starter pair as iacct"* \
-    && "$a19_out" != *"symbolic link to a missing file"* \
-    && "$(grep -c 'could not write the starter pair' <<<"$a19_out")" == 1 \
-    && -d "$e555_aldir_al" \
-    && "$(cat "$e555_aldir_al/marker")" == "racing-dir" \
-    && ! -e "$e555_aldirh/.config/egresslock/main.conf" \
-    && -z "$(find "$e555_aldirh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-    && a19 pass || a19 fail "ln EEXIST on a racing allowlist directory fails closed, not S4 (rc=$a19_rc, out: $a19_out)"
-
-e555_allnkdshim="$STATE/a19/e555-ln-allowlist-dirlink"
-rm -rf "$e555_allnkdshim"; mkdir -p "$e555_allnkdshim"
-e555_allnkdtarget="$STATE/a19/e555-allowlist-dirlink-target"
-rm -rf "$e555_allnkdtarget"; mkdir -p "$e555_allnkdtarget"
-cat > "$e555_allnkdshim/ln" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main-allowlist.init."* && "\$dst" == */main-allowlist ]]; then
-    ln -s "$e555_allnkdtarget" "\$dst"
-fi
-exec "$e433_real_ln" "\$@"
-EOF
-chmod +x "$e555_allnkdshim/ln"
-e555_allnkd_h="$STATE/a19/e555-allowlist-dirlink"
-rm -rf "$e555_allnkd_h"; mkdir -p "$e555_allnkd_h"
-a19_out="$(PATH="$e555_allnkdshim:$PATH" e433_init "$e555_allnkd_h" 2>&1)"; a19_rc=$?
-e555_allnkd_al="$e555_allnkd_h/.config/egresslock/main-allowlist"
-[[ "$a19_rc" == 1 \
-    && "$a19_out" == *"could not write the starter pair as iacct"* \
-    && "$a19_out" != *"symbolic link to a missing file"* \
-    && -L "$e555_allnkd_al" \
-    && -z "$(ls -A "$e555_allnkdtarget")" \
-    && ! -e "$e555_allnkd_h/.config/egresslock/main.conf" ]] \
-    && a19 pass || a19 fail "ln EEXIST on a racing live allowlist dir-link fails closed, no write-through (rc=$a19_rc, out: $a19_out)"
-
-# 3p. A regular conf that appears at its link keeps S5: one cause line,
-#     the allowlist this run published stays byte-identical, the racing
-#     conf keeps its bytes, rc 1.
-e555_confshim="$STATE/a19/e555-ln-conf-regular"
-rm -rf "$e555_confshim"; mkdir -p "$e555_confshim"
-cat > "$e555_confshim/ln" <<EOF
-#!/usr/bin/env bash
-args=("\$@")
-n=\${#args[@]}
-src="\${args[n-2]:-}"
-dst="\${args[n-1]:-}"
-if [[ "\$src" == *"/.main.conf.init."* && "\$dst" == */main.conf ]]; then
-    printf 'foreign conf\n' > "\$dst"
-fi
-exec "$e433_real_ln" "\$@"
-EOF
-chmod +x "$e555_confshim/ln"
-e555_confh="$STATE/a19/e555-conf-regular"
-rm -rf "$e555_confh"; mkdir -p "$e555_confh"
-a19_out="$(PATH="$e555_confshim:$PATH" e433_init "$e555_confh" 2>&1)"; a19_rc=$?
-e555_conf_al="$e555_confh/.config/egresslock/main-allowlist"
-e555_conf_conf="$e555_confh/.config/egresslock/main.conf"
-if [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: refusing: destination conf appeared while the starter pair was being written (another initializer may have completed it): $e555_conf_conf"* \
-    && "$a19_out" != *"could not write the starter pair"* \
-    && "$(grep -c 'destination conf appeared while the starter pair was being written' <<<"$a19_out")" == 1 \
-    && "$(cat "$e555_conf_conf")" == "foreign conf" \
-    && -z "$(find "$e555_confh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main-allowlist" "$e555_conf_al"; then
-    a19 pass
-else
-    a19 fail "ln EEXIST on a racing regular conf keeps S5, allowlist intact (rc=$a19_rc, out: $a19_out)"
-fi
-
-# 3q. The documented Q3 fallback: when `ln -T` fails for a non-EEXIST
-#     reason (a filesystem without hard links), each half is published
-#     with `mv -T` and the normal pair success line is printed.
-e555_fbshim="$STATE/a19/e555-ln-fallback"
-rm -rf "$e555_fbshim"; mkdir -p "$e555_fbshim"
-force_mv_publish_fallback "$e555_fbshim"
-e555_fbmark="$STATE/a19/e555-fallback-mv.log"
-rm -f "$e555_fbmark"
-cat > "$e555_fbshim/mv" <<EOF
-#!/usr/bin/env bash
-printf '%s\n' "\${@: -1}" >> "$e555_fbmark"
-exec "$e433_real_mv" "\$@"
-EOF
-chmod +x "$e555_fbshim/mv"
-e555_fbh="$STATE/a19/e555-fallback"
-rm -rf "$e555_fbh"; mkdir -p "$e555_fbh"
-a19_out="$(PATH="$e555_fbshim:$PATH" e433_init "$e555_fbh" 2>&1)"; a19_rc=$?
-e555_fb_al="$e555_fbh/.config/egresslock/main-allowlist"
-e555_fb_conf="$e555_fbh/.config/egresslock/main.conf"
-if [[ "$a19_rc" == 0 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: wrote starter $e555_fb_conf (+ $e555_fb_al)"* \
-    && "$a19_out" != *"was already present"* \
-    && "$(grep -c -x -e "$e555_fb_conf" -e "$e555_fb_al" "$e555_fbmark")" == 2 \
-    && -z "$(find "$e555_fbh/.config/egresslock" -maxdepth 1 -name '.main-*.init.*' -print -quit)" ]] \
-      && cmp -s "$a19p/examples/main.conf" "$e555_fb_conf" \
-      && cmp -s "$a19p/examples/main-allowlist" "$e555_fb_al"; then
-    a19 pass
-else
-    a19 fail "non-EEXIST ln falls back to mv -T for both halves (rc=$a19_rc, out: $a19_out)"
-fi
-else
-    skip "static-engine-bash-source" "arc19 starter-rename race/replacement legs inject cp/mv/ln shell shims into the frozen Bash --init-conf writer; the Rust writer's atomic publish/refusal paths are pinned by egl-sys/egl-cli unit tests (EGL-433/EGL-555)"
-fi
 
 # 4. EGL-325: init --from is an install-time copy into the fixed confdir,
 #    not a destination selector. The source is installed as
@@ -5392,18 +4341,6 @@ a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
 [[ "$a19_rc" == 1 && "$a19_out" == *"conf not found"* ]] \
     && a19 pass || a19 fail "missing --from still exits 1 fail-closed (rc=$a19_rc)"
 
-# 7. On-host runuser/CWD finding: runuser inherits the caller's CWD and
-#    chdir-fails when the account cannot traverse it (operator checkout
-#    under a 0700 home → 'cannot chdir ...: Permission denied'). BOTH
-#    root-mode runuser call sites must run from the account's own home.
-#    (Static guard: the mock harness runs non-root hook mode and cannot
-#    exercise runuser directly.)
-if (( ! EGL704_RUST_SETUP )); then
-[[ "$(grep -c 'cd "\$home" && runuser' "$SKIT")" == 2 ]] \
-    && a19 pass || a19 fail "both runuser calls are home-CWD wrapped (on-host chdir finding)"
-else
-    skip "static-engine-bash-source" "runuser home-CWD source pin applies to the frozen Bash setup; the Rust AccountExec chdirs to the account home (egl-sys process unit tests)"
-fi
 section_end arc19
 
 # --- EGL-38: run map, --doctor, --build-gateway ------------------------------
@@ -7493,15 +6430,6 @@ o390_neg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 # EGL-491-D7: equal modulo the ignored-hook warnings, which are pinned.
 o390_ctls="$(printf '%s\n' "$o390_ctl" | strip_egl491_warnings)"
 o390_negs="$(printf '%s\n' "$o390_neg" | strip_egl491_warnings)"
-if (( ! EGL704_RUST_SETUP )); then
-[[ "$rc390_neg" == "$rc390_ctl" && "$o390_negs" == "$o390_ctls" \
-    && "$o390_neg" == *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
-    && "$o390_ctl" == *"EGRESSLOCK_APPARMOR_D is set but ignored"* \
-    && "$o390_ctl" != *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored"* ]] \
-    && a22 pass || a22 fail "EGL-390 profiles hook ignored on a root check without the test flag (rc=$rc390_neg, out: $o390_neg)"
-else
-    skip "static-engine-bash-source" "EGL-390 fake-root check drives the frozen Bash id -u seam; the Rust applet reads the kernel euid, and its hook-ignore matrix is pinned by egl-cli setup unit tests"
-fi
 # Test mode honors the same fixture (the positive control for the row above).
 o390_pos="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     PATH="$aa390:$aa22/bin:$PATH" EGRESSLOCK_SHARE="$aa22/share" \
@@ -7522,15 +6450,6 @@ o390_aneg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 # EGL-491-D7: equal modulo the ignored-hook warnings, which are pinned.
 o390_actls="$(printf '%s\n' "$o390_actl" | strip_egl491_warnings)"
 o390_anegs="$(printf '%s\n' "$o390_aneg" | strip_egl491_warnings)"
-if (( ! EGL704_RUST_SETUP )); then
-[[ "$rc390_aneg" == "$rc390_actl" && "$o390_anegs" == "$o390_actls" \
-    && "$o390_aneg" == *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
-    && "$o390_actl" == *"EGRESSLOCK_APPARMOR_D is set but ignored"* \
-    && "$o390_actl" != *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored"* ]] \
-    && a22 pass || a22 fail "EGL-390 profiles hook does not steer a root add without the test flag (rc=$rc390_aneg, out: $o390_aneg)"
-else
-    skip "static-engine-bash-source" "EGL-390 fake-root add drives the frozen Bash id -u seam; the Rust applet reads the kernel euid, and its hook-ignore matrix is pinned by egl-cli setup unit tests"
-fi
 # R-EGL-390-2 F3: the unknown-listing refuse names the RESOLVED listing,
 # not a fresh env expansion. Fake root plus a grep stub that reproduces
 # the documented EACCES on the kernel listing (the suite's directory
@@ -7563,14 +6482,6 @@ o390_ref="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
     PATH="$aa390p:$aa22/bin:$PATH" \
     EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles-dir" "$SKIT" --apparmor-add 2>&1)"; rc390_ref=$?
-if (( ! EGL704_RUST_SETUP )); then
-[[ "$rc390_ref" == 1 \
-    && "$o390_ref" == *"(/sys/kernel/security/apparmor/profiles unreadable by this user"* \
-    && "$o390_ref" != *"$aa22/profiles-dir"* ]] \
-    && a22 pass || a22 fail "EGL-390 unknown-listing refuse names the resolved kernel path, never the fixture (rc=$rc390_ref, out: $o390_ref)"
-else
-    skip "static-engine-bash-source" "EGL-390 fake-root unknown-listing leg drives the frozen Bash id -u seam; the Rust resolver is pinned by egl-cli setup unit tests"
-fi
 # Root account preamble: same rule (the hint is driven by the listing read).
 o390_pctl="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_APPARMOR_PROFILES \
     PATH="$aa390:$aa22/bin:$PATH" \
@@ -7586,14 +6497,6 @@ o390_pneg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 # PROFILES warning is the one it must add.
 o390_pctls="$(printf '%s\n' "$o390_pctl" | strip_egl491_warnings)"
 o390_pnegs="$(printf '%s\n' "$o390_pneg" | strip_egl491_warnings)"
-if (( ! EGL704_RUST_SETUP )); then
-[[ "$rc390_pneg" == "$rc390_pctl" && "$o390_pnegs" == "$o390_pctls" \
-    && "$o390_pneg" == *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
-    && "$o390_pctl" != *"EGRESSLOCK_APPARMOR_PROFILES is set but ignored"* ]] \
-    && a22 pass || a22 fail "EGL-390 profiles hook does not steer a root account preamble (rc=$rc390_pneg, out: $o390_pneg)"
-else
-    skip "static-engine-bash-source" "EGL-390 fake-root account preamble drives the frozen Bash id -u seam; the Rust preamble is pinned by egl-cli setup unit tests"
-fi
 # Test mode honors the fixture on the preamble (positive control).
 o390_ppos="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     PATH="$aa390:$aa22/bin:$PATH" EGRESSLOCK_SHARE="$aa22/share" \
@@ -8429,11 +7332,6 @@ section_end arc14
 section_begin arc20 "EGL-20 parser-reality fixes"
 a20() { assert "$@"; }
 
-# 0. EGL-56: the double-flag invocation must not exist in the source.
-grep -q -- '-p --preprocess' "$SKIT" \
-    && a20 fail "pasta_rule_loaded still passes both -p and --preprocess (AppArmor 5: Too many actions)" \
-    || a20 pass
-
 # 1. EGL-26-D1: a preamble comment containing `{` must not capture the
 #    patch, and the marked include must land BEFORE the closing `}` of
 #    the pasta body (after the body rule), not after the opening `{`.
@@ -9009,7 +7907,7 @@ rm -f "$e203fix"
 #    context), and the doctor's recommended remedy must agree — the
 #    alias execs the engine verb, which reports up-to-date and builds
 #    nothing.
-printf 'FROM docker.io/library/debian:13-slim@sha256:%064d\n' 0 > "$e203share/gateway/Containerfile"
+printf 'FROM example/base:pin@sha256:%064d\n' 0 > "$e203share/gateway/Containerfile"
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_recent" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_SHARE="$e203share" \
@@ -9027,7 +7925,7 @@ e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
 # 2b. Pin moved in the NEIGHBOR (the canonical pin source): the stale
 #     row still fires with both sides named and the account-shell
 #     rebuild pointer; still advisory (rc 0).
-printf 'FROM docker.io/library/debian:13-slim@sha256:%064d\n' 0 > "$e38p/gateway/Containerfile"
+printf 'FROM example/base:pin@sha256:%064d\n' 0 > "$e38p/gateway/Containerfile"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
     $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
@@ -11520,17 +10418,21 @@ o="$("$SKIT" help import 2>/dev/null)"
     && e581 pass || e581 fail "help import synopsis is positional (got: $(head -n1 <<<"$o"))"
 
 # 9. Emitted next-step producers teach the positional form (the installed
-#    kit and both packaging channels). The files are absent on an
-#    extracted kit, so skip with a named cause there.
+#    kit and both packaging channels). On an extracted kit the producers
+#    are absent: book a named skip instead of a vacuous pass.
+e581_missing=""
 for e581_f in install-kit.sh packaging/build-deb.sh packaging/build-tarball.sh; do
-    [[ -f "$TREE_ROOT/$e581_f" ]] || continue
-    if grep -qF 'egresslock-setup init ACCT --init-conf --enable' "$TREE_ROOT/$e581_f" \
+    [[ -f "$TREE_ROOT/$e581_f" ]] || { e581_missing+=" $e581_f"; continue; }
+    if grep -qF 'egresslock-setup init ACCOUNT --init-conf --enable' "$TREE_ROOT/$e581_f" \
        && ! grep -qF 'egresslock-setup init --account' "$TREE_ROOT/$e581_f"; then
         e581 pass
     else
         e581 fail "$e581_f next step is not the positional form"
     fi
 done
+if [[ -n "$e581_missing" ]]; then
+    skip "extracted-kit" "egl581 leg 9 next-step producers absent on an extracted kit:$e581_missing"
+fi
 
 section_end egl581
 
@@ -11632,19 +10534,6 @@ e491_aerr="$(cat "$e491d/acct-hook.err")"
 e491_actlerr="$(cat "$e491d/acct-ctl.err")"
 e491_aerrs="$(printf '%s\n' "$e491_aerr" | strip_egl491_warnings)"
 e491_actls="$(printf '%s\n' "$e491_actlerr" | strip_egl491_warnings)"
-if (( ! EGL704_RUST_SETUP )); then
-[[ "$e491_arc" == "$e491_actl_rc" && "$e491_aout" == "$e491_actl" \
-    && "$e491_aout" == *"conf parse:"* \
-    && "$e491_aerrs" == "$e491_actls" \
-    && "$(e491_count "$e491_aerr" EGRESSLOCK_ACCOUNT_HOME)" == 1 \
-    && "$e491_aerr" == *"egresslock-setup: WARNING - EGRESSLOCK_ACCOUNT_HOME $e491_hsent"* \
-    && "$e491_actlerr" != *"EGRESSLOCK_ACCOUNT_HOME is set but ignored"* \
-    && "$e491_aout$e491_aerr" != *"$e491d/decoyhome"* \
-    && -e "$e491d/decoyhome/.config/egresslock/e491-keep" ]] \
-    && e491 pass || e491 fail "setup account doctor: ACCOUNT_HOME warns once, decoy home never read (control rc=$e491_actl_rc, rc=$e491_arc, out: $e491_aout, err: $e491_aerr)"
-else
-    skip "static-engine-bash-source" "EGL-491 fake-root account doctor drives the frozen Bash id -u/getent seam; the Rust applet reads the kernel euid and its passwd branch is pinned by egl-sys/egl-cli unit tests"
-fi
 
 # 3. D4 on all three kit scripts: a flag set to `true`, `0`, or empty
 #    warns once with the unchanged stdout/rc and never echoes the value.
@@ -11959,14 +10848,128 @@ e491_sout="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e491d/hoo
 
 section_end egl491
 
+# --- EGL-738: battery refuses a test tree under /tmp -------------------
+# egl391 L15c mounts a private tmpfs over /tmp inside its `unshare -rm`
+# namespace, so a tree that lives under /tmp is hidden mid-run and the
+# leg reds `egresslock: No such file or directory` for an environment
+# reason (EGL-568's false red). The shipped run.sh must refuse before
+# harness discovery, naming the tree and the remedy.
+#
+# Stub tree: the shipped run.sh + lib.sh beside one green marker harness.
+# A regressed preflight runs it (rc 0, marker) instead of refusing.
+section_begin egl738 "EGL-738 tree-under-/tmp refusal"
+e738() { assert "$@"; }
+# The fixture base must sit outside /tmp: the physical-leg probe puts an
+# outside symlink in it, and a /tmp base would make that link's logical
+# path match first.
+e738base="$(mktemp -d /var/tmp/egl738-base.XXXXXX)"
+mkdir -p "$e738base"
+e738_msg2='run.sh: egl391 L15c mounts a private tmpfs over /tmp, so a tree there disappears; move the checkout/worktree under /var/tmp or /workspace and re-run'
+
+e738_mktree() { # <dir>
+    mkdir -p "$1/tests"
+    cp "$TREE_ROOT/tests/run.sh" "$TREE_ROOT/tests/lib.sh" "$1/tests/"
+    cat > "$1/tests/test-stub.sh" <<'EOF'
+#!/usr/bin/env bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+section_begin e738stub "EGL-738 stub tree"
+echo "EGL738-STUB-RAN"
+assert pass
+section_end e738stub
+results_emit e738stub
+results_total
+EOF
+    chmod +x "$1/tests/test-stub.sh"
+}
+
+# Probe 1 — a tree physically under /tmp is refused: rc 2, exactly the two
+# D5 stderr lines with the offending path, and the stub never runs.
+e738_phys="/tmp/egl738-phys.$$"
+rm -rf "$e738_phys"
+e738_mktree "$e738_phys"
+e738rc=0
+bash "$e738_phys/tests/run.sh" --serial >"$e738base/p1.out" 2>"$e738base/p1.err" || e738rc=$?
+e738ok=1
+[[ "$e738rc" == 2 ]] || e738ok=0
+[[ ! -s "$e738base/p1.out" ]] || e738ok=0
+mapfile -t e738lines < "$e738base/p1.err"
+[[ "${#e738lines[@]}" == 2 ]] || e738ok=0
+[[ "${e738lines[0]:-}" == "run.sh: FAIL the test tree resolves under /tmp: $e738_phys (EGL-738)" ]] || e738ok=0
+[[ "${e738lines[1]:-}" == "$e738_msg2" ]] || e738ok=0
+(( e738ok )) && e738 pass || e738 fail "physical /tmp tree is refused with the two named lines (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p1.err" 2>/dev/null))"
+
+# Probe 2 — a /tmp symlink to a tree elsewhere fails the logical leg: the
+# /tmp spelling would ride into TREE_ROOT even though the bytes live in
+# /var/tmp.
+e738_elsewhere="$e738base/elsewhere"
+e738_mktree "$e738_elsewhere"
+e738_link="/tmp/egl738-link.$$"
+rm -rf "$e738_link"
+ln -s "$e738_elsewhere" "$e738_link"
+e738rc=0
+bash "$e738_link/tests/run.sh" --serial >"$e738base/p2.out" 2>"$e738base/p2.err" || e738rc=$?
+e738ok=1
+[[ "$e738rc" == 2 ]] || e738ok=0
+[[ ! -s "$e738base/p2.out" ]] || e738ok=0
+mapfile -t e738lines < "$e738base/p2.err"
+[[ "${#e738lines[@]}" == 2 ]] || e738ok=0
+[[ "${e738lines[0]:-}" == "run.sh: FAIL the test tree resolves under /tmp: $e738_link (EGL-738)" ]] || e738ok=0
+[[ "${e738lines[1]:-}" == "$e738_msg2" ]] || e738ok=0
+(( e738ok )) && e738 pass || e738 fail "/tmp symlink to an outside tree fails the logical leg (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p2.err" 2>/dev/null))"
+
+# Probe 3 — an outside symlink to a physical /tmp tree fails the physical
+# leg and reports the resolved path.
+e738_phys2="/tmp/egl738-phys2.$$"
+rm -rf "$e738_phys2"
+e738_mktree "$e738_phys2"
+e738_outside="$e738base/outside"
+rm -rf "$e738_outside"
+ln -s "$e738_phys2" "$e738_outside"
+e738rc=0
+bash "$e738_outside/tests/run.sh" --serial >"$e738base/p3.out" 2>"$e738base/p3.err" || e738rc=$?
+e738ok=1
+[[ "$e738rc" == 2 ]] || e738ok=0
+[[ ! -s "$e738base/p3.out" ]] || e738ok=0
+mapfile -t e738lines < "$e738base/p3.err"
+[[ "${#e738lines[@]}" == 2 ]] || e738ok=0
+[[ "${e738lines[0]:-}" == "run.sh: FAIL the test tree resolves under /tmp: $e738_phys2 (EGL-738)" ]] || e738ok=0
+[[ "${e738lines[1]:-}" == "$e738_msg2" ]] || e738ok=0
+(( e738ok )) && e738 pass || e738 fail "outside symlink to a physical /tmp tree fails the physical leg (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p3.err" 2>/dev/null))"
+
+# Probe 4 — a tree under /var/tmp passes the preflight and runs the stub.
+e738_good="$(mktemp -d /var/tmp/egl738.XXXXXX)"
+e738_mktree "$e738_good"
+e738rc=0
+( cd "$e738_good" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e738base/p4.out" 2>"$e738base/p4.err" || e738rc=$?
+e738ok=1
+[[ "$e738rc" == 0 ]] || e738ok=0
+grep -qxF 'EGL738-STUB-RAN' "$e738base/p4.out" || e738ok=0
+[[ ! -s "$e738base/p4.err" ]] || e738ok=0
+(( e738ok )) && e738 pass || e738 fail "/var/tmp tree passes the preflight and runs the stub (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p4.err" 2>/dev/null))"
+rm -rf "$e738_good"
+
+# Probe 5 — --help still wins from a /tmp tree (flag parsing precedes the
+# tree preflight), matching the EGL-86 root gate's order.
+e738rc=0
+e738out="$(bash "$e738_phys/tests/run.sh" --help 2>"$e738base/p5.err")" || e738rc=$?
+e738ok=1
+[[ "$e738rc" == 0 ]] || e738ok=0
+grep -qxF 'Usage: bash tests/run.sh [options]' <<<"$e738out" || e738ok=0
+[[ ! -s "$e738base/p5.err" ]] || e738ok=0
+(( e738ok )) && e738 pass || e738 fail "--help from a /tmp tree exits 0 with usage (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p5.err" 2>/dev/null))"
+rm -rf "$e738_phys" "$e738_phys2" "$e738_link" "$e738_outside" "$e738_elsewhere"
+rm -rf "$e738base"
+section_end egl738
+
 # --- EGL-558: battery closing block (subtotal rows + BATTERY TOTAL) -----
 # Scratch tree: a copied tests/run.sh beside stub test-*.sh harnesses.
 # run.sh takes tests_dir from BASH_SOURCE (tests/run.sh:77), and --serial
 # skips the engine selection/weights machinery, so each probe is ~1s.
 section_begin egl558 "EGL-558 battery closing block"
 e558() { assert "$@"; }
-e558d="$STATE/egl558"
-rm -rf "$e558d"
+# EGL-738: the scratch tree must sit outside /tmp — the shipped run.sh now
+# refuses a /tmp tree, and this tree is what the probes execute.
+e558d="$(mktemp -d /var/tmp/egl558.XXXXXX)"
 mkdir -p "$e558d/tests"
 cp "$TREE_ROOT/tests/run.sh" "$TREE_ROOT/tests/lib.sh" "$e558d/tests/"
 
@@ -12180,6 +11183,13 @@ grep -qxF 'BATTERY TOTAL: 7 passed, 0 failed, 1 skipped (tree: no-git)' "$e558d/
 
 # Real-run anchor: a single-harness run on the shipped tree keeps today's
 # tail — a harness TOTAL, the skip/coverage trailer, done; no battery line.
+# EGL-738: the battery refuses a tree that resolves under /tmp, so a direct
+# kit run from such a tree keeps this env pin green with a named skip.
+e558_tr_phys="$(cd "$TREE_ROOT" && pwd -P)"
+if [[ "$TREE_ROOT" == /tmp || "$TREE_ROOT" == /tmp/* \
+      || "$e558_tr_phys" == /tmp || "$e558_tr_phys" == /tmp/* ]]; then
+    skip "tree-under-tmp" "EGL-558 real-run anchor skipped: the test tree resolves under /tmp and the battery refuses it (EGL-738)"
+else
 e558rc=0
 bash "$TREE_ROOT/tests/run.sh" --harness docs >"$e558d/docs.out" 2>"$e558d/docs.err" || e558rc=$?
 e558ok=1
@@ -12188,7 +11198,9 @@ grep -q '^RESULTS TOTAL: ' "$e558d/docs.out" || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/docs.out" && e558ok=0
 grep -q '^run.sh: subtotal — ' "$e558d/docs.out" && e558ok=0
 (( e558ok )) && e558 pass || e558 fail "real --harness docs tail has no battery line (rc=$e558rc, tail: $(tail -n 3 "$e558d/docs.out" 2>/dev/null | tr '\n' '|'))"
+fi
 
+rm -rf "$e558d"
 section_end egl558
 
 # --- EGL-704: out-of-git public snapshot proof -------------------------
@@ -12298,6 +11310,7 @@ results_emit egl287
 results_emit egl200
 results_emit egl581
 results_emit egl491
+results_emit egl738
 results_emit egl558
 results_emit egl704
 # EGL-352: unconditional tail check — a leak books a fail-only counted

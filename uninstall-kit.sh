@@ -10,10 +10,13 @@
 # What it does:
 #   1. Stops/disables egresslock-verify@ACCOUNT.timer for each
 #      --account.
-#   2. Removes the instanced unit templates and the installed kit from
-#      --prefix (egresslock, egresslock-start, egresslock-verify,
-#      egresslock-setup, gateway/, apparmor/, examples/, docs/, VERSION)
-#      and this prefix's PATH wrappers, then daemon-reloads.
+#   2. Removes the installed kit from --prefix (egresslock,
+#      egresslock-start, egresslock-verify, egresslock-setup, gateway/,
+#      apparmor/, examples/, docs/, README.md, SECURITY.md, LICENSE,
+#      VERSION) and this prefix's PATH wrappers, then daemon-reloads.
+#      The host-wide instanced verify unit templates are removed only
+#      when --prefix is the kit being removed or is absent; a foreign
+#      non-kit --prefix keeps them and names them.
 #
 # What it deliberately does NOT touch (account-owned):
 #   - ~/.config/egresslock/ (conf, allowlist) — operator
@@ -68,6 +71,9 @@
 #     the REAL kit markers — egresslock (executable), egresslock-verify,
 #     VERSION, and gateway/Containerfile — anything else is warned and
 #     kept (a lone VERSION or egresslock file is not a kit)
+#   - the host-global instanced verify unit templates are removed only
+#     when --prefix is the kit being removed or is absent; a foreign
+#     non-kit prefix keeps them (they are not prefix-scoped)
 #   - account data (conf, allowlist) is preserved by default;
 #     only --purge-account-data removes it
 #   - Podman state (anchors/gateways/networks/images) is never touched;
@@ -508,7 +514,7 @@ if [[ "$prefix_kind" != foreign ]]; then
     else
         echo "uninstall-kit: WARNING - systemd did not confirm the unit-file reload; the verify timer templates were removed, but a running systemd may still have them loaded." >&2
         echo "  An enabled verify timer may still be active; when systemd is available, run: systemctl daemon-reload" >&2
-        echo "  If a verify timer is still active, stop it: systemctl disable --now egresslock-verify@ACCT.timer" >&2
+        echo "  If a verify timer is still active, stop it: systemctl disable --now egresslock-verify@ACCOUNT.timer" >&2
     fi
 fi
 

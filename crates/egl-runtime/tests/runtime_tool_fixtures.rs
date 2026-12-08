@@ -3,9 +3,10 @@
 //! fixtures (EGL-709)").
 //!
 //! `include_str!` keeps the suite CWD-independent and buildable in the
-//! git-less `egresslock_public` snapshot. The corpus is
-//! `provisional-synthetic` until the tracked VM-capture follow-up
-//! replaces it with `captured-vm` transcripts.
+//! git-less `egresslock_public` snapshot. The corpus is a verbatim
+//! scrubbed Debian 13 `captured-vm` session, refreshed only through
+//! `vm-capture-fixtures.sh` (EGL-752); the `provisional-synthetic` token
+//! is retired for this corpus.
 
 use egl_model::advisory::parse_podman_semver;
 use egl_runtime::conntrack::parse_conntrack_tcp_row;
@@ -88,14 +89,10 @@ fn assert_manifest(manifest: &str, fixtures: &[(&str, &'static str)], tool: &str
     }
     for row in &rows {
         assert_eq!(row.tool, tool, "wrong tool for {}", row.file);
-        assert!(
-            matches!(
-                row.provenance.as_str(),
-                "captured-vm" | "provisional-synthetic"
-            ),
-            "provenance outside the closed vocabulary for {}: {:?}",
-            row.file,
-            row.provenance
+        assert_eq!(
+            row.provenance, "captured-vm",
+            "provenance must be captured-vm for {}",
+            row.file
         );
         assert!(
             !row.tool_version.is_empty(),
@@ -138,15 +135,6 @@ fn manifests_cover_every_state_and_fixture_file() {
     assert_manifest(CONNTRACK_MANIFEST, CONNTRACK_FIXTURES, "conntrack");
 }
 
-fn is_tcp_row(line: &str) -> bool {
-    let toks: Vec<&str> = line.split_ascii_whitespace().collect();
-    match toks.first().copied() {
-        Some("tcp") => true,
-        Some("ipv4") => toks.get(1) == Some(&"2") && toks.get(2) == Some(&"tcp"),
-        _ => false,
-    }
-}
-
 #[test]
 fn cold_state_parses_an_unattached_network() {
     let network = parse_podman_network_inspect(fixture_text(PODMAN_FIXTURES, "cold/inspect.json"));
@@ -157,11 +145,16 @@ fn cold_state_parses_an_unattached_network() {
     assert_eq!(network.subnets[0].subnet, "10.199.85.0/24");
     assert_eq!(network.subnets[0].gateway.as_deref(), Some("10.199.85.1"));
 
-    assert!(
-        parse_podman_semver(fixture_text(PODMAN_FIXTURES, "cold/version.txt")).is_some(),
-        "a real `podman --version` capture must parse"
+    assert_eq!(
+        parse_podman_semver(fixture_text(PODMAN_FIXTURES, "cold/version.txt")),
+        Some((5, 4, 2)),
+        "the cold capture pins the parsed podman version"
     );
-    assert!(conntrack_rows(fixture_text(CONNTRACK_FIXTURES, "cold/list.txt")).is_empty());
+    assert_eq!(
+        conntrack_rows(fixture_text(CONNTRACK_FIXTURES, "cold/list.txt")).len(),
+        0,
+        "the cold capture has no TCP rows"
+    );
 }
 
 #[test]
@@ -177,18 +170,26 @@ fn active_state_does_not_count_nested_container_subnets() {
         network.subnets
     );
     assert_eq!(network.subnets[0].subnet, "10.199.85.0/24");
-    assert!(
-        parse_podman_semver(fixture_text(PODMAN_FIXTURES, "active/version.txt")).is_some(),
-        "a real `podman --version` capture must parse"
+    assert_eq!(
+        parse_podman_semver(fixture_text(PODMAN_FIXTURES, "active/version.txt")),
+        Some((5, 4, 2)),
+        "the active capture pins the parsed podman version"
     );
 
     let active_raw = fixture_text(CONNTRACK_FIXTURES, "active/list.txt");
-    let tcp_lines = active_raw.lines().filter(|line| is_tcp_row(line)).count();
-    assert!(tcp_lines > 0, "the active capture must contain TCP rows");
     assert_eq!(
         conntrack_rows(active_raw).len(),
-        tcp_lines,
-        "every captured TCP row must parse; the UDP row is not a TCP row"
+        3,
+        "the active capture has exactly three generated TCP rows"
+    );
+    assert_eq!(
+        conntrack_rows(active_raw),
+        vec![
+            ("127.0.0.1".to_owned(), "127.0.0.1".to_owned(), 57472, 38231),
+            ("127.0.0.1".to_owned(), "127.0.0.1".to_owned(), 57458, 38231),
+            ("127.0.0.1".to_owned(), "127.0.0.1".to_owned(), 57448, 38231),
+        ],
+        "every captured TCP tuple parses verbatim, ordered by the transcript"
     );
 }
 
@@ -201,14 +202,24 @@ fn degraded_state_parses_drift_and_rejects_malformed_rows() {
     assert!(network.ipv6_any_true);
     assert_eq!(network.subnets.len(), 2, "multi-subnet drift is kept");
 
-    assert!(
-        parse_podman_semver(fixture_text(PODMAN_FIXTURES, "degraded/version.txt")).is_some(),
-        "a real `podman --version` capture must parse"
+    assert_eq!(
+        parse_podman_semver(fixture_text(PODMAN_FIXTURES, "degraded/version.txt")),
+        Some((5, 4, 2)),
+        "the degraded capture pins the parsed podman version"
     );
 
     let degraded_raw = fixture_text(CONNTRACK_FIXTURES, "degraded/list.txt");
-    assert!(
-        conntrack_rows(degraded_raw).is_empty(),
-        "a UDP listing has no TCP rows; the malformed and wrong-family rows are rejected"
+    assert_eq!(
+        degraded_raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        2,
+        "the degraded capture is two real UDP rows"
+    );
+    assert_eq!(
+        conntrack_rows(degraded_raw).len(),
+        0,
+        "a UDP listing has no TCP rows: every wrong-family row is rejected"
     );
 }

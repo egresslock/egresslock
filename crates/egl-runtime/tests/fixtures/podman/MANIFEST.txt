@@ -1,8 +1,9 @@
-# EGL-712 multi-state podman fixtures — provisional-synthetic until the VM capture refresh.
+# EGL-712 multi-state podman fixtures — captured by capture-tool-fixtures.sh.
 # columns: file	tool	state	provenance	tool_version	distro	captured_date
-cold/inspect.json	podman	cold	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
-cold/version.txt	podman	cold	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
-active/inspect.json	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
-active/version.txt	podman	active	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
-degraded/inspect.json	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
-degraded/version.txt	podman	degraded	provisional-synthetic	5.4.2	Debian 13 (trixie)	2026-12-04
+active/inspect.json	podman	active	captured-vm	5.4.2	debian 13	2026-12-08
+active/version.txt	podman	active	captured-vm	5.4.2	debian 13	2026-12-08
+cold/inspect.json	podman	cold	captured-vm	5.4.2	debian 13	2026-12-08
+cold/version.txt	podman	cold	captured-vm	5.4.2	debian 13	2026-12-08
+degraded/inspect.json	podman	degraded	captured-vm	5.4.2	debian 13	2026-12-08
+degraded/version.txt	podman	degraded	captured-vm	5.4.2	debian 13	2026-12-08
+# note: podman legs run as the policy account (EGL712_PODMAN_ACCOUNT), the rootless production shape.

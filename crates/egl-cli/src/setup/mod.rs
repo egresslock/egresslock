@@ -225,9 +225,14 @@ pub(crate) fn acquire_writer_lock(
 /// created components are pinned to `0700` on their own descriptor and
 /// `fchown`ed to the account when root acts for another account (R3).
 ///
+/// Public for the EGL-729 root-venue integration test
+/// (`crates/egl-cli/tests/root_venue.rs`), which must exercise the real
+/// `euid 0` confdir writer against a real `/etc/passwd` account rather
+/// than a synthetic-uid fixture.
+///
 /// # Errors
 /// [`io::Error`] naming the refused/failed component.
-pub(crate) fn ensure_account_confdir_0700(ctx: &SetupContext) -> io::Result<()> {
+pub fn ensure_account_confdir_0700(ctx: &SetupContext) -> io::Result<()> {
     ensure_account_confdir_0700_for_euid(ctx, effective_uid())
 }
 

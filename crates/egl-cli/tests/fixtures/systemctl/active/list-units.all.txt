@@ -1,1 +1,2 @@
-egresslock-verify@egltest.timer loaded active waiting egresslock verify timer
+  egresslock-verify@egltest.service loaded inactive dead    Verify network policy for egltest (drift signal, not auto-fix)
+  egresslock-verify@egltest.timer   loaded active   waiting Periodic network policy verification for egltest (drift signal)

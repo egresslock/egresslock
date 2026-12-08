@@ -88,9 +88,10 @@ again before step 5 passes.
 
    This is the same recovery command a failed `disallow --direct` prints. It
    reads the rebuilt firewall rules, ends the connections on `<port>` the
-   policy no longer allows — including any earlier address the rule held
-   after a DNS change — keeps the connections the policy still allows, and
-   prints success only after a fresh check finds none left. It is safe to
+   policy no longer allows, for the connections this run could observe —
+   including any earlier address the rule held after a DNS change — keeps
+   the connections the policy still allows, and prints success only after a
+   fresh check finds none left. It is safe to
    run again: if it reports leftovers, run it again.
 
    If that command cannot run (for example the profile's firewall rules
