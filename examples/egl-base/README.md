@@ -95,7 +95,7 @@ workload containers, not to the build).
 
 ## After a kit upgrade
 
-Re-run the helper as the account. If this release moved the Debian
+Re-run the helper as the account. If the upgrade moved the Debian
 base, it reports stale and rebuilds; if the release recorded a
 security rebuild floor for a same-pin package refresh, the helper
 rebuilds with `--no-cache` even though the pin did not move. If the

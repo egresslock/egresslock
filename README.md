@@ -87,14 +87,17 @@ normative security claims and their limits).
    * **systemd**
    * which permits unprivileged user, network, and mount namespace creation
    * up-to-date with security patches
-   * **Rust 1.85+ with the matching `musl` target** to build the
-     `.deb` from source (zero external crates, so the build is offline
-     and `--locked`) ([install requirements](docs/setup/install.md#requirements))
+   * **Rust 1.85+ with the matching `musl` target** only if you build
+     the `.deb` from source (zero external crates, so the build is
+     offline and `--locked`); the prebuilt `.deb` and tarball need
+     neither ([install requirements](docs/setup/install.md#requirements))
 
 ### One-step install
 
-One-step install in a paste-able block (idempotent). If you prefer one step at a time:
-[Install the kit](docs/setup/install.md).
+One-step install in a paste-able block (idempotent) when the release
+page lists a prebuilt `.deb` for your architecture: download and verify
+it, install it, then set up the account. If you prefer one step at a
+time: [Install the kit](docs/setup/install.md).
 
 ```sh
 # your own user — sudo elevates where marked
@@ -110,17 +113,14 @@ ACCOUNT=egl-runner
 id "$ACCOUNT" >/dev/null 2>&1 || sudo adduser --disabled-password \
     --gecos "egresslock runner" "$ACCOUNT"
 
-# --- clone and build the kit from source (no root needed to build) -----
-# v0.14.0 ships as a source build — no prebuilt release assets yet
-VERSION=0.14.0
-ARCH=$(dpkg --print-architecture)
-rustup target add "$(uname -m)-unknown-linux-musl"   # once
-[ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
-cd ~/egresslock
-git pull
-rm -f ./packaging/egresslock_*.deb
-./packaging/build-deb.sh
-sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
+# --- get the kit: download and verify (no root needed) ------------------
+# save egresslock_<VERSION>_<ARCH>.deb and SHA256SUMS from
+# https://github.com/egresslock/egresslock/releases/latest in this directory
+ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
+grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
+
+# --- install the package (root) -----------------------------------------
+sudo dpkg -i egresslock_*_"${ARCH}".deb
 
 # --- apply the AppArmor pasta policy only if needed (root) --------------
 sudo egresslock-setup apparmor check | grep Summary
@@ -136,10 +136,13 @@ sudo -iu "$ACCOUNT" -- egresslock ensure main
 sudo -iu "$ACCOUNT" -- /usr/share/egresslock/examples/egl-base/build-egl-base
 ```
 
-The source build needs Rust 1.85+ with the matching `musl` target and
-`dpkg-deb` (any Debian with dpkg >= 1.19); the workspace has zero
-external crates, so the build is offline and `--locked`. Details:
-[install step 1](docs/setup/install.md#1-get-the-kit).
+The prebuilt `.deb` needs no Rust toolchain. If the release page lists
+no prebuilt `.deb` for your architecture, build it from source — and
+the tarball is the other prebuilt channel (multi-arch, prefix install):
+[install step 1](docs/setup/install.md#1-get-the-kit) covers the
+download and verify, [step 2](docs/setup/install.md#2-install-the-package)
+the install, with the source and tarball variants collapsed where they
+differ.
 
 <details><summary>Expected output (the lines that matter):</summary>
 

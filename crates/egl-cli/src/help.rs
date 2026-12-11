@@ -669,7 +669,9 @@ Which check answers which question — four commands, four layers:
     egresslock verify PROFILE            profile runtime (fail-closed)
 "#;
 
-/// The frozen `help env` page, byte-exact.
+/// The `help env` page. Byte-exact with the frozen page except the
+/// `EGRESSLOCK_LOCK_WAIT` entry's one-year clamp (EGL-741 F5, EGL-756
+/// D2), which the oracle test aligns via the entry anchor below.
 const TOPIC_ENV: &str = r#"Environment overrides:
   NFT_BIN                absolute path to nft (default: $PATH first, then
                           /usr/sbin/nft)
@@ -690,7 +692,8 @@ const TOPIC_ENV: &str = r#"Environment overrides:
   EGRESSLOCK_LOCK_WAIT   seconds to wait for the account lock before a
                           writer gives up (fail closed; default 30;
                           `verify` waits 5 and then proceeds without
-                          it; 0 = don't wait)
+                          it; 0 = don't wait; values above one year are
+                          clamped to one year)
   EGRESSLOCK_GW_CLEANUP_GRACE
                           seconds an unreferenced gateway config file or
                           private stage directory is kept before a later
@@ -854,6 +857,47 @@ mod tests {
         )
     }
 
+    /// The anchor for the one recorded `help env` divergence (EGL-741
+    /// F5 / EGL-756 D2): the frozen `v0.13.0-bash-final` tag predates
+    /// the `EGRESSLOCK_LOCK_WAIT` one-year clamp, and the tag is
+    /// immutable. When both pages carry the variable's entry,
+    /// [`align_env_lock_wait_entry`] swaps the frozen entry for the
+    /// port's entry; the wording stays owned by the `TOPIC_ENV` unit
+    /// pin and is never duplicated here.
+    const ENV_LOCK_WAIT_ANCHOR: &str = "EGRESSLOCK_LOCK_WAIT";
+
+    /// Return the `EGRESSLOCK_LOCK_WAIT` entry — its variable line plus
+    /// the indented continuation lines — or `None` when the anchor is
+    /// absent.
+    fn env_lock_wait_entry(page: &str) -> Option<&str> {
+        let anchor = page.find(ENV_LOCK_WAIT_ANCHOR)?;
+        let start = page[..anchor].rfind('\n').map_or(0, |i| i + 1);
+        let mut offset = start;
+        for line in page[start..].split_inclusive('\n') {
+            let body = line.trim_end_matches('\n');
+            if offset > start && body.starts_with("  ") && !body.starts_with("   ") {
+                return Some(&page[start..offset]);
+            }
+            offset += line.len();
+        }
+        Some(&page[start..])
+    }
+
+    /// Align the frozen `EGRESSLOCK_LOCK_WAIT` entry to the port's
+    /// entry. Only the first entry on each side is replaced, and only
+    /// while both pages carry it; any other input is returned
+    /// unchanged, so a missing anchor (on either side) falls back to
+    /// the raw byte comparison and reds — fail-closed both ways.
+    fn align_env_lock_wait_entry(frozen: &str, port: &str) -> String {
+        let Some(port_entry) = env_lock_wait_entry(port) else {
+            return frozen.to_owned();
+        };
+        let Some(frozen_entry) = env_lock_wait_entry(frozen) else {
+            return frozen.to_owned();
+        };
+        frozen.replacen(frozen_entry, port_entry, 1)
+    }
+
     #[test]
     fn no_topic_prints_the_full_usage() {
         let (code, stdout, stderr) = run(&[]);
@@ -916,6 +960,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_env_lock_wait_alignment_is_entry_scoped_and_fail_closed() {
+        let frozen = "head\n  EGRESSLOCK_LOCK_WAIT   old\n                          tail)\n  EGRESSLOCK_GW_CLEANUP_GRACE\n                          next\n";
+        let port = "head\n  EGRESSLOCK_LOCK_WAIT   new\n                          tail; clamp)\n  EGRESSLOCK_GW_CLEANUP_GRACE\n                          next\n";
+        assert_eq!(align_env_lock_wait_entry(frozen, port), port);
+
+        // A missing anchor on either side leaves the frozen bytes
+        // untouched, so the raw comparison still reds instead of
+        // silently passing.
+        assert_eq!(
+            align_env_lock_wait_entry(frozen, "head\n  EGRESSLOCK_GW_CLEANUP_GRACE\n"),
+            frozen
+        );
+        assert_eq!(
+            align_env_lock_wait_entry("head\n  EGRESSLOCK_GW_CLEANUP_GRACE\n", port),
+            "head\n  EGRESSLOCK_GW_CLEANUP_GRACE\n"
+        );
+
+        // Only the first entry moves; a second one stays frozen and
+        // therefore still compares.
+        assert_eq!(
+            align_env_lock_wait_entry(&format!("{frozen}{frozen}"), &format!("{port}{port}")),
+            format!("{port}{frozen}")
+        );
+    }
+
     /// EGL-704 D1: every help page is asserted standalone — present,
     /// non-empty, a newline-terminated `egresslock <topic>` synopsis
     /// block with no tabs and no process IDs — so `cargo test` is
@@ -923,7 +993,8 @@ mod tests {
     /// `EGRESSLOCK_BASH_ORACLE_DIR` points at an extracted
     /// `v0.13.0-bash-final`, the same pages are additionally pinned
     /// byte-for-byte against the frozen `./egresslock` oracle (the
-    /// EGL-674 pattern, now opt-in).
+    /// EGL-674 pattern, now opt-in), except the one recorded `env`
+    /// entry the alignment helper owns.
     #[test]
     fn help_pages_are_well_formed_and_optionally_match_the_frozen_engine() {
         let topics: Vec<&str> = usage::ENGINE_COMMANDS
@@ -952,6 +1023,17 @@ mod tests {
         }
         assert!(TOPIC_ENV_TEST.starts_with("Test-harness overrides"));
         assert!(TOPIC_ENV_TEST.ends_with('\n'));
+        // EGL-741 F5 / EGL-756 D2: the port's `help env` carries the
+        // one-year clamp; the pre-clamp tail must not survive.
+        let env_flat = TOPIC_ENV.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            env_flat.contains("values above one year are clamped to one year"),
+            "help env is missing the EGRESSLOCK_LOCK_WAIT one-year clamp"
+        );
+        assert!(
+            !TOPIC_ENV.contains("0 = don't wait)"),
+            "help env still carries the pre-clamp EGRESSLOCK_LOCK_WAIT tail"
+        );
         let mut ours: Vec<u8> = Vec::new();
         usage::full_usage(&mut ours).unwrap();
         let usage_text = String::from_utf8(ours).unwrap();
@@ -982,11 +1064,14 @@ mod tests {
         };
         for topic in topics {
             let out = frozen(topic);
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                topic_page(topic).expect("page exists"),
-                "page bytes for {topic}"
-            );
+            let frozen_page = String::from_utf8_lossy(&out.stdout).into_owned();
+            let ours = topic_page(topic).expect("page exists");
+            let expected = if topic == "env" {
+                align_env_lock_wait_entry(&frozen_page, ours)
+            } else {
+                frozen_page
+            };
+            assert_eq!(expected, ours, "page bytes for {topic}");
         }
         // The hidden two-token pair.
         let out = frozen("env test");

@@ -1936,6 +1936,18 @@ fn lane_pin_signal_fixture(
 
 #[test]
 fn ensure_lane_pin_window_uses_the_in_lane_line() {
+    // The root-venue workspace leg runs every suite as real uid 0; this
+    // signal-window fixture spawns the engine with env_clear(), so the
+    // shipped root guard refuses before the blocking preflight. Named
+    // skip (EGL-729 F5 / R-EGL-729-3) so the driver can prove the guard
+    // ran instead of the test silently vanishing.
+    if egl_sys::process::effective_uid() == 0 {
+        println!(
+            "SKIP root-mock: ensure_lane_pin_window_uses_the_in_lane_line needs a non-root \
+             process"
+        );
+        return;
+    }
     use std::os::unix::process::ExitStatusExt;
 
     // EGL-707 R-EGL-707-2 F2: the in-lane pin variant (the lane's own

@@ -542,6 +542,14 @@ fn run_doctor(kit: &WorkloadKit) -> Output {
 
 #[test]
 fn workload_rows_follow_the_fixture_state() {
+    // The root-venue workspace leg runs every suite as real uid 0; this
+    // fixture spawns the engine with env_clear(), so the shipped root
+    // guard refuses before the podman stub is reached. Named skip
+    // (EGL-729 F5 / R-EGL-729-3) so the driver can prove the guard ran.
+    if egl_sys::process::effective_uid() == 0 {
+        println!("SKIP root-mock: workload_rows_follow_the_fixture_state needs a non-root process");
+        return;
+    }
     // cold: no running containers means no workload advisory row.
     let cold = WorkloadKit::new("workload-cold", &materialize_workload("cold"));
     let out = run_doctor(&cold);

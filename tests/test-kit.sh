@@ -11267,6 +11267,309 @@ else
 fi
 section_end egl704
 
+# --- EGL-759: stale prebuilt engine — rebuild or refuse -----------------
+# Both shipped resolvers must not accept an engine ELF older than the
+# tree: a long-lived checkout keeps one from an older commit, so the
+# battery could measure an engine that does not match HEAD. Stub
+# /var/tmp trees (EGL-738) copy run.sh + lib.sh beside a marker harness;
+# a fake cargo (EGL-703 F2 pattern) logs its invocation and stages a
+# distinguishable "rebuilt" payload, so a rebuild is observable without
+# a real Rust build.
+section_begin egl759 "EGL-759 stale prebuilt engine freshness"
+e759() { assert "$@"; }
+e759root="$(mktemp -d /var/tmp/egl759.XXXXXX)"
+case "$(uname -m)" in
+    x86_64|amd64) e759_triple="x86_64-unknown-linux-musl" ;;
+    aarch64|arm64) e759_triple="aarch64-unknown-linux-musl" ;;
+    *) e759_triple="" ;;
+esac
+if [[ -z "$e759_triple" ]]; then
+    skip "unsupported-host-arch" "EGL-759 stale engine pins need the host static musl triple"
+else
+    e759_fakebin="$e759root/fakebin"
+    mkdir -p "$e759_fakebin"
+    cat > "$e759_fakebin/cargo" <<'EOF'
+#!/usr/bin/env bash
+# Fake cargo: log the call, then stage the rebuilt engine where cargo would.
+set -euo pipefail
+printf '%s\n' "$*" >> "${EGL759_CARGO_LOG:?EGL759_CARGO_LOG}"
+target=""; prev=""
+for arg in "$@"; do
+    [[ "$prev" == "--target" ]] && target="$arg"
+    prev="$arg"
+done
+[[ -n "$target" ]]
+dir="${CARGO_TARGET_DIR:-$PWD/target}"
+mkdir -p "$dir/$target/release"
+printf '#!/bin/sh\necho EGL759-REBUILT\n' > "$dir/$target/release/egresslock"
+chmod 0755 "$dir/$target/release/egresslock"
+EOF
+    chmod 0755 "$e759_fakebin/cargo"
+
+    # A PATH without cargo, for the stale + no-cargo refusal legs.
+    e759_nocargo=""
+    e759_rest="$PATH"
+    while [[ -n "$e759_rest" ]]; do
+        if [[ "$e759_rest" == *:* ]]; then
+            e759_dir="${e759_rest%%:*}"
+            e759_rest="${e759_rest#*:}"
+        else
+            e759_dir="$e759_rest"
+            e759_rest=""
+        fi
+        [[ -n "$e759_dir" && ! -x "$e759_dir/cargo" ]] || continue
+        e759_nocargo+="${e759_nocargo:+:}$e759_dir"
+    done
+
+    e759_mktree() { # <dir>: stub tree with the full release-build input set
+        mkdir -p "$1/tests" "$1/crates/egl-cli/src" "$1/.cargo"
+        cp "$TREE_ROOT/tests/run.sh" "$TREE_ROOT/tests/lib.sh" "$1/tests/"
+        printf '[workspace]\n' > "$1/Cargo.toml"
+        printf '# lock\n' > "$1/Cargo.lock"
+        printf '[build]\n' > "$1/.cargo/config.toml"
+        printf 'fn main() {}\n' > "$1/crates/egl-cli/src/main.rs"
+        cat > "$1/tests/test-stub.sh" <<'EOF'
+#!/usr/bin/env bash
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+section_begin e759stub "EGL-759 stub tree"
+echo "EGL759-STUB-RAN"
+assert pass
+section_end e759stub
+results_emit e759stub
+results_total
+EOF
+        chmod +x "$1/tests/test-stub.sh"
+    }
+    e759_plant() { # <target-dir> <payload>: an executable engine seed
+        mkdir -p "$1/$e759_triple/release"
+        printf '#!/bin/sh\necho %s\n' "$2" > "$1/$e759_triple/release/egresslock"
+        chmod 0755 "$1/$e759_triple/release/egresslock"
+    }
+    e759_binpath() { printf '%s\n' "$1/$e759_triple/release/egresslock"; }
+
+    # Probe 1 — stale ELF + cargo: one cause line, one build, the rebuilt
+    # payload replaces the seed, and the stub harness runs (rc 0).
+    e759d="$e759root/p1"; e759_mktree "$e759d"
+    e759_t="$e759root/p1-target"
+    e759_plant "$e759_t" EGL759-STALE
+    touch -d '2020-01-01 00:00:00' "$(e759_binpath "$e759_t")"
+    touch "$e759d/crates/egl-cli/src/main.rs"
+    e759_log="$e759root/p1.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/run.sh" --serial >"$e759root/p1.out" 2>"$e759root/p1.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p1.out" || e759ok=0
+    grep -qF 'is older than the tree' "$e759root/p1.err" || e759ok=0
+    [[ "$(grep -c . "$e759_log")" == 1 ]] || e759ok=0
+    grep -qF 'EGL759-REBUILT' "$(e759_binpath "$e759_t")" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "stale ELF is rebuilt before the harness runs (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p1.err"))"
+
+    # Probe 2 — fresh ELF: no cause line, no build, the seed is kept.
+    e759d="$e759root/p2"; e759_mktree "$e759d"
+    e759_t="$e759root/p2-target"
+    e759_plant "$e759_t" EGL759-FRESH
+    touch "$(e759_binpath "$e759_t")"
+    e759_log="$e759root/p2.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/run.sh" --serial >"$e759root/p2.out" 2>"$e759root/p2.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p2.out" || e759ok=0
+    ! grep -qF 'is older than the tree' "$e759root/p2.err" || e759ok=0
+    [[ ! -s "$e759_log" ]] || e759ok=0
+    grep -qF 'EGL759-FRESH' "$(e759_binpath "$e759_t")" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "fresh ELF is accepted without a build (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p2.err"))"
+
+    # Probe 3 — an unrelated edit (tests/, docs/, a ticket) is not a build
+    # input: still no cause line and no build (D4 input set).
+    e759d="$e759root/p3"; e759_mktree "$e759d"
+    e759_t="$e759root/p3-target"
+    e759_plant "$e759_t" EGL759-FRESH2
+    touch "$(e759_binpath "$e759_t")"
+    mkdir -p "$e759d/docs" "$e759d/internal_docs/tickets"
+    printf 'page\n' > "$e759d/docs/page.md"
+    printf -- '---\nID: EGL-000\n---\n' > "$e759d/internal_docs/tickets/EGL-000.md"
+    touch "$e759d/tests/test-stub.sh" "$e759d/docs/page.md" "$e759d/internal_docs/tickets/EGL-000.md"
+    e759_log="$e759root/p3.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/run.sh" --serial >"$e759root/p3.out" 2>"$e759root/p3.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p3.out" || e759ok=0
+    ! grep -qF 'is older than the tree' "$e759root/p3.err" || e759ok=0
+    [[ ! -s "$e759_log" ]] || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "an unrelated edit triggers no rebuild (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p3.err"))"
+
+    # Probe 4 — stale ELF + no cargo: named refusal (rc 2), no harness,
+    # the stale seed is never used.
+    e759d="$e759root/p4"; e759_mktree "$e759d"
+    e759_t="$e759root/p4-target"
+    e759_plant "$e759_t" EGL759-STALE4
+    touch -d '2020-01-01 00:00:00' "$(e759_binpath "$e759_t")"
+    touch "$e759d/Cargo.toml"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        CARGO_TARGET_DIR="$e759_t" PATH="$e759_nocargo" \
+        bash "$e759d/tests/run.sh" --serial >"$e759root/p4.out" 2>"$e759root/p4.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 2 ]] || e759ok=0
+    [[ ! -s "$e759root/p4.out" ]] || e759ok=0
+    ! grep -qxF 'EGL759-STUB-RAN' "$e759root/p4.out" || e759ok=0
+    grep -qF 'is older than the tree' "$e759root/p4.err" || e759ok=0
+    grep -qF 'cargo is unavailable to rebuild it' "$e759root/p4.err" || e759ok=0
+    grep -qF 'EGRESSLOCK_BIN=<path>' "$e759root/p4.err" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "stale ELF + no cargo refuses rc 2 with the named cause (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p4.err"))"
+
+    # Probe 5 — the EGRESSLOCK_BIN override stays untouched: a stale seed
+    # causes no trigger and no build; the named ELF is what the run keeps.
+    e759d="$e759root/p5"; e759_mktree "$e759d"
+    e759_t="$e759root/p5-target"
+    e759_plant "$e759_t" EGL759-STALE5
+    touch -d '2020-01-01 00:00:00' "$(e759_binpath "$e759_t")"
+    touch "$e759d/crates/egl-cli/src/main.rs"
+    e759_ovr="$e759root/p5-override"
+    mkdir -p "$e759_ovr"
+    printf '#!/bin/sh\necho EGL759-OVERRIDE\n' > "$e759_ovr/egresslock"
+    chmod 0755 "$e759_ovr/egresslock"
+    e759_log="$e759root/p5.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_USE_FROZEN_BASH EGRESSLOCK_BIN="$e759_ovr/egresslock" \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/run.sh" --serial >"$e759root/p5.out" 2>"$e759root/p5.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p5.out" || e759ok=0
+    ! grep -qF 'is older than the tree' "$e759root/p5.err" || e759ok=0
+    [[ ! -s "$e759_log" ]] || e759ok=0
+    grep -qF 'EGL759-STALE5' "$(e759_binpath "$e759_t")" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "EGRESSLOCK_BIN override triggers no rebuild (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p5.err"))"
+
+    # Probe 6 — the lib.sh twin rebuilds a stale ELF on a direct harness run.
+    e759d="$e759root/p6"; e759_mktree "$e759d"
+    e759_t="$e759root/p6-target"
+    e759_plant "$e759_t" EGL759-STALE6
+    touch -d '2020-01-01 00:00:00' "$(e759_binpath "$e759_t")"
+    touch "$e759d/crates/egl-cli/src/main.rs"
+    e759_log="$e759root/p6.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/test-stub.sh" >"$e759root/p6.out" 2>"$e759root/p6.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p6.out" || e759ok=0
+    grep -qF 'tests/lib.sh: the static musl engine' "$e759root/p6.err" || e759ok=0
+    grep -qF 'is older than the tree' "$e759root/p6.err" || e759ok=0
+    [[ "$(grep -c . "$e759_log")" == 1 ]] || e759ok=0
+    grep -qF 'EGL759-REBUILT' "$(e759_binpath "$e759_t")" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "tests/lib.sh rebuilds a stale ELF on a direct harness run (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p6.err"))"
+
+    # Probe 7 — the lib.sh twin refuses a stale ELF with no cargo.
+    e759d="$e759root/p7"; e759_mktree "$e759d"
+    e759_t="$e759root/p7-target"
+    e759_plant "$e759_t" EGL759-STALE7
+    touch -d '2020-01-01 00:00:00' "$(e759_binpath "$e759_t")"
+    touch "$e759d/Cargo.lock"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        CARGO_TARGET_DIR="$e759_t" PATH="$e759_nocargo" \
+        bash "$e759d/tests/test-stub.sh" >"$e759root/p7.out" 2>"$e759root/p7.err" || e759rc=$?
+    e759ok=1
+    [[ "$e759rc" == 2 ]] || e759ok=0
+    ! grep -qxF 'EGL759-STUB-RAN' "$e759root/p7.out" || e759ok=0
+    grep -qF 'FAIL: tests/lib.sh: the static musl engine' "$e759root/p7.err" || e759ok=0
+    grep -qF 'cargo is unavailable to rebuild it' "$e759root/p7.err" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "tests/lib.sh refuses a stale ELF with no cargo (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p7.err"))"
+
+    # Probe 8 — an unreadable `crates/` is not freshness: the scan cannot
+    # finish, so the trigger must take the build path instead of silently
+    # accepting the (fresh-looking) seed (R-EGL-759-2 F1, run.sh twin).
+    e759d="$e759root/p8"; e759_mktree "$e759d"
+    e759_t="$e759root/p8-target"
+    e759_plant "$e759_t" EGL759-UNREADABLE8
+    touch "$(e759_binpath "$e759_t")"
+    chmod 000 "$e759d/crates"
+    e759_log="$e759root/p8.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/run.sh" --serial >"$e759root/p8.out" 2>"$e759root/p8.err" || e759rc=$?
+    chmod 0755 "$e759d/crates"
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p8.out" || e759ok=0
+    grep -qF 'is older than the tree' "$e759root/p8.err" || e759ok=0
+    [[ "$(grep -c . "$e759_log")" == 1 ]] || e759ok=0
+    grep -qF 'EGL759-REBUILT' "$(e759_binpath "$e759_t")" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "an unreadable crates/ fails closed to a rebuild (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p8.err"))"
+
+    # Probe 9 — the same failed-scan shape through the lib.sh twin on a
+    # direct harness run (R-EGL-759-2 F1).
+    e759d="$e759root/p9"; e759_mktree "$e759d"
+    e759_t="$e759root/p9-target"
+    e759_plant "$e759_t" EGL759-UNREADABLE9
+    touch "$(e759_binpath "$e759_t")"
+    chmod 000 "$e759d/crates"
+    e759_log="$e759root/p9.cargo"; : > "$e759_log"
+    e759rc=0
+    env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
+        PATH="$e759_fakebin:$PATH" \
+        bash "$e759d/tests/test-stub.sh" >"$e759root/p9.out" 2>"$e759root/p9.err" || e759rc=$?
+    chmod 0755 "$e759d/crates"
+    e759ok=1
+    [[ "$e759rc" == 0 ]] || e759ok=0
+    grep -qxF 'EGL759-STUB-RAN' "$e759root/p9.out" || e759ok=0
+    grep -qF 'tests/lib.sh: the static musl engine' "$e759root/p9.err" || e759ok=0
+    grep -qF 'is older than the tree' "$e759root/p9.err" || e759ok=0
+    [[ "$(grep -c . "$e759_log")" == 1 ]] || e759ok=0
+    grep -qF 'EGL759-REBUILT' "$(e759_binpath "$e759_t")" || e759ok=0
+    (( e759ok )) && e759 pass || e759 fail "tests/lib.sh fails closed on an unreadable crates/ (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p9.err"))"
+fi
+rm -rf "$e759root"
+section_end egl759
+
+# --- EGL-758: capture-helper lint reachable from tier-0 ----------------
+# The private VM capture helper's lint contract used to be checked only
+# by the VM-harness workflow; this leg wires the same plain shellcheck
+# into the tier-0 kit battery (which the lite track runs), so a broken
+# sanitizer reds at its own mixed push instead of waiting for the VM lane
+# (EGL-712 F7). The helper never ships: on the public snapshot the leg is
+# a named skip, never a vacuous green. On a private tree that carries the
+# helper a missing shellcheck is a named red, not a skip — the tier-0
+# tests image carries it and a missing tool is an image-contract signal
+# (EGL-758 D2), unlike the VM gate's inherited lint-when-installed.
+section_begin egl758 "EGL-758 capture-helper lint (tier-0)"
+e758() { assert "$@"; }
+e758_helper="$TREE_ROOT/internal_docs/egresslock_vm_harness/capture-tool-fixtures.sh"
+if [[ ! -f "$e758_helper" ]]; then
+    skip "private-capture-helper-absent" "EGL-758 capture-helper lint — internal_docs/egresslock_vm_harness/capture-tool-fixtures.sh is not on this tree (public snapshot)"
+elif ! command -v shellcheck >/dev/null 2>&1; then
+    e758 fail "shellcheck is missing on a tree carrying capture-tool-fixtures.sh (tier-0 image contract; EGL-758 D2)"
+else
+    e758rc=0
+    e758_out="$(shellcheck "$e758_helper" 2>&1)" || e758rc=$?
+    if (( e758rc == 0 )); then
+        e758 pass
+    else
+        e758 fail "capture-tool-fixtures.sh is not shellcheck-clean (rc=$e758rc, out: $(tail -3 <<<"$e758_out" | tr '\n' '|'))"
+    fi
+fi
+section_end egl758
+
 echo
 results_emit arc16
 results_emit egl85
@@ -11313,6 +11616,8 @@ results_emit egl491
 results_emit egl738
 results_emit egl558
 results_emit egl704
+results_emit egl759
+results_emit egl758
 # EGL-352: unconditional tail check — a leak books a fail-only counted
 # egl352_guard section and reds TOTAL without moving a green count.
 harness_stderr_guard_check

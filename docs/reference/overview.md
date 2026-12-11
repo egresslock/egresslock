@@ -43,7 +43,7 @@ operator must ensure that:
   the kit ships no workload launcher, so this is an operator obligation);
 - bind mounts are controlled so the workload cannot read or modify the
   account's policy, kit files, credentials, or other host-sensitive data;
-- IPv4 and IPv6 are both considered: this release governs IPv4 policy and
+- IPv4 and IPv6 are both considered: egresslock governs IPv4 policy and
   drops forwarded IPv6 rather than providing IPv6 egress;
 - the gateway exposes only its intended proxy interface and port, and the
   host's network path is not independently granting a bypass.
@@ -183,7 +183,7 @@ The safety default is no usable egress, not best-effort connectivity:
   operator's launcher must not start workloads;
 - the profile's terminal IPv4 drop rejects direct traffic not covered by an
   explicit rule;
-- forwarded IPv6 is dropped because this release does not provide IPv6
+- forwarded IPv6 is dropped because egresslock does not provide IPv6
   egress;
 - an empty gateway allowlist denies every HTTP(S) destination at the proxy;
 - proxy variables are convenience wiring only. Removing them does not bypass

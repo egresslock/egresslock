@@ -389,13 +389,49 @@ if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" != "1" && -z "${EGRESSLOCK_BIN:-}" ]]; 
         _egl708_target_dir="${_egl708_target_dir%/}"
     done
     _egl708_bin="$_egl708_target_dir/$_egl708_triple/release/egresslock"
-    if [[ ! -x "$_egl708_bin" ]]; then
+    # EGL-759: an existing ELF is accepted only when no release-build input
+    # is newer than it. A long-lived checkout keeps an ELF from an older
+    # commit, so the battery would measure an engine that does not match
+    # the tree (false reds, or a false green when the old engine still
+    # passes). Inputs: every entry under `crates/` (directories included,
+    # so an add or delete bumps the parent's mtime) plus the root
+    # `Cargo.toml`, `Cargo.lock` and `.cargo/config.toml`. `VERSION_BASE`
+    # and `gateway/` are runtime inputs, so editing a stamp never forces a
+    # rebuild; a fresh ELF takes no extra action (EGL-708 P1/D1).
+    _egl759_stale=0
+    if [[ -x "$_egl708_bin" ]]; then
+        for _egl759_input in "$_egl708_root/Cargo.toml" "$_egl708_root/Cargo.lock" "$_egl708_root/.cargo/config.toml"; do
+            if [[ -e "$_egl759_input" && "$_egl759_input" -nt "$_egl708_bin" ]]; then
+                _egl759_stale=1
+                break
+            fi
+        done
+        if (( ! _egl759_stale )) && [[ -d "$_egl708_root/crates" ]]; then
+            # A scan that could not finish (find rc != 0, e.g. `crates/`
+            # unreadable to this user) proves nothing about freshness, so
+            # it must not read as fresh — route it to the fail-closed
+            # build/refuse path (EGL-759 F1).
+            _egl759_scan_out="$(find "$_egl708_root/crates" -newer "$_egl708_bin" -print -quit 2>/dev/null)"
+            _egl759_scan_rc=$?
+            if (( _egl759_scan_rc != 0 )) || [[ -n "$_egl759_scan_out" ]]; then
+                _egl759_stale=1
+            fi
+        fi
+    fi
+    if [[ ! -x "$_egl708_bin" || "$_egl759_stale" == 1 ]]; then
         if [[ -d "$_egl708_root/crates" ]] && command -v cargo >/dev/null 2>&1; then
-            echo "run.sh: building the static musl Rust engine for the battery (cargo build --target $_egl708_triple --release)" >&2
+            if (( _egl759_stale )); then
+                echo "run.sh: the static musl engine at $_egl708_bin is older than the tree (a crates/ or Cargo input is newer) — rebuilding it (EGL-759)" >&2
+            else
+                echo "run.sh: building the static musl Rust engine for the battery (cargo build --target $_egl708_triple --release)" >&2
+            fi
             if ! ( cd "$_egl708_root" && cargo build --manifest-path "$_egl708_root/Cargo.toml" --target "$_egl708_triple" --release --offline --locked >&2 ); then
                 echo "run.sh: FAIL cargo build for $_egl708_triple failed — no static musl engine to test (set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1)" >&2
                 exit 2
             fi
+        elif (( _egl759_stale )); then
+            echo "run.sh: FAIL the static musl engine at $_egl708_bin is older than the tree (a crates/ or Cargo input is newer) and cargo is unavailable to rebuild it — rebuild where cargo is available, or set EGRESSLOCK_BIN=<path> to an ELF built from this tree (EGL-759)" >&2
+            exit 2
         else
             echo "run.sh: FAIL no static musl engine at $_egl708_bin and cargo is unavailable (set EGRESSLOCK_BIN=<path> or EGRESSLOCK_USE_FROZEN_BASH=1)" >&2
             exit 2

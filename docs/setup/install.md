@@ -30,6 +30,7 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    # root — via sudo from your own shell
    # prompt: $ (your own prompt)
 
+   sudo apt-get update
    sudo apt-get install -y podman netavark nftables conntrack
    ```
 
@@ -38,6 +39,11 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    names are what matters.
 
    <pre>
+   $ sudo apt-get update
+   Get:1 file:/etc/apt/mirrors/debian.list Mirrorlist [30 B]
+   Get:2 file:/etc/apt/mirrors/debian-security.list Mirrorlist [39 B]
+   Hit:3 https://deb.debian.org/debian trixie InRelease
+   ...
    $ sudo apt-get install -y podman netavark nftables conntrack
    Reading package lists... Done
    Building dependency tree... Done
@@ -95,13 +101,15 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    - `egresslock-setup` does **not** create the account — this step
      is the only account-creation step.
 
-4. **Rust 1.85+ with the matching `musl` target** and `dpkg-deb` (any
-   Debian with dpkg >= 1.19). The workspace has zero external crates,
-   so the build runs `--offline --locked` and downloads no crates.
+4. **Source build only: Rust 1.85+ with the matching `musl` target**
+   and `dpkg-deb` (any Debian with dpkg >= 1.19). The prebuilt `.deb`
+   and tarball need neither. The workspace has zero external crates, so
+   the build runs `--offline --locked` and downloads no crates.
    **Install the Rust toolchain (Ubuntu/Debian):** a fresh host needs it
-   before [step 1](#1-get-the-kit)'s build. Other distros: install
-   `curl` and a C toolchain (`gcc`/`make`) with the distro's package
-   manager, then run the `rustup` block below.
+   before the source build in [step 1](#1-get-the-kit)'s collapsed
+   variant. Other distros: install `curl` and a C toolchain
+   (`gcc`/`make`) with the distro's package manager, then run the
+   `rustup` block below.
 
    ```sh
    # root — via sudo from your own shell
@@ -133,11 +141,14 @@ is **interactive only** — do **not** grant `install-kit.sh`,
 
    <pre>
    $ sudo apt-get update
-   Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease
+   Get:1 file:/etc/apt/mirrors/debian.list Mirrorlist [30 B]
+   Get:2 file:/etc/apt/mirrors/debian-security.list Mirrorlist [39 B]
+   Hit:3 https://deb.debian.org/debian trixie InRelease
    ...
    $ sudo apt-get install -y curl build-essential musl-tools
    ...
-   Setting up musl-tools (1.2.4-1) ...
+   Setting up build-essential (12.12) ...
+   Setting up musl-tools (1.2.5-3.1~deb13u1) ...
    $ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
    info: downloading installer
    info: profile set to default
@@ -183,20 +194,46 @@ conflicting channel and re-run.
 
 ### 1. Get the kit
 
-`v0.14.0` ships as source only: clone the repository and build the
-per-architecture `.deb` on the host — no prebuilt release assets yet.
-The workspace has no external crates, so the build is offline and
-`--locked`; a built `.deb` installs on another host with no Rust
-toolchain. In your own shell (building needs no root), get the
-checkout (cloned only if missing; `git pull` updates a re-run) and
-build the `.deb` (the packaging guide, `packaging/README.md` in the
-checkout, has the build details):
+If the [release page](https://github.com/egresslock/egresslock/releases/latest)
+lists a prebuilt `.deb` for your architecture, download it and the
+`SHA256SUMS` manifest into one directory — the assets live only on that
+page — and verify the file; the line for the file you downloaded is the
+one you need (a bare `sha256sum -c SHA256SUMS` reports the sibling
+assets you did not download as failed):
+
+```sh
+# your own user — no sudo needed
+# prompt: $ (your own prompt)
+
+# save egresslock_<VERSION>_<ARCH>.deb and SHA256SUMS from
+# https://github.com/egresslock/egresslock/releases/latest here, then:
+ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
+grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
+```
+
+<details><summary>Expected output:</summary>
+
+<pre>
+$ grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
+egresslock_<VERSION>_<ARCH>.deb: OK
+</pre>
+</details>
+
+If the release page lists no prebuilt `.deb` for your architecture, or
+you want a build from source, use the collapsed variant below. A built
+`.deb` installs on another host with no Rust toolchain.
+
+<details><summary>Alternative: build the `.deb` from source</summary>
+A checkout plus the Rust toolchain from [Requirements](#requirements).
+In your own shell (building needs no root), get the checkout (cloned
+only if missing; `git pull` updates a re-run) and build the `.deb` (the
+packaging guide, `packaging/README.md` in the checkout, has the build
+details):
 
 ```sh
 # your own user — no sudo needed to build
 # prompt: $ (your own prompt)
 
-VERSION=0.14.0
 ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
 rustup target add "$(uname -m)-unknown-linux-musl"   # once
 [ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
@@ -211,9 +248,9 @@ rm -f ./packaging/egresslock_*.deb
 needed. An `arm64` build on an `amd64` host needs
 `EGRESSLOCK_DEB_ARCH=arm64` (and the aarch64 `musl` target).
 
-<details><summary>Expected output:</summary>
-first run: clone noise, then the build's last line names the built
-`.deb`; re-runs skip the clone and show a `git pull` summary instead.
+Expected output — first run: clone noise, then the build's last line
+names the built `.deb`; re-runs skip the clone and show a `git pull`
+summary instead:
 
 <pre>
 $ [ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
@@ -230,33 +267,26 @@ build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+gi
 </pre>
 </details>
 
-<details><summary>Alternative: build the tarball instead</summary>
-From a source checkout, build the self-contained tarball and unpack it
-(no repo needed afterwards); expectations as above.
-
-<pre>
-$ ./packaging/build-tarball.sh
-build-tarball: built packaging/egresslock_<VERSION>.tar.gz
-$ tar -xzf packaging/egresslock_<VERSION>.tar.gz && cd egresslock
-</pre>
-</details>
-
 ### 2. Install the package
+
+`dpkg -i` the verified `.deb`. Run it in the directory that holds the
+file — the download directory from step 1, or `~/egresslock/packaging`
+after a source build:
 
 ```sh
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
+sudo dpkg -i egresslock_*_"${ARCH}".deb
 ```
 
 <details><summary>Expected output:</summary>
 
 <pre>
-$ sudo dpkg -i ./packaging/egresslock_${VERSION}*_${ARCH}.deb
+$ sudo dpkg -i egresslock_*_"${ARCH}".deb
 Selecting previously unselected package egresslock.
 (Reading database ... 118294 files and directories currently installed.)
-Preparing to unpack .../egresslock_${VERSION}_${ARCH}.deb ...
+Preparing to unpack .../egresslock_<VERSION>_<ARCH>.deb ...
 Unpacking egresslock (<VERSION>) ...
 Setting up egresslock (<VERSION>) ...
 </pre>
@@ -268,6 +298,23 @@ Troubleshooting:
 </details>
 
 <details><summary>Alternative: tarball (manual prefix) install</summary>
+Download `egresslock_<VERSION>.tar.gz` and `SHA256SUMS` from the
+[release page](https://github.com/egresslock/egresslock/releases/latest)
+into one directory and verify the tarball, then unpack and deploy it:
+
+```sh
+# your own user — no sudo needed
+# prompt: $ (your own prompt)
+
+grep "egresslock_.*\.tar\.gz" SHA256SUMS | sha256sum -c
+tar -xzf egresslock_*.tar.gz
+```
+
+<pre>
+$ grep "egresslock_.*\.tar\.gz" SHA256SUMS | sha256sum -c
+egresslock_<VERSION>.tar.gz: OK
+</pre>
+
 Deploys the kit to a shared, root-owned prefix and the unit templates
 to `/etc/systemd/system/` (changing the prefix later means re-running
 `install-kit.sh`; re-running is a safe idempotent upgrade). PATH
@@ -275,9 +322,17 @@ wrappers are installed so the bare commands in the rest of this page
 work identically; if `/usr/local/…` is unwritable the install warns
 and skips them — call the full path (`$PREFIX/egresslock`) instead.
 
+```sh
+# root — via sudo from your own shell
+# prompt: $ (your own prompt)
+
+PREFIX=/opt/egresslock
+sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
+```
+
 <pre>
 $ PREFIX=/opt/egresslock
-$ sudo ./install-kit.sh --prefix "$PREFIX"
+$ sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
 PATH wrapper installed: /usr/local/bin/egresslock to /opt/egresslock/egresslock
 PATH wrapper installed: /usr/local/sbin/egresslock-setup to /opt/egresslock/egresslock-setup
 

@@ -777,6 +777,19 @@ mod tests {
 
     #[test]
     fn root_is_refused_before_any_lock_or_conf_read() {
+        // The root-venue workspace leg runs every suite as real uid 0;
+        // this fixture fakes euid 0 through MapEnv while the engine's
+        // root-for-account paths consult the REAL euid, so the
+        // assertions below invert. Named skip (EGL-729 F5 /
+        // R-EGL-729-3) so the driver can prove the guard ran instead
+        // of the test silently vanishing.
+        if egl_sys::process::effective_uid() == 0 {
+            println!(
+                "SKIP root-mock: root_is_refused_before_any_lock_or_conf_read needs a \
+                 non-root process"
+            );
+            return;
+        }
         let home = tempdir("root");
         let env = MapEnv::new(0);
         for list in [
@@ -997,6 +1010,18 @@ mod tests {
 
     #[test]
     fn doctor_prints_the_required_rows_and_checks_the_workloads_shape() {
+        // The root-venue workspace leg runs every suite as real uid 0;
+        // this fixture's synthetic non-root identity is indistinguishable
+        // from the real euid on the root-for-account paths, so the
+        // rows/shape assertions invert. Named skip (EGL-729 F5 /
+        // R-EGL-729-3) so the driver can prove the guard ran.
+        if egl_sys::process::effective_uid() == 0 {
+            println!(
+                "SKIP root-mock: doctor_prints_the_required_rows_and_checks_the_workloads_shape \
+                 needs a non-root process"
+            );
+            return;
+        }
         let home = tempdir("doctor");
         let env = kit_env(&home);
         for (rest, workloads_pointer) in [(&[] as &[&str], true), (&["--workloads"], false)] {

@@ -66,10 +66,11 @@ sudo -iu ACCOUNT -- egresslock teardown --orphans
 objects; the sweep names what it removes. `no kit leftovers` means
 every listing succeeded and nothing kit-owned remained. A failed
 removal or kept network still exits 0 with its own note; a container
-that could not be removed also keeps the table and is named. A failed
-or blind listing keeps the table and exits 1 (`incomplete sweep`, or
-`incomplete teardown` during `all`). The remedies are in the
-troubleshooting notes below.
+that could not be removed keeps the table only in the `--orphans`
+sweep (`teardown all` names the failure and still removes the table).
+A failed or blind network or firewall listing keeps the table and
+exits 1 — `incomplete sweep` for the sweep, `incomplete teardown` for
+`teardown all`. The remedies are in the troubleshooting notes below.
 
 <pre>
 $ sudo -iu <account> -- egresslock teardown all --yes
@@ -147,6 +148,13 @@ AppArmor: removed the egresslock pasta amendment from /etc/apparmor.d/local/usr.
 </details>
 
 ### 3. Remove the kit
+
+Two install channels exist; tell them apart before you remove one: a
+`.deb` install answers `dpkg -l egresslock` and is removed with
+`apt remove`; a prefix install has `$PREFIX/VERSION` and the
+`/usr/local/bin/egresslock` PATH wrapper (its
+`# egresslock-path-wrapper prefix=…` line names the prefix) and is
+removed with `uninstall-kit.sh`.
 
 `.deb` install (recommended): remove the package. Step 1 already stopped
 each account's verify timer — `apt remove` deletes the templates but does

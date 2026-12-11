@@ -556,7 +556,7 @@ fn parse_verify(rest: &[String]) -> Result<VerbArgs, ShapeError> {
     Ok(VerbArgs::Verify(target))
 }
 
-/// The `network` arm (`egresslock:98-109`) — the profile is required and
+/// The `network` arm (`egresslock:11869-11880`) — the profile is required and
 /// every extra token is rejected by count (EGL-450; the EGL-379
 /// convention). Deliberate divergence from the frozen Bash, which
 /// accepted the quoted-empty extra (`network p ""`).
@@ -636,7 +636,7 @@ fn parse_proxy_env(rest: &[String]) -> Result<VerbArgs, ShapeError> {
     })
 }
 
-/// The `rules` arm (`egresslock:146-157`) — count checks, the same
+/// The `rules` arm (`egresslock:11917-11928`) — count checks, the same
 /// convention `network` uses (EGL-379, extended by EGL-450), so a
 /// quoted `""` extra is rejected.
 fn parse_rules(rest: &[String]) -> Result<VerbArgs, ShapeError> {

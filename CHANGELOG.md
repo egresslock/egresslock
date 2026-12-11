@@ -186,6 +186,15 @@ file is the record of what changed since the previous release.
   [files-installed.md](docs/reference/files-installed.md). The probe
   and its package-fix watchlist stay maintainer-internal and are not
   part of the public snapshot. No action is required.
+- **The `help env` page and two shipped notes now state the current
+  behavior.** `egresslock help env` adds `EGRESSLOCK_LOCK_WAIT`'s
+  one-year clamp (values above one year are clamped to one year), the
+  [teardown expected-output note](docs/setup/uninstall.md) now scopes
+  the container keep to the `--orphans` sweep and the listing keeps to
+  the command that reports them, and
+  [file-locations.md](docs/reference/file-locations.md)'s
+  stage-directory row now names the state each cleanup warning can
+  prove. No behavior change and no action is required.
 
 ## 0.14.0 - 2026-12-04
 

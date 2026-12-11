@@ -271,32 +271,34 @@ fn getfacl(path: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Assert the effective ACL mask grants no foreign read or write (R2):
-/// a defaulting parent ACL may leave a `group::rwx` text entry, but the
+/// Whether the effective ACL grants foreign read or write (R2): a
+/// defaulting parent ACL may leave a `group::rwx` text entry, but the
 /// `fchmod(0600)` must have driven the mask to `---` (the effective
-/// group/other permissions). Falls back to the plain `group::` bits when
-/// the file carries no extended ACL at all.
-fn assert_acl_grants_no_foreign_read_write(path: &Path) {
+/// group/other permissions). Falls back to the plain `group::` bits
+/// when the file carries no extended ACL at all.
+///
+/// A predicate, not an assert: Leg 2 evaluates it on the pre-existing
+/// `0644` sibling (the negative control that must come back `true`) as
+/// well as the published `0600` files (which must come back `false`),
+/// so deleting the `fchmod` in `pin_temp_file_for_account` cannot leave
+/// the mask assertion vacuous (EGL-729 R2/F2).
+fn acl_grants_foreign_read_write(path: &Path) -> bool {
     let acl = getfacl(path);
     let perms_after = |prefix: &str| -> Option<String> {
         acl.lines()
             .find_map(|line| line.strip_prefix(prefix).map(str::to_owned))
     };
-    let forbidden = |entry: &str, perms: &str| {
-        assert!(
-            !perms.contains('r') && !perms.contains('w'),
-            "ACL {entry} on {} grants foreign read/write ({perms}):\n{acl}",
-            path.display()
-        );
-    };
+    let grants = |perms: &str| perms.contains('r') || perms.contains('w');
     if let Some(mask) = perms_after("mask::") {
-        forbidden("mask", &mask);
+        if grants(&mask) {
+            return true;
+        }
     } else if let Some(group) = perms_after("group::") {
-        forbidden("group", &group);
+        if grants(&group) {
+            return true;
+        }
     }
-    if let Some(other) = perms_after("other::") {
-        forbidden("other", &other);
-    }
+    perms_after("other::").is_some_and(|other| grants(&other))
 }
 
 // --- Leg 1: state-dir/lock fchown+fchmod (EGL-673 F3/F10) ----------------
@@ -389,7 +391,21 @@ fn leg2_publish_and_dir_fchown_under_default_acl() {
     .expect("publish as account");
     assert_owner(&published, &account, 0o600);
     assert_eq!(fs::read(&published).unwrap(), b"profile main\n");
-    assert_acl_grants_no_foreign_read_write(&published);
+    // EGL-729 R2/F2 negative control: the predicate must discriminate.
+    // The pre-existing `0644` sibling inherited the permissive default
+    // ACL and still grants foreign read/write; the published `0600`
+    // file is mask-clean. Without the first assert a broken predicate
+    // (or a deleted `fchmod`) could stay green on the second.
+    assert!(
+        acl_grants_foreign_read_write(&sibling),
+        "the 0644 sibling under the default ACL must grant foreign read/write: {}",
+        sibling.display()
+    );
+    assert!(
+        !acl_grants_foreign_read_write(&published),
+        "the published 0600 file grants foreign read/write: {}",
+        published.display()
+    );
     if let Ok(nobody) = lookup_account_by_name("nobody") {
         assert!(
             !account_can_read(&published, &nobody),

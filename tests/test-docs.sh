@@ -239,9 +239,10 @@ docs_require_nonempty() {
 }
 
 # --- deployed-tree legs (EGL-746-D3) -----------------------------------
-# The checkout sweep above proves the sources; these legs sweep the two
+# The checkout sweep above proves the sources; these legs sweep the three
 # trees an operator actually reads, staged through the real producers:
-# the install-kit prefix and the .deb share tree (build-deb keep-stage).
+# the install-kit prefix, the .deb share tree (build-deb keep-stage), and
+# the manual-install tarball (build-tarball extraction).
 # docs_sweep_tree <label> <tree-root>: the same extractor over every
 # regular `*.md` under the staged tree, with that tree as the containment
 # bar. An empty file list is a FAIL (vacuity), never a vacuous green.
@@ -438,6 +439,164 @@ fi
 docs_paste_bad=$docs_paste_bad_saved
 docs_paste_checked=$docs_paste_checked_saved
 
+# --- EGL-761: release-proof shipped docs --------------------------------
+# The setup pages must stay true whichever release is current: no page
+# asserts a source-only channel, no runnable `sh`/`bash` fence carries a
+# release number, no 64-hex checksum literal lands in the tree, every
+# artifact name matches the EGL-717 D1 matrix with placeholders or
+# globs, and no page outside CHANGELOG.md says "this release". Scope is
+# the checkout sweep's file list minus CHANGELOG.md (EGL-761-D8); the
+# deployed trees are byte copies of these pages and keep the link
+# contract. The patterns are structural (no count pins): a red on a
+# legitimate page is a page-or-rule fix in DOC_RULES, never
+# delete-to-green.
+docs_release_re_version='(^|[^0-9.])v?[0-9]+\.[0-9]+\.[0-9]+([^0-9.]|$)'
+
+# docs_release_artifact_ok <token>: a .deb name may spell version and
+# arch only as <VERSION>/${VERSION}/* and amd64/arm64/<ARCH>/<arch>/
+# ${ARCH}/*; a .tar.gz name only as <VERSION>/${VERSION}/*. A whole-`*`
+# middle is the source-build clearing glob. Anything else is off-matrix.
+docs_release_artifact_ok() {
+    local b="${1##*/}" mid ver arch
+    b="${b//\"/}"; b="${b//\'/}"
+    case "$b" in
+        egresslock_*.deb)
+            mid="${b#egresslock_}"; mid="${mid%.deb}"
+            case "$mid" in
+                '*') return 0 ;;
+                *_*)
+                    ver="${mid%%_*}"; arch="${mid#*_}"
+                    [[ "$arch" == *_* ]] && return 1
+                    case "$ver" in
+                        '<VERSION>'|'${VERSION}'|'*') ;;
+                        *) return 1 ;;
+                    esac
+                    case "$arch" in
+                        'amd64'|'arm64'|'<ARCH>'|'<arch>'|'${ARCH}'|'*') return 0 ;;
+                        *) return 1 ;;
+                    esac
+                    ;;
+                *) return 1 ;;
+            esac
+            ;;
+        egresslock_*.tar.gz)
+            mid="${b#egresslock_}"; mid="${mid%.tar.gz}"
+            case "$mid" in
+                '<VERSION>'|'${VERSION}'|'*') return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# docs_release_proof_sweep <file>...: paths relative to docs_root; a
+# counted FAIL per finding, one docs_pass per swept file.
+docs_release_proof_sweep() {
+    local f line n tag fence_line infence tok hits
+    for f in "$@"; do
+        [[ -f "$docs_root/$f" ]] || continue
+        # (a) source-only channel assertions — whole file.
+        hits="$(grep -niE 'source only|no prebuilt release assets|ships as a source build' "$docs_root/$f" || true)"
+        if [[ -n "$hits" ]]; then
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: release-proof (a): source-only channel claim: ${hits%%$'\n'*}"
+        fi
+        # (b) release numbers inside runnable sh/bash fences only, so
+        # SDLC-process §17's illustrative example output stays legal.
+        infence=0; tag=""; n=0
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            n=$(( n + 1 ))
+            fence_line="${line#"${line%%[![:space:]]*}"}"
+            if [[ "$fence_line" == '```'* || "$fence_line" == '~~~'* ]]; then
+                if (( infence )); then infence=0; tag=""; else infence=1; tag="${fence_line:3}"; tag="${tag%% *}"; fi
+                continue
+            fi
+            (( infence )) || continue
+            [[ "$tag" == sh || "$tag" == bash ]] || continue
+            if [[ "$line" =~ $docs_release_re_version ]]; then
+                docs_fail=$(( docs_fail + 1 ))
+                echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: release-proof (b): release number in a runnable fence at line $n: $line"
+            fi
+        done < "$docs_root/$f"
+        # (c) 64-hex checksum literals — whole file (the manifest does not
+        # exist at freeze time, so no shipped page can carry its bytes).
+        hits="$(grep -nE '[0-9a-fA-F]{64}' "$docs_root/$f" || true)"
+        if [[ -n "$hits" ]]; then
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: release-proof (c): 64-hex checksum literal: ${hits%%$'\n'*}"
+        fi
+        # (d) artifact names vs the EGL-717 D1 matrix — whole file. An
+        # escaped grep pattern (`egresslock_.*_${ARCH}\.deb`) is not a
+        # filename and is skipped.
+        while IFS= read -r tok; do
+            [[ -z "$tok" || "$tok" == *\\* ]] && continue
+            if ! docs_release_artifact_ok "$tok"; then
+                docs_fail=$(( docs_fail + 1 ))
+                echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: release-proof (d): artifact name off the published matrix: $tok"
+            fi
+        done < <(grep -oE 'egresslock[^[:space:]]*\.(deb|tar\.gz)' "$docs_root/$f" || true)
+        # (e) "this release" on any page but the changelog.
+        hits="$(grep -niE 'this release' "$docs_root/$f" || true)"
+        if [[ -n "$hits" ]]; then
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: ${docs_ctx:+$docs_ctx: }$f: release-proof (e): \"this release\" on an unscoped page: ${hits%%$'\n'*}"
+        fi
+        docs_pass=$(( docs_pass + 1 ))
+    done
+}
+
+# Self-test: one mutation of a clean page per check must red, and the
+# clean page must stay green (EGL-761-R2/R3 controls; no count pins).
+sd_rp="$TESTROOT/docs-release-selftest"
+rm -rf "$sd_rp"; mkdir -p "$sd_rp"
+cat > "$sd_rp/clean.md" <<'EOF'
+# Clean release-proof sample
+
+Install from the release page: save `egresslock_<VERSION>_<ARCH>.deb`
+and `SHA256SUMS` into one directory, then verify the manifest line for
+your architecture.
+
+```sh
+# root — via sudo from your own prompt
+ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
+egresslock ensure main                      # network 10.199.3.0/24
+grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
+sudo dpkg -i egresslock_*_"${ARCH}".deb
+rm -f ./packaging/egresslock_*.deb
+```
+
+```text
+version: 0.11.0+git20261108123456.a1b2c3d4e5f6
+build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb
+```
+
+Tarball: `egresslock_<VERSION>.tar.gz`, unpacked with
+`tar -xzf egresslock_*.tar.gz`.
+EOF
+cp "$sd_rp/clean.md" "$sd_rp/bad-a.md"; printf '%s\n' '`v0.99.0` ships as source only.' >> "$sd_rp/bad-a.md"
+cp "$sd_rp/clean.md" "$sd_rp/bad-b.md"; printf '\n```sh\nVERSION=0.99.0\n```\n' >> "$sd_rp/bad-b.md"
+cp "$sd_rp/clean.md" "$sd_rp/bad-c.md"; printf '\nChecksum: %s\n' '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >> "$sd_rp/bad-c.md"
+cp "$sd_rp/clean.md" "$sd_rp/bad-d.md"; printf '\n```sh\nsudo dpkg -i egresslock_<VERSION>_x86_64.deb\n```\n' >> "$sd_rp/bad-d.md"
+cp "$sd_rp/clean.md" "$sd_rp/bad-e.md"; printf '\nRead this release before upgrading.\n' >> "$sd_rp/bad-e.md"
+
+docs_root_saved3="$docs_root"
+docs_root="$sd_rp"
+docs_pass_saved=$docs_pass; docs_fail_saved=$docs_fail
+docs_release_proof_sweep bad-a.md bad-b.md bad-c.md bad-d.md bad-e.md clean.md >"$sd_rp/out" 2>&1
+docs_pass=$docs_pass_saved; docs_fail=$docs_fail_saved
+docs_root="$docs_root_saved3"
+rp_rc=0
+for rp_case in a b c d e; do
+    grep -qF "FAIL: bad-$rp_case.md: release-proof ($rp_case)" "$sd_rp/out" || rp_rc=1
+done
+grep -qF 'clean.md' "$sd_rp/out" && rp_rc=1
+if (( rp_rc == 0 )); then
+    a_docs pass "self-test: release-proof leg reddens each seeded case (a–e) and leaves the clean page green"
+else
+    a_docs fail "self-test: release-proof leg controls failed: $(tr '\n' '|' < "$sd_rp/out")"
+fi
+
 # --- the shipped set (EGL-163-D2 roots; sorted for stable FAIL order) ---
 docs_files=()
 while IFS= read -r f; do
@@ -463,13 +622,29 @@ docs_paste_sweep ${docs_paste_files[@]+"${docs_paste_files[@]}"}
 docs_pass=$(( docs_pass + docs_paste_checked ))
 docs_fail=$(( docs_fail + docs_paste_bad ))
 
+# EGL-761: release-proof checks over the shipped instruction set (the
+# checkout sweep's file list minus CHANGELOG.md, a version record whose
+# heading is its scope).
+docs_release_files=()
+for f in ${docs_files[@]+"${docs_files[@]}"}; do
+    [[ "$f" == CHANGELOG.md ]] && continue
+    docs_release_files+=( "$f" )
+done
+if (( ${#docs_release_files[@]} == 0 )); then
+    docs_fail=$(( docs_fail + 1 ))
+    echo "FAIL: release-proof file list is empty (docs_root=$docs_root)"
+else
+    docs_release_proof_sweep "${docs_release_files[@]}"
+fi
+
 # --- EGL-746-D3: deployed-tree legs ------------------------------------
-# The checkout sweep above proves the sources; these two legs run the
-# real producers and sweep what they stage: the install-kit prefix and
-# the .deb share tree (build-deb keep-stage). Producer rc is asserted
-# (nonzero = FAIL, never a skip); an absent packaging/ (extracted kit)
-# is the one named skip. The mutation leg proves the deb walk reads the
-# stage: deleting a staged link target reddens exactly its linking pages.
+# The checkout sweep above proves the sources; these three legs run the
+# real producers and sweep what they stage: the install-kit prefix, the
+# .deb share tree (build-deb keep-stage), and the manual-install tarball
+# (build-tarball extraction). Producer rc is asserted (nonzero = FAIL,
+# never a skip); an absent packaging/ (extracted kit) is the one named
+# skip. Each mutation leg proves its walk reads the stage: deleting a
+# staged link target reddens exactly its linking pages.
 docs_deploy="$TESTROOT/docs-deploy"
 rm -rf "$docs_deploy"
 mkdir -p "$docs_deploy/units" "$docs_deploy/wbin" "$docs_deploy/wsbin"
@@ -536,6 +711,61 @@ if [[ -f "$TREE_ROOT/packaging/build-deb.sh" ]]; then
     fi
 else
     skip "packaging-build-scripts absent" "test-docs deployed .deb leg — packaging/build-deb.sh is not on this tree (extracted kit)"
+fi
+
+if [[ -f "$TREE_ROOT/packaging/build-tarball.sh" ]]; then
+    d_tar="$docs_deploy/tarball"
+    d_tar_log=""
+    d_tar_rc=0
+    d_tar_log="$( env PATH="$TESTROOT/bin:$PATH" \
+        EGRESSLOCK_BIN="${EGRESSLOCK_BIN:-}" \
+        EGRESSLOCK_TARBALL_OUT="$docs_deploy/egresslock.tar.gz" \
+        "$TREE_ROOT/packaging/build-tarball.sh" 2>&1 )" || d_tar_rc=$?
+    if (( d_tar_rc != 0 )); then
+        docs_fail=$(( docs_fail + 1 ))
+        echo "FAIL: tarball tree: producer exited rc=$d_tar_rc (expected 0): $d_tar_log"
+    else
+        rm -rf "$d_tar"
+        mkdir -p "$d_tar"
+        d_tar_x_rc=0
+        tar -xzf "$docs_deploy/egresslock.tar.gz" -C "$d_tar" \
+            2>"$docs_deploy/tarball-extract.err" || d_tar_x_rc=$?
+        if (( d_tar_x_rc != 0 )); then
+            docs_fail=$(( docs_fail + 1 ))
+            echo "FAIL: tarball tree: extraction exited rc=$d_tar_x_rc (expected 0): $(cat "$docs_deploy/tarball-extract.err")"
+        else
+            docs_sweep_tree "tarball tree" "$d_tar/egresslock"
+            # R1 mutation: delete the same staged target as the .deb leg;
+            # the extracted-tree walk must redden exactly its linking
+            # pages, proving it reads the tarball, not the checkout.
+            d_tar_mut="$docs_deploy/tarball-mut"
+            rm -rf "$d_tar_mut"
+            cp -a "$d_tar/egresslock" "$d_tar_mut"
+            d_tar_mut_page="docs/reference/policy-reference.md"
+            d_tar_mut_target="../../examples/egl-base/README.md#build"
+            if [[ ! -f "$d_tar_mut/examples/egl-base/README.md" ]]; then
+                docs_fail=$(( docs_fail + 1 ))
+                echo "FAIL: tarball tree mutation: staged target absent before the delete"
+            else
+                rm -f "$d_tar_mut/examples/egl-base/README.md"
+                docs_pass_saved=$docs_pass; docs_fail_saved=$docs_fail
+                docs_pass=0; docs_fail=0
+                docs_sweep_tree "tarball tree" "$d_tar_mut" >"$docs_deploy/tarball-mutation.out" 2>&1
+                d_tar_mut_n=$docs_fail
+                docs_pass=$docs_pass_saved; docs_fail=$docs_fail_saved
+                if (( d_tar_mut_n > 0 )) \
+                   && [[ "$(grep -cF "FAIL: tarball tree: $d_tar_mut_page: relative link '$d_tar_mut_target' does not resolve" "$docs_deploy/tarball-mutation.out")" == 1 ]] \
+                   && [[ -z "$(grep '^FAIL:' "$docs_deploy/tarball-mutation.out" | grep -vF "examples/egl-base/README.md" || true)" ]]; then
+                    docs_pass=$(( docs_pass + 1 ))
+                else
+                    docs_fail=$(( docs_fail + 1 ))
+                    echo "FAIL: tarball mutation self-check: expected the named policy-reference.md FAIL for the deleted target (out: $(tr '\n' '|' < "$docs_deploy/tarball-mutation.out"))"
+                fi
+            fi
+        fi
+    fi
+else
+    skip "packaging-build-scripts absent" "test-docs deployed tarball leg — packaging/build-tarball.sh is not on this tree (extracted kit)"
 fi
 
 # EGL-433-D9: the public refused-run claim must stay scoped to the

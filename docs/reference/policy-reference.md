@@ -363,7 +363,7 @@ target. To migrate:
    when it cannot list the runtime, so confirm nothing remains.
 3. `egresslock ensure NEW-NAME`.
 
-A profile named `v6deny` written or imported before this release is not
+A profile named `v6deny` written or imported before `0.12.0` is not
 auto-healed either: its conf fails to load (so `list`,
 `verify --ensured`, `ensure all`, and `verify all` fail closed), the
 named commands refuse the token, and `teardown v6deny` refuses. To
