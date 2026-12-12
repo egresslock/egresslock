@@ -101,22 +101,22 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    - `egresslock-setup` does **not** create the account — this step
      is the only account-creation step.
 
-4. **Source build only: Rust 1.85+ with the matching `musl` target**
-   and `dpkg-deb` (any Debian with dpkg >= 1.19). The prebuilt `.deb`
-   and tarball need neither. The workspace has zero external crates, so
-   the build runs `--offline --locked` and downloads no crates.
+4. **Rust 1.85+ with the matching `musl` target**, `git` (to get the
+   source checkout), and `dpkg-deb` (any Debian with dpkg >= 1.19) to
+   build the `.deb` from source.
+   The workspace has zero external crates, so the build runs
+   `--offline --locked` and downloads no crates.
    **Install the Rust toolchain (Ubuntu/Debian):** a fresh host needs it
-   before the source build in [step 1](#1-get-the-kit)'s collapsed
-   variant. Other distros: install `curl` and a C toolchain
-   (`gcc`/`make`) with the distro's package manager, then run the
-   `rustup` block below.
+   before the source build in [step 1](#1-get-the-kit). Other distros:
+   install `git`, `curl`, and a C toolchain (`gcc`/`make`) with the
+   distro's package manager, then run the `rustup` block below.
 
    ```sh
    # root — via sudo from your own shell
    # prompt: $ (your own prompt)
 
    sudo apt-get update
-   sudo apt-get install -y curl build-essential musl-tools
+   sudo apt-get install -y curl build-essential git musl-tools
    ```
 
    ```sh
@@ -129,7 +129,7 @@ is **interactive only** — do **not** grant `install-kit.sh`,
    ```
 
    <details><summary>Expected output:</summary>
-   package versions vary by distro — the three names are what matters.
+   package versions vary by distro — the four names are what matters.
    The `rustup` installer fetches the stable toolchain into
    `$HOME/.cargo` and `$HOME/.rustup`; sourcing its `env` file makes
    this shell find `rustup`/`cargo`. The target line is the one-time
@@ -194,41 +194,13 @@ conflicting channel and re-run.
 
 ### 1. Get the kit
 
-If the [release page](https://github.com/egresslock/egresslock/releases/latest)
-lists a prebuilt `.deb` for your architecture, download it and the
-`SHA256SUMS` manifest into one directory — the assets live only on that
-page — and verify the file; the line for the file you downloaded is the
-one you need (a bare `sha256sum -c SHA256SUMS` reports the sibling
-assets you did not download as failed):
-
-```sh
-# your own user — no sudo needed
-# prompt: $ (your own prompt)
-
-# save egresslock_<VERSION>_<ARCH>.deb and SHA256SUMS from
-# https://github.com/egresslock/egresslock/releases/latest here, then:
-ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
-grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
-```
-
-<details><summary>Expected output:</summary>
-
-<pre>
-$ grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
-egresslock_<VERSION>_<ARCH>.deb: OK
-</pre>
-</details>
-
-If the release page lists no prebuilt `.deb` for your architecture, or
-you want a build from source, use the collapsed variant below. A built
-`.deb` installs on another host with no Rust toolchain.
-
-<details><summary>Alternative: build the `.deb` from source</summary>
-A checkout plus the Rust toolchain from [Requirements](#requirements).
-In your own shell (building needs no root), get the checkout (cloned
-only if missing; `git pull` updates a re-run) and build the `.deb` (the
-packaging guide, `packaging/README.md` in the checkout, has the build
-details):
+Clone the repository and build the per-architecture `.deb` on the host.
+The workspace has no external crates, so the build is offline and
+`--locked`; a built `.deb` installs on another host with no Rust
+toolchain. In your own shell (building needs no root), get the
+checkout (cloned only if missing; `git pull` updates a re-run) and
+build the `.deb` (the packaging guide, `packaging/README.md` in the
+checkout, has the build details):
 
 ```sh
 # your own user — no sudo needed to build
@@ -248,9 +220,9 @@ rm -f ./packaging/egresslock_*.deb
 needed. An `arm64` build on an `amd64` host needs
 `EGRESSLOCK_DEB_ARCH=arm64` (and the aarch64 `musl` target).
 
-Expected output — first run: clone noise, then the build's last line
-names the built `.deb`; re-runs skip the clone and show a `git pull`
-summary instead:
+<details><summary>Expected output:</summary>
+first run: clone noise, then the build's last line names the built
+`.deb`; re-runs skip the clone and show a `git pull` summary instead.
 
 <pre>
 $ [ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
@@ -267,23 +239,46 @@ build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+gi
 </pre>
 </details>
 
+<details><summary>Alternative: build the tarball instead</summary>
+From the same checkout, build the self-contained tarball and unpack it
+outside the checkout (the archive's top directory is `egresslock/`;
+the tarball carries the static engine, so the host you deploy to needs
+no Rust toolchain):
+
+```sh
+# your own user — no sudo needed to build
+# prompt: $ (your own prompt)
+
+cd ~/egresslock
+rm -f ./packaging/egresslock_*.tar.gz
+./packaging/build-tarball.sh
+mkdir -p ~/egresslock-tarball
+tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
+```
+
+<pre>
+$ ./packaging/build-tarball.sh
+build-tarball: built packaging/egresslock_<VERSION>.tar.gz (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+$ tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
+</pre>
+</details>
+
 ### 2. Install the package
 
-`dpkg -i` the verified `.deb`. Run it in the directory that holds the
-file — the download directory from step 1, or `~/egresslock/packaging`
-after a source build:
+`dpkg -i` the built `.deb`. Run it from the checkout root — the build
+wrote it under `packaging/`:
 
 ```sh
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-sudo dpkg -i egresslock_*_"${ARCH}".deb
+sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
 ```
 
 <details><summary>Expected output:</summary>
 
 <pre>
-$ sudo dpkg -i egresslock_*_"${ARCH}".deb
+$ sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
 Selecting previously unselected package egresslock.
 (Reading database ... 118294 files and directories currently installed.)
 Preparing to unpack .../egresslock_<VERSION>_<ARCH>.deb ...
@@ -298,22 +293,18 @@ Troubleshooting:
 </details>
 
 <details><summary>Alternative: tarball (manual prefix) install</summary>
-Download `egresslock_<VERSION>.tar.gz` and `SHA256SUMS` from the
-[release page](https://github.com/egresslock/egresslock/releases/latest)
-into one directory and verify the tarball, then unpack and deploy it:
+Unpack the tarball built in step 1 if you have not already — it
+extracts to `egresslock/` in the target directory, so keep that
+outside the checkout (the archive is under `~/egresslock/packaging/`):
 
 ```sh
 # your own user — no sudo needed
 # prompt: $ (your own prompt)
 
-grep "egresslock_.*\.tar\.gz" SHA256SUMS | sha256sum -c
-tar -xzf egresslock_*.tar.gz
+mkdir -p ~/egresslock-tarball
+[ -d ~/egresslock-tarball/egresslock ] || \
+    tar -xzf ~/egresslock/packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
 ```
-
-<pre>
-$ grep "egresslock_.*\.tar\.gz" SHA256SUMS | sha256sum -c
-egresslock_<VERSION>.tar.gz: OK
-</pre>
 
 Deploys the kit to a shared, root-owned prefix and the unit templates
 to `/etc/systemd/system/` (changing the prefix later means re-running
@@ -326,6 +317,7 @@ and skips them — call the full path (`$PREFIX/egresslock`) instead.
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
+cd ~/egresslock-tarball
 PREFIX=/opt/egresslock
 sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
 ```

@@ -87,24 +87,25 @@ normative security claims and their limits).
    * **systemd**
    * which permits unprivileged user, network, and mount namespace creation
    * up-to-date with security patches
-   * **Rust 1.85+ with the matching `musl` target** only if you build
-     the `.deb` from source (zero external crates, so the build is
-     offline and `--locked`); the prebuilt `.deb` and tarball need
-     neither ([install requirements](docs/setup/install.md#requirements))
+   * **Rust 1.85+ with the matching `musl` target**, `git`, and `dpkg-deb`
+     (any Debian with dpkg >= 1.19), to build the `.deb` from source
+     (zero external crates, so the build is offline and `--locked`)
+     ([install requirements](docs/setup/install.md#requirements))
 
 ### One-step install
 
-One-step install in a paste-able block (idempotent) when the release
-page lists a prebuilt `.deb` for your architecture: download and verify
-it, install it, then set up the account. If you prefer one step at a
-time: [Install the kit](docs/setup/install.md).
+One-step install in a paste-able block (idempotent): build the `.deb`
+from a source checkout, install it, then set up the account. If you
+prefer one step at a time: [Install the kit](docs/setup/install.md).
 
 ```sh
 # your own user — sudo elevates where marked
 # prompt: $ (your own prompt)
 
 # --- install dependencies (root) ----------------------------------------
+sudo apt-get update
 sudo apt-get install -y podman netavark nftables conntrack
+sudo apt-get install -y curl build-essential git musl-tools   # Rust build toolchain + git
 
 # --- create a dedicated account (root) — edit the name if you like -----
 # the quickstart examples use `egl-runner`; any dedicated unprivileged
@@ -113,14 +114,23 @@ ACCOUNT=egl-runner
 id "$ACCOUNT" >/dev/null 2>&1 || sudo adduser --disabled-password \
     --gecos "egresslock runner" "$ACCOUNT"
 
-# --- get the kit: download and verify (no root needed) ------------------
-# save egresslock_<VERSION>_<ARCH>.deb and SHA256SUMS from
-# https://github.com/egresslock/egresslock/releases/latest in this directory
+# --- install the Rust toolchain, once (your own user) -------------------
+# the build needs Rust 1.85+ with the matching musl target; a host that
+# already has it can skip these two lines
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+
+# --- clone and build the kit from source (no root needed to build) -----
 ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
-grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
+rustup target add "$(uname -m)-unknown-linux-musl"   # once
+[ -d ~/egresslock ] || git clone https://github.com/egresslock/egresslock ~/egresslock
+cd ~/egresslock
+git pull
+rm -f ./packaging/egresslock_*.deb
+./packaging/build-deb.sh
 
 # --- install the package (root) -----------------------------------------
-sudo dpkg -i egresslock_*_"${ARCH}".deb
+sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
 
 # --- apply the AppArmor pasta policy only if needed (root) --------------
 sudo egresslock-setup apparmor check | grep Summary
@@ -136,13 +146,12 @@ sudo -iu "$ACCOUNT" -- egresslock ensure main
 sudo -iu "$ACCOUNT" -- /usr/share/egresslock/examples/egl-base/build-egl-base
 ```
 
-The prebuilt `.deb` needs no Rust toolchain. If the release page lists
-no prebuilt `.deb` for your architecture, build it from source — and
-the tarball is the other prebuilt channel (multi-arch, prefix install):
-[install step 1](docs/setup/install.md#1-get-the-kit) covers the
-download and verify, [step 2](docs/setup/install.md#2-install-the-package)
-the install, with the source and tarball variants collapsed where they
-differ.
+The build needs Rust 1.85+ with the matching `musl` target and
+`dpkg-deb` (any Debian with dpkg >= 1.19); the workspace has zero
+external crates, so the build is offline and `--locked`. [Install step
+1](docs/setup/install.md#1-get-the-kit) covers the build, [step
+2](docs/setup/install.md#2-install-the-package) the install, with the
+tarball/prefix alternative collapsed where it differs.
 
 <details><summary>Expected output (the lines that matter):</summary>
 

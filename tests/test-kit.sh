@@ -10848,127 +10848,15 @@ e491_sout="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e491d/hoo
 
 section_end egl491
 
-# --- EGL-738: battery refuses a test tree under /tmp -------------------
-# egl391 L15c mounts a private tmpfs over /tmp inside its `unshare -rm`
-# namespace, so a tree that lives under /tmp is hidden mid-run and the
-# leg reds `egresslock: No such file or directory` for an environment
-# reason (EGL-568's false red). The shipped run.sh must refuse before
-# harness discovery, naming the tree and the remedy.
-#
-# Stub tree: the shipped run.sh + lib.sh beside one green marker harness.
-# A regressed preflight runs it (rc 0, marker) instead of refusing.
-section_begin egl738 "EGL-738 tree-under-/tmp refusal"
-e738() { assert "$@"; }
-# The fixture base must sit outside /tmp: the physical-leg probe puts an
-# outside symlink in it, and a /tmp base would make that link's logical
-# path match first.
-e738base="$(mktemp -d /var/tmp/egl738-base.XXXXXX)"
-mkdir -p "$e738base"
-e738_msg2='run.sh: egl391 L15c mounts a private tmpfs over /tmp, so a tree there disappears; move the checkout/worktree under /var/tmp or /workspace and re-run'
-
-e738_mktree() { # <dir>
-    mkdir -p "$1/tests"
-    cp "$TREE_ROOT/tests/run.sh" "$TREE_ROOT/tests/lib.sh" "$1/tests/"
-    cat > "$1/tests/test-stub.sh" <<'EOF'
-#!/usr/bin/env bash
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
-section_begin e738stub "EGL-738 stub tree"
-echo "EGL738-STUB-RAN"
-assert pass
-section_end e738stub
-results_emit e738stub
-results_total
-EOF
-    chmod +x "$1/tests/test-stub.sh"
-}
-
-# Probe 1 — a tree physically under /tmp is refused: rc 2, exactly the two
-# D5 stderr lines with the offending path, and the stub never runs.
-e738_phys="/tmp/egl738-phys.$$"
-rm -rf "$e738_phys"
-e738_mktree "$e738_phys"
-e738rc=0
-bash "$e738_phys/tests/run.sh" --serial >"$e738base/p1.out" 2>"$e738base/p1.err" || e738rc=$?
-e738ok=1
-[[ "$e738rc" == 2 ]] || e738ok=0
-[[ ! -s "$e738base/p1.out" ]] || e738ok=0
-mapfile -t e738lines < "$e738base/p1.err"
-[[ "${#e738lines[@]}" == 2 ]] || e738ok=0
-[[ "${e738lines[0]:-}" == "run.sh: FAIL the test tree resolves under /tmp: $e738_phys (EGL-738)" ]] || e738ok=0
-[[ "${e738lines[1]:-}" == "$e738_msg2" ]] || e738ok=0
-(( e738ok )) && e738 pass || e738 fail "physical /tmp tree is refused with the two named lines (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p1.err" 2>/dev/null))"
-
-# Probe 2 — a /tmp symlink to a tree elsewhere fails the logical leg: the
-# /tmp spelling would ride into TREE_ROOT even though the bytes live in
-# /var/tmp.
-e738_elsewhere="$e738base/elsewhere"
-e738_mktree "$e738_elsewhere"
-e738_link="/tmp/egl738-link.$$"
-rm -rf "$e738_link"
-ln -s "$e738_elsewhere" "$e738_link"
-e738rc=0
-bash "$e738_link/tests/run.sh" --serial >"$e738base/p2.out" 2>"$e738base/p2.err" || e738rc=$?
-e738ok=1
-[[ "$e738rc" == 2 ]] || e738ok=0
-[[ ! -s "$e738base/p2.out" ]] || e738ok=0
-mapfile -t e738lines < "$e738base/p2.err"
-[[ "${#e738lines[@]}" == 2 ]] || e738ok=0
-[[ "${e738lines[0]:-}" == "run.sh: FAIL the test tree resolves under /tmp: $e738_link (EGL-738)" ]] || e738ok=0
-[[ "${e738lines[1]:-}" == "$e738_msg2" ]] || e738ok=0
-(( e738ok )) && e738 pass || e738 fail "/tmp symlink to an outside tree fails the logical leg (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p2.err" 2>/dev/null))"
-
-# Probe 3 — an outside symlink to a physical /tmp tree fails the physical
-# leg and reports the resolved path.
-e738_phys2="/tmp/egl738-phys2.$$"
-rm -rf "$e738_phys2"
-e738_mktree "$e738_phys2"
-e738_outside="$e738base/outside"
-rm -rf "$e738_outside"
-ln -s "$e738_phys2" "$e738_outside"
-e738rc=0
-bash "$e738_outside/tests/run.sh" --serial >"$e738base/p3.out" 2>"$e738base/p3.err" || e738rc=$?
-e738ok=1
-[[ "$e738rc" == 2 ]] || e738ok=0
-[[ ! -s "$e738base/p3.out" ]] || e738ok=0
-mapfile -t e738lines < "$e738base/p3.err"
-[[ "${#e738lines[@]}" == 2 ]] || e738ok=0
-[[ "${e738lines[0]:-}" == "run.sh: FAIL the test tree resolves under /tmp: $e738_phys2 (EGL-738)" ]] || e738ok=0
-[[ "${e738lines[1]:-}" == "$e738_msg2" ]] || e738ok=0
-(( e738ok )) && e738 pass || e738 fail "outside symlink to a physical /tmp tree fails the physical leg (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p3.err" 2>/dev/null))"
-
-# Probe 4 — a tree under /var/tmp passes the preflight and runs the stub.
-e738_good="$(mktemp -d /var/tmp/egl738.XXXXXX)"
-e738_mktree "$e738_good"
-e738rc=0
-( cd "$e738_good" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e738base/p4.out" 2>"$e738base/p4.err" || e738rc=$?
-e738ok=1
-[[ "$e738rc" == 0 ]] || e738ok=0
-grep -qxF 'EGL738-STUB-RAN' "$e738base/p4.out" || e738ok=0
-[[ ! -s "$e738base/p4.err" ]] || e738ok=0
-(( e738ok )) && e738 pass || e738 fail "/var/tmp tree passes the preflight and runs the stub (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p4.err" 2>/dev/null))"
-rm -rf "$e738_good"
-
-# Probe 5 — --help still wins from a /tmp tree (flag parsing precedes the
-# tree preflight), matching the EGL-86 root gate's order.
-e738rc=0
-e738out="$(bash "$e738_phys/tests/run.sh" --help 2>"$e738base/p5.err")" || e738rc=$?
-e738ok=1
-[[ "$e738rc" == 0 ]] || e738ok=0
-grep -qxF 'Usage: bash tests/run.sh [options]' <<<"$e738out" || e738ok=0
-[[ ! -s "$e738base/p5.err" ]] || e738ok=0
-(( e738ok )) && e738 pass || e738 fail "--help from a /tmp tree exits 0 with usage (rc=$e738rc, err: $(tr '\n' '|' < "$e738base/p5.err" 2>/dev/null))"
-rm -rf "$e738_phys" "$e738_phys2" "$e738_link" "$e738_outside" "$e738_elsewhere"
-rm -rf "$e738base"
-section_end egl738
-
 # --- EGL-558: battery closing block (subtotal rows + BATTERY TOTAL) -----
 # Scratch tree: a copied tests/run.sh beside stub test-*.sh harnesses.
 # run.sh takes tests_dir from BASH_SOURCE (tests/run.sh:77), and --serial
 # skips the engine selection/weights machinery, so each probe is ~1s.
 section_begin egl558 "EGL-558 battery closing block"
 e558() { assert "$@"; }
-# EGL-738: the scratch tree must sit outside /tmp — the shipped run.sh now
-# refuses a /tmp tree, and this tree is what the probes execute.
+# The scratch tree sits under /var/tmp: nothing asserts its location, but
+# the battery's /tmp tmpfs is small (1 GB; ENOSPC already observed) and
+# these probes copy a tree-shaped fixture (EGL-738 D9).
 e558d="$(mktemp -d /var/tmp/egl558.XXXXXX)"
 mkdir -p "$e558d/tests"
 cp "$TREE_ROOT/tests/run.sh" "$TREE_ROOT/tests/lib.sh" "$e558d/tests/"
@@ -11183,13 +11071,6 @@ grep -qxF 'BATTERY TOTAL: 7 passed, 0 failed, 1 skipped (tree: no-git)' "$e558d/
 
 # Real-run anchor: a single-harness run on the shipped tree keeps today's
 # tail — a harness TOTAL, the skip/coverage trailer, done; no battery line.
-# EGL-738: the battery refuses a tree that resolves under /tmp, so a direct
-# kit run from such a tree keeps this env pin green with a named skip.
-e558_tr_phys="$(cd "$TREE_ROOT" && pwd -P)"
-if [[ "$TREE_ROOT" == /tmp || "$TREE_ROOT" == /tmp/* \
-      || "$e558_tr_phys" == /tmp || "$e558_tr_phys" == /tmp/* ]]; then
-    skip "tree-under-tmp" "EGL-558 real-run anchor skipped: the test tree resolves under /tmp and the battery refuses it (EGL-738)"
-else
 e558rc=0
 bash "$TREE_ROOT/tests/run.sh" --harness docs >"$e558d/docs.out" 2>"$e558d/docs.err" || e558rc=$?
 e558ok=1
@@ -11198,7 +11079,6 @@ grep -q '^RESULTS TOTAL: ' "$e558d/docs.out" || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/docs.out" && e558ok=0
 grep -q '^run.sh: subtotal — ' "$e558d/docs.out" && e558ok=0
 (( e558ok )) && e558 pass || e558 fail "real --harness docs tail has no battery line (rc=$e558rc, tail: $(tail -n 3 "$e558d/docs.out" 2>/dev/null | tr '\n' '|'))"
-fi
 
 rm -rf "$e558d"
 section_end egl558
@@ -11271,7 +11151,7 @@ section_end egl704
 # Both shipped resolvers must not accept an engine ELF older than the
 # tree: a long-lived checkout keeps one from an older commit, so the
 # battery could measure an engine that does not match HEAD. Stub
-# /var/tmp trees (EGL-738) copy run.sh + lib.sh beside a marker harness;
+# /var/tmp stub trees copy run.sh + lib.sh beside a marker harness;
 # a fake cargo (EGL-703 F2 pattern) logs its invocation and stages a
 # distinguishable "rebuilt" payload, so a rebuild is observable without
 # a real Rust build.
@@ -11613,7 +11493,6 @@ results_emit egl287
 results_emit egl200
 results_emit egl581
 results_emit egl491
-results_emit egl738
 results_emit egl558
 results_emit egl704
 results_emit egl759

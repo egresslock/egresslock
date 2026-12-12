@@ -59,8 +59,8 @@ Use this same `PREFIX` in step 3.
 
 Open `CHANGELOG.md` — in the
 [public repository](https://github.com/egresslock/egresslock/blob/master/CHANGELOG.md),
-a source checkout, or the downloaded tarball (the `.deb` does not ship
-it) — and read the entries between your deployed commit (step 1) and the
+a source checkout, or a built tarball (the `.deb` does not ship it) —
+and read the entries between your deployed commit (step 1) and the
 version you are upgrading to.
 Most upgrades have nothing special — you are looking for
 **action-required** items (e.g. a conf format change), which come
@@ -69,49 +69,9 @@ plain commands: they no-op on their own when nothing changed.
 
 ### 3. Get and install the new build
 
-The new build follows the same channel rule as install: if the release
-page lists a prebuilt `.deb` for your architecture, download it and the
-`SHA256SUMS` manifest, verify, and install; otherwise build from source
-(collapsed below). Assets live only on the
-[release page](https://github.com/egresslock/egresslock/releases/latest).
-An upgrade replaces the installed version ("preparing to replace");
-account data, allowlists, and enabled timers survive.
-
-```sh
-# your own user — no sudo needed
-# prompt: $ (your own prompt)
-
-# save the new egresslock_<VERSION>_<ARCH>.deb and SHA256SUMS from
-# https://github.com/egresslock/egresslock/releases/latest here, then:
-ARCH="$(dpkg --print-architecture)"          # amd64 | arm64
-grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
-```
-
-```sh
-# root — via sudo from your own shell
-# prompt: $ (your own prompt)
-
-sudo dpkg -i egresslock_*_"${ARCH}".deb
-```
-
-<details><summary>Expected output:</summary>
-
-<pre>
-$ grep "egresslock_.*_${ARCH}\.deb" SHA256SUMS | sha256sum -c
-egresslock_<VERSION>_<ARCH>.deb: OK
-$ sudo dpkg -i egresslock_*_"${ARCH}".deb
-(Reading database ... 118294 files and directories currently installed.)
-Preparing to unpack .../egresslock_<VERSION>_<ARCH>.deb ...
-Unpacking egresslock (<VERSION>) over (<OLD VERSION>) ...
-Setting up egresslock (<VERSION>) ...
-</pre>
-</details>
-
-<details><summary>Alternative: build the `.deb` from source</summary>
-Requires the Rust 1.85+ toolchain with the matching `musl` target and
-`dpkg-deb` ([install requirements](install.md#requirements)). In your
-own shell, get the checkout (cloned only if missing; `git pull` updates
-a re-run) and build the `.deb`:
+Build the new `.deb` from a source checkout and install it. An upgrade
+replaces the installed version ("preparing to replace"); account data,
+allowlists, and enabled timers survive.
 
 ```sh
 # your own user — no sudo needed to build
@@ -126,44 +86,64 @@ rm -f ./packaging/egresslock_*.deb
 ./packaging/build-deb.sh        # → "packaging/egresslock_<VERSION>_<ARCH>.deb"
 ```
 
+Requires Rust 1.85+ with the matching `musl` target, `git`, and
+`dpkg-deb` ([install requirements](install.md#requirements)); zero
+external crates, so the build is offline and `--locked`. An `arm64`
+build on an `amd64` host needs `EGRESSLOCK_DEB_ARCH=arm64` (and the
+aarch64 `musl` target).
+
+```sh
+# root — via sudo from your own shell
+# prompt: $ (your own prompt)
+
+sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
+```
+
+<details><summary>Expected output:</summary>
+
 <pre>
 $ ./packaging/build-deb.sh
 build-deb: version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>
 build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+$ sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
+(Reading database ... 118294 files and directories currently installed.)
+Preparing to unpack .../egresslock_<VERSION>_<ARCH>.deb ...
+Unpacking egresslock (<VERSION>) over (<OLD VERSION>) ...
+Setting up egresslock (<VERSION>) ...
 </pre>
-
-Then install it from `./packaging/` as root with the same
-`sudo dpkg -i` command above.
 </details>
 
 <details><summary>Alternative: tarball (manual prefix) install</summary>
-Download `egresslock_<VERSION>.tar.gz` and `SHA256SUMS` from the release
-page into one directory and verify the tarball, then unpack and deploy
-to the existing prefix (the `PREFIX` from step 1, not a new
-destination):
+Build the tarball from the same checkout, unpack it outside the
+checkout (the archive extracts to `egresslock/`), and deploy it to the
+existing prefix (the `PREFIX` from step 1, not a new destination):
 
 ```sh
-# your own user — no sudo needed
+# your own user — no sudo needed to build
 # prompt: $ (your own prompt)
 
-grep "egresslock_.*\.tar\.gz" SHA256SUMS | sha256sum -c
-tar -xzf egresslock_*.tar.gz
+cd ~/egresslock
+rm -f ./packaging/egresslock_*.tar.gz
+./packaging/build-tarball.sh
+mkdir -p ~/egresslock-tarball
+tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
 ```
 
 ```sh
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
+cd ~/egresslock-tarball
 PREFIX=/opt/egresslock                 # edit to match your existing prefix
 sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
 ```
 
 <pre>
-$ grep "egresslock_.*\.tar\.gz" SHA256SUMS | sha256sum -c
-egresslock_<VERSION>.tar.gz: OK
-$ tar -xzf egresslock_*.tar.gz && cd egresslock
+$ ./packaging/build-tarball.sh
+build-tarball: built packaging/egresslock_<VERSION>.tar.gz (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+$ tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
 $ PREFIX=/opt/egresslock
-$ sudo ./install-kit.sh --prefix "$PREFIX"
+$ sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
 PATH wrapper installed: /usr/local/bin/egresslock to /opt/egresslock/egresslock
 PATH wrapper installed: /usr/local/sbin/egresslock-setup to /opt/egresslock/egresslock-setup
 

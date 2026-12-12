@@ -28214,20 +28214,32 @@ fi
     # L15c: /tmp full -> verify names S9 (no false green, no mismatch).
     # TMPDIR is moved off the full mount so bash's own here-doc temp use
     # cannot confuse the engine's fixed /tmp temp paths.
+    #
+    # EGL-738 P2: the fault tmpfs covers /tmp, so the engine under test must
+    # never be reached through a path under /tmp. With the frozen Bash
+    # engine, $KIT_BIN_DIR is the tree root itself: stage the script into $W
+    # (outside /tmp) with cp -pL before the mount and put $W/tree on the
+    # inner PATH in place of the tree root. Any future leg that mounts over
+    # /tmp must stage its engine/artifacts outside /tmp the same way
+    # (internal_docs/TESTING.md).
     if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     reset391
     W="$(mktemp -d /var/tmp/e391c.XXXXXX)"
-    mkdir -p "$W/home/.config/egresslock" "$W/bin" "$W/bashtmp"
+    mkdir -p "$W/home/.config/egresslock" "$W/bin" "$W/bashtmp" "$W/tree"
     cp "$S391/e391.conf" "$S391/e391-allowlist" "$S391/e391.pins" "$W/home/.config/egresslock/"
     cp -a "$STATE" "$W/state"; cp -a "$TESTROOT/bin/." "$W/bin/"
+    cp -pL "$KIT_BIN_DIR/egresslock" "$W/tree/egresslock"
     unshare -rm bash -c '
 set -u
-W="$1"; TR="$2"
+W="$1"
 mount -t tmpfs -o size=64k tmpfs /tmp || exit 90
 dd if=/dev/zero of=/tmp/fill bs=4096 2>/dev/null || true
-env '"$E391NS_ENV"' TMPDIR="$W/bashtmp" PATH="$W/bin:'"$TREE_ROOT"':$PATH" ARCMOCK_STATE="$W/state" ARCMOCK_PASSWD_HOME="$W/home" HOME="$W" egresslock verify e391 >"$W/out" 2>&1
+PATH="$W/bin:$W/tree:$PATH"
+export PATH
+command -v egresslock > "$W/engine-path" 2>/dev/null || true
+env '"$E391NS_ENV"' TMPDIR="$W/bashtmp" ARCMOCK_STATE="$W/state" ARCMOCK_PASSWD_HOME="$W/home" HOME="$W" egresslock verify e391 >"$W/out" 2>&1
 echo $? >"$W/rc"
-' _ "$W" "$TESTROOT" >"$S391/l15c.ns" 2>&1; e391_ns=$?
+' _ "$W" >"$S391/l15c.ns" 2>&1; e391_ns=$?
 o="$(cat "$W/out" 2>/dev/null)"; rc="$(cat "$W/rc" 2>/dev/null || echo 99)"
 if [[ "$e391_ns" == 0 && "$rc" == 1 \
       && "$o" == *"verify: cannot write the temporary expected-ruleset file"* \
@@ -28235,6 +28247,16 @@ if [[ "$e391_ns" == 0 && "$rc" == 1 \
     e391 pass
 else
     e391 fail "L15c: real full /tmp -> S9 (ns=$e391_ns, rc=$rc, out: $o)"
+fi
+# EGL-738 D8: after the mount the engine must resolve inside $W, never
+# through the tree root. Restoring the $TREE_ROOT inner-PATH term reds this
+# even from a /var/tmp tree; from a /tmp tree it restores the rc-127 false
+# red. Mutation-red proves the tree-independence the leg now relies on.
+eng="$(cat "$W/engine-path" 2>/dev/null || true)"
+if [[ "$e391_ns" == 0 && "$eng" == "$W/tree/egresslock" ]]; then
+    e391 pass
+else
+    e391 fail "D8: L15c engine resolves outside the fault tmpfs (ns=$e391_ns, engine='${eng:-<none>}')"
 fi
     rm -rf "$W"
     else
