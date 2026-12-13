@@ -2671,8 +2671,9 @@ o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_KEEP_STAGE="$s399" EGRE
 [[ "$rc" == 0 ]] && e399 pass || e399 fail "clean docs staging run rc 0 (rc=$rc, out: $o)"
 [[ -f "$s399/usr/share/egresslock/docs/setup/install.md" \
    && -f "$s399/usr/share/egresslock/README.md" \
-   && -f "$s399/usr/share/egresslock/doc/docs/setup/install.md" ]] \
-    && e399 pass || e399 fail "regular docs still staged (clean control; real docs/ + doc/docs alias)"
+   && ! -e "$s399/usr/share/egresslock/doc" \
+   && ! -L "$s399/usr/share/egresslock/doc" ]] \
+    && e399 pass || e399 fail "regular docs still staged (clean control; real docs/, no doc compat tree)"
 [[ "$o" != *"skipping doc"* ]] \
     && e399 pass || e399 fail "clean docs tree prints no skip line (out: $o)"
 [[ -z "$(find "$s399/usr/share/egresslock/docs" ! -type f ! -type d -print -quit 2>/dev/null)" ]] \
@@ -2696,8 +2697,8 @@ for pair in \
     line="build-deb: skipping $kind: $rel"
     [[ "$(grep -cxF "$line" <<< "$o")" == 1 ]] \
         && e399 pass || e399 fail "exactly one '$line' line (out: $o)"
-    [[ ! -L "$s399e/usr/share/egresslock/doc/$rel" \
-       && ! -e "$s399e/usr/share/egresslock/doc/$rel" ]] \
+    [[ ! -L "$s399e/usr/share/egresslock/$rel" \
+       && ! -e "$s399e/usr/share/egresslock/$rel" ]] \
         && e399 pass || e399 fail "docs $kind not staged: $rel"
 done
 grep -rIlF -- "$e399_canary" "$s399e" >/dev/null 2>&1 \
@@ -2745,7 +2746,7 @@ fi
 
 # Linked docs root: the whole walk is named and skipped; the share-root
 # README/SECURITY/LICENSE are separate installs and still ship, while no
-# docs tree and no dangling doc/docs alias are staged.
+# docs tree and no doc compat tree are staged.
 p399r="$p399/kit-docs-root"; rm -rf "$p399r"; mkdir -p "$p399r"
 (cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target .) | tar -xf - -C "$p399r"
 mv "$p399r/docs" "$p399/private-docs"
@@ -2761,8 +2762,10 @@ grep -qxF 'build-deb: skipping doc symlink: docs' <<< "$o" \
    && -f "$s399r/usr/share/egresslock/SECURITY.md" ]] \
     && e399 pass || e399 fail "share-root files still staged with a linked docs root"
 [[ ! -e "$s399r/usr/share/egresslock/docs" \
-   && ! -L "$s399r/usr/share/egresslock/doc/docs" ]] \
-    && e399 pass || e399 fail "linked docs root stages no docs tree and no dangling alias"
+   && ! -L "$s399r/usr/share/egresslock/docs" \
+   && ! -e "$s399r/usr/share/egresslock/doc" \
+   && ! -L "$s399r/usr/share/egresslock/doc" ]] \
+    && e399 pass || e399 fail "linked docs root stages no docs tree and no doc compat tree"
 grep -rIlF -- "$e399_canary" "$s399r" >/dev/null 2>&1 \
     && e399 fail "linked docs root canary bytes absent from the stage" \
     || e399 pass
@@ -4858,7 +4861,7 @@ done
 # Rust source tree (EGL-703 D2 ships prebuilt bin/<arch>/ engines instead)
 # and no frozen root Bash scripts.
 if tar -tzf "$p22/k.tgz" \
-        | grep -qE '(^|/)\.git(/|$)|(^|/)egresslock/(AGENTS\.md|\.gitignore|docs/(tickets|BOARD\.md)|Cargo\.toml|Cargo\.lock|crates/|\.cargo/|packaging/|internal_docs/|\.forgejo/)|^egresslock/(egresslock|egresslock-(start|verify|setup))$'; then
+        | grep -qE '(^|/)\.git(/|$)|(^|/)egresslock/(AGENTS\.md|\.gitignore|docs/(tickets|BOARD\.md)|Cargo\.toml|Cargo\.lock|crates/|\.cargo/|packaging/|\.forgejo/)|^egresslock/(egresslock|egresslock-(start|verify|setup))$'; then
     a22 fail "tarball leaks repo-only process/source files or frozen Bash scripts"
 else
     a22 pass
@@ -4919,7 +4922,7 @@ if [[ "$HAVE_BUILD_DEB" == 1 ]]; then
 s_out="$(env EGRESSLOCK_DEB_KEEP_STAGE="$p22/stage" \
     EGRESSLOCK_DEB_OUT="$p22/deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$DEBSH" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 ]] && a22 pass || a22 fail "deb staging run (rc=$s_rc, out: $s_out)"
-for f in DEBIAN/control DEBIAN/postinst DEBIAN/postrm \
+for f in DEBIAN/control DEBIAN/preinst DEBIAN/postinst DEBIAN/postrm \
          usr/bin/egresslock usr/sbin/egresslock-setup \
          usr/lib/egresslock/egresslock usr/lib/egresslock/egresslock-setup \
          usr/lib/egresslock/VERSION usr/lib/egresslock/gateway/Containerfile \
@@ -4964,13 +4967,13 @@ done
 [[ ! -e "$p22/stage/usr/share/egresslock/doc/BOARD.md" ]] \
     && a22 pass || a22 fail "deb doc dir excludes BOARD.md (process file)"
 # EGL-746-D2: one relative-link shape on the deb layout. The real docs
-# tree sits at $share/docs/ (checkout depth); doc/docs -> ../docs keeps
-# the older path resolving for the messages and apparmor/README.md's
-# relative link. doc/README.md is no longer staged.
+# tree sits at $share/docs/ (checkout depth); the old $share/doc compat
+# tree is gone, so /usr/share/egresslock/doc must not exist at all.
+# doc/README.md is no longer staged.
 if [[ -d "$p22/stage/usr/share/egresslock/docs" \
       && ! -L "$p22/stage/usr/share/egresslock/docs" \
-      && -L "$p22/stage/usr/share/egresslock/doc/docs" \
-      && "$(readlink "$p22/stage/usr/share/egresslock/doc/docs")" == "../docs" \
+      && ! -e "$p22/stage/usr/share/egresslock/doc" \
+      && ! -L "$p22/stage/usr/share/egresslock/doc" \
       && -f "$p22/stage/usr/share/egresslock/README.md" \
       && -f "$p22/stage/usr/share/egresslock/SECURITY.md" \
       && -f "$p22/stage/usr/share/egresslock/LICENSE" \
@@ -4978,13 +4981,17 @@ if [[ -d "$p22/stage/usr/share/egresslock/docs" \
       && -f "$p22/stage/usr/share/egresslock/docs/troubleshooting/pasta-apparmor.md" \
       && -f "$p22/stage/usr/share/egresslock/docs/troubleshooting/netns-inspection.md" \
       && -f "$p22/stage/usr/share/egresslock/docs/setup/upgrade.md" \
-      && -f "$p22/stage/usr/share/egresslock/doc/docs/setup/install.md" \
-      && ! -e "$p22/stage/usr/share/egresslock/doc/README.md" \
+      && ! -e "$p22/stage/usr/share/egresslock/docs/BOARD.md" \
       && -e "$p22/stage/usr/share/egresslock/apparmor/../docs/troubleshooting/pasta-apparmor.md" ]]; then
     a22 pass
 else
-    a22 fail "deb docs tree is docs/ with doc/docs -> ../docs resolving the shipped pages + apparmor relative link"
+    a22 fail "deb docs tree is real docs/ (no doc compat tree) resolving the shipped pages + apparmor relative link"
 fi
+for m in preinst postinst postrm; do
+    grep -qF 'dpkg-maintscript-helper symlink_to_dir /usr/share/egresslock/docs doc/docs 0.15.0~ egresslock' \
+        "$p22/stage/DEBIAN/$m" \
+        && a22 pass || a22 fail "DEBIAN/$m carries the symlink_to_dir migration"
+done
 grep -q 'doc/upgrade.md' "$p22/stage/DEBIAN/postinst" \
     && a22 fail "deb postinst still names the nonexistent doc/upgrade.md" \
     || a22 pass
@@ -5085,11 +5092,11 @@ fi
 # without a real build.
 if [[ "$HAVE_BUILD_DEB" == 1 && "$HAVE_BUILD_TARBALL" == 1 \
       && -n "${EGRESSLOCK_BIN:-}" && -f "$EGRESSLOCK_BIN" && -n "$test_deb_arch" ]]; then
-    f2kit="$p22/f2kit"; rm -rf "$f2kit"; mkdir -p "$f2kit"
-    # No .git / target / crates / internal_docs: the fixture must not carry
-    # a prebuilt target binary that could mask the CARGO_TARGET_DIR miss.
+    f2kit="$(mktemp -d /var/tmp/egl703-f2kit.XXXXXX)"
+    # No .git / target / crates: the fixture must not carry a prebuilt
+    # target binary that could mask the CARGO_TARGET_DIR miss.
     (cd "$TREE_ROOT" && tar -cf - --exclude=./.git --exclude=./target \
-        --exclude=./crates --exclude=./internal_docs .) | tar -xf - -C "$f2kit"
+        --exclude=./crates .) | tar -xf - -C "$f2kit"
     mkdir -p "$p22/f2bin"
     cat > "$p22/f2bin/cargo" <<'EOF'
 #!/usr/bin/env bash
@@ -5131,6 +5138,7 @@ EOF
     else
         a22 fail "F2 build-tarball reads the CARGO_TARGET_DIR engine (rc=$f2t_rc, out: $f2t_out)"
     fi
+    rm -rf "$f2kit"
 else
     skip "f2-fixture-unavailable" "F2 CARGO_TARGET_DIR producer pins need both build scripts, an ELF engine, and a supported host arch"
 fi
@@ -6508,6 +6516,143 @@ o390_ppos="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     && a22 pass || a22 fail "EGL-390 profiles hook honored by the account preamble with the test flag (rc=$rc390_ppos, out: $o390_ppos)"
 
 section_end arc22
+
+# --- EGL-746: real dpkg share-layout upgrade/install/remove ---------------
+# The staged-tree legs cannot see dpkg unpack/transition behavior. These
+# legs drive the real built .deb through a scratch `dpkg --root` database
+# seeded with the four Depends stubs, and assert rc 0 + 0-byte stderr on
+# v0.14.0 -> new, v0.11.0 -> new, fresh install, and dpkg -r (D5/R2).
+section_begin egl746 "EGL-746 real dpkg share-layout upgrade"
+e746() { assert "$@"; }
+if ! command -v dpkg >/dev/null 2>&1 || ! command -v dpkg-deb >/dev/null 2>&1 \
+   || [[ "$HAVE_BUILD_DEB" == 0 ]] || [[ -z "${test_deb_arch:-}" ]]; then
+    skip "dpkg-upgrade-leg-absent" "EGL-746 real dpkg upgrade legs — dpkg, dpkg-deb, packaging/build-deb.sh, or a supported host arch is not available"
+else
+p746="$STATE/egl746"; rm -rf "$p746"; mkdir -p "$p746"
+
+# One real package, built through the producer (EGRESSLOCK_BIN avoids a
+# cargo build).
+d746="$p746/egresslock.deb"
+o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_DEB_OUT="$d746" "$DEBSH" 2>&1)"; rc=$?
+[[ "$rc" == 0 && -f "$d746" ]] \
+    && e746 pass || e746 fail "real .deb build (rc=$rc, out: $o)"
+
+# Synthetic predecessor fixtures: the v0.12-v0.14 shape (docs ->
+# doc/docs plus the four populated subdirs) and the <=v0.11 shape (no
+# docs symlink). No maintainer scripts: dpkg's unpack transition is the
+# subject, not the predecessor's scripts.
+mk746_fixture() { # <version> <out.deb> <old|pre>
+    local ver="$1" out="$2" shape="$3" s="$p746/fixture-$1"
+    rm -rf "$s"; mkdir -p "$s/DEBIAN" "$s/usr/share/egresslock/doc/docs/setup"
+    cat > "$s/DEBIAN/control" <<EOF
+Package: egresslock
+Version: $ver
+Section: net
+Priority: optional
+Architecture: $test_deb_arch
+Maintainer: egresslock maintainers <onyxcoyote@users.noreply.github.com>
+Description: synthetic egresslock predecessor fixture for the upgrade leg
+EOF
+    printf '# predecessor doc index\n' > "$s/usr/share/egresslock/doc/README.md"
+    printf '# predecessor install page\n' > "$s/usr/share/egresslock/doc/docs/setup/install.md"
+    if [[ "$shape" == old ]]; then
+        local d
+        for d in quickstart reference troubleshooting; do
+            mkdir -p "$s/usr/share/egresslock/doc/docs/$d"
+            printf '# predecessor %s page\n' "$d" \
+                > "$s/usr/share/egresslock/doc/docs/$d/index.md"
+        done
+        ln -s doc/docs "$s/usr/share/egresslock/docs"
+    fi
+    dpkg-deb --root-owner-group --build "$s" "$out" >/dev/null 2>"$p746/fixture.err"
+}
+
+d746_old="$p746/old.deb"; mk746_fixture 0.14.0 "$d746_old" old
+[[ -f "$d746_old" ]] && e746 pass || e746 fail "v0.14.0 fixture build ($(cat "$p746/fixture.err" 2>/dev/null))"
+d746_pre="$p746/pre.deb"; mk746_fixture 0.11.0 "$d746_pre" pre
+[[ -f "$d746_pre" ]] && e746 pass || e746 fail "v0.11.0 fixture build ($(cat "$p746/fixture.err" 2>/dev/null))"
+
+# Scratch dpkg root: installed stanzas (with Description) for the four
+# Depends and empty .list stubs, so no --force-depends is needed.
+mk746_root() { # <root>
+    local r="$1" dep
+    rm -rf "$r"
+    mkdir -p "$r/var/lib/dpkg/updates" "$r/var/lib/dpkg/info" \
+        "$r/var/lib/dpkg/triggers" "$r/var/log"
+    : > "$r/var/lib/dpkg/available"
+    : > "$r/var/lib/dpkg/status"
+    for dep in podman netavark nftables conntrack; do
+        cat >> "$r/var/lib/dpkg/status" <<EOF
+Package: $dep
+Status: install ok installed
+Priority: optional
+Section: misc
+Architecture: $test_deb_arch
+Version: 1.0.0
+Maintainer: egresslock maintainers <onyxcoyote@users.noreply.github.com>
+Description: synthetic dependency stub for the egresslock upgrade leg
+EOF
+        printf '\n' >> "$r/var/lib/dpkg/status"
+        : > "$r/var/lib/dpkg/info/$dep.list"
+    done
+}
+
+# Run one dpkg step, capturing stdout/stderr separately. The assertion
+# is rc 0 AND a 0-byte stderr: any dpkg warning/error fails the leg.
+run746() { # <root> <label> <dpkg args...>
+    local r="$1" label="$2"; shift 2
+    local rc=0
+    dpkg --root="$r" --admindir="$r/var/lib/dpkg" --log="$r/dpkg.log" \
+        --force-not-root --force-script-chrootless "$@" \
+        >"$r/stdout" 2>"$r/stderr" || rc=$?
+    if [[ "$rc" == 0 && ! -s "$r/stderr" ]]; then
+        e746 pass
+    else
+        e746 fail "$label (rc=$rc, stderr: $(cat "$r/stderr" 2>/dev/null))"
+    fi
+}
+
+# Shared post-upgrade shape: real docs dir, no doc/ or backup, share
+# root files, and the installed page's relative links resolving on disk.
+assert746_shape() { # <root> <label>
+    local r="$1" label="$2"
+    [[ -d "$r/usr/share/egresslock/docs" \
+       && ! -L "$r/usr/share/egresslock/docs" \
+       && ! -e "$r/usr/share/egresslock/doc" \
+       && ! -L "$r/usr/share/egresslock/doc" \
+       && ! -e "$r/usr/share/egresslock/docs.dpkg-backup" \
+       && ! -L "$r/usr/share/egresslock/docs.dpkg-backup" \
+       && -f "$r/usr/share/egresslock/README.md" \
+       && -f "$r/usr/share/egresslock/SECURITY.md" \
+       && -f "$r/usr/share/egresslock/LICENSE" \
+       && -f "$r/usr/share/egresslock/docs/setup/install.md" \
+       && -f "$r/usr/share/egresslock/docs/setup/../../examples/recipes/ci-runner.md" \
+       && -f "$r/usr/share/egresslock/docs/setup/../../apparmor/README.md" \
+       && -f "$r/usr/share/egresslock/docs/setup/../README.md" ]] \
+        && e746 pass || e746 fail "$label: upgraded tree shape/links"
+}
+
+# v0.12-v0.14 -> new, then removal.
+r746a="$p746/root-v014"; mk746_root "$r746a"
+run746 "$r746a" "v0.14.0 predecessor install: rc 0 + 0-byte stderr" -i "$d746_old"
+run746 "$r746a" "v0.14.0 -> new upgrade: rc 0 + 0-byte stderr" -i "$d746"
+assert746_shape "$r746a" "v0.14.0 -> new upgrade"
+run746 "$r746a" "dpkg -r after v0.14.0 upgrade: rc 0 + 0-byte stderr" -r egresslock
+[[ ! -e "$r746a/usr/share/egresslock" && ! -L "$r746a/usr/share/egresslock" ]] \
+    && e746 pass || e746 fail "dpkg -r after v0.14.0 upgrade leaves no share tree"
+
+# <=v0.11 -> new (no docs symlink to migrate).
+r746b="$p746/root-v011"; mk746_root "$r746b"
+run746 "$r746b" "v0.11.0 predecessor install: rc 0 + 0-byte stderr" -i "$d746_pre"
+run746 "$r746b" "v0.11.0 -> new upgrade: rc 0 + 0-byte stderr" -i "$d746"
+assert746_shape "$r746b" "v0.11.0 -> new upgrade"
+
+# Fresh install of the real package.
+r746c="$p746/root-fresh"; mk746_root "$r746c"
+run746 "$r746c" "fresh install: rc 0 + 0-byte stderr" -i "$d746"
+assert746_shape "$r746c" "fresh install"
+fi
+section_end egl746
 
 # --- EGL-39: install-kit.sh AppArmor advisory one-liner (D39-2) -----------
 # Separate prefix/unit dirs so the a16 state asserts stay untouched.
@@ -8407,7 +8552,7 @@ grep -q 'reset-failed' "$e83pi" \
 # EGL-531-D2: the /opt-only co-install shape (a live prefix engine with
 # no /etc template to shadow the deb units) hard-fails instead of
 # completing warn-only, with the uninstall remediation + configure finisher.
-e83opt="$(awk '/^if \[ -e \/opt\/egresslock\/egresslock \]; then$/{f=1} f{print} f&&/^fi$/{exit}' "$e83pi")"
+e83opt="$(awk '/^if \[ -e "\$dpkg_root\/opt\/egresslock\/egresslock" \]; then$/{f=1} f{print} f&&/^fi$/{exit}' "$e83pi")"
 [[ -n "$e83opt" && "$e83opt" == *"exit 1"* \
     && "$e83opt" == *"The two install channels must never"* \
     && "$e83opt" == *"uninstall-kit.sh --prefix /opt/egresslock"* \
@@ -11083,70 +11228,6 @@ grep -q '^run.sh: subtotal — ' "$e558d/docs.out" && e558ok=0
 rm -rf "$e558d"
 section_end egl558
 
-# --- EGL-704: out-of-git public snapshot proof -------------------------
-# The public tree is a FILE ALLOWLIST stage with no .git and no root
-# Bash scripts. Prove the stage is a complete, standalone Rust
-# workspace: `cargo test --offline --locked` and a .deb build must both
-# succeed inside it (the public tree has no tag to fall back on).
-section_begin egl704 "EGL-704 public snapshot stage"
-e704() { assert "$@"; }
-
-snap704="$TREE_ROOT/internal_docs/publishing/snapshot-public.sh"
-if [[ ! -f "$snap704" ]]; then
-    skip "private-publishing-absent" "EGL-704 stage build — internal_docs/publishing/snapshot-public.sh is not on this tree (public snapshot)"
-else
-    stage704="$STATE/egl704-stage"
-    rm -rf "$stage704"
-    out704="$(bash "$snap704" --dry-run "$stage704" 2>&1)"; rc704=$?
-    [[ "$rc704" == 0 ]] && e704 pass \
-        || e704 fail "snapshot-public.sh --dry-run (rc=$rc704, out: $(tail -3 <<<"$out704" | tr '\n' '|'))"
-
-    # The allowlist ships the Rust workspace and the two host installers;
-    # the frozen Bash scripts and every process/compiled tree stay out.
-    for f704 in Cargo.toml Cargo.lock .cargo/config.toml \
-                 crates/egl-cli/src/main.rs crates/egl-cli/Cargo.toml \
-                 crates/egl-model/src/lib.rs install-kit.sh uninstall-kit.sh; do
-        [[ -e "$stage704/$f704" ]] && e704 pass || e704 fail "stage contains $f704"
-    done
-    for f704 in egresslock egresslock-setup egresslock-start egresslock-verify \
-                 AGENTS.md internal_docs .git .forgejo target packaging/snapshot-public.sh; do
-        [[ ! -e "$stage704/$f704" && ! -L "$stage704/$f704" ]] \
-            && e704 pass || e704 fail "stage excludes $f704"
-    done
-    [[ -z "$(find "$stage704" -type l -print -quit)" ]] \
-        && e704 pass || e704 fail "stage carries no symlink entries"
-
-    if ! command -v cargo >/dev/null 2>&1; then
-        skip "cargo-absent" "EGL-704 staged cargo test/build-deb — cargo is not available"
-    else
-        # Keep the build output off the small /tmp tmpfs: the staged
-        # workspace builds every dependency from scratch. `target` must
-        # stay outside $stage (Gate 2 tripwire).
-        t704="${CARGO_TARGET_DIR:-$TREE_ROOT/target}/egl704-stage-test"
-        rm -rf "$t704"
-        out704="$(cd "$stage704" && CARGO_TARGET_DIR="$t704" \
-            cargo test --workspace --offline --locked 2>&1)"; rc704=$?
-        if [[ "$rc704" == 0 ]]; then
-            e704 pass
-        else
-            e704 fail "staged cargo test (rc=$rc704, tail: $(tail -5 <<<"$out704" | tr '\n' '|'))"
-        fi
-        if ! command -v dpkg-deb >/dev/null 2>&1; then
-            skip "dpkg-deb absent" "EGL-704 staged .deb build — dpkg-deb is not available"
-        else
-            deb704="$STATE/egl704.deb"
-            rm -f "$deb704"
-            out704="$(cd "$stage704" && CARGO_TARGET_DIR="$t704" \
-                EGRESSLOCK_DEB_OUT="$deb704" bash packaging/build-deb.sh 2>&1)"; rc704=$?
-            [[ "$rc704" == 0 && -f "$deb704" ]] && e704 pass \
-                || e704 fail "staged build-deb (rc=$rc704, out: $(tail -5 <<<"$out704" | tr '\n' '|'))"
-        fi
-        rm -rf "$t704"
-    fi
-    rm -rf "$stage704"
-fi
-section_end egl704
-
 # --- EGL-759: stale prebuilt engine — rebuild or refuse -----------------
 # Both shipped resolvers must not accept an engine ELF older than the
 # tree: a long-lived checkout keeps one from an older commit, so the
@@ -11267,16 +11348,16 @@ EOF
     grep -qF 'EGL759-FRESH' "$(e759_binpath "$e759_t")" || e759ok=0
     (( e759ok )) && e759 pass || e759 fail "fresh ELF is accepted without a build (rc=$e759rc, err: $(tr '\n' '|' <"$e759root/p2.err"))"
 
-    # Probe 3 — an unrelated edit (tests/, docs/, a ticket) is not a build
-    # input: still no cause line and no build (D4 input set).
+    # Probe 3 — an unrelated edit (tests/, docs/, a packaging page) is not
+    # a build input: still no cause line and no build (D4 input set).
     e759d="$e759root/p3"; e759_mktree "$e759d"
     e759_t="$e759root/p3-target"
     e759_plant "$e759_t" EGL759-FRESH2
     touch "$(e759_binpath "$e759_t")"
-    mkdir -p "$e759d/docs" "$e759d/internal_docs/tickets"
+    mkdir -p "$e759d/docs" "$e759d/packaging"
     printf 'page\n' > "$e759d/docs/page.md"
-    printf -- '---\nID: EGL-000\n---\n' > "$e759d/internal_docs/tickets/EGL-000.md"
-    touch "$e759d/tests/test-stub.sh" "$e759d/docs/page.md" "$e759d/internal_docs/tickets/EGL-000.md"
+    printf 'packaging notes\n' > "$e759d/packaging/README.md"
+    touch "$e759d/tests/test-stub.sh" "$e759d/docs/page.md" "$e759d/packaging/README.md"
     e759_log="$e759root/p3.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
@@ -11422,34 +11503,6 @@ fi
 rm -rf "$e759root"
 section_end egl759
 
-# --- EGL-758: capture-helper lint reachable from tier-0 ----------------
-# The private VM capture helper's lint contract used to be checked only
-# by the VM-harness workflow; this leg wires the same plain shellcheck
-# into the tier-0 kit battery (which the lite track runs), so a broken
-# sanitizer reds at its own mixed push instead of waiting for the VM lane
-# (EGL-712 F7). The helper never ships: on the public snapshot the leg is
-# a named skip, never a vacuous green. On a private tree that carries the
-# helper a missing shellcheck is a named red, not a skip — the tier-0
-# tests image carries it and a missing tool is an image-contract signal
-# (EGL-758 D2), unlike the VM gate's inherited lint-when-installed.
-section_begin egl758 "EGL-758 capture-helper lint (tier-0)"
-e758() { assert "$@"; }
-e758_helper="$TREE_ROOT/internal_docs/egresslock_vm_harness/capture-tool-fixtures.sh"
-if [[ ! -f "$e758_helper" ]]; then
-    skip "private-capture-helper-absent" "EGL-758 capture-helper lint — internal_docs/egresslock_vm_harness/capture-tool-fixtures.sh is not on this tree (public snapshot)"
-elif ! command -v shellcheck >/dev/null 2>&1; then
-    e758 fail "shellcheck is missing on a tree carrying capture-tool-fixtures.sh (tier-0 image contract; EGL-758 D2)"
-else
-    e758rc=0
-    e758_out="$(shellcheck "$e758_helper" 2>&1)" || e758rc=$?
-    if (( e758rc == 0 )); then
-        e758 pass
-    else
-        e758 fail "capture-tool-fixtures.sh is not shellcheck-clean (rc=$e758rc, out: $(tail -3 <<<"$e758_out" | tr '\n' '|'))"
-    fi
-fi
-section_end egl758
-
 echo
 results_emit arc16
 results_emit egl85
@@ -11470,6 +11523,7 @@ results_emit arc19
 results_emit egl38
 results_emit egl409
 results_emit arc22
+results_emit egl746
 results_emit a39
 results_emit egl434
 results_emit arc72
@@ -11494,9 +11548,7 @@ results_emit egl200
 results_emit egl581
 results_emit egl491
 results_emit egl558
-results_emit egl704
 results_emit egl759
-results_emit egl758
 # EGL-352: unconditional tail check — a leak books a fail-only counted
 # egl352_guard section and reds TOTAL without moving a green count.
 harness_stderr_guard_check

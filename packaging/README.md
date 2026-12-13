@@ -45,10 +45,9 @@ wrappers around `/usr/lib/egresslock/` (one static multicall `egresslock`
 ELF plus relative symlinks `egresslock-start`/`-verify`/`-setup` ->
 `egresslock`, `gateway/`, `VERSION`); data under
 `/usr/share/egresslock/` — `README.md`, `SECURITY.md`, `LICENSE`,
-`examples/`, `docs/` (the real tree; `doc/docs -> ../docs` keeps the
-older path resolving), and `apparmor/`; unit templates in
-`/usr/lib/systemd/system/`. A site-name screen keeps fleet-fact
-docs/recipes out of the package.
+`examples/`, `docs/` (the real tree, checkout depth), and `apparmor/`;
+unit templates in `/usr/lib/systemd/system/`. A site-name screen keeps
+fleet-fact docs/recipes out of the package.
 
 Install + first run on the target host:
 

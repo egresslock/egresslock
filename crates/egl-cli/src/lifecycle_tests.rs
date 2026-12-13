@@ -213,6 +213,81 @@ fn run_noticing(
     )
 }
 
+/// [`run`] with caller-supplied sinks — the EGL-774-D4 broken-pipe
+/// probes (the post-convergence `Err(io::Error)` is returned, not
+/// unwrapped).
+fn run_with_sinks(
+    list: &[&str],
+    env: &MapEnv,
+    backend: &MockBackend,
+    stderr: &mut dyn std::io::Write,
+    stdout: &mut dyn std::io::Write,
+) -> std::io::Result<ExitCode> {
+    let mut stdin = ScriptedStdin::pipe();
+    crate::engine::engine_exit(
+        std::ffi::OsStr::new("/nonexistent/egresslock"),
+        &args(list),
+        env,
+        backend,
+        &mut stdin,
+        &VerbBudgets::instant(),
+        stderr,
+        stdout,
+    )
+}
+
+/// The EGL-774-D4 caller-closed-pipe sink: answers `BrokenPipe` to
+/// the writes it cuts (the `| grep -qF`, `| head -n 1` shape) and
+/// buffers everything before the cut.
+#[derive(Debug)]
+struct BrokenPipeSink {
+    buf: Vec<u8>,
+    cut: PipeCut,
+}
+
+/// When [`BrokenPipeSink`] starts failing.
+#[derive(Debug)]
+enum PipeCut {
+    /// Every write after `n` newlines have landed (the reader closed
+    /// after line `n`).
+    AfterNewlines(usize),
+    /// The first write fragment starting with the prefix.
+    OnPrefix(&'static str),
+}
+
+impl BrokenPipeSink {
+    fn new(cut: PipeCut) -> Self {
+        Self {
+            buf: Vec::new(),
+            cut,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.buf.clone()).unwrap()
+    }
+}
+
+impl std::io::Write for BrokenPipeSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let trip = match self.cut {
+            PipeCut::AfterNewlines(n) => {
+                self.buf.iter().filter(|byte| **byte == b'\n').count() >= n
+            }
+            PipeCut::OnPrefix(prefix) => data.starts_with(prefix.as_bytes()),
+        };
+        if trip {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 // --- the scripted seams ---------------------------------------------
 
 fn ok_out(stdout: &str) -> CommandOutput {
@@ -3869,6 +3944,372 @@ fn ensure_green_applies_the_allowlist_and_reports_ready() {
     };
     assert!(pos("run_detached egresslock-anchor-main") < pos("-f - timeout="));
     assert!(pos("-f - timeout=") < pos("run_detached egresslock-gateway-main"));
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// The EGL-774-D4 mid-body fixture: the committed pin record holds the
+/// old address while this run resolves the new one, so a `refreshed:`
+/// progress line lands on stdout after the two container lines.
+fn refreshed_pin_ensure(home: &Path) -> (MapEnv, MockBackend) {
+    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
+                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
+                               30\n";
+    write_conf(home, "main", DOMAIN_CONF);
+    let profile = domain_profile();
+    let mut resolved: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
+    resolved.insert(
+        profile.direct_rules[0].host.clone(),
+        vec!["192.0.2.10".parse().unwrap()],
+    );
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &resolved).unwrap();
+    fs::write(confdir(home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.99");
+    let allowlist: &[u8] = b"example.org\n";
+    let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
+    fs::write(&allowlist_path, allowlist).unwrap();
+    let src_display = allowlist_path.display().to_string();
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .with_applied_gateway(&profile, &src_display, allowlist),
+    );
+    rt.install(&backend);
+    let old_chain = compile_expected_profile_chain(
+        &profile,
+        "podman9",
+        &pins_for("example.com", &["192.0.2.10"]),
+    )
+    .unwrap();
+    let new_chain = compile_expected_profile_chain(
+        &profile,
+        "podman9",
+        &pins_for("example.com", &["192.0.2.99"]),
+    )
+    .unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny", "p_main"], &[])
+            .chain("p_main", old_chain)
+            .swap_installs(new_chain),
+    );
+    nft.install(&backend);
+    (env, backend)
+}
+
+/// EGL-774-D4: assert the unwind removed nothing after convergence.
+/// The green path's own pre-start clears (`rm_force_retry` before a
+/// container starts) are legitimate; an unwind removal only appears
+/// AFTER the gateway started.
+fn assert_no_unwind_removal(calls: &[String]) {
+    let last_gw_start = calls
+        .iter()
+        .rposition(|call| call.starts_with("run_detached egresslock-gateway-main"))
+        .expect("the gateway started");
+    let removals: Vec<&String> = calls[last_gw_start..]
+        .iter()
+        .filter(|call| call.starts_with("rm_force"))
+        .collect();
+    assert!(
+        removals.is_empty(),
+        "a broken output stream must never unwind the verified containers: {removals:?}"
+    );
+}
+
+/// EGL-774-D4 R1: a `BrokenPipe` on the closing ready write must
+/// return `Err(BrokenPipe)` (rc 1 at the engine boundary) with ZERO
+/// container rollback — the anchor and gateway are converged and
+/// verified, and tearing them down because stdout closed is the
+/// fail-closed defect this ticket fixes.
+#[test]
+fn ensure_ready_line_broken_pipe_never_unwinds_live_enforcement() {
+    let home = tempdir("es-epipe-ready");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("gateway '"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let result = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    );
+    let err = result.expect_err("a lost closing ready line must be Err(io::Error)");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        stdout.text(),
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n"
+    );
+    assert_no_unwind_removal(&backend.calls());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-D4 R1: stdout closing after line 1 (`| head -n 1`) leaves a
+/// mid-body progress write (`refreshed: ...`) and the closing ready
+/// write failing; the run still finishes converging and verifying,
+/// returns `Err(BrokenPipe)`, and removes nothing.
+#[test]
+fn ensure_mid_body_broken_pipe_still_converges_without_unwind() {
+    let home = tempdir("es-epipe-midbody");
+    let (env, backend) = refreshed_pin_ensure(&home);
+    let mut stdout = BrokenPipeSink::new(PipeCut::AfterNewlines(1));
+    let mut stderr: Vec<u8> = Vec::new();
+    let result = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    );
+    let err = result.expect_err("lost stdout after line 1 must be Err(io::Error)");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        stdout.text(),
+        "created network egresslock-main (10.100.0.0/24)\n"
+    );
+    let calls = backend.calls();
+    assert_no_unwind_removal(&calls);
+    // The run kept going past the failed mid-body write: the policy
+    // install and gateway convergence both executed.
+    assert!(
+        calls.iter().any(|c| c.contains("-f - timeout=")),
+        "the policy install must still run: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("run_detached egresslock-gateway-main")),
+        "the gateway must still start: {calls:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-D4 R1: a mid-body write error that does NOT break the
+/// closing ready write is still reported (rc 1) after convergence —
+/// the deferred-error path — with zero rollback and both ready lines
+/// emitted.
+#[test]
+fn ensure_deferred_output_error_reports_after_convergence() {
+    let home = tempdir("es-epipe-deferred");
+    let (env, backend) = refreshed_pin_ensure(&home);
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("refreshed: host"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let result = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    );
+    let err = result.expect_err("a lost progress line must still report after convergence");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        stdout.text(),
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    let calls = backend.calls();
+    assert_no_unwind_removal(&calls);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-R5/F8: the closing ready pair must reach production
+/// line-buffered stdout as ONE underlying write. The old
+/// multi-argument `write!` flushed each `\n`-terminated line
+/// separately, so an early-closing reader (`| grep -qF "gateway ...
+/// ready"`) could EPIPE the profile line after matching and turn a
+/// converged run into rc 1; a single `write_all` of the preformatted
+/// pair keeps the run green.
+#[test]
+fn ensure_ready_pair_lands_as_one_write_under_line_buffering() {
+    let home = tempdir("es-ready-pair-lines");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let mut stdout = std::io::LineWriter::new(BrokenPipeSink::new(PipeCut::OnPrefix("profile '")));
+    let mut stderr: Vec<u8> = Vec::new();
+    let code = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect("a ready pair the reader never cuts stays Ok");
+    assert_eq!(code, ExitCode::Ok);
+    let sink = stdout
+        .into_inner()
+        .expect("the line writer has no buffered bytes");
+    assert_eq!(
+        sink.text(),
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_no_unwind_removal(&backend.calls());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-F5 (anchor notice): a `BrokenPipe` on the `started anchor`
+/// line is recorded and reported after convergence (rc 1), never an
+/// unwind; the neighbouring lines on both sides still land.
+#[test]
+fn ensure_anchor_notice_broken_pipe_still_converges_without_unwind() {
+    let home = tempdir("es-anchor-notice-epipe");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("started anchor"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost anchor notice must still report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        stdout.text(),
+        "created network egresslock-main (10.100.0.0/24)\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_no_unwind_removal(&backend.calls());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-F5 (replace notice): a `BrokenPipe` on the stderr
+/// `--replace-gateway` notice is recorded and reported after
+/// convergence (rc 1), never an unwind; stdout keeps both ready lines.
+#[test]
+fn ensure_replace_notice_broken_pipe_still_converges_without_unwind() {
+    let home = tempdir("es-replace-notice-epipe");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr = BrokenPipeSink::new(PipeCut::OnPrefix(
+        "gateway 'egresslock-gateway-main' --replace-gateway",
+    ));
+    let err = run_with_sinks(
+        &["ensure", "main", "--replace-gateway"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost replace notice must still report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_eq!(stderr.text(), using_config(&home));
+    assert_no_unwind_removal(&backend.calls());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-F5 (cleanup line): a `BrokenPipe` on the post-verify
+/// `cleanup:` stderr line is recorded and reported after convergence
+/// (rc 1), never an unwind; the ready pair and the earlier announce
+/// still land.
+#[test]
+fn ensure_cleanup_line_broken_pipe_still_converges_without_unwind() {
+    let home = tempdir("es-cleanup-line-epipe");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home).set("EGRESSLOCK_GW_CLEANUP_GRACE", "not-a-number");
+    let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr = BrokenPipeSink::new(PipeCut::OnPrefix("cleanup: warning:"));
+    let err = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost cleanup line must still report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        String::from_utf8(stdout).unwrap(),
+        "created network egresslock-main (10.100.0.0/24)\n\
+         started anchor egresslock-anchor-main\n\
+         gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
+         profile 'main' ready (network egresslock-main, policy verified)\n"
+    );
+    assert_eq!(stderr.text(), using_config(&home));
+    assert_no_unwind_removal(&backend.calls());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-774-D4 R2: a REAL ensure failure still runs the unwind even
+/// when stderr is a broken pipe — the failure lines and unwind lines
+/// are best-effort; container rollback must never be skipped. Without
+/// the fix, the first failed failure-line write aborts before `rm -f`.
+#[test]
+fn ensure_verify_failure_with_broken_stderr_still_unwinds_owned_containers() {
+    let home = tempdir("es-epipe-unwind");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let allowlist: &[u8] = b"example.org\n";
+    let allowlist_path = confdir(&home).join("main-allowlist");
+    fs::write(&allowlist_path, allowlist).unwrap();
+    let src_display = allowlist_path.display().to_string();
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .net_inspect_missing(&["egresslock-main"])
+            .images_ok()
+            .with_applied_gateway(&main_profile(), &src_display, allowlist),
+    );
+    rt.install(&backend);
+    // The install and apply succeed; the policy verify cannot read the
+    // ruleset — a real ensure failure after both containers are owned.
+    let chain =
+        compile_expected_profile_chain(&main_profile(), "podman9", &BTreeMap::new()).unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny"], &[])
+            .swap_installs(chain)
+            .fail_ruleset(),
+    );
+    nft.install(&backend);
+    let mut stdout: Vec<u8> = Vec::new();
+    // The "using config" announce lands; every later stderr write (the
+    // failure lines and the unwind lines) hits the closed pipe.
+    let mut stderr = BrokenPipeSink::new(PipeCut::AfterNewlines(1));
+    let code = run_with_sinks(
+        &["ensure", "main"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect("a real ensure failure stays ExitCode::FailClosed, not Err");
+    assert_eq!(code, ExitCode::FailClosed);
+    let calls = backend.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "rm_force_retry egresslock-anchor-main"),
+        "the owned anchor must still be rolled back: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "rm_force_retry egresslock-gateway-main"),
+        "the owned gateway must still be rolled back: {calls:?}"
+    );
     let _ = fs::remove_dir_all(&home);
 }
 

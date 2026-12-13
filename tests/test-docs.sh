@@ -243,15 +243,28 @@ docs_require_nonempty() {
 # trees an operator actually reads, staged through the real producers:
 # the install-kit prefix, the .deb share tree (build-deb keep-stage), and
 # the manual-install tarball (build-tarball extraction).
-# docs_sweep_tree <label> <tree-root>: the same extractor over every
-# regular `*.md` under the staged tree, with that tree as the containment
-# bar. An empty file list is a FAIL (vacuity), never a vacuous green.
+# docs_sweep_tree <label> <tree-root> [payload]: the same extractor over
+# every regular `*.md` under the staged tree, with that tree as the
+# containment bar. An empty file list is a FAIL (vacuity), never a vacuous
+# green. `payload` restricts the walk to the manual-install tarball's
+# documented operator-facing paths (root pages + the kit trees): a tarball
+# built from a private checkout also carries non-payload material (the
+# accepted EGL-483-D1 consequence re-affirmed by EGL-772-D5), which is not
+# operator-facing and never appears in a public build.
 docs_sweep_tree() {
-    local label="$1" tree="$2" f
+    local label="$1" tree="$2" scope="${3:-all}" f
     local -a tree_files=()
     while IFS= read -r f; do
         tree_files+=("$f")
-    done < <( cd "$tree" 2>/dev/null && find . -type f -name '*.md' -printf '%P\n' 2>/dev/null | sort )
+    done < <( cd "$tree" 2>/dev/null && {
+        if [[ "$scope" == payload ]]; then
+            find . -maxdepth 1 -type f -name '*.md' -printf '%P\n'
+            find docs examples gateway apparmor systemd \
+                -type f -name '*.md' -printf '%p\n' 2>/dev/null
+        else
+            find . -type f -name '*.md' -printf '%P\n' 2>/dev/null
+        fi
+    } | sort )
     if (( ${#tree_files[@]} == 0 )); then
         docs_fail=$(( docs_fail + 1 ))
         echo "FAIL: $label: deployed-tree file list is empty (tree=$tree)"
@@ -714,12 +727,19 @@ else
 fi
 
 if [[ -f "$TREE_ROOT/packaging/build-tarball.sh" ]]; then
-    d_tar="$docs_deploy/tarball"
+    # A tarball built from a private checkout carries the private tree
+    # (the accepted EGL-483-D1 consequence re-affirmed by EGL-772-D5), so
+    # this leg's scratch (producer stage, extraction, mutation copy) goes
+    # to the larger /var/tmp: the default /tmp tmpfs is small and the
+    # extracted tree would otherwise crowd the rest of the battery.
+    d_tar_root="$(mktemp -d /var/tmp/egresslock-docs-tar.XXXXXX)"
+    d_tar="$d_tar_root/tarball"
     d_tar_log=""
     d_tar_rc=0
     d_tar_log="$( env PATH="$TESTROOT/bin:$PATH" \
+        TMPDIR="$d_tar_root" \
         EGRESSLOCK_BIN="${EGRESSLOCK_BIN:-}" \
-        EGRESSLOCK_TARBALL_OUT="$docs_deploy/egresslock.tar.gz" \
+        EGRESSLOCK_TARBALL_OUT="$d_tar_root/egresslock.tar.gz" \
         "$TREE_ROOT/packaging/build-tarball.sh" 2>&1 )" || d_tar_rc=$?
     if (( d_tar_rc != 0 )); then
         docs_fail=$(( docs_fail + 1 ))
@@ -728,17 +748,17 @@ if [[ -f "$TREE_ROOT/packaging/build-tarball.sh" ]]; then
         rm -rf "$d_tar"
         mkdir -p "$d_tar"
         d_tar_x_rc=0
-        tar -xzf "$docs_deploy/egresslock.tar.gz" -C "$d_tar" \
+        tar -xzf "$d_tar_root/egresslock.tar.gz" -C "$d_tar" \
             2>"$docs_deploy/tarball-extract.err" || d_tar_x_rc=$?
         if (( d_tar_x_rc != 0 )); then
             docs_fail=$(( docs_fail + 1 ))
             echo "FAIL: tarball tree: extraction exited rc=$d_tar_x_rc (expected 0): $(cat "$docs_deploy/tarball-extract.err")"
         else
-            docs_sweep_tree "tarball tree" "$d_tar/egresslock"
+            docs_sweep_tree "tarball tree" "$d_tar/egresslock" payload
             # R1 mutation: delete the same staged target as the .deb leg;
             # the extracted-tree walk must redden exactly its linking
             # pages, proving it reads the tarball, not the checkout.
-            d_tar_mut="$docs_deploy/tarball-mut"
+            d_tar_mut="$d_tar_root/tarball-mut"
             rm -rf "$d_tar_mut"
             cp -a "$d_tar/egresslock" "$d_tar_mut"
             d_tar_mut_page="docs/reference/policy-reference.md"
@@ -750,7 +770,7 @@ if [[ -f "$TREE_ROOT/packaging/build-tarball.sh" ]]; then
                 rm -f "$d_tar_mut/examples/egl-base/README.md"
                 docs_pass_saved=$docs_pass; docs_fail_saved=$docs_fail
                 docs_pass=0; docs_fail=0
-                docs_sweep_tree "tarball tree" "$d_tar_mut" >"$docs_deploy/tarball-mutation.out" 2>&1
+                docs_sweep_tree "tarball tree" "$d_tar_mut" payload >"$docs_deploy/tarball-mutation.out" 2>&1
                 d_tar_mut_n=$docs_fail
                 docs_pass=$docs_pass_saved; docs_fail=$docs_fail_saved
                 if (( d_tar_mut_n > 0 )) \
@@ -764,6 +784,7 @@ if [[ -f "$TREE_ROOT/packaging/build-tarball.sh" ]]; then
             fi
         fi
     fi
+    rm -rf "$d_tar_root"
 else
     skip "packaging-build-scripts absent" "test-docs deployed tarball leg — packaging/build-tarball.sh is not on this tree (extracted kit)"
 fi

@@ -17,23 +17,26 @@
 #                                    (incl. agent-container-example) + egl-base
 #   /usr/share/egresslock/docs/      docs/ tree (EGL-28 structure,
 #                                    structure-preserving, checkout depth)
-#   /usr/share/egresslock/doc/docs   relative symlink -> ../docs, the
-#                                    compatibility path for older references
 #   /usr/share/egresslock/apparmor/  ARC-27 pasta snippet + README (shipped,
 #                                    NOT applied — activation is
 #                                    egresslock-setup --apparmor-add, ARC-22-D3)
 #   /usr/lib/systemd/system/         egresslock-verify@.{service,timer}
 #                                    (ExecStart rewritten to libdir)
 #
-# Maintainer scripts (ARC-22-D2): postinst fails the install while a
-# live prefix kit still shadows the deb's units via /etc, removes the
-# STALE /etc prefix-install templates (EGL-83-D1), daemon-reloads and
-# prints the next step — no timer enable, no AppArmor apply, no account
-# touch. EGL-103-D3: every unit/systemctl mutate prints one matching
-# operator line (one daemon-reload line per run). postrm
+# Maintainer scripts (ARC-22-D2): preinst/postinst/postrm migrate a
+# pre-v0.15 .deb's share-layout `docs -> doc/docs` symlink to the real
+# `docs/` directory with `dpkg-maintscript-helper symlink_to_dir`, which
+# is what lets dpkg replace the old symlink during unpack and sweep the
+# obsolete `doc/` tree with zero warnings (EGL-746-D2). postinst fails
+# the install while a live prefix kit still shadows the deb's units via
+# /etc, removes the STALE /etc prefix-install templates (EGL-83-D1),
+# daemon-reloads and prints the next step — no timer enable, no AppArmor
+# apply, no account touch. EGL-103-D3: every unit/systemctl mutate prints
+# one matching operator line (one daemon-reload line per run). postrm
 # daemon-reloads only; it never tears down Podman state, never deletes
 # ~/.config/egresslock (not even on purge — ARC-7-D5), never removes
-# the pasta local snippet.
+# the pasta local snippet. Both postinst and postrm honor DPKG_ROOT, so
+# a chrootless `dpkg --root` run never reads or mutates the host.
 #
 # Every input comes from the kit root next to this script (the repo
 # root since the EGL-1 flatten), so the packaging works unchanged if
@@ -293,7 +296,7 @@ share="$root/usr/share/egresslock"
 install -d -m 0755 "$root/DEBIAN" \
     "$root/usr/bin" "$root/usr/sbin" "$libdir" \
     "$root/usr/lib/systemd/system" \
-    "$share/examples" "$share/doc" "$share/apparmor"
+    "$share/examples" "$share/apparmor"
 
 # Wrappers (staged tree ONLY — /opt/egresslock/egresslock stays a real
 # script; the wrapper exists so $0/VERSION/gateway resolve next to the
@@ -401,9 +404,7 @@ chmod -R go-w "$share/examples/recipes/agent-container-example"
 # regular files reach the site-name screen and the install.
 if [[ -L "$kit/docs" ]]; then
     echo "build-deb: skipping doc symlink: docs" >&2
-    docs_staged=0
 else
-    docs_staged=1
     while IFS= read -r f; do
         rel="${f#"$kit"/}"
         if [[ -L "$f" ]]; then
@@ -431,13 +432,6 @@ fi
 install -m 0644 "$kit/README.md" "$share/README.md"
 install -m 0644 "$kit/SECURITY.md" "$share/SECURITY.md"
 install -m 0644 "$kit/LICENSE" "$share/LICENSE"
-# EGL-746-D2: one relative-link shape on every layout. The deb's real
-# docs tree sits at $share/docs/ (checkout depth); doc/docs -> ../docs
-# keeps the older path resolving on an installed host, and a skipped
-# docs walk (linked input) creates no dangling alias.
-if [[ "$docs_staged" == 1 ]]; then
-    ln -s ../docs "$share/doc/docs"
-fi
 install -m 0644 "$kit/apparmor/usr.bin.pasta.local" "$share/apparmor/usr.bin.pasta.local"
 install -m 0644 "$kit/apparmor/README.md" "$share/apparmor/README.md"
 
@@ -467,6 +461,22 @@ Description: restricted egress for untrusted workloads (rootless podman + nftabl
  prefix deploy remains the primary path.
 EOF
 
+cat > "$root/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+# EGL-746-D2: migrate a pre-v0.15 share-layout `docs -> doc/docs`
+# symlink to the real `docs/` directory before unpack. dpkg never
+# replaces a directory-symlink on unpack by itself; without this the
+# new doc pages land through the old link and obsolete-fixture cleanup
+# warns. dpkg-maintscript-helper honors DPKG_ROOT, so a chrootless
+# `dpkg --root` run stays inside the scratch root.
+set -e
+if command -v dpkg-maintscript-helper >/dev/null 2>&1 \
+   && dpkg-maintscript-helper supports symlink_to_dir 2>/dev/null; then
+    dpkg-maintscript-helper symlink_to_dir /usr/share/egresslock/docs doc/docs 0.15.0~ egresslock -- "$@"
+fi
+exit 0
+EOF
+
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 # ARC-22-D2: reload, retire the pre-ARC-16 global unit names (same as
@@ -489,16 +499,29 @@ cat > "$root/DEBIAN/postinst" <<'EOF'
 # the consequence and the manual next action — never silently removed,
 # never dropped on the floor silently either.
 set -e
+# EGL-746-D2: finish the `docs -> doc/docs` migration (drop the
+# .dpkg-backup) or restore it on abort-upgrade. The helper honors
+# DPKG_ROOT, so a chrootless `dpkg --root` run stays in the scratch root.
+if command -v dpkg-maintscript-helper >/dev/null 2>&1 \
+   && dpkg-maintscript-helper supports symlink_to_dir 2>/dev/null; then
+    dpkg-maintscript-helper symlink_to_dir /usr/share/egresslock/docs doc/docs 0.15.0~ egresslock -- "$@"
+fi
+# EGL-746-D2: DPKG_ROOT-safe host probes. On a normal `/` install
+# DPKG_ROOT is empty and every path below is byte-identical to before;
+# under a chrootless `dpkg --root` run the probes and
+# removals stay inside the scratch root (printed remediation still names
+# the real host paths).
+dpkg_root="${DPKG_ROOT:-}"
 etc_svc=/etc/systemd/system/egresslock-verify@.service
 etc_tmr=/etc/systemd/system/egresslock-verify@.timer
 svc_state=absent
-if [ -f "$etc_svc" ]; then
-    if grep -q '/usr/lib/egresslock/egresslock-verify' "$etc_svc"; then
+if [ -f "$dpkg_root$etc_svc" ]; then
+    if grep -q '/usr/lib/egresslock/egresslock-verify' "$dpkg_root$etc_svc"; then
         svc_state=deb-copy
     else
-        es_dir="$(sed -n 's/^ExecStart=//p' "$etc_svc" | head -n 1 | awk '{print $1}')"
+        es_dir="$(sed -n 's/^ExecStart=//p' "$dpkg_root$etc_svc" | head -n 1 | awk '{print $1}')"
         es_dir="${es_dir%/*}"
-        if [ -n "$es_dir" ] && { [ -e "$es_dir/egresslock" ] || [ -e "$es_dir/VERSION" ]; }; then
+        if [ -n "$es_dir" ] && { [ -e "$dpkg_root$es_dir/egresslock" ] || [ -e "$dpkg_root$es_dir/VERSION" ]; }; then
             svc_state=prefix-live
         elif printf '%s\n' "$es_dir" | grep -q '/egresslock$'; then
             svc_state=stale-product
@@ -508,15 +531,15 @@ if [ -f "$etc_svc" ]; then
     fi
 fi
 tmr_state=absent
-if [ -f "$etc_tmr" ]; then
-    if cmp -s "$etc_tmr" /usr/lib/systemd/system/egresslock-verify@.timer; then
+if [ -f "$dpkg_root$etc_tmr" ]; then
+    if cmp -s "$dpkg_root$etc_tmr" "$dpkg_root/usr/lib/systemd/system/egresslock-verify@.timer"; then
         tmr_state=deb-copy
     else
         tmr_state=unknown
     fi
 fi
 live_prefix=""
-if [ -e /opt/egresslock/egresslock ] || [ -e /opt/egresslock/VERSION ]; then
+if [ -e "$dpkg_root/opt/egresslock/egresslock" ] || [ -e "$dpkg_root/opt/egresslock/VERSION" ]; then
     live_prefix=/opt/egresslock
 elif [ "$svc_state" = prefix-live ]; then
     live_prefix="$es_dir"
@@ -537,16 +560,16 @@ if [ "$svc_state" != absent ] || [ "$tmr_state" != absent ]; then
     fi
     removed=""
     if [ "$svc_state" = deb-copy ] || [ "$svc_state" = stale-product ]; then
-        rm -f "$etc_svc"
+        rm -f "$dpkg_root$etc_svc"
         removed=1
     fi
     if [ "$tmr_state" = deb-copy ]; then
-        rm -f "$etc_tmr"
+        rm -f "$dpkg_root$etc_tmr"
         removed=1
     fi
     if [ -n "$removed" ]; then
-        systemctl daemon-reload || true
-        systemctl reset-failed 'egresslock-verify@*' >/dev/null 2>&1 || true
+        [ -n "$dpkg_root" ] || systemctl daemon-reload || true
+        [ -n "$dpkg_root" ] || systemctl reset-failed 'egresslock-verify@*' >/dev/null 2>&1 || true
         echo "removed stale prefix-install unit shadowing the deb's egresslock-verify@.service/.timer templates"
     fi
     if [ "$svc_state" = unknown ]; then
@@ -563,7 +586,7 @@ if [ "$svc_state" != absent ] || [ "$tmr_state" != absent ]; then
         echo "  package's schedule is not in effect." >&2
     fi
 fi
-if [ -e /opt/egresslock/egresslock ]; then
+if [ -e "$dpkg_root/opt/egresslock/egresslock" ]; then
     # ARC-22-D1 / EGL-531-D2: never run both installs at once on a host.
     # This is the one co-install shape that used to complete warn-only:
     # a live prefix engine at /opt with no /etc template to shadow the
@@ -585,7 +608,7 @@ fi
 # Already-printed (keep): classified /etc shadow-rm ("removed stale
 # prefix-install unit…"), unknown-kept disclosures, the closing
 # next-step lines.
-systemctl daemon-reload || true
+[ -n "$dpkg_root" ] || systemctl daemon-reload || true
 echo "postinst: systemd daemon-reload"
 echo "egresslock installed. next step:"
 echo "  sudo egresslock-setup init ACCOUNT --init-conf --enable"
@@ -599,12 +622,19 @@ cat > "$root/DEBIAN/postrm" <<'EOF'
 # Deliberately NOT done here (ARC-7-D5): teardown, podman rm, deleting
 # ~/.config/egresslock (not even on purge), removing the pasta local
 # snippet (host policy; see /usr/share/egresslock/apparmor/README.md).
+# EGL-746-D2: finish/restore the `docs -> doc/docs` migration via
+# dpkg-maintscript-helper, and honor DPKG_ROOT so a chrootless
+# `dpkg --root` run never reloads the host's systemd.
 set -e
-systemctl daemon-reload || true
+if command -v dpkg-maintscript-helper >/dev/null 2>&1 \
+   && dpkg-maintscript-helper supports symlink_to_dir 2>/dev/null; then
+    dpkg-maintscript-helper symlink_to_dir /usr/share/egresslock/docs doc/docs 0.15.0~ egresslock -- "$@"
+fi
+[ -n "${DPKG_ROOT:-}" ] || systemctl daemon-reload || true
 echo "postrm: systemd daemon-reload"
 exit 0
 EOF
-chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
+chmod 0755 "$root/DEBIAN/preinst" "$root/DEBIAN/postinst" "$root/DEBIAN/postrm"
 
 # Guard: no site names in the package (ARC-22 verification).
 if grep -RIl 'home\.arpa' "$root/usr" "$root/DEBIAN" >/dev/null 2>&1; then

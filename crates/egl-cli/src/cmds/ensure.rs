@@ -10,11 +10,15 @@
 //! unexpected-chain heal → pending-revocation heal → gateway
 //! converge (image, container, sweeps, allowlist apply, log cap) →
 //! policy verify → canon confirmations → announcements → gateway
-//! verify + cleanup + ready lines. Every `Err` runs
+//! verify + cleanup + ready lines. Every ensure/policy/gateway/
+//! revocation `Err` runs
 //! [`EnsureUnwindTracker::run_failure_unwind`] — the EXIT-trap
 //! replay (`ensure_exit_trap`, `:1958-1968`) — before rc 1, so no
 //! `--restart=always` container this run started is left behind and
-//! the pin-state disclosure always states what was proved.
+//! the pin-state disclosure always states what was proved. An
+//! output-stream write error (`BrokenPipe`, EGL-774-D4) is NOT an
+//! ensure failure: it still answers rc 1 (fail closed) but never
+//! unwinds a converged, verified profile.
 //!
 //! Chunk 1.6c's `allow`/`disallow` re-ensure tail and Chunk 1.6d's
 //! `egresslock-start` invoke the same [`ensure_profile`] (D1),
@@ -59,8 +63,8 @@ use egl_sys::fs::{atomic_write, AtomicWriteSpec};
 use egl_sys::process::engine_state_dir;
 
 use super::common::{
-    self, announce_refreshed_lines, apply_scope_hints, expected_table_chains, io_line,
-    kit_test_mode, log_cap_line, read_allowlist_bytes, resolve_tool, run_preflight, unix_now,
+    self, announce_refreshed_lines, apply_scope_hints, expected_table_chains, kit_test_mode,
+    log_cap_line, read_allowlist_bytes, resolve_tool, run_preflight, unix_now,
     verify_failure_lines, PendingScan, Preflight,
 };
 use crate::preflight::EnvSource;
@@ -126,12 +130,38 @@ impl From<Vec<String>> for EnsureFailure {
     }
 }
 
+/// The converged, verified body's hand-off to [`ensure_profile`]
+/// (EGL-774-D4): the ready-line fields plus the first non-fatal
+/// output-stream error recorded while the body ran. The closing ready
+/// lines are written by the caller, outside the unwind arm, so a
+/// closed stdout after convergence never triggers `run_failure_unwind`.
+struct EnsureConverged {
+    name: String,
+    gwname: String,
+    net: String,
+    deferred_io: Option<io::Error>,
+}
+
+/// EGL-774-D4: an output-stream write error is not an ensure failure.
+/// Record the first one (the run reports it after convergence) and keep
+/// going; it must never reach
+/// [`EnsureUnwindTracker::run_failure_unwind`] and tear down live,
+/// verified enforcement.
+fn record_io(deferred: &mut Option<io::Error>, result: io::Result<()>) {
+    if let Err(err) = result {
+        deferred.get_or_insert(err);
+    }
+}
+
 /// `ensure_profile` — the EGL-91 order document (`cmd_ensure`
 /// `egresslock:8311-8445`). Runs the whole single-profile ensure
 /// state machine; on success `ExitCode::Ok` with the frozen
 /// announce/ready lines on stdout. Every failure renders its exact
 /// frozen lines, replays the EXIT-trap unwind, and answers
-/// `ExitCode::FailClosed` (rc 1).
+/// `ExitCode::FailClosed` (rc 1). An output-stream error after the
+/// run converged and verified (EGL-774-D4) is returned as
+/// `Err(io::Error)` — rc 1 at the engine boundary — after disarming
+/// the lane, with no unwind of the live enforcement.
 ///
 /// Shared by `egresslock ensure`, `egresslock ensure all`, and (from
 /// their chunks) the `allow`/`disallow` re-ensure tail and
@@ -172,7 +202,10 @@ pub fn ensure_profile<B: RuntimeBackend>(
         outcome => {
             if let Preflight::Refusal { lines } = outcome {
                 for line in lines {
-                    writeln!(ctx.stderr, "{line}")?;
+                    // EGL-774-D4: a closed stderr during a real
+                    // failure must never skip the unwinding below
+                    // (the lane pre-image restore / pin disclosure).
+                    let _ = writeln!(ctx.stderr, "{line}");
                 }
             }
             // EGL-701 D1: the normal unwind owns the pre-image from
@@ -193,7 +226,9 @@ pub fn ensure_profile<B: RuntimeBackend>(
                 scope,
                 lane.take(),
             ) {
-                writeln!(ctx.stderr, "{line}")?;
+                // EGL-774-D4: best-effort — the unwind has already
+                // run; this write must not change the rc.
+                let _ = writeln!(ctx.stderr, "{line}");
             }
             return Ok(ExitCode::FailClosed);
         }
@@ -207,11 +242,44 @@ pub fn ensure_profile<B: RuntimeBackend>(
         &nft_bin,
         &mut tracker,
     ) {
-        Ok(()) => Ok(ExitCode::Ok),
+        Ok(converged) => {
+            // EGL-774-D4/R5: both closing ready lines are preformatted
+            // into ONE buffer and emitted with a single `write_all`,
+            // outside the unwind arm. The production sink is
+            // `io::stdout()` (a `LineWriter`), which flushes each
+            // `\n`-terminated fragment as its own underlying write: a
+            // multi-argument `write!` therefore let a `| grep -qF`
+            // reader that closed after the gateway line EPIPE the
+            // profile line and turn a converged run into rc 1. One
+            // `write_all` of the pair is one underlying write (buffered
+            // stdout), so both lines land atomically before the reader
+            // closes; a genuine `BrokenPipe` here fails closed (rc 1)
+            // WITHOUT unwinding a converged, verified profile.
+            let ready_text = format!(
+                "gateway '{}' ready (allowlist applied, health verified)\n\
+                 profile '{}' ready (network {}, policy verified)\n",
+                converged.gwname, converged.name, converged.net
+            );
+            let ready = ctx.stdout.write_all(ready_text.as_bytes());
+            // Any output lost after convergence still reports rc 1
+            // (`engine.rs`'s fail-closed write-error contract) — but
+            // never runs the unwind. Disarm the lane's signal cleanup
+            // first: no normal unwind will run.
+            if let Some(err) = ready.err().or(converged.deferred_io) {
+                if let Some(lane) = lane.as_mut() {
+                    lane.disarm_signal_cleanup();
+                }
+                return Err(err);
+            }
+            Ok(ExitCode::Ok)
+        }
         Err(failure) => {
             if let EnsureFailure::Lines(lines) = failure {
                 for line in lines {
-                    writeln!(ctx.stderr, "{line}")?;
+                    // EGL-774-D4: a closed stderr during a REAL
+                    // ensure failure must never skip the unwinding
+                    // below (container rollback / lane restore).
+                    let _ = writeln!(ctx.stderr, "{line}");
                 }
             }
             // EGL-701 D1: the normal unwind owns the pre-image from
@@ -232,7 +300,9 @@ pub fn ensure_profile<B: RuntimeBackend>(
                 scope,
                 lane.take(),
             ) {
-                writeln!(ctx.stderr, "{line}")?;
+                // EGL-774-D4: best-effort — the unwind has already
+                // run; this write must not change the rc.
+                let _ = writeln!(ctx.stderr, "{line}");
             }
             Ok(ExitCode::FailClosed)
         }
@@ -241,7 +311,9 @@ pub fn ensure_profile<B: RuntimeBackend>(
 
 /// The ensure body, step by step in the frozen order. `Err` carries
 /// the pre-rendered failure lines (already including every `Error: `
-/// prefix); the caller owns the unwind replay.
+/// prefix); the caller owns the unwind replay. `Ok` carries the ready
+/// line fields plus the first non-fatal output-stream error recorded
+/// while the run progressed (EGL-774-D4).
 fn ensure_profile_body<B: RuntimeBackend>(
     ctx: &mut super::RunCtx<'_, B>,
     profile: &ProfileConfig,
@@ -250,7 +322,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
     lane: &mut Option<DisallowLane<'_>>,
     nft_bin: &Path,
     tracker: &mut EnsureUnwindTracker,
-) -> Result<(), EnsureFailure> {
+) -> Result<EnsureConverged, EnsureFailure> {
     let backend = ctx.backend;
     let env = ctx.env;
     let account = ctx.account;
@@ -275,6 +347,12 @@ fn ensure_profile_body<B: RuntimeBackend>(
         subnet: profile.subnet,
         gateway_ip: profile.gateway.ip,
     };
+    // EGL-774-D4: the first non-fatal output-stream error. Progress,
+    // warning, and ready-line writes must never turn into an
+    // `EnsureFailure` (which would run the container unwind over a
+    // converged, verified profile); the run reports it after
+    // convergence instead.
+    let mut deferred_io: Option<io::Error> = None;
 
     // (1) `ensure_network` (`:1713-1780`): create or bless the
     // profile network; the create is announced, the reuse is silent.
@@ -282,8 +360,10 @@ fn ensure_profile_body<B: RuntimeBackend>(
         Ok(NetworkEnsureOutcome::Created {
             network, subnet, ..
         }) => {
-            writeln!(stdout, "created network {network} ({subnet})")
-                .map_err(|e| vec![io_line(&e)])?;
+            record_io(
+                &mut deferred_io,
+                writeln!(stdout, "created network {network} ({subnet})"),
+            );
         }
         Ok(NetworkEnsureOutcome::ReusedExisting) => {}
         Err(err) => return Err(vec![network_error_line(&err, scope)].into()),
@@ -298,7 +378,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         &mut hooks,
     )
     .map_err(|err| vec![format!("Error: {err}")])?;
-    emit_warning(warning, stderr)?;
+    emit_warning(warning, stderr, &mut deferred_io);
     // EGL-705 D3: the source announces the start the moment the run
     // is accepted (frozen `:2355`), before the wait/assert — a later
     // `AnchorNotRunning`/`Hardening` refusal cannot drop the line.
@@ -309,7 +389,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         &budgets.poll,
         |owned| tracker.own_container(owned),
         |notice| {
-            let _ = writeln!(stdout, "{notice}");
+            record_io(&mut deferred_io, writeln!(stdout, "{notice}"));
         },
     ) {
         Ok(ContainerEnsureOutcome::StartedNew | ContainerEnsureOutcome::ReusedExisting) => {}
@@ -454,7 +534,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
     // later output can be interrupted.
     tracker.disarm_pin_signal_disclosure();
     for note in &installed.notes {
-        writeln!(stderr, "{note}").map_err(|e| vec![io_line(&e)])?;
+        record_io(&mut deferred_io, writeln!(stderr, "{note}"));
     }
     tracker.record_swap_progress(installed.progress);
     // The swap committed (`:8410` `install_policy` sets the flag on
@@ -471,7 +551,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
     // a generic die (the caller's unwind still replays).
     let removal = remove_unexpected_chains(backend, nft_bin, &confdir_display, &expected_chains);
     for note in &removal.notes {
-        writeln!(stderr, "{note}").map_err(|e| vec![io_line(&e)])?;
+        record_io(&mut deferred_io, writeln!(stderr, "{note}"));
     }
     if !removal.all_removed {
         return Err(EnsureFailure::AlreadyReported);
@@ -511,7 +591,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             &mut warnings,
         );
         for warning in &warnings {
-            writeln!(stderr, "{warning}").map_err(|e| vec![io_line(&e)])?;
+            record_io(&mut deferred_io, writeln!(stderr, "{warning}"));
         }
         match flush {
             Ok(()) => {
@@ -560,7 +640,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             Ok::<(), ConntrackError>(())
         })();
         for warning in &warnings {
-            writeln!(stderr, "{warning}").map_err(|e| vec![io_line(&e)])?;
+            record_io(&mut deferred_io, writeln!(stderr, "{warning}"));
         }
         flush.map_err(|err| vec![format!("Error: {err}")])?;
     }
@@ -573,7 +653,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         &mut hooks,
     )
     .map_err(|err| vec![format!("Error: {err}")])?;
-    emit_warning(warning, stderr)?;
+    emit_warning(warning, stderr, &mut deferred_io);
     match ensure_gateway(
         backend,
         profile,
@@ -584,7 +664,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
         // EGL-681 F1: the replace notice reaches the operator BEFORE
         // the removal — even when start/health/caps later fails.
         |notice| {
-            let _ = writeln!(stderr, "{notice}");
+            record_io(&mut deferred_io, writeln!(stderr, "{notice}"));
         },
     ) {
         Ok(_) => {}
@@ -598,11 +678,11 @@ fn ensure_profile_body<B: RuntimeBackend>(
     let now_epoch = unix_now();
     let stage_report = sweep_stale_host_stages(&state_dir, grace, now_epoch);
     if let Some(line) = stage_report.to_warning_line(&state_dir.display().to_string()) {
-        writeln!(stderr, "{line}").map_err(|e| vec![io_line(&e)])?;
+        record_io(&mut deferred_io, writeln!(stderr, "{line}"));
     }
     let legacy_report = sweep_legacy_tmp_stages(Path::new("/tmp"), grace, now_epoch, env.euid());
     if let Some(line) = legacy_report.to_warning_line("/tmp") {
-        writeln!(stderr, "{line}").map_err(|e| vec![io_line(&e)])?;
+        record_io(&mut deferred_io, writeln!(stderr, "{line}"));
     }
     // `gw_apply_allowlist` (`:6662-7271`): read + scan + apply.
     let allowlist_bytes = read_allowlist_bytes(confdir, profile).map_err(|line| vec![line])?;
@@ -639,7 +719,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
                     proxy.record_apply_progress(GatewayApplyProgress::Activated);
                 }
                 for note in &outcome.notes_and_warnings {
-                    writeln!(stderr, "{note}").map_err(|e| vec![io_line(&e)])?;
+                    record_io(&mut deferred_io, writeln!(stderr, "{note}"));
                 }
                 outcome.bound
             }
@@ -675,7 +755,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
     ) {
         Ok(lines) => {
             for line in lines {
-                writeln!(stderr, "{line}").map_err(|e| vec![io_line(&e)])?;
+                record_io(&mut deferred_io, writeln!(stderr, "{line}"));
             }
         }
         Err(err) => return Err(vec![log_cap_line(&err)].into()),
@@ -737,7 +817,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             &mut warnings,
         );
         for warning in &warnings {
-            writeln!(stderr, "{warning}").map_err(|e| vec![io_line(&e)])?;
+            record_io(&mut deferred_io, writeln!(stderr, "{warning}"));
         }
         // The die fires BEFORE the kill-proven flag — the
         // disclosure then names the verified-but-unconfirmed state.
@@ -815,7 +895,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             &mut warnings,
         );
         for warning in &warnings {
-            writeln!(stderr, "{warning}").map_err(|e| vec![io_line(&e)])?;
+            record_io(&mut deferred_io, writeln!(stderr, "{warning}"));
         }
         confirmed.map_err(|err| {
             vec![format!(
@@ -828,7 +908,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
     // (12) `ensure_announce_refreshed` (`:7971-7991`): healed DNS
     // drift, one line per host, stdout.
     for line in announce_refreshed_lines(&before_pins, &resolved_pins) {
-        writeln!(stdout, "{line}").map_err(|e| vec![io_line(&e)])?;
+        record_io(&mut deferred_io, writeln!(stdout, "{line}"));
     }
 
     // (13) `ensure_finalize` (`:7993-8018`).
@@ -847,7 +927,9 @@ fn ensure_profile_body<B: RuntimeBackend>(
     // failure must state "gateway verified", not claim it never ran.
     tracker.mark_gateway_verified();
     // EGL-395: reference-driven cleanup only after verification
-    // proved the deployed set; never changes the rc.
+    // proved the deployed set; never changes the rc. EGL-774-D4: its
+    // output is best-effort too — a broken stderr on a converged,
+    // verified run must not become an unwind.
     let cleanup_lines = cleanup_gateway_config(
         backend,
         &CleanupRequest {
@@ -862,22 +944,19 @@ fn ensure_profile_body<B: RuntimeBackend>(
         scope,
     );
     for line in cleanup_lines {
-        writeln!(stderr, "{line}").map_err(|e| vec![io_line(&e)])?;
+        record_io(&mut deferred_io, writeln!(stderr, "{line}"));
     }
-    writeln!(
-        stdout,
-        "gateway '{gwname}' ready (allowlist applied, health verified)"
-    )
-    .map_err(|e| vec![io_line(&e)])?;
-    writeln!(
-        stdout,
-        "profile '{name}' ready (network {net}, policy verified)"
-    )
-    .map_err(|e| vec![io_line(&e)])?;
     // EGL-707 D3: the converged run's `trap - EXIT` twin — a signal in
-    // the last output lines must print nothing.
+    // the last output lines must print nothing. (EGL-774-D4: the two
+    // ready lines now print in `ensure_profile`, outside the unwind
+    // arm, as one write.)
     tracker.disarm_signal_disclosures();
-    Ok(())
+    Ok(EnsureConverged {
+        name: name.to_owned(),
+        gwname: gwname.to_owned(),
+        net: net.to_owned(),
+        deferred_io,
+    })
 }
 
 /// `cmd_ensure_all` (`egresslock:8224-8309`, EGL-563-D4 / EGL-584):
@@ -994,11 +1073,14 @@ pub fn operator_obligations_note(
 }
 
 /// One EGL-491 discard warning (the kit-image overrides), stderr.
-fn emit_warning(warning: Option<String>, stderr: &mut dyn Write) -> Result<(), Vec<String>> {
+fn emit_warning(
+    warning: Option<String>,
+    stderr: &mut dyn Write,
+    deferred_io: &mut Option<io::Error>,
+) {
     if let Some(warning) = warning {
-        writeln!(stderr, "{warning}").map_err(|e| vec![io_line(&e)])?;
+        record_io(deferred_io, writeln!(stderr, "{warning}"));
     }
-    Ok(())
 }
 
 /// The EGL-365-D14 three-state proof behind the resolve-failure hint

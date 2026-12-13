@@ -234,7 +234,7 @@ unit_src="${EGRESSLOCK_UNIT_SRC:-$kit/systemd}"
     exit 2
 }
 
-stage="$(mktemp -d /tmp/egresslock-tarball.XXXXXX)"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/egresslock-tarball.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
 # Stage the kit tree (same file set the repo carries) + the templates.
@@ -246,11 +246,14 @@ mkdir -p "$stage/egresslock/systemd"
     # (the tarball ships prebuilt bin/<arch>/ binaries instead — EGL-703
     # D2), the root Bash entry points removed from HEAD in Chunk 1.8c
     # (EGL-704; the symlinked applets replace them here) and the repo-only
-    # process files (git dir, CI workflows, private harness, AGENTS.md,
-    # .gitignore). The shipped tarball carries kit payload only plus
-    # bin/<arch>/egresslock.
+    # process files (git dir, CI workflows, AGENTS.md, .gitignore). The
+    # shipped tarball carries kit payload only plus bin/<arch>/egresslock.
+    # EGL-772-D5: a public build has no private directory to exclude, so
+    # the old private-path exclude is gone (EGL-483-D1 accepted the
+    # private-checkout consequence; the publisher's stage gate remains the
+    # never-shipped boundary).
     tar -cf - --exclude=./packaging --exclude=./.git \
-        --exclude=./.forgejo --exclude=./internal_docs \
+        --exclude=./.forgejo \
         --exclude=./target --exclude=./Cargo.toml --exclude=./Cargo.lock \
         --exclude=./crates --exclude=./.cargo \
         --exclude=./egresslock --exclude=./egresslock-setup \

@@ -21,8 +21,8 @@
 //! 5. `ensure_state_dir_for_account`'s live `uid 0` traverse guard
 //!    (EGL-691 F8/F12).
 //!
-//! Invoked as a static musl test binary by
-//! `internal_docs/egresslock_vm_harness/vm-root-tests.sh`:
+//! Invoked as a static musl test binary by the private root-venue VM
+//! harness:
 //!
 //! ```text
 //! EGRESSLOCK_REQUIRE_ROOT_VENUE=1 EGRESSLOCK_ROOT_TEST_ACCOUNT=egltest \

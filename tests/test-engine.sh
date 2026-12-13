@@ -854,6 +854,75 @@ A11="$TESTROOT/arc11"
 mkdir -p "$A11"
 a11() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A11/$1")" egresslock "${@:2}"; }
 
+# EGL-774: bounded, read-only diagnostic helpers for the verify leg below.
+# `check_out` discards the engine rc and every stderr byte, so a
+# shard-load red (tier-0 run 1151) arrived with no way to tell a
+# preflight/exec transient from a verify refusal. These helpers only read
+# the mock state (never re-run the engine) and cap every item so a wedged
+# or huge state cannot swamp the shard log.
+a11_dump_head() { # a11_dump_head <label> <file>
+    local label="$1" file="$2" total=0
+    if [[ ! -f "$file" ]]; then
+        echo "    $label: <absent>"
+        return 0
+    fi
+    total="$(wc -l < "$file" 2>/dev/null)" || total=0
+    echo "    $label:"
+    head -n 20 -- "$file" 2>/dev/null | sed 's/^/      /'
+    (( total > 20 )) && echo "      ... (truncated at 20 lines; $total total)"
+    return 0
+}
+a11_dump_tail() { # a11_dump_tail <label> <file> — the bounded tail
+    local label="$1" file="$2" total=0
+    if [[ ! -f "$file" ]]; then
+        echo "    $label: <absent>"
+        return 0
+    fi
+    total="$(wc -l < "$file" 2>/dev/null)" || total=0
+    echo "    $label (tail):"
+    tail -n 20 -- "$file" 2>/dev/null | sed 's/^/      /'
+    (( total > 20 )) && echo "      ... (truncated to the last 20 of $total lines)"
+    return 0
+}
+a11_dump_list() { # a11_dump_list <label> <dir>
+    local label="$1" dir="$2" total=0
+    if [[ ! -d "$dir" ]]; then
+        echo "    $label: <absent>"
+        return 0
+    fi
+    total="$(ls -1A -- "$dir" 2>/dev/null | wc -l)" || total=0
+    echo "    $label:"
+    ls -1A -- "$dir" 2>/dev/null | head -n 20 | sed 's/^/      /'
+    (( total > 20 )) && echo "      ... (truncated at 20 entries; $total total)"
+    return 0
+}
+a11_verify_state_dump() { # EGL-774: read-only mock-state snapshot on failure
+    local st="${ARCMOCK_STATE:?}" cfg="${ARCMOCK_STATE:?}/containers-egresslock-gateway-ov.cfg"
+    echo "  mock state:"
+    a11_dump_list "running/" "$st/running"
+    a11_dump_head "containers/egresslock-gateway-ov.net" "$st/containers/egresslock-gateway-ov.net"
+    a11_dump_head "containers/egresslock-gateway-ov.ip" "$st/containers/egresslock-gateway-ov.ip"
+    a11_dump_head "containers/egresslock-gateway-ov.mac" "$st/containers/egresslock-gateway-ov.mac"
+    a11_dump_head "containers-egresslock-gateway-ov.argv" "$st/containers-egresslock-gateway-ov.argv"
+    a11_dump_head "containers-egresslock-gateway-ov.live-token" "$st/containers-egresslock-gateway-ov.live-token"
+    a11_dump_head "containers-egresslock-gateway-ov.id" "$st/containers-egresslock-gateway-ov.id"
+    a11_dump_head "containers-egresslock-gateway-ov.started" "$st/containers-egresslock-gateway-ov.started"
+    a11_dump_list "containers-egresslock-gateway-ov.cfg/" "$cfg"
+    if [[ -f "$cfg/squid.conf" ]]; then
+        echo "    containers-egresslock-gateway-ov.cfg/squid.conf:"
+        stat -c '      stat: dev:ino=%d:%i size=%s bytes mtime=%y ctime=%z' -- "$cfg/squid.conf" 2>/dev/null || true
+        echo "      sha256: $(sha256sum -- "$cfg/squid.conf" 2>/dev/null | cut -d' ' -f1)"
+    else
+        echo "    containers-egresslock-gateway-ov.cfg/squid.conf: <absent>"
+    fi
+    a11_dump_head "networks/egresslock-ov" "$st/networks/egresslock-ov"
+    a11_dump_head "nft/egresslock.p_ov" "$st/nft/egresslock.p_ov"
+    a11_dump_head "nft/egresslock.p_v6deny" "$st/nft/egresslock.p_v6deny"
+    a11_dump_tail "nft/last-transaction.nft" "$st/nft/last-transaction.nft"
+    a11_dump_tail "runlog" "$st/runlog"
+    return 0
+}
+
 # 1. Podman overlap pre-check: a colliding network (even a foreign one)
 #    fails ensure with remediation, not the raw create error.
 : > "$A11/allow"
@@ -877,8 +946,45 @@ rm -f "$STATE/networks/someone-elses-net"
 check_out "ensure succeeds once foreign network removed" \
     "gateway 'egresslock-gateway-ov' ready (allowlist applied, health verified)" \
     a11 overlap.conf ensure ov
-check_out "overlap profile: verify" "profile 'ov' policy and gateway verified" \
-    a11 overlap.conf verify ov
+# EGL-774: capture rc/stdout/stderr directly; a bare check_out hid the
+# rc and every stderr byte, so the shard-load red in tier-0 run 1151
+# could not be classified. The PASS text and the single assert stay
+# byte-identical; on failure print rc, elapsed, stdout, stderr, and the
+# bounded read-only mock-state snapshot above.
+_a11_verify_want="profile 'ov' policy and gateway verified"
+_a11_verify_t0="${EPOCHREALTIME:-}"
+a11_verify_out="$(a11 overlap.conf verify ov 2>"$A11/verify.err")"; a11_verify_rc=$?
+if [[ -n "${_a11_verify_t0:-}" && -n "${EPOCHREALTIME:-}" ]]; then
+    a11_verify_elapsed="$(LC_ALL=C awk -v a="$_a11_verify_t0" -v b="$EPOCHREALTIME" \
+        'BEGIN{printf "%.2f", b-a}')s"
+else
+    a11_verify_elapsed="unknown"
+fi
+if [[ "$a11_verify_rc" == 0 && "$a11_verify_out" == *"$_a11_verify_want"* ]]; then
+    _sect_bump pass; echo "PASS: overlap profile: verify"
+else
+    _sect_bump fail
+    if [[ "$a11_verify_out" == *"$_a11_verify_want"* ]]; then
+        echo "FAIL: overlap profile: verify (rc=$a11_verify_rc, expected line present but exit nonzero)"
+    else
+        echo "FAIL: overlap profile: verify (rc=$a11_verify_rc, output missing '$_a11_verify_want')"
+    fi
+    echo "  elapsed: $a11_verify_elapsed"
+    if [[ -z "$a11_verify_out" ]]; then
+        echo "  stdout: <empty>"
+    else
+        echo "  stdout:"
+        printf '%s\n' "$a11_verify_out" | head -n 20 | sed 's/^/    /'
+    fi
+    if [[ ! -s "$A11/verify.err" ]]; then
+        echo "  stderr: <empty>"
+    else
+        echo "  stderr:"
+        head -n 20 -- "$A11/verify.err" | sed 's/^/    /'
+        (( $(wc -l < "$A11/verify.err") > 20 )) && echo "    ... (truncated at 20 lines)"
+    fi
+    a11_verify_state_dump
+fi
 # Re-ensure with the profile network existing must NOT self-collide.
 check_out "re-ensure own network is not a collision" \
     "gateway 'egresslock-gateway-ov' ready (allowlist applied, health verified)" \
@@ -6475,285 +6581,6 @@ if [[ -n "$c32_egl_from_dig" && -n "$c32_egl_lbl_dig" && "$c32_egl_lbl_dig" == "
     a32 pass
 else
     a32 fail "D3.2b egl-base base labels missing or drifted from FROM (from=$c32_egl_from_dig name=$c32_egl_name label=$c32_egl_lbl_dig)"
-fi
-
-# D5.1–D5.6 (EGL-654) — internal_docs/publishing/check-base-pin.sh owns
-# the 0/1/2 contract. Hermetic: a $A32/bin/curl shim maps the registry
-# paths to generated fixtures (a 78-entry dpkg status plus tiny JSON), so
-# the battery never gains a registry dependency and no binary fixture
-# enters git. The real probe is handoff evidence, not a test. The probe
-# and its watchlist are maintainer-internal (EGL-718): the public
-# snapshot does not carry them, so the legs book a named skip when the
-# script is absent (never a vacuous pass).
-d5_probe="$TREE_ROOT/internal_docs/publishing/check-base-pin.sh"
-if [[ ! -f "$d5_probe" ]]; then
-    skip "private-base-pin-absent" "arc32 D5.1–D5.6 base-pin probe legs — internal_docs/publishing/check-base-pin.sh is not on this tree (public snapshot)"
-else
-d5="$A32/d5"; rm -rf "$d5"; mkdir -p "$d5/layer-root/var/lib/dpkg" "$A32/bin"
-d5_watchlist="$TREE_ROOT/internal_docs/publishing/base-pin-watchlist.tsv"
-d5_pin="$c32_from_dig"
-printf '%s\n' "$c32_repo" > "$d5/repo"
-printf '%s\n' "$c32_tag" > "$d5/tag"
-d5_live_idx="sha256:$(printf 'egl654-live-index' | sha256sum | cut -d' ' -f1)"
-d5_pin_amd="sha256:$(printf 'egl654-pin-amd64' | sha256sum | cut -d' ' -f1)"
-d5_pin_layer="sha256:$(printf 'egl654-pin-layer' | sha256sum | cut -d' ' -f1)"
-d5_live_amd="sha256:$(printf 'egl654-live-amd64' | sha256sum | cut -d' ' -f1)"
-d5_live_layer="sha256:$(printf 'egl654-live-layer' | sha256sum | cut -d' ' -f1)"
-
-d5_status() { # d5_status <out> [package=version ...] — 78 packages
-    local out="$1" pkg fixed ver n=0 kv
-    local -A overrides=()
-    for kv in "$@"; do overrides["${kv%%=*}"]="${kv#*=}"; done
-    {
-        while IFS=$'\034' read -r src pkg fixed dsa cves lane; do
-            [[ -z "$pkg" ]] && continue
-            ver="${overrides[$pkg]:-$fixed}"
-            printf 'Package: %s\nStatus: install ok installed\nVersion: %s\n\n' "$pkg" "$ver"
-            n=$((n + 1))
-        done < <(awk -F'\t' '!/^#/ && NF {
-            print $1 "\034" $2 "\034" $3 "\034" $4 "\034" $5 "\034" $6
-        }' "$d5_watchlist")
-        while [[ "$n" -lt 78 ]]; do
-            n=$((n + 1))
-            printf 'Package: filler-%02d\nStatus: install ok installed\nVersion: 1.0-%02d\n\n' "$n" "$n"
-        done
-    } > "$out"
-}
-
-d5_layer() { # d5_layer <status-file> <tar-out>
-    cp "$1" "$d5/layer-root/var/lib/dpkg/status"
-    tar -czf "$2" -C "$d5/layer-root" var/lib/dpkg/status
-}
-
-d5_index() { # d5_index <out> <amd64-digest>
-    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"%s","size":1,"platform":{"architecture":"amd64","os":"linux"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":1,"platform":{"architecture":"arm64","os":"linux"}}]}' "$2" > "$1"
-}
-
-d5_manifest() { # d5_manifest <out> <layer-digest>
-    printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"%s","size":1}]}' "$2" > "$1"
-}
-
-d5_fixtures() { # write both indexes/manifests
-    d5_index "$d5/manifest-$d5_pin.json" "$d5_pin_amd"
-    d5_manifest "$d5/manifest-$d5_pin_amd.json" "$d5_pin_layer"
-    d5_index "$d5/manifest-$d5_live_idx.json" "$d5_live_amd"
-    d5_manifest "$d5/manifest-$d5_live_amd.json" "$d5_live_layer"
-}
-
-cat > "$A32/bin/curl" <<'D5SHIM'
-#!/usr/bin/env bash
-# EGL-654-D7 curl shim: registry fixtures only, no network.
-set -u
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-d5="$here/../d5"
-repo="$(cat "$d5/repo")"
-tag="$(cat "$d5/tag")"
-mode="$(cat "$d5/mode" 2>/dev/null || printf ok)"
-head=0; url=""; auth=0
-while (($#)); do
-    case "$1" in
-        -I) head=1; shift ;;
-        -H)
-            case "${2:-}" in
-                "Authorization: Bearer "*) auth=1 ;;
-            esac
-            shift 2 ;;
-        -w|-o) shift 2 ;;
-        --*) shift ;;
-        -*) shift ;;
-        *://*) url="$1"; shift ;;
-        *) shift ;;
-    esac
-done
-base='https://registry-1.docker.io'
-case "$url" in
-    https://auth.docker.io/*)
-        printf '{"token":"fixture-token"}\n200' ;;
-    "$base"/v2/"$repo"/manifests/"$tag")
-        if [[ "$mode" == auth && "$auth" == 0 ]]; then
-            if [[ "$head" == 1 ]]; then
-                printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm="https://auth.docker.io/token",service="registry.docker.io"\r\n\r\n'
-            else
-                printf '{"errors":[{"code":"UNAUTHORIZED"}]}\n401'
-            fi
-        elif [[ "$mode" == head405 && "$head" == 1 ]]; then
-            printf 'HTTP/1.1 405 Method Not Allowed\r\n\r\n'
-        elif [[ "$mode" == http500 ]]; then
-            printf 'HTTP/1.1 500 Server Error\r\nContent-Type: application/json\r\n\r\n'
-        elif [[ "$head" == 1 ]]; then
-            printf 'HTTP/1.1 200 OK\r\nDocker-Content-Digest: %s\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\n\r\n' \
-                "$(cat "$d5/live-digest")"
-        else
-            cat "$d5/live-index.json" 2>/dev/null || exit 1
-            printf '\n200'
-        fi ;;
-    "$base"/v2/"$repo"/manifests/*)
-        ref="${url##*/}"
-        if [[ "$mode" == auth && "$auth" == 0 ]]; then
-            printf '{"errors":[{"code":"UNAUTHORIZED"}]}\n401'
-        elif [[ "$mode" == badjson ]]; then
-            printf 'not-json\n200'
-        elif [[ -f "$d5/manifest-$ref.json" ]]; then
-            cat "$d5/manifest-$ref.json"; printf '\n200'
-        else
-            printf '{"errors":[]}\n404'
-        fi ;;
-    "$base"/v2/"$repo"/blobs/*)
-        ref="${url##*/}"
-        [[ "$mode" == auth && "$auth" == 0 ]] && exit 22
-        [[ -f "$d5/blob-$ref.tar.gz" ]] || exit 22
-        cat "$d5/blob-$ref.tar.gz" ;;
-    *)
-        printf '{"errors":[]}\n500' ;;
-esac
-D5SHIM
-chmod +x "$A32/bin/curl"
-printf ok > "$d5/mode"
-
-d5_run() { # sets d5_out and d5_rc (stdout+stderr captured)
-    d5_out="$(PATH="$A32/bin:$PATH" bash "$d5_probe" 2>&1)"
-    d5_rc=$?
-}
-
-# D5.1 — current: live=pin, every watchlist row in-pin, rc 0.
-d5_status "$d5/status-pin"
-d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
-d5_fixtures
-printf '%s' "$d5_pin" > "$d5/live-digest"
-d5_run
-if [[ "$d5_rc" == 0 && "$d5_out" == *"pin=$d5_pin"* \
-      && "$d5_out" == *"live=$d5_pin"* && "$d5_out" == *"drift=no"* \
-      && "$d5_out" == *$'\tin-pin\t'* \
-      && "$d5_out" != *"pin-below-fix"* && "$d5_out" != *"pending-upstream"* \
-      && "$d5_out" == *"result: ok"* ]]; then
-    a32 pass
-else
-    a32 fail "D5.1 check-base-pin current (rc=$d5_rc out=$d5_out)"
-fi
-
-# D5.2 — drift + floor miss: live index differs, pin zlib below its fix,
-# live at the fix; rc 1 and the row names zlib1g pin-below-fix.
-d5_status "$d5/status-pin" "zlib1g=1:1.3.dfsg+really1.3.1-1+b1"
-d5_status "$d5/status-live"
-d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
-d5_layer "$d5/status-live" "$d5/blob-$d5_live_layer.tar.gz"
-d5_fixtures
-printf '%s' "$d5_live_idx" > "$d5/live-digest"
-d5_run
-if [[ "$d5_rc" == 1 && "$d5_out" == *"pin=$d5_pin"* \
-      && "$d5_out" == *"live=$d5_live_idx"* && "$d5_out" == *"drift=yes"* \
-      && "$d5_out" == *$'zlib1g\tpin-below-fix\t'* \
-      && "$d5_out" == *"result: drift"* ]]; then
-    a32 pass
-else
-    a32 fail "D5.2 check-base-pin drift + floor miss (rc=$d5_rc out=$d5_out)"
-fi
-
-# D5.3 — pending-upstream only: live=pin, zstd/shadow still pre-fix; the
-# rows are reported but the exit stays 0.
-d5_status "$d5/status-pin" "libzstd1=1.5.7+dfsg-1" \
-    "login.defs=1:4.17.4-2" "passwd=1:4.17.4-2"
-d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
-d5_fixtures
-printf '%s' "$d5_pin" > "$d5/live-digest"
-d5_run
-if [[ "$d5_rc" == 0 && "$d5_out" == *"drift=no"* \
-      && "$d5_out" == *$'libzstd1\tpending-upstream\t'* \
-      && "$d5_out" == *$'login.defs\tpending-upstream\t'* \
-      && "$d5_out" == *$'passwd\tpending-upstream\t'* \
-      && "$d5_out" == *"result: ok"* ]]; then
-    a32 pass
-else
-    a32 fail "D5.3 check-base-pin pending-upstream (rc=$d5_rc out=$d5_out)"
-fi
-
-# D5.4 — fail closed: HTTP 500, invalid JSON, empty status, a status
-# below the 60-package floor, and a vanished watched package each exit 2
-# and never print `result: ok`.
-d5_bad=0
-printf http500 > "$d5/mode"; d5_run
-[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
-
-printf badjson > "$d5/mode"; d5_run
-[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
-
-printf ok > "$d5/mode"
-: > "$d5/status-empty"
-d5_layer "$d5/status-empty" "$d5/blob-$d5_pin_layer.tar.gz"
-printf '%s' "$d5_pin" > "$d5/live-digest"
-d5_run
-[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
-
-{ for i in 1 2 3 4 5; do
-    printf 'Package: partial-%d\nStatus: install ok installed\nVersion: 1.0\n\n' "$i"
-  done; } > "$d5/status-partial"
-d5_layer "$d5/status-partial" "$d5/blob-$d5_pin_layer.tar.gz"
-d5_run
-[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
-
-# 78 packages, but zlib1g (a watched row) is absent: the missing-package
-# check must fail closed, not skip the row.
-d5_status "$d5/status-allfixed"
-awk 'BEGIN { RS = ""; ORS = "\n\n" } $0 !~ /^Package: zlib1g\n/ { print }' \
-    "$d5/status-allfixed" > "$d5/status-missing"
-d5_layer "$d5/status-missing" "$d5/blob-$d5_pin_layer.tar.gz"
-d5_run
-[[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* ]] || d5_bad=1
-
-if [[ "$d5_bad" == 0 ]]; then
-    a32 pass
-else
-    a32 fail "D5.4 check-base-pin fail-closed (rc=$d5_rc out=$d5_out)"
-fi
-
-# D5.5 (EGL-654 F4) — 401 -> token fallback: the registry refuses the
-# anonymous tag HEAD/GET and blob until the Bearer token from
-# auth.docker.io is presented; the probe must recover and still answer
-# rc 0 (not exit 2).
-d5_status "$d5/status-pin"
-d5_layer "$d5/status-pin" "$d5/blob-$d5_pin_layer.tar.gz"
-d5_fixtures
-printf '%s' "$d5_pin" > "$d5/live-digest"
-printf auth > "$d5/mode"
-d5_run
-if [[ "$d5_rc" == 0 && "$d5_out" == *"drift=no"* \
-      && "$d5_out" == *"result: ok"* && "$d5_out" != *"result: unknown"* ]]; then
-    a32 pass
-else
-    a32 fail "D5.5 check-base-pin 401 token fallback (rc=$d5_rc out=$d5_out)"
-fi
-
-# D5.6 (EGL-654 F4) — HEAD answered 405: fail closed (rc 2, never
-# `result: ok`), rather than a GET retry that guesses the tag digest.
-printf head405 > "$d5/mode"
-d5_run
-if [[ "$d5_rc" == 2 && "$d5_out" != *"result: ok"* \
-      && "$d5_out" == *"result: unknown"* ]]; then
-    a32 pass
-else
-    a32 fail "D5.6 check-base-pin HEAD 405 fail-closed (rc=$d5_rc out=$d5_out)"
-fi
-printf ok > "$d5/mode"
-
-# D5.7 (EGL-750 F38/D6) — the FROM grammar is closed: a Containerfile
-# without a digest-pinned docker.io/<repo>:<tag>@sha256:<64hex> line is
-# refused rc 2 before any registry access (a renamed/loosened pin must
-# not silently resolve some other base).
-d5_badtree="$d5/badtree"; rm -rf "$d5_badtree"
-mkdir -p "$d5_badtree/internal_docs/publishing" "$d5_badtree/gateway" \
-         "$d5_badtree/examples/egl-base"
-cp "$d5_probe" "$d5_badtree/internal_docs/publishing/check-base-pin.sh"
-cp "$d5_watchlist" "$d5_badtree/internal_docs/publishing/base-pin-watchlist.tsv"
-printf 'FROM example/base:pin\n' > "$d5_badtree/gateway/Containerfile"
-cp "$d5_badtree/gateway/Containerfile" "$d5_badtree/examples/egl-base/Containerfile"
-d5_bad_out="$(PATH="$A32/bin:$PATH" bash \
-    "$d5_badtree/internal_docs/publishing/check-base-pin.sh" 2>&1)"; d5_bad_rc=$?
-if [[ "$d5_bad_rc" == 2 && "$d5_bad_out" == *"not a digest-pinned"* \
-      && "$d5_bad_out" == *"result: unknown"* ]]; then
-    a32 pass
-else
-    a32 fail "D5.7 check-base-pin non-digest FROM fail-closed (rc=$d5_bad_rc out=$d5_bad_out)"
-fi
 fi
 
 # D4.1 — no sudoers file is shipped (the doc prose is not a behaviour
@@ -28221,7 +28048,7 @@ fi
     # (outside /tmp) with cp -pL before the mount and put $W/tree on the
     # inner PATH in place of the tree root. Any future leg that mounts over
     # /tmp must stage its engine/artifacts outside /tmp the same way
-    # (internal_docs/TESTING.md).
+    # (the private testing notes).
     if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     reset391
     W="$(mktemp -d /var/tmp/e391c.XXXXXX)"

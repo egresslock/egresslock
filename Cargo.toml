@@ -23,7 +23,7 @@ members = [
 default-members = ["crates/egl-cli"]
 
 [workspace.package]
-version = "0.15.0-dev"   # mirrors the repo VERSION_BASE stamp
+version = "0.15.0"       # mirrors the repo VERSION_BASE stamp at the release cut
 edition = "2021"
 rust-version = "1.85"
 

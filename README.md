@@ -25,17 +25,6 @@ history, so the changelog is that record.
 > **Alpha software:** egresslock is early and evolving — CLI flags,
 > file layout, and behavior may change between releases.
 
-> **Fresh Rust rewrite (`v0.14.0` MVP):** `v0.14.0` replaces the legacy
-> ~18,000-line Bash scripts (`egresslock`, `egresslock-setup`,
-> `egresslock-verify`, `egresslock-start`) with a single zero-dependency
-> static `musl` Rust multicall binary (`amd64` / `arm64`). Core
-> fail-closed enforcement invariants, CLI contracts, and the QEMU VM +
-> adversarial test batteries pass against the Rust engine, **but this
-> rewrite is brand new — edge-case bugs may exist, and significant
-> internal refactoring or module rewrites are expected in upcoming
-> `0.15+` releases.** Please test in staging before production cutover
-> and report any security discrepancy via [SECURITY.md](SECURITY.md).
-
 > **No security guarantee:** egresslock is provided without a warranty or
 > guarantee that a workload is secure, contained, or unable to escape. It
 > reduces the permitted IP egress surface under its documented deployment

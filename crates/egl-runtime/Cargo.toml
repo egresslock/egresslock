@@ -1,6 +1,6 @@
 # egl-runtime — the container-runtime seam (Chunk 1.2a, EGL-671 P3).
 #
-# Encodes internal_docs/RUNTIME_BACKEND_CONTRACT.md at compile time:
+# Encodes the runtime-backend contract at compile time:
 # the 4 required capabilities, the opaque kit object names, the
 # EGL-378 podman environment absolutizer, and the complete
 # RuntimeBackend trait (the frozen rt_* vocabulary). Only the

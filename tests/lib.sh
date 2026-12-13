@@ -3984,10 +3984,29 @@ check() { # check <desc> <rc-expected> <cmd...>
 }
 check_out() { # check_out <desc> <expected-substring> <cmd...>
     local desc="$1" want="$2"; shift 2
-    if "$@" 2>/dev/null | grep -qF "$want"; then
+    # EGL-774 P4: capture first. Piping "$@" into `grep -qF` closes the
+    # reader after the first matching line, so a multi-line command
+    # (e.g. `ensure`) could die on `BrokenPipe` while the pipeline still
+    # looked successful. Assert the command's own rc == 0 AND the
+    # expected line, and keep bounded stderr for a diagnosable failure.
+    local out rc=0 errf="$TESTROOT/.check_out.err"
+    out="$("$@" 2>"$errf")" || rc=$?
+    if [[ "$rc" == 0 ]] && grep -qF -- "$want" <<<"$out"; then
+        rm -f -- "$errf"
         _sect_bump pass; echo "PASS: $desc"
     else
-        _sect_bump fail; echo "FAIL: $desc (output missing '$want')"
+        _sect_bump fail
+        if [[ "$rc" != 0 && "$out" == *"$want"* ]]; then
+            echo "FAIL: $desc (rc=$rc, expected output present but exit nonzero)"
+        else
+            echo "FAIL: $desc (rc=$rc, output missing '$want')"
+        fi
+        if [[ -s "$errf" ]]; then
+            echo "  stderr:"
+            head -n 20 -- "$errf" | sed 's/^/    /'
+            (( $(wc -l < "$errf") > 20 )) && echo "    ... (truncated at 20 lines)"
+        fi
+        rm -f -- "$errf"
     fi
 }
 check_err() { # check_err <desc> <rc-expected> <stderr-substring> <cmd...>

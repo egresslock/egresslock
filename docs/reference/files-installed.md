@@ -18,9 +18,7 @@ egresslock` lists the real thing:
 - `/usr/lib/systemd/system/egresslock-verify@.{service,timer}` — the
   verify unit templates
 - `/usr/share/egresslock/` — shipped support files: `README.md`,
-  `SECURITY.md`, `LICENSE`, and the docs tree under `docs/`;
-  `/usr/share/egresslock/doc/docs/` is a relative symlink to `../docs`,
-  so the older `doc/docs/` path keeps resolving
+  `SECURITY.md`, `LICENSE`, and the docs tree under `docs/`
 
 ## Deployed kit (manual prefix install)
 

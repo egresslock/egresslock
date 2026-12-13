@@ -1,7 +1,7 @@
 //! # egl-runtime — the container-runtime seam (EGL-671, Chunk 1.2a P3)
 //!
-//! Encodes `internal_docs/RUNTIME_BACKEND_CONTRACT.md` at compile
-//! time (decision D6): the backend capability flags, the opaque kit
+//! Encodes the runtime-backend contract at compile time (decision D6):
+//! the backend capability flags, the opaque kit
 //! object names, the EGL-378 podman path-variable absolutizer, and the
 //! complete [`RuntimeBackend`] trait — the frozen `rt_*` primitive
 //! vocabulary behind which every container-runtime call lives.

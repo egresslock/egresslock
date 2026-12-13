@@ -39,9 +39,10 @@ file is the record of what changed since the previous release.
 - **The shipped docs now link to files that are actually deployed.** The
   installed kit and the `.deb` carry `README.md`, `SECURITY.md`, and
   `LICENSE`; the `.deb`'s docs tree moves to
-  `/usr/share/egresslock/docs/` (`doc/docs` stays as a compatibility
-  symlink); the `.deb` ships the `agent-container-example` recipe
-  directory; and references to checkout-only files (`CHANGELOG.md`,
+  `/usr/share/egresslock/docs/` (the older `doc/docs/` path is retired;
+  upgrades from earlier `.deb` releases migrate automatically); the
+  `.deb` ships the `agent-container-example` recipe directory; and
+  references to checkout-only files (`CHANGELOG.md`,
   `packaging/README.md`) are plain text instead of dead links. No action
   is required.
 - **Two failure messages are more precise.** When a policy install could
@@ -119,6 +120,11 @@ file is the record of what changed since the previous release.
   arguments.` plus the usage line (rc 2) before any config is read,
   matching `verify`/`rules`/`list`/`teardown`. Valid forms are
   unchanged; no action is required.
+- **`egresslock ensure` no longer rolls back already-verified anchor and
+  gateway containers if stdout or stderr closes** (e.g. `BrokenPipe`
+  when piping `egresslock ensure` into `grep -q` or `head`, or on a
+  disconnected terminal). The live policy and gateway stay running
+  while output-write failures still report rc 1. No action is required.
 
 ### Docs
 
@@ -139,12 +145,25 @@ file is the record of what changed since the previous release.
   table; an unreadable network or nft listing, a failed table delete,
   or a failed chain delete does. No behavior change and no action is
   required.
+- **The setup pages are written around the source build and carry no
+  release numbers.** `README.md`, [install.md](docs/setup/install.md)
+  and [upgrade.md](docs/setup/upgrade.md) install the `.deb` built in
+  the checkout and glob its name (`egresslock_*_"${ARCH}".deb`) instead
+  of a pinned `VERSION=` line; the README one-step block opens with
+  `sudo apt-get update`, installs `git` with the Rust build toolchain,
+  and carries the `rustup` bootstrap inline; `upgrade.md` folds "get
+  the new source" into the get-and-install step (the page renumbers)
+  and scopes the re-ensure warning to chains last ensured before
+  `0.12.0`; [uninstall.md](docs/setup/uninstall.md) opens by telling the
+  `.deb` and prefix channels apart. `0.15.0~dev` ships no prebuilt
+  `.deb` or `.tar.gz` assets — build from the checkout. No action is
+  required.
 - **The install requirements show how a fresh host gets the Rust
   toolchain.** [install.md](docs/setup/install.md#requirements) now
   carries the Ubuntu/Debian `apt` packages (`curl`, `build-essential`,
-  `musl-tools`), the upstream `rustup` installer, and the one-time
-  `rustup target add "$(uname -m)-unknown-linux-musl"`, so the
-  source-build path works from a host with no Rust. No action is
+  `git`, `musl-tools`), the upstream `rustup` installer, and the
+  one-time `rustup target add "$(uname -m)-unknown-linux-musl"`, so
+  the source-build path works from a host with no Rust. No action is
   required.
 - **The threat model states the enforced surface is forwarded workload
   traffic on a profile bridge.** [threat-model.md](docs/reference/threat-model.md)
