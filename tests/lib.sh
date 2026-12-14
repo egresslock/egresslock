@@ -3260,6 +3260,36 @@ case "$cmd" in
         fi
         exit 0
         ;;
+    stop)
+        # stop [-t N] <name>: EGL-779 D2's graceful stop before a gateway
+        # removal. SIGTERM stops the container (the running marker goes
+        # away; the *.net state stays, as real podman keeps a stopped
+        # container registered). $D/stop-fails[-<name>] models a stop
+        # that errors — the replacement must still proceed via rm -f;
+        # $D/stop-hang[-<name>] models a runtime that accepts the request
+        # and then wedges (EGL-779 F8), so the engine's in-process
+        # deadline — not the test harness — must end it.
+        echo "podman stop $*" >> "$D/opslog"
+        name=""
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -t) shift 2 ;;
+                -*) shift ;;
+                *) name="$1"; break ;;
+            esac
+        done
+        if [[ -f "$D/stop-hang-$name" || -f "$D/stop-hang" ]]; then
+            sleep 300
+        fi
+        if [[ -f "$D/stop-fails-$name" || -f "$D/stop-fails" ]]; then
+            echo "Error: failed to stop container $name: simulated stop failure" >&2
+            exit 1
+        fi
+        [[ -f "$D/containers/$name.net" ]] \
+            || { echo "Error: no such container $name" >&2; exit 125; }
+        rm -f "$D/running/$name"
+        echo "$name"
+        ;;
     image)
         case "$1" in
             exists)

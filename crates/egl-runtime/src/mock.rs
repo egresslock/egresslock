@@ -150,6 +150,13 @@ pub enum MockOp {
         /// The stop grace period.
         grace_secs: u32,
     },
+    /// `stop` (`podman stop -t`).
+    Stop {
+        /// The container name.
+        container: String,
+        /// The stop grace period.
+        grace_secs: u32,
+    },
     /// `inspect_format` (`rt_inspect`).
     InspectFormat {
         /// The container name.
@@ -718,6 +725,18 @@ impl RuntimeBackend for MockBackend {
         .into_void("restart")
     }
 
+    fn stop(&self, container: &str, grace_secs: u32) -> Result<(), RuntimeError> {
+        self.record("stop", format!("{container} grace={grace_secs}"));
+        self.resolve_op(
+            &MockOp::Stop {
+                container: container.to_owned(),
+                grace_secs,
+            },
+            MockValue::Void,
+        )
+        .into_void("stop")
+    }
+
     fn inspect_format(&self, container: &str, format: &str) -> Result<String, RuntimeError> {
         self.record("inspect_format", format!("{container} format={format}"));
         // The general responder wins; otherwise the EGL-679 data
@@ -989,6 +1008,7 @@ mod tests {
                     }))
                 }
                 MockOp::Restart { .. } => Some(MockValue::Void),
+                MockOp::Stop { .. } => Some(MockValue::Void),
                 MockOp::Cp { sources_and_dest } => {
                     assert_eq!(sources_and_dest.len(), 2);
                     Some(MockValue::Void)
@@ -1005,6 +1025,7 @@ mod tests {
             }
         }));
         assert!(mock.restart("c1", 5).is_ok());
+        assert!(mock.stop("c1", 5).is_ok());
         let cf = std::path::Path::new("/tmp/Containerfile");
         let ctx = std::path::Path::new("/tmp/ctx");
         assert!(mock
@@ -1029,7 +1050,7 @@ mod tests {
         ));
         // The responder saw every op, in call order.
         let ops = seen.borrow();
-        assert_eq!(ops.len(), 9);
+        assert_eq!(ops.len(), 10);
     }
 
     #[test]

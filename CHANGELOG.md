@@ -4,7 +4,58 @@ All notable changes between egresslock releases. The public repository
 ships without history (each release is a fresh snapshot tree), so this
 file is the record of what changed since the previous release.
 
-## 0.15.0~dev
+## 0.15.0 - 2026-12-14
+
+> **Operator-important changes:**
+>
+> **Action required:** none — no re-ensure, no config migration, and no
+> new dependency. A few conditional cases name their own fix below (a
+> symlinked PATH wrapper, a conflicting install channel, a mistyped
+> uninstall prefix); none of them applies to a normal install.
+>
+> **Important but no action required:**
+> 1. **The kit refuses more and writes less.** `install-kit.sh` refuses
+>    a symbolic link at either PATH-wrapper destination instead of
+>    writing through or deleting it (remove the link to use that slot),
+>    and every channel-conflict refusal now runs before `--prefix` is
+>    created or copied, so an rc-1 refusal leaves the prefix as it found
+>    it (remove the conflicting channel and re-run). A mistyped
+>    `uninstall-kit.sh --prefix` keeps the host-wide verify timer
+>    templates and names them (fix the prefix and re-run, then
+>    `systemctl enable --now egresslock-verify@ACCOUNT.timer` for any
+>    timer it stopped).
+> 2. **`egresslock network PROFILE ""` is rejected** (rc 2, with the
+>    usage line) before any config is read, matching `verify`/`rules`/
+>    `list`/`teardown`; every valid form is unchanged.
+> 3. **`ensure` says more when a run is interrupted, and unwinds on more
+>    signals.** A `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` during `ensure`
+>    names the containers the run started or replaced and, after the
+>    nft swap, its uncommitted pin-state window; `ensure`, `allow`, and
+>    `disallow` install the cleanup handler for the catchable-fatal
+>    signals the frozen engine covered, never taking over a wrapper's
+>    own handler. Exit codes and fail-closed behavior are unchanged, and
+>    the next plain `ensure` converges over the interrupted state.
+> 4. **`verify` names an unreadable firewall-chain read instead of
+>    reporting a policy diff**, and the residual runtime failure-path
+>    hints print their recovery command as `as <account>: egresslock …`
+>    so a hint copied from a journal or an admin shell runs as printed.
+> 5. **Installing or upgrading is a source build**, as in `v0.14.0`:
+>    the setup pages build the `.deb` in the checkout (its name is
+>    globbed, never a pinned version) and spell out the Rust toolchain
+>    bootstrap (`curl`, `build-essential`, `git`, `musl-tools`, the
+>    `rustup` installer, and the one-time `rustup target add …`).
+> 6. **The shipped docs are the files that are actually deployed.** The
+>    kit and the `.deb` carry `README.md`, `SECURITY.md`, and `LICENSE`;
+>    the `.deb` docs tree moves to `/usr/share/egresslock/docs/` (the
+>    older `doc/docs/` path is retired; earlier `.deb` installs migrate
+>    automatically) and it ships the `agent-container-example` recipe.
+>    Installer and packaging next-step hints now spell the account
+>    placeholder `ACCOUNT`; the lines are paste-inert templates.
+> 7. **The shipped docs state the enforced surface more tightly**:
+>    forwarded workload traffic on a profile bridge (a process in the
+>    host netns is outside the promise), the engine lock file opened
+>    `0600` with `EGRESSLOCK_LOCK_WAIT` clamped to one year, and the
+>    netns root-leak symptom scoped to podman 4.x.
 
 ### Changed
 - App is faster after rust rewrite. Results on one machine (v0.12 compared to v0.15):
@@ -29,13 +80,15 @@ file is the record of what changed since the previous release.
   `uninstall-kit.sh`'s verify-timer warning now prints
   `egresslock-verify@ACCOUNT.timer`, matching `egresslock-setup`'s help
   and the docs. The lines are paste-inert templates; no behavior
-  changed and no action is required.
+  changed and no action is required. The placeholder has read this way
+  since `0.12.0` (the tarball hint since `0.14.0`).
 - **The `drop-unauthorized` success line now states its scope.** The
   recovery verb's completion line and the two revocation docs now say
   the check covers the connections the run could observe, rather than
   implying completeness beyond what the kernel's confirmed conntrack
   rows can show. Behavior, exit codes, and the fail-closed guarantees
-  are unchanged; no action is required.
+  are unchanged; no action is required. The verb and the line both came
+  in with the Rust engine in `0.14.0`.
 - **The shipped docs now link to files that are actually deployed.** The
   installed kit and the `.deb` carry `README.md`, `SECURITY.md`, and
   `LICENSE`; the `.deb`'s docs tree moves to
@@ -43,34 +96,39 @@ file is the record of what changed since the previous release.
   upgrades from earlier `.deb` releases migrate automatically); the
   `.deb` ships the `agent-container-example` recipe directory; and
   references to checkout-only files (`CHANGELOG.md`,
-  `packaging/README.md`) are plain text instead of dead links. No action
-  is required.
+  `packaging/README.md`) are plain text instead of dead links. The
+  `doc/docs` layout and the missing shipped files date to `0.12.0`. No
+  action is required.
 - **Two failure messages are more precise.** When a policy install could
   not be confirmed (the installed rules could not be read back, or did
   not match), `ensure`/`disallow` no longer claim new firewall rules were
   applied; and when a `disallow` rewrite could not be put back, the
   message names the file that keeps the previous allowlist
   (`<allowlist>.egresslock-disallow-backup.*`). Behavior, exit codes, and
-  the fail-closed guarantees are unchanged; no action is required.
+  the fail-closed guarantees are unchanged; no action is required. Both
+  messages have read this way since the Rust engine in `0.14.0`.
 - **A symbolic link at a PATH-wrapper destination is refused, not written
   through or deleted.** If `/usr/local/bin/egresslock` or
   `/usr/local/sbin/egresslock-setup` is a symlink, `install-kit.sh` now
   refuses the run (rc 1) and `uninstall-kit.sh` names the link and keeps
   it while the rest of the uninstall proceeds. The link and the file it
   points to are left untouched, as the shipped symlink policy already
-  stated. Remove the link to use that PATH slot.
+  stated. Remove the link to use that PATH slot. The write-through has
+  been possible since `0.1.0`.
 - **A mistyped `uninstall-kit.sh --prefix` no longer removes the host-wide
   verify timer templates.** When the prefix is not a real kit, the two
   templates are kept and named, so a typo cannot stop every account's drift
   timer for good; fix the prefix and re-run, then re-enable any stopped
   timer (`systemctl enable --now egresslock-verify@ACCOUNT.timer`). The
-  timer stop itself is unchanged and still disclosed.
+  timer stop itself is unchanged and still disclosed. The unconditional
+  template removal dates to `0.1.0`.
 - **A refused `install-kit.sh` run writes no kit files.** The
   channel-conflict checks (installed `.deb`, deb-libdir marker, foreign
   `/usr/bin/egresslock`, another prefix's PATH wrapper) now run before
   the prefix is created or copied, so an rc-1 refusal leaves `--prefix`
   as it found it instead of a complete-looking kit with no units or
-  wrappers. Remove the conflicting channel and re-run.
+  wrappers. Remove the conflicting channel and re-run. The guard order
+  dates to `0.1.0`.
 - **`ensure` names an interrupted run's containers and pin-state
   window instead of dying silently.** A `SIGINT`/`SIGTERM`/`SIGHUP`/
   `SIGQUIT` during `ensure` now writes one line per container this run
@@ -82,7 +140,8 @@ file is the record of what changed since the previous release.
   nothing and leaves the same recoverable shape. A forked runtime
   child also resets the inherited termination dispositions before
   `execve`, so a group signal in the fork→exec window cannot duplicate
-  the handler's output in the child.
+  the handler's output in the child. The Rust engine has handled these
+  signals since `0.14.0` without naming the state.
 - **An interrupted run unwinds on every signal the frozen engine
   unwound on, not just four.** `ensure`, `allow`, and `disallow` now
   install the cleanup handler for the catchable-fatal signals the
@@ -98,7 +157,8 @@ file is the record of what changed since the previous release.
   as in `0.13.0`. `SIGPIPE` and `SIGXFSZ` stay ignored by design (a
   normal `EPIPE`/`EFBIG` error path, not a cleanup-then-death). The
   shipped card lists the covered set:
-  [file-locations.md](docs/reference/file-locations.md).
+  [file-locations.md](docs/reference/file-locations.md). The four-signal
+  handler set shipped in `0.14.0`.
 - **`verify` names an unreadable firewall-chain read instead of
   reporting a policy diff.** When `nft list chain` cannot answer (a
   spawn failure or any nonzero exit other than the kernel's
@@ -106,7 +166,8 @@ file is the record of what changed since the previous release.
   `cannot probe the nft policy …` refusal instead of a
   chain-mismatch diff. Probe refusals on a spawn failure now carry
   the runtime's error detail where they used to render `(no output)`
-  (`ensure`, `verify`, and the pin-state disclosure).
+  (`ensure`, `verify`, and the pin-state disclosure). The blind chain
+  read dates to the Rust engine in `0.14.0`.
 - **Failure-path recovery hints now name the account on every
   remaining surface.** The residual runtime warnings from `ensure`
   (chain-probe, install, pending-revocation clear) and `verify`
@@ -114,17 +175,21 @@ file is the record of what changed since the previous release.
   `as <account>: egresslock …`, so a hint copied from a journal or an
   admin shell runs as printed. `ensure` also restores the
   `started anchor <name>` line when a started anchor then fails its
-  hardening check — matching the frozen engine's order.
+  hardening check — matching the frozen engine's order. The unscoped
+  hints date to the Rust engine in `0.14.0`.
 - **A quoted-empty extra argument on `network` is rejected.** `egresslock
   network PROFILE ""` now fails with `Error: network takes no extra
   arguments.` plus the usage line (rc 2) before any config is read,
   matching `verify`/`rules`/`list`/`teardown`. Valid forms are
-  unchanged; no action is required.
+  unchanged; no action is required. The Rust engine accepted the stray
+  empty token from `0.14.0` (the frozen Bash engine accepted it too).
 - **`egresslock ensure` no longer rolls back already-verified anchor and
   gateway containers if stdout or stderr closes** (e.g. `BrokenPipe`
   when piping `egresslock ensure` into `grep -q` or `head`, or on a
   disconnected terminal). The live policy and gateway stay running
-  while output-write failures still report rc 1. No action is required.
+  while output-write failures still report rc 1. This behavior came in
+  with the Rust engine in `0.14.0`, so hosts on that release are
+  affected. No action is required.
 
 ### Docs
 
@@ -155,8 +220,8 @@ file is the record of what changed since the previous release.
   the new source" into the get-and-install step (the page renumbers)
   and scopes the re-ensure warning to chains last ensured before
   `0.12.0`; [uninstall.md](docs/setup/uninstall.md) opens by telling the
-  `.deb` and prefix channels apart. `0.15.0~dev` ships no prebuilt
-  `.deb` or `.tar.gz` assets — build from the checkout. No action is
+  `.deb` and prefix channels apart. No prebuilt `.deb` or `.tar.gz` is
+  published with this release — build it from the checkout. No action is
   required.
 - **The install requirements show how a fresh host gets the Rust
   toolchain.** [install.md](docs/setup/install.md#requirements) now

@@ -1815,6 +1815,10 @@ impl RuntimeBackend for AccountPodman {
         self.unsupported("podman restart")
     }
 
+    fn stop(&self, _container: &str, _grace_secs: u32) -> Result<(), RuntimeError> {
+        self.unsupported("podman stop")
+    }
+
     fn inspect_format(&self, _container: &str, _format: &str) -> Result<String, RuntimeError> {
         self.unsupported("podman inspect")
     }

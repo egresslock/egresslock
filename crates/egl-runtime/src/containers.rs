@@ -13,6 +13,15 @@
 //! - **A failed gateway start keeps the anchor alive**
 //!   (EGL-223-D9): the error names the static-IP conflict shape; the
 //!   fix is a full re-run, never an in-function anchor recycle.
+//! - **A replaced gateway is stopped before it is removed** (EGL-779
+//!   D2): on the explicit `--replace-gateway` path, a bounded,
+//!   best-effort `stop` lets the image's `shutdown_lifetime` close
+//!   established proxied sessions while the netns is alive, so the
+//!   documented drop is client-observable; `rm_force_retry` stays the
+//!   authority. The non-flag recovery path keeps its bare `rm -f`: a
+//!   failed removal there must leave the old gateway *running*
+//!   (EGL-389/EGL-553's S-P2s disclosure), so it must not be stopped
+//!   first.
 //! - **Ownership is registered BEFORE the spawn** (EGL-217 M2/R1):
 //!   the `on_own` callback fires before `run_detached`, so a failed
 //!   run that still registered the name (ARC-5 partial storage) is
@@ -413,6 +422,17 @@ pub fn ensure_gateway<B: RuntimeBackend>(
             "gateway '{gwname}' --replace-gateway — replacing the running container (profile \
              sessions will drop)"
         ));
+        // EGL-779 D2: stop the old gateway before removing it. `rm -f`
+        // SIGKILLs Squid and bypasses the image's graceful-stop window
+        // (`shutdown_lifetime 2 seconds`), leaving the peer to the netns
+        // teardown race; a bounded SIGTERM lets Squid close established
+        // sessions while the netns is still alive. Best-effort: a stop
+        // error (or a missing container) changes nothing downstream, and
+        // `rm_force_retry` stays the authority. This sits inside the
+        // explicit replace branch only: the non-flag recovery path's
+        // failed removal must leave the old gateway *running*
+        // (EGL-389/EGL-553 S-P2s), so it keeps its bare `rm -f`.
+        let _ = backend.stop(gwname, 5);
     }
     // Best-effort clear of a stale name (an IPAM conflict leaves the
     // name in container storage, ARC-5).
@@ -1328,6 +1348,10 @@ mod tests {
             .iter()
             .any(|c| c.contains("egl515-batch probe P 3128 caps C /proc/1/status")));
         assert!(!mock.calls().iter().any(|c| c.starts_with("run_detached")));
+        assert!(
+            !mock.calls().iter().any(|c| c.starts_with("stop ")),
+            "a converged gateway is never stopped"
+        );
     }
 
     #[test]
@@ -1388,6 +1412,13 @@ mod tests {
              --mac-address {want_mac} --restart=always --cap-drop=all \
              --security-opt=no-new-privileges localhost/egresslock-gateway:latest"
         ))));
+        // EGL-779: the non-flag recovery path keeps its bare rm -f — a
+        // stop there would break the EGL-389/EGL-553 failed-removal
+        // contract (the old gateway must stay running).
+        assert!(
+            !mock.calls().iter().any(|c| c.starts_with("stop ")),
+            "the non-flag recovery path must not stop the old gateway"
+        );
     }
 
     #[test]
@@ -1573,6 +1604,78 @@ mod tests {
             ]
         );
         assert_eq!(owned, vec!["egresslock-gateway-main".to_owned()]);
+    }
+
+    #[test]
+    fn replace_gateway_stops_before_rm_and_tolerates_a_stop_error() {
+        // EGL-779 D2: the replace path stops the old gateway (bounded,
+        // 5 s grace) after the notice and before the first rm; a stop
+        // error is best-effort and the replacement still converges.
+        let mock = MockBackend::new();
+        let profile = test_profile();
+        let want_mac = gw_mac(&profile.name, profile.gateway.ip).to_string();
+        let want_mac_clone = want_mac.clone();
+        mock.set_op_responder(Box::new(move |op| match op {
+            MockOp::Stop { .. } => Some(MockValue::Err(RuntimeError::CommandFailed {
+                command: "podman stop".to_owned(),
+                status_code: Some(1),
+                stderr: "simulated stop failure".to_owned(),
+            })),
+            MockOp::Exec { argv, .. } => {
+                if argv.iter().any(|a| a.contains("EGL-515 batch v1")) {
+                    return Some(exec_stdout("probe\t0\t\ncaps\t0\t0000000000000000 1\n"));
+                }
+                if argv.iter().any(|a| a.contains("/dev/tcp/")) {
+                    return Some(exec_stdout(""));
+                }
+                Some(exec_stdout(CAPS_OK))
+            }
+            MockOp::InspectFormat { .. } => Some(MockValue::Str(want_mac_clone.clone())),
+            MockOp::RmForceRetry { .. } => Some(MockValue::Void),
+            MockOp::ImageExists { .. } => Some(MockValue::Bool(true)),
+            MockOp::ImageInspectFormat { .. } => Some(MockValue::Str(String::new())),
+            MockOp::RunDetached { .. } => Some(MockValue::Str("id-1".to_owned())),
+            MockOp::PsNames { .. } => Some(MockValue::StrList(vec![
+                "egresslock-gateway-main".to_owned()
+            ])),
+            _ => None,
+        }));
+        let mut notices = Vec::new();
+        let mut notice_calls_at = 0usize;
+        let outcome = ensure_gateway(
+            &mock,
+            &profile,
+            "localhost/egresslock-gateway:latest",
+            true,
+            &fast_poll(),
+            |_| {},
+            |notice| {
+                notices.push(notice.to_owned());
+                notice_calls_at = mock.calls().len();
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, ContainerEnsureOutcome::StartedNew);
+        assert_eq!(notices.len(), 1);
+        let calls = mock.calls();
+        let stop_index = calls
+            .iter()
+            .position(|c| c.starts_with("stop "))
+            .expect("stop recorded");
+        let rm_index = calls
+            .iter()
+            .position(|c| c.starts_with("rm_force_retry "))
+            .expect("rm_force_retry recorded");
+        assert_eq!(calls[stop_index], "stop egresslock-gateway-main grace=5");
+        assert!(
+            notice_calls_at <= stop_index,
+            "notice must precede the stop"
+        );
+        assert!(stop_index < rm_index, "stop must precede rm_force_retry");
+        // The stop error did not abort the replacement.
+        assert!(calls
+            .iter()
+            .any(|c| c.starts_with("run_detached egresslock-gateway-main")));
     }
 
     #[test]

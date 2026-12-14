@@ -130,7 +130,7 @@ impl std::error::Error for RuntimeError {}
 /// `image_build`), networks (`network_ls`, `network_inspect`,
 /// `network_create`, `network_rm`), containers (`ps_names`,
 /// `run_detached`, `rm_force`, `rm_force_retry`, `exec`, `cp`,
-/// `restart`, `inspect_format`).
+/// `restart`, `stop`, `inspect_format`).
 pub trait RuntimeBackend {
     /// True when the runtime binary is present and usable
     /// (`rt_have_runtime`).
@@ -256,6 +256,18 @@ pub trait RuntimeBackend {
 
     /// Restart a container with a stop grace period (`rt_restart`).
     fn restart(&self, container: &str, grace_secs: u32) -> Result<(), RuntimeError>;
+
+    /// Stop a container with a stop grace period (`podman stop -t`).
+    ///
+    /// The explicit `--replace-gateway` path uses this before
+    /// `rm_force_retry` (EGL-779 D2): SIGTERM lets the image's
+    /// `shutdown_lifetime` close established proxied sessions while the
+    /// netns is still alive, so the peer observes the documented drop.
+    /// Best-effort — the caller keeps `rm_force_retry` as the authority.
+    /// The implementation bounds the runtime CLI itself (EGL-779 F8), so
+    /// a runtime that accepts the stop and then wedges returns an `Err`
+    /// instead of blocking the caller before the removal.
+    fn stop(&self, container: &str, grace_secs: u32) -> Result<(), RuntimeError>;
 
     /// One `--format` value from container inspect (`rt_inspect`).
     fn inspect_format(&self, container: &str, format: &str) -> Result<String, RuntimeError>;

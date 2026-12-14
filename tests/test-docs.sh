@@ -858,6 +858,19 @@ if [[ -f "$docs_root/VERSION_BASE" ]]; then
     fi
 fi
 
+# EGL-777-C18: the `~dev` marker belongs to the live dev heading (gate 1)
+# only. Every other heading is a published release, and a release heading
+# carrying the dev marker ships an identity no artifact ever has.
+if [[ -f "$docs_root/CHANGELOG.md" ]]; then
+    c18_bad="$(grep -n '^## ' "$docs_root/CHANGELOG.md" 2>/dev/null | tail -n +2 | grep '~dev' || true)"
+    if [[ -n "$c18_bad" ]]; then
+        docs_fail=$(( docs_fail + 1 ))
+        echo "FAIL: CHANGELOG.md: stabilized heading carries the ~dev marker: $(printf '%s' "$c18_bad" | tr '\n' ';')"
+    else
+        docs_pass=$(( docs_pass + 1 ))
+    fi
+fi
+
 # EGL-352: docs has no section register — the pure assert prints the one
 # uncounted green PASS line; a leak adds one to docs_fail and its prefixed
 # dump above carries the FAIL label.

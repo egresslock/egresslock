@@ -16929,6 +16929,7 @@ if [[ "$rc" == 0 \
       && "$o" == *"gateway 'egresslock-gateway-s223' ready (allowlist applied, health verified)"* \
       && "$o" != *"replacing the running container"* ]] \
    && ! grep -qE '^podman rm .* egresslock-gateway-s223' "$STATE/opslog" \
+   && ! grep -qE '^podman stop .* egresslock-gateway-s223' "$STATE/opslog" \
    && ! grep -qE '^podman run .*--name egresslock-gateway-s223' "$STATE/opslog" \
    && grep -qE '^exec .* bash -c kill -HUP 1' "$STATE/execlog"; then
     a223 pass
@@ -16949,6 +16950,60 @@ if [[ "$rc" == 0 \
     a223 pass
 else
     a223 fail "flag replaces healthy gateway (rc=$rc, out: $o, ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null))"
+fi
+
+# e223-stop-before-rm (EGL-779 D2): the replace stops the old gateway
+# (bounded 5 s) before the first rm, so the image's graceful window can
+# close established sessions while the netns is alive.
+: > "$STATE/opslog"
+o="$(run223 ensure --replace-gateway s223 2>&1)"; rc=$?
+stop_line="$(grep -n '^podman stop -t 5 egresslock-gateway-s223$' "$STATE/opslog" | head -1 | cut -d: -f1)"
+rm_line="$(grep -n '^podman rm -f egresslock-gateway-s223$' "$STATE/opslog" | head -1 | cut -d: -f1)"
+if [[ "$rc" == 0 \
+      && "$o" == *"ready (allowlist applied, health verified)"* \
+      && -n "$stop_line" && -n "$rm_line" && "$stop_line" -lt "$rm_line" ]]; then
+    a223 pass
+else
+    a223 fail "replace stops before rm (rc=$rc, stop=${stop_line:-none}, rm=${rm_line:-none}, ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null))"
+fi
+
+# e223-stop-failure-still-replaces (EGL-779 D2): a stop error is
+# best-effort — the replacement proceeds through rm -f and converges.
+: > "$STATE/stop-fails-egresslock-gateway-s223"
+: > "$STATE/opslog"
+o="$(run223 ensure --replace-gateway s223 2>&1)"; rc=$?
+rm -f "$STATE/stop-fails-egresslock-gateway-s223"
+if [[ "$rc" == 0 \
+      && "$o" == *"ready (allowlist applied, health verified)"* ]] \
+   && grep -q '^podman stop -t 5 egresslock-gateway-s223$' "$STATE/opslog" \
+   && grep -q '^podman rm -f egresslock-gateway-s223$' "$STATE/opslog" \
+   && grep -qE '^podman run .*--name egresslock-gateway-s223' "$STATE/opslog"; then
+    a223 pass
+else
+    a223 fail "stop failure still replaces (rc=$rc, out: $o, ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null))"
+fi
+
+# e223-stop-hang-still-replaces (EGL-779 F8): a runtime that accepts
+# `podman stop` and then wedges must not hang the replace — the
+# backend's in-process deadline (the 5 s grace + CLI slack) kills it,
+# the tolerated error is ignored, and rm -f/run still converge. The
+# outer timeout is the test's own wedge guard: without the in-process
+# deadline it fires (rc 124) instead of the replacement completing.
+: > "$STATE/stop-hang-egresslock-gateway-s223"
+: > "$STATE/opslog"
+hang_t0=$SECONDS
+o="$(timeout --kill-after=1s 20s env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/s223.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure --replace-gateway s223 2>&1)"; rc=$?
+hang_elapsed=$((SECONDS - hang_t0))
+rm -f "$STATE/stop-hang-egresslock-gateway-s223"
+if [[ "$rc" == 0 \
+      && "$o" == *"ready (allowlist applied, health verified)"* \
+      && "$hang_elapsed" -lt 15 ]] \
+   && grep -q '^podman stop -t 5 egresslock-gateway-s223$' "$STATE/opslog" \
+   && grep -q '^podman rm -f egresslock-gateway-s223$' "$STATE/opslog" \
+   && grep -qE '^podman run .*--name egresslock-gateway-s223' "$STATE/opslog"; then
+    a223 pass
+else
+    a223 fail "stop hang is bounded and still replaces (rc=$rc, elapsed=${hang_elapsed}s, out: $o, ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null))"
 fi
 
 # e223-flag-after-profile: the flag AFTER the profile is the same replace

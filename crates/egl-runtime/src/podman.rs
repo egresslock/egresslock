@@ -63,6 +63,14 @@ use crate::podman_env::absolutize_podman_env;
 /// parity (D1).
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
+/// Wall-clock allowance on top of `podman stop -t <grace>` before the
+/// in-process watchdog treats the CLI as wedged (EGL-779 F8). The
+/// runtime spends up to `<grace>` seconds inside its own
+/// SIGTERM->SIGKILL escalation, so the bound is the grace plus this
+/// allowance; a stalled runtime then returns a best-effort `Err`
+/// instead of hanging the replace before `rm -f`.
+const STOP_DEADLINE_SLACK: Duration = Duration::from_secs(1);
+
 /// First `try_wait()` poll backoff; grows 2 ms -> 5 ms -> 15 ms.
 const POLL_BACKOFF_START: Duration = Duration::from_millis(2);
 const POLL_BACKOFF_STEP: Duration = Duration::from_millis(5);
@@ -759,6 +767,28 @@ impl RuntimeBackend for PodmanBackend {
         .map(|_| ())
     }
 
+    fn stop(&self, container: &str, grace_secs: u32) -> Result<(), RuntimeError> {
+        // EGL-779 D2: `podman stop -t <grace>` (the same SIGTERM-then-
+        // SIGKILL shape as `restart -t`, without the start). The
+        // caller treats a failure as best-effort.
+        //
+        // EGL-779 F8: `-t` bounds only Podman's container-stop grace,
+        // not the CLI itself. Give the spawn the in-process watchdog
+        // (grace + CLI slack) so a wedged runtime returns a tolerated
+        // `Err` and the caller still reaches `rm_force_retry`.
+        let limit = Duration::from_secs(u64::from(grace_secs)) + STOP_DEADLINE_SLACK;
+        self.checked(
+            &[
+                OsStr::new("stop"),
+                OsStr::new("-t"),
+                OsStr::new(grace_secs.to_string().as_str()),
+                OsStr::new(container),
+            ],
+            Some(limit),
+        )
+        .map(|_| ())
+    }
+
     fn inspect_format(&self, container: &str, format: &str) -> Result<String, RuntimeError> {
         // The container name BEFORE `--format` (tests/lib.sh:1846
         // pins the flag order — the opposite of network inspect).
@@ -872,6 +902,7 @@ case "$1" in
   exec) exit 0;;
   cp) exit 0;;
   restart) exit 0;;
+  stop) exit 0;;
   inspect) echo ctr-field; exit 0;;
 esac
 echo "mock podman: unsupported invocation: $*" >&2
@@ -970,6 +1001,7 @@ exit 2
         assert!(exec_out.is_success());
         backend.cp(&[OsStr::new("a"), OsStr::new("b")]).unwrap();
         backend.restart("c1", 10).unwrap();
+        backend.stop("c1", 10).unwrap();
         assert_eq!(
             backend.inspect_format("c1", "{{.State.Running}}").unwrap(),
             "ctr-field"
@@ -1074,6 +1106,11 @@ exit 2
             "b",
             "/",
             "restart",
+            "-t",
+            "10",
+            "c1",
+            "/",
+            "stop",
             "-t",
             "10",
             "c1",
@@ -1373,6 +1410,40 @@ exit 2"#,
         assert!(mark.exists(), "the child saw the SIGTERM");
         let _ = fs::remove_file(&ready);
         let _ = fs::remove_file(&mark);
+    }
+
+    #[test]
+    fn a_wedged_stop_is_bounded_and_reported_as_a_timeout() {
+        // EGL-779 F8: `podman stop -t <grace>` can accept the request
+        // and then wedge before returning. The in-process watchdog
+        // (grace + CLI slack) must bound it and return the tolerated
+        // `TimedOut`, so `ensure --replace-gateway` still reaches
+        // `rm_force_retry` instead of hanging forever.
+        let dir = scratch_dir("stop-hang");
+        write_podman(
+            &dir,
+            r#"case "$1" in stop) sleep 300;; esac
+exit 2"#,
+        );
+        let env = env_with_path(&dir, &[]);
+        let backend = PodmanBackend::new(PathBuf::from("/"), env);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(backend.stop("wedged-gateway", 1));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a wedged stop must be bounded by the in-process deadline")
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        match err {
+            RuntimeError::TimedOut { limit, .. } => {
+                assert_eq!(limit, Duration::from_secs(1) + STOP_DEADLINE_SLACK)
+            }
+            other => panic!("expected a bounded TimedOut, got {other:?}"),
+        }
+        assert!(elapsed < Duration::from_secs(5), "stop wedge: {elapsed:?}");
     }
 
     #[test]
