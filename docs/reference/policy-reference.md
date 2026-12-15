@@ -310,9 +310,12 @@ whose allowlist half is missing — is
   `<profile>.conf` owns, then deletes `inet egresslock` only when no
   config remains and no kit network, kit container, or chain is left.
   Live-profile objects are kept silently; a legacy `all.conf` or an
-  unreadable config is kept and named, never swept. Every listing is
-  bounded at 5s. When it cannot list containers, networks, or the
-  firewall table, it prints `incomplete sweep` and exits 1; a failed
+  unreadable config is kept and named, never swept. An object whose
+  config ownership cannot be verified (a permission, metadata, or
+  symlink-loop error) is kept and named, the shared table is kept,
+  and the run exits 1. Every listing is bounded at 5s. When it cannot
+  list containers, networks, or the firewall table, or cannot verify a
+  config's ownership, it prints `incomplete sweep` and exits 1; a failed
   removal or a kept network still exits 0 with its own note. A kept
   network, or a kit container that could not be removed, also keeps
   the firewall table (the attached workload stays policed); remove the

@@ -68,9 +68,12 @@ every listing succeeded and nothing kit-owned remained. A failed
 removal or kept network still exits 0 with its own note; a container
 that could not be removed keeps the table only in the `--orphans`
 sweep (`teardown all` names the failure and still removes the table).
-A failed or blind network or firewall listing keeps the table and
-exits 1 — `incomplete sweep` for the sweep, `incomplete teardown` for
-`teardown all`. The remedies are in the troubleshooting notes below.
+An object whose config ownership cannot be verified (a permission,
+metadata, or symlink-loop error) is kept and named, the shared table
+stays, and the sweep exits 1; fix the named config or its permissions
+and re-run. A failed or blind network or firewall listing keeps the table
+and exits 1 — `incomplete sweep` for the sweep, `incomplete teardown`
+for `teardown all`. The remedies are in the troubleshooting notes below.
 
 <pre>
 $ sudo -iu <account> -- egresslock teardown all --yes
@@ -115,9 +118,10 @@ Troubleshooting:
 - `note: could not delete nft table inet …` — teardown found the
   table but could not remove it; the removal command is in the message.
 - `incomplete sweep` — the sweep could not list part of the runtime
-  and exits 1; the note above it names what to check and remove by
-  hand, then re-run to confirm. `incomplete teardown` is the same
-  disclosure for a named profile or `all`.
+  or could not verify a profile config's ownership, and exits 1; the
+  note above it names what to check or fix, then re-run to confirm.
+  `incomplete teardown` is the same disclosure for a named profile or
+  `all`.
 - `teardown all found no profile configs …` — the configs are already
   archived; run `teardown --orphans` to remove what they left behind.
 </details>
@@ -207,9 +211,20 @@ uninstall-kit: kit removed from /opt/egresslock; instanced templates removed; ti
 
 The final line names your chosen prefix; do not continue if the
 uninstaller reports that it kept the prefix or could not remove it. A
-kept prefix also keeps the host verify timer templates; fix the prefix
-and re-run, then re-enable any timer this run stopped
-(`systemctl enable --now egresslock-verify@ACCOUNT.timer`).
+kept non-kit prefix also keeps the host verify timer templates; fix the
+prefix and re-run, then re-enable any timer this run stopped
+(`systemctl enable --now egresslock-verify@ACCOUNT.timer`). If the
+verify service points at another live installation, a mistyped
+`--prefix` is refused (rc 1) before any timer is stopped or template is
+removed, and the message names the real prefix to use (or the
+`apt remove` / `dpkg -r` command for a `.deb` installation). The check
+reads `/etc/systemd/system/egresslock-verify@.service` and, on a
+`.deb`-only host, the package template under
+`/usr/lib/systemd/system/egresslock-verify@.service`. If that verify
+service template exists but cannot be read, the mistyped-prefix run
+likewise refuses (rc 1) before touching anything, naming the unreadable
+path (`chmod 644` it and re-run). Genuine stale templates whose kit is
+already gone are still removed.
 </details>
 
 `--purge-account-data` also deletes the account's confdir

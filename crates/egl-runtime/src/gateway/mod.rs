@@ -933,6 +933,14 @@ pub struct GatewayApplyRequest<'a> {
 /// `EGL-395` publication typestate, then activate (warm `SIGHUP`
 /// reload proof or cold restart).
 ///
+/// `on_before_publish()` fires immediately before the
+/// `GW_PUBLISH_SCRIPT` dispatch (`egresslock:7023` area) — after
+/// `squid -k parse` succeeds and after all pre-publication probes,
+/// but before the first mutation of the live gateway config. The
+/// `disallow` lane uses it to disarm its signal-time pre-image
+/// restore: once the publish is in flight, a signal must never put
+/// the revoked allowlist back (`EGL-782`).
+///
 /// `on_own_gateway(gwname)` fires at the exact
 /// `GW_APPLY_COMMITTED=1; ensure_own` transition — never on
 /// `PreCommit` or `PublicationUnknown` (`egresslock:7103, :7113,
@@ -953,6 +961,7 @@ pub fn apply_gateway_allowlist<B: RuntimeBackend>(
     policy: &GatewayApplyPolicy,
     scope: &ScopePrefix,
     mut on_own_gateway: impl FnMut(&str),
+    mut on_before_publish: impl FnMut(),
 ) -> Result<GatewayApplyOutcome, GatewayApplyError> {
     let profile = request.profile;
     let profile_name = profile.name.as_str().to_owned();
@@ -1537,6 +1546,13 @@ pub fn apply_gateway_allowlist<B: RuntimeBackend>(
             ));
         }
     }
+
+    // EGL-782: disarm the caller's signal-time pre-image restore
+    // immediately before dispatching the publication script. Once the
+    // rename may be in flight, a signal must leave the revoked
+    // allowlist in place (the backup stays as the recovery artifact),
+    // never restore the pre-image.
+    on_before_publish();
 
     // EGL-515: the publication script (best-effort witness unlink +
     // `mv -T` + stage sweep on success). A lost client result still

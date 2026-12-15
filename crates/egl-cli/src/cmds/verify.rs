@@ -17,7 +17,10 @@
 //! the tally names the failure. `verify --ensured` keeps the
 //! ARC-16-D3 running-anchor scope with the `EGL-98-D2` post-reboot
 //! exception: a network object surviving without its chain is the
-//! timer's only post-reboot drift signal.
+//! timer's only post-reboot drift signal. A failed container listing
+//! is a named fail-closed refusal in both `verify --ensured` and the
+//! named verifier (`EGL-620`): a broken container runtime is never
+//! read as "no anchors running".
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -35,6 +38,7 @@ use egl_runtime::firewall::{
 use egl_runtime::gateway::{cap_gateway_logs, verify_gateway};
 use egl_runtime::hardening::{format_caps_problem, read_live_caps_state, KitCapsState};
 use egl_runtime::kit::KitObjectNames;
+use egl_runtime::network::failure_detail;
 use egl_sys::lock::try_lock_log_cap;
 
 use super::common::{
@@ -42,6 +46,34 @@ use super::common::{
     verify_failure_lines, PendingScan, Preflight,
 };
 use crate::preflight::{AccountLock, EnvSource};
+
+/// The anchor-liveness probe result (EGL-620): a container-listing
+/// failure is not evidence that the anchor is absent — callers fail
+/// closed with a named refusal instead of skipping verification.
+enum AnchorLiveness {
+    Present,
+    Absent,
+    Unknown(String),
+}
+
+/// Classify one anchor from a successful running-container listing.
+fn classify_anchor(names: &[String], anchor: &str) -> AnchorLiveness {
+    if names.iter().any(|n| n == anchor) {
+        AnchorLiveness::Present
+    } else {
+        AnchorLiveness::Absent
+    }
+}
+
+/// Probe one anchor's liveness over `ps_names(false, None)` (EGL-620):
+/// an error carries the runtime detail instead of collapsing to
+/// "not running".
+fn probe_anchor_running<B: RuntimeBackend>(backend: &B, anchor: &str) -> AnchorLiveness {
+    match backend.ps_names(false, None) {
+        Ok(names) => classify_anchor(&names, anchor),
+        Err(err) => AnchorLiveness::Unknown(failure_detail(&err)),
+    }
+}
 
 /// `cmd_verify` (`egresslock:8530-8533`): probe, then the named
 /// check; a named failure is rc 1.
@@ -138,16 +170,33 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
         Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
         Preflight::Refusal { lines } => return preflight_rc(lines, ctx.stderr),
     };
+    // EGL-620: probe the running-container listing once for the
+    // sweep. A failed listing is a named fail-closed refusal, never a
+    // silent "no anchors running" sweep.
+    let running = if confs.is_empty() {
+        Vec::new()
+    } else {
+        match backend.ps_names(false, None) {
+            Ok(names) => names,
+            Err(err) => {
+                writeln!(
+                    ctx.stderr,
+                    "Error: cannot list running Podman containers: {}; verify --ensured \
+                     cannot determine which profiles have running anchors (fail closed) — \
+                     check Podman health: {scope}podman ps",
+                    failure_detail(&err)
+                )?;
+                return Ok(ExitCode::FailClosed);
+            }
+        }
+    };
     let mut failed = false;
     for conf in confs {
         let profile = &conf.profile;
         let name = profile.name.as_str();
         let kit = KitObjectNames::for_profile(&profile.name);
         let anchor = kit.anchor_name();
-        let anchor_running = backend
-            .ps_names(false, None)
-            .map(|names| names.iter().any(|n| n == anchor))
-            .unwrap_or(false);
+        let anchor_running = matches!(classify_anchor(&running, anchor), AnchorLiveness::Present);
         if anchor_running {
             // The sweep order (`:8617-8651`): policy, revocation
             // witness, gateway, anchor caps, then the bare log cap.
@@ -271,6 +320,18 @@ fn verify_profile_named<B: RuntimeBackend>(
     let confdir = ctx.confdir;
     let name = profile.name.as_str();
     let kit = KitObjectNames::for_profile(&profile.name);
+    let anchor = kit.anchor_name();
+    // EGL-620: a failed running-container listing is a named
+    // fail-closed refusal before the policy read, so a fully blind
+    // runtime never gets the policy read's own "anchor not running".
+    if let AnchorLiveness::Unknown(detail) = probe_anchor_running(backend, anchor) {
+        writeln!(
+            ctx.stderr,
+            "Error: cannot list running Podman containers while checking anchor '{anchor}': \
+             {detail}; cannot verify anchor hardening (fail closed)"
+        )?;
+        return Ok(false);
+    }
     // (1) `verify_policy`.
     let verified = match verify_profile_policy(
         backend,
@@ -294,22 +355,31 @@ fn verify_profile_named<B: RuntimeBackend>(
         return Ok(false);
     }
     // (3) EGL-206-D2b: anchor hardening, asserted only when the
-    // anchor is running (liveness semantics unchanged).
-    let anchor = kit.anchor_name();
-    let anchor_running = backend
-        .ps_names(false, None)
-        .map(|names| names.iter().any(|n| n == anchor))
-        .unwrap_or(false);
-    if anchor_running {
-        let caps_state = read_live_caps_state(backend, anchor);
-        if caps_state != KitCapsState::Ok {
+    // anchor is running. EGL-620 F6: re-probe liveness at point of
+    // use — `verify_profile_policy` made its own later `ps_names`
+    // read, so the pre-policy snapshot can be stale (Unknown fails
+    // closed, Absent skips, Present checks caps).
+    match probe_anchor_running(backend, anchor) {
+        AnchorLiveness::Unknown(detail) => {
             writeln!(
                 ctx.stderr,
-                "verify: {}",
-                format_caps_problem("anchor", anchor, &caps_state)
+                "Error: cannot list running Podman containers while checking anchor \
+                 '{anchor}': {detail}; cannot verify anchor hardening (fail closed)"
             )?;
             return Ok(false);
         }
+        AnchorLiveness::Present => {
+            let caps_state = read_live_caps_state(backend, anchor);
+            if caps_state != KitCapsState::Ok {
+                writeln!(
+                    ctx.stderr,
+                    "verify: {}",
+                    format_caps_problem("anchor", anchor, &caps_state)
+                )?;
+                return Ok(false);
+            }
+        }
+        AnchorLiveness::Absent => {}
     }
     // (4) `verify_gateway`.
     if let Err(err) = verify_gateway(backend, profile, None, ctx.scope) {

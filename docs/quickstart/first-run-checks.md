@@ -27,12 +27,16 @@ egresslock --version
 
 <pre>
 egl-runner@host:~$ egresslock --version
-version: 0.11.0+git20261108123456.a1b2c3d4e5f6
+version: <VERSION>
 commit: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0
 deployed: 2026-11-08T12:34:56Z
 </pre>
 
-Yours will differ; the three-line shape is what matters.
+Yours will differ; the three-line shape is what matters. Stabilized
+releases stamp the bare `<VERSION>`; dev-line builds (those whose
+`VERSION_BASE` still carries `~dev`) stamp
+`<VERSION>~dev+git<YYYYMMDDHHMMSS>.<short12>` (with `-dirty` on an
+uncommitted tree).
 
 Troubleshooting: command not found? The install didn't land where you
 think (.deb hosts: `/usr/bin/egresslock` on PATH; prefix installs:

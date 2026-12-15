@@ -43,8 +43,8 @@ use egl_runtime::gateway::GW_LIVE_PROBE_DOMAIN;
 use egl_runtime::kit::KitObjectNames;
 use egl_runtime::mock::{MockBackend, MockOp, MockValue};
 use egl_sys::fs::{
-    set_dirsync_fails, set_rename_fails, set_source_not_writable, set_source_uid_override,
-    set_stage_cleanup_fails, set_temp_write_fails,
+    set_dirsync_fail_for_path, set_dirsync_fails, set_rename_fails, set_source_not_writable,
+    set_source_uid_override, set_stage_cleanup_fails, set_temp_write_fails,
 };
 use egl_sys::lock::try_lock_log_cap;
 use egl_sys::process::AccountIdentity;
@@ -628,6 +628,12 @@ struct Rt {
     net_rm_err: Vec<String>,
     /// Every `ps_names` call fails (the blind listing).
     ps_blind: bool,
+    /// Every `ps_names` call at this 0-based index or later fails
+    /// (a listing that goes blind MID-RUN: the caps-step probe,
+    /// EGL-620 F7).
+    ps_blind_from: Option<usize>,
+    /// The `ps_names` calls answered so far.
+    ps_calls: Cell<usize>,
     /// Every `network_ls` call fails (the blind listing).
     nets_blind: bool,
     /// Every `network_ls` call at this 0-based index or later fails
@@ -698,6 +704,8 @@ impl Rt {
             rm_err: Vec::new(),
             net_rm_err: Vec::new(),
             ps_blind: false,
+            ps_blind_from: None,
+            ps_calls: Cell::new(0),
             nets_blind: false,
             nets_blind_from: None,
             nets_calls: Cell::new(0),
@@ -762,6 +770,14 @@ impl Rt {
     /// Fail every `ps_names` call (the blind container listing).
     fn blind_ps(mut self) -> Self {
         self.ps_blind = true;
+        self
+    }
+
+    /// Fail every `ps_names` call at this 0-based index or later —
+    /// the mid-run blindness window: the early probe and policy read
+    /// succeed, the point-of-use caps probe goes blind (EGL-620 F7).
+    fn ps_blind_from(mut self, from: usize) -> Self {
+        self.ps_blind_from = Some(from);
         self
     }
 
@@ -914,7 +930,9 @@ impl Rt {
             MockOp::PsNames {
                 include_stopped, ..
             } => {
-                if self.ps_blind {
+                let call = self.ps_calls.get();
+                self.ps_calls.set(call + 1);
+                if self.ps_blind || self.ps_blind_from.is_some_and(|from| call >= from) {
                     return Some(MockValue::Err(rt_err()));
                 }
                 // Containers this run started are listed from their
@@ -2190,8 +2208,9 @@ fn teardown_orphans_a_blind_listing_is_incomplete_rc1_never_absence() {
         stdout,
         "note: could not list Podman containers; kit-named containers were NOT swept (remove \
          them manually: podman ps -a, then podman rm -f NAME)\n\
-         incomplete sweep: could not list every kit container, network, or firewall table; \
-         some objects may remain (see the notes above)\n"
+         incomplete sweep: could not list every kit container, network, or firewall \
+         table, or could not verify ownership of every profile config; some objects may \
+         remain (see the notes above)\n"
     );
     let _ = fs::remove_dir_all(&home);
 }
@@ -2214,8 +2233,9 @@ fn teardown_orphans_a_blind_network_listing_is_incomplete_rc1_never_absence() {
         stdout,
         "note: could not list Podman networks; kit-named networks were NOT swept (remove \
          them manually: podman network rm NAME)\n\
-         incomplete sweep: could not list every kit container, network, or firewall table; \
-         some objects may remain (see the notes above)\n"
+         incomplete sweep: could not list every kit container, network, or firewall \
+         table, or could not verify ownership of every profile config; some objects may \
+         remain (see the notes above)\n"
     );
     let _ = fs::remove_dir_all(&home);
 }
@@ -2243,8 +2263,9 @@ fn teardown_orphans_a_blind_network_listing_keeps_kit_chains_and_the_table() {
          them manually: podman network rm NAME)\n\
          kept nft table inet egresslock (could not list networks; re-run when the listing \
          succeeds: egresslock teardown --orphans)\n\
-         incomplete sweep: could not list every kit container, network, or firewall table; \
-         some objects may remain (see the notes above)\n"
+         incomplete sweep: could not list every kit container, network, or firewall \
+         table, or could not verify ownership of every profile config; some objects may \
+         remain (see the notes above)\n"
     );
     // The read pair only: no chain flush/delete, no set or table
     // delete — a blind listing never authorizes a deletion.
@@ -2272,8 +2293,9 @@ fn teardown_orphans_a_blind_nft_read_keeps_the_table_and_is_incomplete() {
          table if listed: podman unshare --rootless-netns nft delete table inet egresslock)\n\
          kept nft table inet egresslock (could not list nft tables; re-run when the listing \
          succeeds: egresslock teardown --orphans)\n\
-         incomplete sweep: could not list every kit container, network, or firewall table; \
-         some objects may remain (see the notes above)\n"
+         incomplete sweep: could not list every kit container, network, or firewall \
+         table, or could not verify ownership of every profile config; some objects may \
+         remain (see the notes above)\n"
     );
     // The failed read only: no `list table`, no flush/delete.
     assert_eq!(nft.ops(), ["list tables"]);
@@ -2316,8 +2338,9 @@ fn teardown_orphans_missing_nft_still_sweeps_and_is_incomplete() {
          table if listed: podman unshare --rootless-netns nft delete table inet egresslock)\n\
          kept nft table inet egresslock (could not list nft tables; re-run when the listing \
          succeeds: egresslock teardown --orphans)\n\
-         incomplete sweep: could not list every kit container, network, or firewall table; \
-         some objects may remain (see the notes above)\n"
+         incomplete sweep: could not list every kit container, network, or firewall \
+         table, or could not verify ownership of every profile config; some objects may \
+         remain (see the notes above)\n"
     );
     assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
     let _ = fs::remove_dir_all(&home);
@@ -2381,6 +2404,150 @@ fn teardown_orphans_keeps_the_table_for_a_dangling_symlink_conf() {
         "the dangling conf still owns the table: {:?}",
         nft.ops()
     );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-784 R1: `profile_of_container` strips exactly one prefix, so
+/// a profile named `egresslock-anchor-x` keeps its gateway rather
+/// than the gateway deriving `x` and being removed as an orphan.
+#[test]
+fn teardown_orphans_strips_one_container_prefix_for_anchor_named_profile() {
+    let home = tempdir("td-orphans-anchor-profile");
+    write_conf(&home, "egresslock-anchor-x", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&[
+                "egresslock-gateway-egresslock-anchor-x",
+                "egresslock-anchor-egresslock-anchor-x",
+            ]])
+            .nets(&[&["egresslock-egresslock-anchor-x"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(
+        &["p_v6deny", "p_egresslock_anchor_x"],
+        &["d_egresslock_anchor_x"],
+    ));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    // Everything the existing profile owns is kept silently; with the
+    // old double strip the gateway derived profile `x` and the run
+    // printed `removed container egresslock-gateway-egresslock-anchor-x`.
+    assert_eq!(stdout, "");
+    assert!(
+        !backend
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("rm_force") || call.starts_with("network_rm")),
+        "no destructive runtime call: {:?}",
+        backend.calls()
+    );
+    assert_eq!(nft.ops(), ["list tables", "list table inet egresslock"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-784 R3: when ownership cannot be verified (a symlink loop is
+/// `ELOOP`, a non-NotFound metadata error), the object and the shared
+/// table are kept and the sweep exits rc 1 — never `Owner::None`.
+#[test]
+fn teardown_orphans_owner_unknown_keeps_object_table_and_fails_closed() {
+    let home = tempdir("td-orphans-owner-unknown");
+    let dir = confdir(&home);
+    fs::create_dir_all(&dir).unwrap();
+    symlink(dir.join("loop.conf"), dir.join("loop.conf")).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&["egresslock-gateway-loop", "egresslock-anchor-loop"]])
+            .nets(&[&["egresslock-loop"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_loop"], &["d_loop"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    let conf = dir.join("loop.conf");
+    assert_eq!(
+        stdout,
+        format!(
+            "kept container egresslock-gateway-loop (cannot verify ownership of config '{conf}')\n\
+             note: cannot verify ownership of config '{conf}'; fix the permissions on '{dir}' / \
+             '{conf}' and re-run: egresslock teardown --orphans\n\
+             kept container egresslock-anchor-loop (cannot verify ownership of config '{conf}')\n\
+             kept network egresslock-loop (cannot verify ownership of config '{conf}')\n\
+             kept nft chain inet egresslock p_loop (cannot verify ownership of config '{conf}')\n\
+             kept nft set inet egresslock d_loop (cannot verify ownership of config '{conf}')\n\
+             kept nft table inet egresslock (cannot verify ownership of configs in '{dir}'; fix \
+             the permissions on '{dir}' and re-run: egresslock teardown --orphans)\n\
+             incomplete sweep: could not list every kit container, network, or firewall \
+             table, or could not verify ownership of every profile config; some objects may \
+             remain (see the notes above)\n",
+            conf = conf.display(),
+            dir = dir.display(),
+        )
+    );
+    assert!(
+        !backend
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("rm_force") || call.starts_with("network_rm")),
+        "no destructive runtime call: {:?}",
+        backend.calls()
+    );
+    assert_eq!(nft.ops(), ["list tables", "list table inet egresslock"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-784 F5: a confdir that becomes readable-but-non-searchable
+/// (`0400`) AFTER preflight cannot collapse to "zero configs": the
+/// shared table is kept, no delete is issued, and the sweep fails
+/// closed rc 1.
+#[test]
+fn teardown_orphans_mid_run_0400_confdir_keeps_table_and_fails_closed() {
+    let home = tempdir("td-orphans-midrun-0400");
+    write_conf(&home, "main", MAIN_CONF);
+    let dir = confdir(&home);
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new());
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let fired = Rc::new(Cell::new(false));
+    let rt_responder = Rc::clone(&rt);
+    let dir_hook = dir.clone();
+    let fired_hook = Rc::clone(&fired);
+    backend.set_op_responder(Box::new(move |op| {
+        if matches!(op, MockOp::PsNames { .. }) && !fired_hook.replace(true) {
+            chmod_path(&dir_hook, 0o400);
+        }
+        rt_responder.answer(op)
+    }));
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    chmod_path(&dir, 0o700);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!(
+            "kept nft table inet egresslock (could not list the config directory '{}'; fix the \
+             permissions and re-run: egresslock teardown --orphans)\n\
+             incomplete sweep: could not list every kit container, network, or firewall \
+             table, or could not verify ownership of every profile config; some objects may \
+             remain (see the notes above)\n",
+            dir.display()
+        )
+    );
+    assert!(fired.get(), "the mid-run chmod hook must fire");
+    assert_eq!(nft.ops(), ["list tables", "list table inet egresslock"]);
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -2651,6 +2818,171 @@ fn teardown_all_and_orphans_refuse_an_unlistable_confdir_with_their_own_rc() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-784 R2: an absent confdir (`NotFound`) still passes the
+/// preflight and reaches the zero-conf `teardown all` refusal.
+#[test]
+fn teardown_all_with_absent_confdir_refuses_zero_confs_rc2() {
+    let home = tempdir("td-all-absent");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
+    assert_eq!(code, ExitCode::Usage);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "Error: teardown all found no profile configs in '{}'; nothing was torn down.\n\
+             To remove kit objects whose config is already gone, run: egresslock teardown \
+             --orphans\n",
+            confdir(&home).display()
+        )
+    );
+    assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+    assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-784 R2: a readable-but-non-searchable `0400` confdir refuses
+/// both teardown forms with their own rc, before any listing or
+/// removal.
+#[test]
+fn teardown_refuses_readable_non_searchable_confdir_with_its_own_rc() {
+    let home = tempdir("td-preflight-0400");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let dir = confdir(&home);
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    chmod_path(&dir, 0o400);
+    let line1 = format!(
+        "Error: cannot list the config directory '{}'; cannot tell which profiles still own \
+         kit objects, so nothing was removed.\n",
+        dir.display()
+    );
+    // `--orphans` refuses rc 1 before any listing/removal.
+    {
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+                .nets(&[&["egresslock-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{line1}Fix the directory permissions and re-run: egresslock teardown --orphans\n"
+            )
+        );
+        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+        assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    }
+    // `all --yes` refuses rc 2 before any listing/removal.
+    {
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+                .nets(&[&["egresslock-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "all", "--yes"], &env, &backend);
+        assert_eq!(code, ExitCode::Usage);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{line1}Fix the directory permissions and re-run: egresslock teardown all --yes\n"
+            )
+        );
+        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+        assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    }
+    chmod_path(&dir, 0o700);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-784 R2: an unsearchable (`0000`) parent directory makes the
+/// confdir metadata read `EACCES` — not `NotFound` — so both teardown
+/// forms refuse with their own rc and sweep nothing.
+#[test]
+fn teardown_refuses_unsearchable_parent_confdir_with_its_own_rc() {
+    let home = tempdir("td-preflight-parent");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let parent = home.join(".config");
+    let dir = confdir(&home);
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    chmod_path(&parent, 0o000);
+    let line1 = format!(
+        "Error: cannot list the config directory '{}'; cannot tell which profiles still own \
+         kit objects, so nothing was removed.\n",
+        dir.display()
+    );
+    // `--orphans` refuses rc 1 before any listing/removal.
+    {
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+                .nets(&[&["egresslock-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{line1}Fix the directory permissions and re-run: egresslock teardown --orphans\n"
+            )
+        );
+        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+        assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    }
+    // `all --yes` refuses rc 2 before any listing/removal.
+    {
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+                .nets(&[&["egresslock-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "all", "--yes"], &env, &backend);
+        assert_eq!(code, ExitCode::Usage);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "{line1}Fix the directory permissions and re-run: egresslock teardown all --yes\n"
+            )
+        );
+        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+        assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+    }
+    chmod_path(&parent, 0o700);
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// EGL-698-D1: `teardown all --yes` keeps the frozen `EGL-519`
 /// order with `nft` unresolvable — the selected profiles' container
 /// and network objects are still swept, the blind firewall listing is
@@ -2894,6 +3226,110 @@ fn verify_named_fails_when_the_gateway_is_not_running() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-620 F6: the caps decision uses a point-of-use liveness
+/// listing, not the pre-policy probe snapshot — an anchor that starts
+/// between the early probe and the policy's own listing still gets its
+/// hardening checked (never a false green).
+#[test]
+fn verify_named_rechecks_anchor_liveness_for_caps() {
+    let home = tempdir("vf-caps-race");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    let rt = Rc::new(
+        Rt::new()
+            .anchor("egresslock-anchor-main")
+            .caps_bad()
+            .with_green_gateway(&profile)
+            // Early probe sees no anchor; the policy read and caps
+            // re-probe see anchor and gateway running.
+            .ps_running(&[&[], &["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: anchor container 'egresslock-anchor-main' CapEff is \
+             '0000000000000001' (expected all-zero) — the launch-time --cap-drop=all did \
+             not take effect (CVE-2026-94603 flag-discard class); replace the \
+             container/image\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-620 F7: the point-of-use caps liveness probe fails closed on
+/// its own listing error — a listing that succeeds for the early
+/// probe and the policy read but goes blind at the caps step emits
+/// the named refusal instead of skipping the anchor-hardening check.
+#[test]
+fn verify_named_refuses_a_blind_caps_step_listing() {
+    let home = tempdir("vf-caps-blind");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    // Calls 0 (early probe) and 1 (policy step 3) succeed; call 2
+    // (the caps-step liveness probe) fails.
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]])
+            .ps_blind_from(2),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}Error: cannot list running Podman containers while checking anchor \
+             'egresslock-anchor-main': mock refusal; cannot verify anchor hardening (fail \
+             closed)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-620: a failed running-container listing in the named verify
+/// fails closed with the named refusal — it never silently skips the
+/// anchor-hardening check.
+#[test]
+fn verify_named_refuses_a_blind_container_listing() {
+    let home = tempdir("vf-blind-ps");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().blind_ps());
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}Error: cannot list running Podman containers while checking anchor \
+             'egresslock-anchor-main': mock refusal; cannot verify anchor hardening (fail \
+             closed)\n",
+            using_config(&home)
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[test]
 fn verify_named_green_reports_policy_and_gateway_verified() {
     let home = tempdir("vf-green");
@@ -3114,6 +3550,34 @@ fn verify_ensured_green_reports_each_profile_verified() {
     assert_eq!(code, ExitCode::Ok);
     assert_eq!(stderr, using_configs(&home, 1));
     assert_eq!(stdout, "profile 'main' verified (ensured)\n");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-620: a broken container runtime must not read as "no anchors
+/// running" — the sweep fails closed with the named refusal carrying
+/// the runtime error detail.
+#[test]
+fn verify_ensured_refuses_a_blind_container_listing() {
+    let home = tempdir("ve-blind-ps");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().blind_ps());
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "--ensured"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}Error: cannot list running Podman containers: mock refusal; verify --ensured \
+             cannot determine which profiles have running anchors (fail closed) — check Podman \
+             health: as testuser: podman ps\n",
+            using_configs(&home, 1)
+        )
+    );
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -5447,6 +5911,7 @@ impl Drop for ClearInjectedFailures {
     fn drop(&mut self) {
         set_rename_fails(false);
         set_dirsync_fails(false);
+        set_dirsync_fail_for_path(None, 0, 0);
         set_stage_cleanup_fails(false);
         set_temp_write_fails(false);
         set_source_not_writable(false);
@@ -6084,6 +6549,432 @@ fn direct_disallow_proves_the_kill_and_clears_the_pending_record() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-781 R1: a directory-fsync failure on the `<profile>.conf` delete
+/// rename (the rename already landed) must record the committed delete
+/// so the EXIT-trap replay runs the S1 restore and unwinds
+/// `.revoke-pending` instead of silently dropping the revocation record.
+#[test]
+fn direct_disallow_conf_delete_dirsync_runs_s1_restore_and_unwinds_pending() {
+    let home = tempdir("dd-conf-dirsync-s1");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let _clear = ClearInjectedFailures;
+    // Fail ONLY the first conf-path directory fsync (the delete rename);
+    // the preimage restore's fsync succeeds.
+    set_dirsync_fail_for_path(Some(&conf), 0, 1);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    // The delete failed before the lane's stdout disclosure.
+    assert_eq!(stdout, "");
+    // The S1 restore put the byte-exact preimage back and unwound the
+    // pending record; the pin witness is untouched and no leftovers.
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert!(
+        stderr.contains(&format!(
+            "Error: cannot make the change at '{}' durable (directory fsync failed with error \
+             13)\n",
+            confdir(&home).display()
+        )),
+        "stderr: {stderr}"
+    );
+    let restore = "disallow --direct: nothing was revoked — the reinstall failed before the \
+                   policy was replaced and the rule was put back — state: rule restored, \
+                   ruleset not replaced (the rule is back in the config; the revocation ended \
+                   no connection) — next action: fix the underlying failure, then retry: \
+                   egresslock disallow main 10.0.0.5:8443 --direct\n";
+    assert!(stderr.contains(restore), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("durability unconfirmed"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-781 R2a: a directory-fsync failure on the conf delete AND on the
+/// preimage restore must leave the restored rule back on disk, disclose
+/// the durability-uncertain restore with its errno (never "config line
+/// removed" / "could not be put back"), and keep `.revoke-pending`.
+#[test]
+fn direct_disallow_conf_and_restore_dirsync_discloses_durability_uncertain() {
+    let home = tempdir("dd-conf-dirsync-uncertain");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let _clear = ClearInjectedFailures;
+    // Fail the next two conf-path directory fsyncs: the delete rename
+    // and the preimage restore rename both land, then fail their fsync.
+    set_dirsync_fail_for_path(Some(&conf), 0, 2);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    // The restore rename landed (the rule is back on disk) but its
+    // durability is unconfirmed; the pending record stays armed.
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.5|8443 10.0.0.5\n");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    let conf_display = conf.display();
+    let uncertain = format!(
+        "disallow --direct: nothing was revoked — the reinstall failed before the policy was \
+         replaced and the rule was put back in {conf_display}, but the parent-directory fsync \
+         failed (error 13), so the restore may not survive a crash — state: rule restored \
+         (durability unconfirmed — directory fsync failed with error 13), ruleset not replaced \
+         (the rule is back in the config; the revocation ended no connection) — next action: \
+         inspect {conf_display} before running ensure or retrying: fix the underlying failure, \
+         then either retry: egresslock disallow main 10.0.0.5:8443 --direct or clear the pending \
+         record: egresslock ensure main\n"
+    );
+    assert!(stderr.contains(&uncertain), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "disallow --direct: warning: a pending-revocation record is still in place, so a \
+             plain 'egresslock ensure main' will finish the revocation if a crash dropped the \
+             restored rule (it removes the rule from the firewall and ends the connections the \
+             policy no longer allows); if the restored rule survives, the ensure sees it \
+             accepted and clears the record without dropping allowed connections. To abort \
+             instead, restore the rule first: egresslock allow main 10.0.0.5:8443 --direct\n"
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("could not be put back"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("config line removed"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-781 R2b: a post-delete ensure failure whose S1 preimage restore
+/// then hits a directory-fsync failure discloses durability-uncertain,
+/// leaves the restored rule on disk and keeps `.revoke-pending`.
+#[test]
+fn direct_disallow_post_delete_ensure_failure_with_restore_dirsync_discloses_uncertain() {
+    let home = tempdir("dd-ensure-restore-dirsync");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let old_chain = compile_expected_profile_chain(&profile, "podman9", &ip_pins()).unwrap();
+    let new_chain =
+        compile_expected_profile_chain(&main_profile(), "podman9", &BTreeMap::new()).unwrap();
+    let nft = Rc::new(
+        Nft::table(&["p_v6deny"], &[])
+            .chain("p_main", old_chain)
+            .swap_installs(new_chain)
+            .fail("-f"),
+    );
+    nft.install(&backend);
+    let _clear = ClearInjectedFailures;
+    // Skip the conf delete's fsync (it succeeds), then fail the restore's
+    // fsync after ensure's pre-swap nft install refusal.
+    set_dirsync_fail_for_path(Some(&conf), 1, 1);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "path: direct — firewall rule in {} (does not change client proxy settings)\n\
+             created network egresslock-main (10.100.0.0/24)\n\
+             started anchor egresslock-anchor-main\n",
+            conf.display()
+        )
+    );
+    assert!(!stdout.contains("removed:"), "stdout: {stdout}");
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.5|8443 10.0.0.5\n");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert!(
+        stderr.contains("Error: nft policy install failed for profile 'main'"),
+        "stderr: {stderr}"
+    );
+    let uncertainty = format!(
+        "the rule was put back in {}, but the parent-directory fsync failed (error 13)",
+        conf.display()
+    );
+    assert!(stderr.contains(&uncertainty), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "state: rule restored (durability unconfirmed — directory fsync failed with error \
+             13), ruleset not replaced"
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "disallow --direct: note: the failed reinstall removed containers it had started \
+             for profile 'main' — if the profile is not running now, start it again as \
+             testuser: egresslock ensure main\n"
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("could not be put back"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("config line removed"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-781 R3: a directory-fsync failure on the `.revoke-pending` write
+/// (the rename already landed) must arm the pending unwind before the
+/// failure replay so the renamed record is rewound/removed cleanly,
+/// leaving the conf untouched.
+#[test]
+fn direct_disallow_pending_write_dirsync_rewinds_the_record_cleanly() {
+    let home = tempdir("dd-pending-dirsync-rewind");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let _clear = ClearInjectedFailures;
+    // Fail ONLY the pending-record path's first directory fsync; the
+    // rewind removes the fresh record without another atomic write.
+    set_dirsync_fail_for_path(Some(&pending), 0, 1);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    // The conf and pin witness are untouched; the landed pending record
+    // was rewound (fresh entry → empty → unlinked).
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert!(
+        stderr.contains(&format!(
+            "Error: cannot record the pending revocation for profile 'main' ({}): the rule \
+             10.0.0.5:8443 was not removed and the firewall was not changed — check the config \
+             directory, then retry: egresslock disallow main 10.0.0.5:8443 --direct\n",
+            pending.display()
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("durability"), "stderr: {stderr}");
+    assert!(!stderr.contains("re-ensuring profile"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-781 R4: a persistent confdir fsync failure arms both post-rename
+/// `DirSync` injections in one `disallow --direct` run (the
+/// `.revoke-pending` write and the `<profile>.conf` delete). The
+/// pending-record write runs first, so its landed rename fails at the
+/// fsync, the pre-delete replay rewinds the record, and the conf delete
+/// is never reached: rc 1, conf byte-exact, pending record gone, pin
+/// witness unchanged, zero leftovers. Nothing is double-unwound or
+/// stranded.
+#[test]
+fn direct_disallow_paired_pending_and_conf_dirsync_stays_fail_closed() {
+    let home = tempdir("dd-paired-dirsync");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let _clear = ClearInjectedFailures;
+    // A persistent parent-directory fsync failure covers every atomic
+    // write in this run — both the pending-record write and the conf
+    // delete rename land and then fail their fsync.
+    set_dirsync_fails(true);
+    let (code, stdout, stderr) = run(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+    );
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert!(
+        stderr.contains(&format!(
+            "Error: cannot record the pending revocation for profile 'main' ({}): the rule \
+             10.0.0.5:8443 was not removed and the firewall was not changed — check the config \
+             directory, then retry: egresslock disallow main 10.0.0.5:8443 --direct\n",
+            pending.display()
+        )),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("nothing was revoked"), "stderr: {stderr}");
+    assert!(!stderr.contains("durability"), "stderr: {stderr}");
+    assert!(!stderr.contains("re-ensuring profile"), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-781 R3 control: non-`DirSync` failures on the pending-record
+/// write (`TempWrite`, `RenameFailed`, both pre-rename) keep the
+/// existing behavior — the conf is untouched and no pending record
+/// exists or is armed.
+#[test]
+fn direct_disallow_pending_write_pre_rename_failure_leaves_conf_untouched() {
+    let home = tempdir("dd-pending-pre-rename");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    for inject in [
+        (set_temp_write_fails as fn(bool), "TempWrite"),
+        (set_rename_fails as fn(bool), "RenameFailed"),
+    ] {
+        let _clear = ClearInjectedFailures;
+        inject.0(true);
+        let (code, stdout, stderr) = run(
+            &["disallow", "main", "10.0.0.5:8443", "--direct"],
+            &env,
+            &backend,
+        );
+        assert_eq!(code, ExitCode::FailClosed, "{} rc: {stderr}", inject.1);
+        assert_eq!(stdout, "", "{} stdout", inject.1);
+        assert_eq!(
+            fs::read(&conf).unwrap(),
+            PIN_CONF.as_bytes(),
+            "{}",
+            inject.1
+        );
+        assert!(!pending.exists(), "{} pending record left behind", inject.1);
+        assert_eq!(
+            fs::read(confdir(&home).join("main.pins")).unwrap(),
+            record_bytes,
+            "{}",
+            inject.1
+        );
+        assert_eq!(
+            mutation_leftovers(&home),
+            Vec::<PathBuf>::new(),
+            "{}",
+            inject.1
+        );
+        assert!(
+            stderr.contains(&format!(
+                "Error: cannot record the pending revocation for profile 'main' ({}): the rule \
+                 10.0.0.5:8443 was not removed and the firewall was not changed — check the \
+                 config directory, then retry: egresslock disallow main 10.0.0.5:8443 \
+                 --direct\n",
+                pending.display()
+            )),
+            "{} stderr: {stderr}",
+            inject.1
+        );
+        assert!(
+            !stderr.contains("durability"),
+            "{} stderr: {stderr}",
+            inject.1
+        );
+        assert!(
+            !stderr.contains("re-ensuring profile"),
+            "{} stderr: {stderr}",
+            inject.1
+        );
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// EGL-757 P2.3 (EGL-731 F3): a direct `disallow` whose step-9 flush
 /// is proven (`PostSwapFlushProven`) but whose gateway step then fails
 /// keeps the conf removal, the `.revoke-pending` record and `.pins`,
@@ -6502,6 +7393,723 @@ fn direct_disallow_refuses_every_gate_before_any_mutation() {
         );
         let _ = fs::remove_dir_all(&home);
     }
+}
+
+// --- EGL-783: broken-pipe isolation across allow/disallow -------------
+
+/// EGL-783 R2 (proxy allow): a broken stdout (`added:`) or stderr
+/// (`note: port` / `re-ensuring`) after the allowlist rewrite must
+/// still run and converge the warm re-ensure, propagate the lost
+/// output as `Err(BrokenPipe)` (rc 1), and keep the mutation.
+#[test]
+fn allow_proxy_post_mutation_broken_pipe_still_re_ensures() {
+    for (i, (stdout_prefix, stderr_prefix)) in [
+        (Some("added:"), None),
+        (None, Some("note: port")),
+        (None, Some("re-ensuring profile")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let home = tempdir(&format!("al-epipe-post-{i}"));
+        write_conf(&home, "main", MAIN_CONF);
+        let env = kit_env(&home);
+        let backend = green_lane(
+            &home,
+            &main_profile(),
+            &BTreeMap::new(),
+            b"service.example:443\n",
+            b"service.example:443\napi.example:8443\n",
+        );
+        let mut stdout = BrokenPipeSink::new(match stdout_prefix {
+            Some(prefix) => PipeCut::OnPrefix(prefix),
+            None => PipeCut::AfterNewlines(usize::MAX),
+        });
+        let mut stderr = BrokenPipeSink::new(match stderr_prefix {
+            Some(prefix) => PipeCut::OnPrefix(prefix),
+            None => PipeCut::AfterNewlines(usize::MAX),
+        });
+        let err = run_with_sinks(
+            &["allow", "main", "api.example:8443"],
+            &env,
+            &backend,
+            &mut stderr,
+            &mut stdout,
+        )
+        .expect_err("a lost post-mutation line must report rc 1");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        let src = confdir(&home).join("main-allowlist");
+        assert_eq!(
+            fs::read(&src).unwrap(),
+            b"service.example:443\napi.example:8443\n",
+            "the rewrite must stay committed"
+        );
+        let calls = backend.calls();
+        assert!(
+            calls.iter().any(|c| c.contains("egl515-reload")),
+            "the warm re-ensure must still run: {calls:?}"
+        );
+        assert!(
+            stdout.text().contains("profile 'main' ready"),
+            "the re-ensure must still reach ready: {}",
+            stdout.text()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+/// EGL-783 R2 (proxy allow no-op): the `AlreadyPresent` branch's
+/// `entry already present:` write is also post-decision and deferred.
+#[test]
+fn allow_proxy_already_present_broken_pipe_still_re_ensures() {
+    let home = tempdir("al-epipe-noop");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"example.com\napi.example:8443\n",
+    );
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("entry already present"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["allow", "main", "example.com"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost already-present line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let calls = backend.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("egl515-reload")),
+        "the warm re-ensure must still run: {calls:?}"
+    );
+    assert!(
+        stdout.text().contains("profile 'main' ready"),
+        "the re-ensure must still reach ready: {}",
+        stdout.text()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 R4/F1 (proxy allow warning): a broken stderr on the S3
+/// stage-cleanup warning is deferred too — the warm re-ensure still
+/// runs and reaches ready, and the lost output reports rc 1.
+#[test]
+fn allow_proxy_cleanup_warning_broken_pipe_still_re_ensures() {
+    let home = tempdir("al-epipe-warning");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\n",
+        b"example.com\napi.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_stage_cleanup_fails(true);
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr = BrokenPipeSink::new(PipeCut::OnPrefix("warning:"));
+    let err = run_with_sinks(
+        &["allow", "main", "api.example:8443"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost warning line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"example.com\napi.example:8443\n",
+        "the rewrite must stay committed"
+    );
+    let leftovers = mutation_leftovers(&home);
+    assert!(
+        leftovers
+            .iter()
+            .all(|path| path.to_string_lossy().contains(".egresslock-stage.")),
+        "only the unremovable stage dir may remain: {leftovers:?}"
+    );
+    let calls = backend.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("egl515-reload")),
+        "the warm re-ensure must still run: {calls:?}"
+    );
+    let stdout = String::from_utf8(stdout).unwrap();
+    assert!(
+        stdout.contains("profile 'main' ready"),
+        "the re-ensure must still reach ready: {stdout}"
+    );
+    for path in leftovers {
+        let _ = fs::remove_dir_all(path);
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 P2/D1/F4 (proxy allow): a converged `ensure_profile` whose
+/// closing ready write returns `Err(BrokenPipe)` must report it (rc 1)
+/// and the warm re-ensure must still have run and converged.
+#[test]
+fn allow_proxy_converged_ensure_io_error_still_re_ensures() {
+    let home = tempdir("al-epipe-ensure-err");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"service.example:443\n",
+        b"service.example:443\napi.example:8443\n",
+    );
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("gateway '"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["allow", "main", "api.example:8443"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("the lost ready line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"service.example:443\napi.example:8443\n",
+        "the rewrite must stay committed"
+    );
+    let calls = backend.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("egl515-reload")),
+        "the warm re-ensure must still run: {calls:?}"
+    );
+    assert!(
+        stdout.text().contains("added: api.example:8443 to"),
+        "the added line before the ready write must still land: {}",
+        stdout.text()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 R2 (direct allow): a broken stdout (`added:`) or stderr
+/// (`note: IPv4` / `re-ensuring`) after the conf rewrite must still
+/// re-ensure and return `Err(BrokenPipe)`.
+#[test]
+fn direct_allow_post_mutation_broken_pipe_still_re_ensures() {
+    for (i, (stdout_prefix, stderr_prefix)) in [
+        (Some("added: rule"), None),
+        (None, Some("note: IPv4")),
+        (None, Some("re-ensuring profile")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let home = tempdir(&format!("da-epipe-post-{i}"));
+        write_conf(&home, "main", MAIN_CONF);
+        let env = kit_env(&home);
+        let backend = green_lane(
+            &home,
+            &pinned_profile(),
+            &ip_pins(),
+            b"example.org\n",
+            b"example.org\n",
+        );
+        let mut stdout = BrokenPipeSink::new(match stdout_prefix {
+            Some(prefix) => PipeCut::OnPrefix(prefix),
+            None => PipeCut::AfterNewlines(usize::MAX),
+        });
+        let mut stderr = BrokenPipeSink::new(match stderr_prefix {
+            Some(prefix) => PipeCut::OnPrefix(prefix),
+            None => PipeCut::AfterNewlines(usize::MAX),
+        });
+        let err = run_with_sinks(
+            &["allow", "main", "10.0.0.5:8443", "--direct"],
+            &env,
+            &backend,
+            &mut stderr,
+            &mut stdout,
+        )
+        .expect_err("a lost post-mutation line must report rc 1");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        let conf = confdir(&home).join("main.conf");
+        assert_eq!(
+            fs::read(&conf).unwrap(),
+            format!("{MAIN_CONF}    rule allow-host 10.0.0.5:8443\n").as_bytes(),
+            "the inserted rule must stay committed"
+        );
+        assert!(
+            stdout.text().contains("profile 'main' ready"),
+            "the re-ensure must still reach ready: {}",
+            stdout.text()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+/// EGL-783 R2 (direct allow no-op): the `AlreadyPresent` branch's
+/// `entry already present:` write is deferred too.
+#[test]
+fn direct_allow_already_present_broken_pipe_still_re_ensures() {
+    let home = tempdir("da-epipe-noop");
+    write_conf(&home, "main", PIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &pinned_profile(),
+        &ip_pins(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("entry already present"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["allow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost already-present line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        fs::read(confdir(&home).join("main.conf")).unwrap(),
+        PIN_CONF.as_bytes()
+    );
+    assert!(
+        stdout.text().contains("profile 'main' ready"),
+        "the re-ensure must still reach ready: {}",
+        stdout.text()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 P2/D1/F4 (direct allow): a converged `ensure_profile`
+/// whose closing ready write returns `Err(BrokenPipe)` must report it
+/// (rc 1) and the re-ensure must still have run and converged.
+#[test]
+fn direct_allow_converged_ensure_io_error_still_re_ensures() {
+    let home = tempdir("da-epipe-ensure-err");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &pinned_profile(),
+        &ip_pins(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("gateway '"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["allow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("the lost ready line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let conf = confdir(&home).join("main.conf");
+    assert_eq!(
+        fs::read(&conf).unwrap(),
+        format!("{MAIN_CONF}    rule allow-host 10.0.0.5:8443\n").as_bytes(),
+        "the inserted rule must stay committed"
+    );
+    let calls = backend.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("egl515-reload")),
+        "the warm re-ensure must still run: {calls:?}"
+    );
+    assert!(
+        stdout
+            .text()
+            .contains("added: rule allow-host 10.0.0.5:8443"),
+        "the added line before the ready write must still land: {}",
+        stdout.text()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 R1 (proxy disallow): a broken stdout (`path: proxy`) or
+/// stderr (`re-ensuring`) after the allowlist rewrite must still run
+/// the cold re-ensure, converge the revocation, delete the pre-image
+/// backup, and return `Err(BrokenPipe)`.
+#[test]
+fn disallow_proxy_broken_pipe_after_mutation_still_re_ensures() {
+    for (i, (cut_stdout, prefix)) in [(true, "path: proxy"), (false, "re-ensuring profile")]
+        .into_iter()
+        .enumerate()
+    {
+        let home = tempdir(&format!("dl-epipe-post-{i}"));
+        write_conf(&home, "main", MAIN_CONF);
+        let env = kit_env(&home);
+        let backend = green_lane(
+            &home,
+            &main_profile(),
+            &BTreeMap::new(),
+            b"example.com\napi.example:8443\n",
+            b"api.example:8443\n",
+        );
+        let mut stdout = BrokenPipeSink::new(if cut_stdout {
+            PipeCut::OnPrefix(prefix)
+        } else {
+            PipeCut::AfterNewlines(usize::MAX)
+        });
+        let mut stderr = BrokenPipeSink::new(if cut_stdout {
+            PipeCut::AfterNewlines(usize::MAX)
+        } else {
+            PipeCut::OnPrefix(prefix)
+        });
+        let err = run_with_sinks(
+            &["disallow", "main", "example.com"],
+            &env,
+            &backend,
+            &mut stderr,
+            &mut stdout,
+        )
+        .expect_err("a lost post-mutation line must report rc 1");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        let src = confdir(&home).join("main-allowlist");
+        assert_eq!(
+            fs::read(&src).unwrap(),
+            b"api.example:8443\n",
+            "the revocation must stay committed"
+        );
+        assert_eq!(
+            mutation_leftovers(&home),
+            Vec::<PathBuf>::new(),
+            "the pre-image backup must be cleaned up"
+        );
+        let calls = backend.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with("restart egresslock-gateway-main grace=")),
+            "the cold re-ensure must still run: {calls:?}"
+        );
+        assert!(
+            stdout.text().contains("removed: example.com from"),
+            "the success tail must still run: {}",
+            stdout.text()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+/// EGL-783 R1 (proxy disallow warning): a broken stderr on the S3
+/// stage-cleanup warning is deferred too — the re-ensure still runs
+/// and the backup is cleaned.
+#[test]
+fn disallow_proxy_cleanup_warning_broken_pipe_still_re_ensures() {
+    let home = tempdir("dl-epipe-warning");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let _clear = ClearInjectedFailures;
+    set_stage_cleanup_fails(true);
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr = BrokenPipeSink::new(PipeCut::OnPrefix("warning:"));
+    let err = run_with_sinks(
+        &["disallow", "main", "example.com"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("a lost warning line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
+    let leftovers = mutation_leftovers(&home);
+    assert!(
+        leftovers
+            .iter()
+            .all(|path| path.to_string_lossy().contains(".egresslock-stage.")),
+        "only the unremovable stage dir may remain: {leftovers:?}"
+    );
+    let calls = backend.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("restart egresslock-gateway-main grace=")),
+        "the cold re-ensure must still run: {calls:?}"
+    );
+    for path in leftovers {
+        let _ = fs::remove_dir_all(path);
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 D2: when `ensure_profile` converges and returns
+/// `Err(BrokenPipe)` from the closing ready line, proxy disallow
+/// still runs `mark_completed` + backup removal and the success tail.
+#[test]
+fn disallow_proxy_converged_ensure_io_error_still_cleans_backup() {
+    let home = tempdir("dl-epipe-ensure-err");
+    write_conf(&home, "main", MAIN_CONF);
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.com\napi.example:8443\n",
+        b"api.example:8443\n",
+    );
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("gateway '"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["disallow", "main", "example.com"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("the lost ready line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    let src = confdir(&home).join("main-allowlist");
+    assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
+    assert_eq!(
+        mutation_leftovers(&home),
+        Vec::<PathBuf>::new(),
+        "the backup must be removed after converged revocation"
+    );
+    assert!(
+        stdout.text().contains("removed: example.com from"),
+        "the removed tail must still run: {}",
+        stdout.text()
+    );
+    let calls = backend.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("restart egresslock-gateway-main grace=")),
+        "the cold re-ensure must still run: {calls:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 R1 (direct disallow): a broken stdout (`path: direct`) or
+/// stderr (`re-ensuring`) after the conf delete must still run the
+/// armed re-ensure, prove the kill, clear the pending record, and
+/// return `Err(BrokenPipe)`.
+#[test]
+fn disallow_direct_broken_pipe_after_mutation_still_re_ensures() {
+    for (i, (cut_stdout, prefix)) in [(true, "path: direct"), (false, "re-ensuring profile")]
+        .into_iter()
+        .enumerate()
+    {
+        let home = tempdir(&format!("dd-epipe-post-{i}"));
+        write_conf(&home, "main", PIN_CONF);
+        let profile = pinned_profile();
+        let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+        fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+        let env = kit_env(&home);
+        let backend = green_lane(
+            &home,
+            &main_profile(),
+            &BTreeMap::new(),
+            b"example.org\n",
+            b"example.org\n",
+        );
+        let nft = pinned_nft(&profile, &main_profile());
+        nft.install(&backend);
+        let mut stdout = BrokenPipeSink::new(if cut_stdout {
+            PipeCut::OnPrefix(prefix)
+        } else {
+            PipeCut::AfterNewlines(usize::MAX)
+        });
+        let mut stderr = BrokenPipeSink::new(if cut_stdout {
+            PipeCut::AfterNewlines(usize::MAX)
+        } else {
+            PipeCut::OnPrefix(prefix)
+        });
+        let err = run_with_sinks(
+            &["disallow", "main", "10.0.0.5:8443", "--direct"],
+            &env,
+            &backend,
+            &mut stderr,
+            &mut stdout,
+        )
+        .expect_err("a lost post-mutation line must report rc 1");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        let conf = confdir(&home).join("main.conf");
+        assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
+        assert!(!confdir(&home).join("main.revoke-pending").exists());
+        assert!(!confdir(&home).join("main.pins").exists());
+        assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+        assert!(
+            stdout.text().contains("profile 'main' ready"),
+            "the re-ensure must still reach ready: {}",
+            stdout.text()
+        );
+        assert!(
+            stdout
+                .text()
+                .contains("removed: rule allow-host 10.0.0.5:8443 from"),
+            "the success tail must still run: {}",
+            stdout.text()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+/// EGL-783 D1/D2 (direct disallow): a converged `ensure_profile`
+/// returning `Err(BrokenPipe)` still runs the post-verify tail and
+/// reports the lost output.
+#[test]
+fn disallow_direct_converged_ensure_io_error_still_runs_tail() {
+    let home = tempdir("dd-epipe-ensure-err");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let mut stdout = BrokenPipeSink::new(PipeCut::OnPrefix("gateway '"));
+    let mut stderr: Vec<u8> = Vec::new();
+    let err = run_with_sinks(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect_err("the lost ready line must report rc 1");
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        fs::read(confdir(&home).join("main.conf")).unwrap(),
+        MAIN_CONF.as_bytes()
+    );
+    assert!(!confdir(&home).join("main.revoke-pending").exists());
+    assert!(!confdir(&home).join("main.pins").exists());
+    assert!(
+        stdout
+            .text()
+            .contains("removed: rule allow-host 10.0.0.5:8443 from"),
+        "the removed tail must still run: {}",
+        stdout.text()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 R3 (`PreDelete`): a `PreDelete` direct-lane failure with a
+/// broken stderr sink still runs the tracker unwind (rewinding the
+/// landed `.revoke-pending` record) and answers `Ok(FailClosed)`.
+#[test]
+fn direct_lane_fail_broken_stderr_still_rewinds_pending_record() {
+    let home = tempdir("dd-epipe-pending-rewind");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let _clear = ClearInjectedFailures;
+    set_dirsync_fail_for_path(Some(&pending), 0, 1);
+    let mut stderr = BrokenPipeSink::new(PipeCut::AfterNewlines(1));
+    let mut stdout: Vec<u8> = Vec::new();
+    let code = run_with_sinks(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect("a real direct-lane failure stays ExitCode::FailClosed");
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert!(!pending.exists(), "the pending record must be rewound");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert_eq!(stderr.text(), using_config(&home));
+    assert!(stdout.is_empty());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-783 R3 (`DeletedPreSwap`): a committed conf delete followed by
+/// a direct-lane failure with a broken stderr sink still restores the
+/// conf preimage and unwinds the pending record, answering
+/// `Ok(FailClosed)`.
+#[test]
+fn direct_lane_fail_broken_stderr_still_restores_conf_preimage() {
+    let home = tempdir("dd-epipe-conf-restore");
+    write_conf(&home, "main", PIN_CONF);
+    let profile = pinned_profile();
+    let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
+    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    let env = kit_env(&home);
+    let backend = green_lane(
+        &home,
+        &main_profile(),
+        &BTreeMap::new(),
+        b"example.org\n",
+        b"example.org\n",
+    );
+    let nft = pinned_nft(&profile, &main_profile());
+    nft.install(&backend);
+    let conf = confdir(&home).join("main.conf");
+    let pending = confdir(&home).join("main.revoke-pending");
+    let _clear = ClearInjectedFailures;
+    set_dirsync_fail_for_path(Some(&conf), 0, 1);
+    let mut stderr = BrokenPipeSink::new(PipeCut::AfterNewlines(1));
+    let mut stdout: Vec<u8> = Vec::new();
+    let code = run_with_sinks(
+        &["disallow", "main", "10.0.0.5:8443", "--direct"],
+        &env,
+        &backend,
+        &mut stderr,
+        &mut stdout,
+    )
+    .expect("a real direct-lane failure stays ExitCode::FailClosed");
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(
+        fs::read(&conf).unwrap(),
+        PIN_CONF.as_bytes(),
+        "the conf preimage must be restored"
+    );
+    assert!(!pending.exists(), "the pending record must be unwound");
+    assert_eq!(
+        fs::read(confdir(&home).join("main.pins")).unwrap(),
+        record_bytes
+    );
+    assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
+    assert_eq!(stderr.text(), using_config(&home));
+    assert!(stdout.is_empty());
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[test]

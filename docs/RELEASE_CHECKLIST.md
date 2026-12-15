@@ -62,6 +62,9 @@ development history):
 - [ ] `bash tests/run.sh` is green on the snapshot sources: run it
       with no track flag — `fast` and `lite` skip sections; the
       release gate runs everything.
+- [ ] `cargo test --workspace --locked --offline` is green on the
+      snapshot sources (the bash battery builds the engine ELF but
+      does not invoke the Rust workspace unit/integration tests).
 - [ ] Revocation-walk pairing: if the delta under review touches the
       policy compiler's accept emitters, the accepted-set walk, or the
       reversed-orig walk, the paired walk change is present and the

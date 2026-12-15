@@ -2105,6 +2105,351 @@ fn disallow_signal_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, Pa
     (dir, home, confdir, marker, shim)
 }
 
+/// A stateful `podman` shim for the gateway-apply signal boundary
+/// tests (EGL-782 P3): it models the container filesystem under
+/// `$EGL_MOCK_ROOT`, lets the whole `disallow` re-ensure reach the
+/// gateway apply, and blocks at `$EGL_MOCK_BLOCK`:
+/// - `publish`: inside the `egl515-publish` exec (publication in
+///   flight, before any rename);
+/// - `restart`: inside `podman restart` (after publication is proven
+///   and the source rewrite is committed).
+fn gateway_apply_podman(dir: &Path) {
+    write_script(
+        &dir.join("podman"),
+        r#"PATH=/usr/bin:/bin:/usr/sbin:/sbin
+ROOT="${EGL_MOCK_ROOT:?}"
+map() { case "$1" in /*) printf '%s%s' "$ROOT" "$1" ;; *) printf '%s' "$1" ;; esac; }
+running() { [ -f "$ROOT/running/$1" ]; }
+case "$1" in
+unshare)
+    if [ "$3" = ip ]; then echo "podman9 UP 02:00:00:00:00:09"; exit 0; fi
+    if [ "$3" = true ]; then exit 0; fi
+    case "$4" in
+        -f) : > "${EGL_MOCK_SWAP:?}"; exit 0 ;;
+        list)
+            if [ -e "${EGL_MOCK_SWAP:?}" ]; then
+                if [ "$5" = chain ]; then
+                    echo "table inet egresslock { chain ${7:-p_main} { } }"
+                else
+                    printf '%s\n' \
+                      'table inet egresslock {' \
+                      '    chain p_v6deny {' \
+                      '    }' \
+                      '    chain p_main {' \
+                      '    }' \
+                      '}'
+                fi
+                exit 0
+            fi
+            echo "Error: No such file or directory" >&2
+            exit 1
+            ;;
+        *) exit 0 ;;
+    esac
+    ;;
+image)
+    exit 0
+    ;;
+network)
+    if [ "$2" = inspect ] && [ "$3" = --format ]; then echo "podman9"; exit 0; fi
+    if [ "$2" = inspect ]; then exit 1; fi
+    exit 0
+    ;;
+run)
+    name="$4"
+    mkdir -p "$ROOT/running" "$ROOT/etc/squid/egresslock"
+    : > "$ROOT/running/$name"
+    exit 0
+    ;;
+ps)
+    if [ -d "$ROOT/running" ]; then
+        for f in "$ROOT/running"/*; do
+            [ -f "$f" ] || continue
+            basename "$f"
+        done
+    fi
+    exit 0
+    ;;
+rm)
+    for a in "$@"; do last="$a"; done
+    rm -f "$ROOT/running/$last" 2>/dev/null || true
+    exit 0
+    ;;
+cp)
+    src="$2"; dest="$3"
+    cpath="${dest#*:}"
+    rdest="$(map "$cpath")"
+    if [ "${cpath%/}" != "$cpath" ]; then
+        mkdir -p "$rdest"
+        cp -R "$src" "$rdest"
+    else
+        mkdir -p "$(dirname "$rdest")"
+        cp "$src" "$rdest"
+    fi
+    exit 0
+    ;;
+inspect)
+    name="$2"
+    running "$name" || { echo "Error: no such object" >&2; exit 1; }
+    case "$4" in
+        *StartedAt*) echo "2026-12-01T00:00:00.000000000Z" ;;
+        *) : ;;
+    esac
+    exit 0
+    ;;
+restart)
+    if [ "${EGL_MOCK_BLOCK:-}" = restart ]; then
+        : > "${EGL_MOCK_MARKER:?}"
+        exec </dev/null >/dev/null 2>&1
+        /bin/sleep 5
+    fi
+    exit 0
+    ;;
+stop)
+    exit 0
+    ;;
+exec)
+    name="$2"; shift 2
+    running "$name" || { echo "Error: can only create exec sessions on running containers: container state improper" >&2; exit 125; }
+    if [ "$1" = test ] && [ "$2" = -d ]; then exit 0; fi
+    if [ "$1" = mktemp ] && [ "$2" = -d ]; then
+        tmpl="$3"
+        unique="${tmpl%XXXXXX}m$$"
+        mkdir -p "$(map "${unique%/*}")"
+        mkdir -p "$(map "$unique")"
+        printf '%s\n' "$unique"
+        exit 0
+    fi
+    if [ "$1" = cat ] && [ "$2" = /proc/1/status ]; then
+        printf 'CapEff:\t0000000000000000\nNoNewPrivs:\t1\n'
+        exit 0
+    fi
+    if [ "$1" = squid ]; then exit 0; fi
+    if [ "$1" = ln ]; then
+        src="$(map "$3")"; dst="$(map "$4")"
+        mkdir -p "$(dirname "$dst")"
+        ln -T "$src" "$dst"
+        exit $?
+    fi
+    if [ "$1" = rm ]; then
+        shift
+        for a in "$@"; do
+            case "$a" in -*) continue ;; esac
+            rm -rf "$(map "$a")"
+        done
+        exit 0
+    fi
+    if [ "$1" = bash ] && [ "$2" = -c ]; then
+        script="$3"
+        case "$script" in
+            *"EGL-515 publish v1"*)
+                if [ "${EGL_MOCK_BLOCK:-}" = publish ]; then
+                    : > "${EGL_MOCK_MARKER:?}"
+                    exec </dev/null >/dev/null 2>&1
+                    /bin/sleep 5
+                fi
+                w="$(map "$5")"; s="$(map "$6")"; d="$(map "$7")"; st="$(map "$8")"
+                rm -f -- "$w" >/dev/null 2>&1 || true
+                mv -T -- "$s" "$d" || exit $?
+                rm -rf -- "$st" >/dev/null 2>&1 || true
+                exit 0
+                ;;
+            *"EGL-515 batch v1"*)
+                shift 4
+                while [ $# -gt 0 ]; do
+                    key="$1"; op="$2"; arg="$3"; shift 3
+                    p="$(map "$arg")"
+                    rc=0; out=""
+                    case "$op" in
+                        e) [ -e "$p" ] || rc=1 ;;
+                        L) [ -L "$p" ] || rc=1 ;;
+                        f) [ -f "$p" ] || rc=1 ;;
+                        h)
+                            if [ -f "$p" ]; then
+                                out="$(sha256sum -- "$p" 2>/dev/null)" || rc=2
+                                out="${out%%[[:space:]]*}"
+                            else
+                                rc=1
+                            fi
+                            ;;
+                        i)
+                            if [ -e "$p" ]; then
+                                out="$(stat -c '%d:%i %s %z' -- "$p" 2>/dev/null)" || rc=2
+                            else
+                                rc=1
+                            fi
+                            ;;
+                        s)
+                            if [ -e "$p" ]; then
+                                out="$(stat -c '%d:%i %s' -- "$p" 2>/dev/null)" || rc=2
+                            else
+                                rc=1
+                            fi
+                            ;;
+                        P) rc=0 ;;
+                        C) out="0000000000000000 1" ;;
+                        A) rc=0 ;;
+                        B) rc=1 ;;
+                        *) rc=2 ;;
+                    esac
+                    case "$rc" in 0|1) ;; *) rc=2 ;; esac
+                    printf '%s\t%s\t%s\n' "$key" "$rc" "$out"
+                done
+                exit 0
+                ;;
+            *"EGL-515 reload"*) exit 0 ;;
+            *"exec 3<>/dev/tcp/"*) exit 0 ;;
+            *"kill -HUP"*) exit 0 ;;
+            *) exit 0 ;;
+        esac
+    fi
+    exit 0
+    ;;
+*) exit 0 ;;
+esac
+"#,
+    );
+}
+
+fn gateway_boundary_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = scratch(tag);
+    let confdir = home.join(".config/egresslock");
+    std::fs::create_dir_all(&confdir).unwrap();
+    std::fs::write(
+        confdir.join("main.conf"),
+        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
+    )
+    .unwrap();
+    let allowlist = confdir.join("main-allowlist");
+    std::fs::write(&allowlist, b"example.test\nkeep.test\n").unwrap();
+    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let shim = home.join("bin");
+    std::fs::create_dir_all(&shim).unwrap();
+    gateway_apply_podman(&shim);
+    write_script(&shim.join("nft"), "exit 0\n");
+    let root = home.join("container");
+    std::fs::create_dir_all(root.join("etc/squid/egresslock")).unwrap();
+    let marker = home.join("blocked");
+    let swap = home.join("swapped");
+    let dir = applet_dir();
+    let _ = swap;
+    (dir, home, confdir, marker, shim, root)
+}
+
+fn spawn_gateway_boundary(
+    dir: &Path,
+    home: &Path,
+    shim: &Path,
+    root: &Path,
+    marker: &Path,
+    block: &str,
+) -> std::process::Child {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg("ulimit -c 0; exec \"$0\" \"$@\"")
+        .arg(dir.join("egresslock"))
+        .args(["disallow", "main", "example.test"])
+        .env_clear()
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", home)
+        .env("PATH", shim)
+        .env("NFT_BIN", shim.join("nft"))
+        .env("EGL_MOCK_ROOT", root)
+        .env("EGL_MOCK_MARKER", marker)
+        .env("EGL_MOCK_SWAP", home.join("swapped"))
+        .env("EGL_MOCK_BLOCK", block)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.spawn().expect("spawn disallow")
+}
+
+fn disallow_backup_paths(confdir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(confdir)
+        .expect("confdir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .contains(".egresslock-disallow-backup.")
+            })
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn assert_disallow_not_restored_at_gateway_boundary(tag: &str, block: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let (dir, home, confdir, marker, shim, root) = gateway_boundary_fixture(tag);
+    let allowlist = confdir.join("main-allowlist");
+    let mut child = spawn_gateway_boundary(&dir, &home, &shim, &root, &marker, block);
+    wait_for_marker(&marker, &mut child);
+    assert_eq!(
+        std::fs::read(&allowlist).unwrap(),
+        b"keep.test\n",
+        "the rewrite is committed before the {block} boundary"
+    );
+    let backups_before = disallow_backup_paths(&confdir);
+    assert_eq!(
+        backups_before.len(),
+        1,
+        "the frozen pre-image backup must exist before the signal: {:?}",
+        std::fs::read_dir(&confdir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>()
+    );
+    signal_pid(child.id(), 15);
+    let output = child.wait_with_output().expect("wait");
+    assert_eq!(
+        output.status.signal(),
+        Some(15),
+        "WIFSIGNALED(15) preserved: {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        std::fs::read(&allowlist).unwrap(),
+        b"keep.test\n",
+        "a signal during {block} must NOT restore the revoked allowlist; stderr: {stderr}"
+    );
+    let backups_after = disallow_backup_paths(&confdir);
+    assert_eq!(
+        backups_after, backups_before,
+        "the pre-image backup is retained as the recovery artifact"
+    );
+    assert_eq!(
+        std::fs::read(&backups_after[0]).unwrap(),
+        b"example.test\nkeep.test\n",
+        "the retained backup still holds the pre-disallow pre-image"
+    );
+    assert!(
+        !stderr.contains("allowlist was put back"),
+        "the signal handler did not run the pre-image restore: {stderr}"
+    );
+
+    cleanup(&dir);
+    cleanup(&home);
+}
+
+#[test]
+fn disallow_sigterm_during_publication_keeps_the_revoked_allowlist() {
+    non_root_test!();
+    assert_disallow_not_restored_at_gateway_boundary("pub-boundary", "publish");
+}
+
+#[test]
+fn disallow_sigterm_during_gateway_restart_keeps_the_revoked_allowlist() {
+    non_root_test!();
+    assert_disallow_not_restored_at_gateway_boundary("restart-boundary", "restart");
+}
+
 fn spawn_disallow_direct(
     dir: &Path,
     home: &Path,

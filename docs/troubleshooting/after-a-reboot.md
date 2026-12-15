@@ -52,7 +52,11 @@ was started on the deployed config, and restarting it once otherwise.
   **signal**, not a repair. It never re-ensures by design.
 - If the sweep sees no profile with a running anchor and nothing is
   stale, the sweep stays silently green (exit 0): silence means "no
-  profiles with a running anchor and no stale leftovers".
+  profiles with a running anchor and no stale leftovers". That silence
+  requires the container listing to succeed: if `podman ps` fails, the
+  sweep fails closed (exit 1) with a named `cannot list running
+  Podman containers` refusal instead of exiting 0 silently (see
+  [verify-timer-signals](verify-timer-signals.md)).
 
 ## Links
 

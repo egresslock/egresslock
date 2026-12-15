@@ -103,8 +103,8 @@ sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
 
 <pre>
 $ ./packaging/build-deb.sh
-build-deb: version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>
-build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+build-deb: version <VERSION>
+build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>)
 $ sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
 (Reading database ... 118294 files and directories currently installed.)
 Preparing to unpack .../egresslock_<VERSION>_<ARCH>.deb ...
@@ -112,6 +112,11 @@ Unpacking egresslock (<VERSION>) over (<OLD VERSION>) ...
 Setting up egresslock (<VERSION>) ...
 </pre>
 </details>
+
+Stabilized releases stamp the bare `<VERSION>`; dev-line builds
+(those whose `VERSION_BASE` still carries `~dev`) stamp
+`<VERSION>~dev+git<YYYYMMDDHHMMSS>.<short12>` (with `-dirty` on an
+uncommitted tree).
 
 <details><summary>Alternative: tarball (manual prefix) install</summary>
 Build the tarball from the same checkout, unpack it outside the
@@ -140,7 +145,7 @@ sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
 
 <pre>
 $ ./packaging/build-tarball.sh
-build-tarball: built packaging/egresslock_<VERSION>.tar.gz (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+build-tarball: built packaging/egresslock_<VERSION>.tar.gz (version <VERSION>)
 $ tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
 $ PREFIX=/opt/egresslock
 $ sudo ./egresslock/install-kit.sh --prefix "$PREFIX"
@@ -148,7 +153,7 @@ PATH wrapper installed: /usr/local/bin/egresslock to /opt/egresslock/egresslock
 PATH wrapper installed: /usr/local/sbin/egresslock-setup to /opt/egresslock/egresslock-setup
 
 successfully installed! kit is at: /opt/egresslock
-  0.11.0+git20261108123456.a1b2c3d4e5f6
+  version: <VERSION> commit: <full-sha> deployed: <UTC>
 </pre>
 
 (The same AppArmor advisory and next-step block as a first install

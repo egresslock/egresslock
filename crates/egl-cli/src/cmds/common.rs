@@ -45,38 +45,58 @@ pub(crate) enum ConfdirEntry {
 
 /// The confdir's `*.conf` entries (the Bash `*` glob: no leading
 /// dot, exact `.conf` suffix), classified by `kind`, in LC_ALL=C
-/// basename-byte order. `Err` = `read_dir` failed — the failed-glob
-/// case; callers map it per their rc class.
+/// basename-byte order. `Err` = `read_dir` failed (the failed-glob
+/// case) or, for [`ConfdirEntry::PresentNonDir`], an entry's
+/// non-`NotFound` metadata read failed; callers map it per their rc
+/// class.
 ///
 /// The one shared copy of the two frozen predicates (EGL-696-D1):
 /// `[[ -f ]]` follows symlinks, `[[ -e || -L ]] && ! [[ -d ]]`
 /// keeps a broken symlink and drops a directory. Both are
 /// load-bearing (EGL-519-D8), so they stay spelled once here.
 pub(crate) fn confdir_entries(confdir: &Path, kind: ConfdirEntry) -> io::Result<Vec<PathBuf>> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(confdir)?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name();
-            let bytes = name.as_encoded_bytes();
-            // The Bash `*` glob never matches a leading dot.
-            !bytes.starts_with(b".") && bytes.ends_with(b".conf")
-        })
-        .filter(|entry| match kind {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(confdir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        // The Bash `*` glob never matches a leading dot.
+        if bytes.starts_with(b".") || !bytes.ends_with(b".conf") {
+            continue;
+        }
+        let path = entry.path();
+        let keep = match kind {
             // `[[ -f "$conf" ]]` follows symlinks; every stat failure
             // is "not a conf".
-            ConfdirEntry::RegularFile => fs::metadata(entry.path())
+            ConfdirEntry::RegularFile => fs::metadata(&path)
                 .map(|meta| meta.is_file())
                 .unwrap_or(false),
             // `[[ -e || -L ]] && ! [[ -d ]]`: a broken link counts,
-            // a directory (following) does not.
+            // a directory (following) does not. EGL-784 F5: a
+            // non-`NotFound` lstat error (e.g. a readable-but-not-
+            // searchable `0400` confdir) cannot prove the entry away —
+            // propagate it so destructive callers fail closed.
             ConfdirEntry::PresentNonDir => {
-                let path = entry.path();
-                (fs::metadata(&path).is_ok() || fs::symlink_metadata(&path).is_ok())
-                    && !fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
+                let present = match fs::symlink_metadata(&path) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::metadata(&path).is_ok()
+                    }
+                    Err(err) => {
+                        if fs::metadata(&path).is_ok() {
+                            true
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                };
+                present && !fs::metadata(&path).is_ok_and(|meta| meta.is_dir())
             }
-        })
-        .map(|entry| entry.path())
-        .collect();
+        };
+        if keep {
+            paths.push(path);
+        }
+    }
     // LC_ALL=C byte order on the base name (the glob's order).
     paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     Ok(paths)

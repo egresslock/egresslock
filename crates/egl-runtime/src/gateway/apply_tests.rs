@@ -803,6 +803,7 @@ fn run_apply(
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     );
     let kind = match result {
         Ok(_) => Ok(()),
@@ -857,6 +858,7 @@ fn agent_legacy_layout_binds_the_old_cfgdir() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("legacy layout applies");
     assert_eq!(out.bound.layout, GatewayLayout::AgentLegacy);
@@ -884,6 +886,7 @@ fn happy_path_reuses_existing_groups_links_absent_ones_and_reloads_warm() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the scripted clean apply publishes and activates");
 
@@ -948,6 +951,78 @@ fn parse_rejection_keeps_the_detail_rolls_back_and_never_touches_preexisting() {
     assert!(fx.gw.deployed_group_sha(1).is_none());
     assert!(fx.gw.deployed_group_sha(0).is_some());
     assert!(fx.gw.dirs.borrow().is_empty());
+}
+
+/// EGL-782 R2: the pre-publication hook fires exactly once after the
+/// parse succeeded and immediately before the publish script dispatch.
+#[test]
+fn on_before_publish_fires_once_after_parse_and_before_publish() {
+    let fx = Fixture::new("before-publish", CFGDIR, 0);
+    fx.gw.seed_deployed_group(0);
+    let calls = Rc::new(Cell::new(0usize));
+    let counter = calls.clone();
+    let log = &fx.gw.log;
+    let out = apply_gateway_allowlist(
+        &fx.backend,
+        &fx.request(false),
+        &GatewayApplyPolicy::instant(),
+        &fx.scope,
+        |_| {},
+        || {
+            counter.set(counter.get() + 1);
+            log.borrow_mut().push("before_publish".to_owned());
+        },
+    )
+    .expect("the clean apply publishes and activates");
+    assert_eq!(out.activation, GatewayActivationKind::Reloaded);
+    assert_eq!(calls.get(), 1, "the hook fires exactly once");
+    let log = fx.gw.log.borrow();
+    let parse = log.iter().position(|l| l == "parse").expect("parse logged");
+    let hook = log
+        .iter()
+        .position(|l| l == "before_publish")
+        .expect("hook logged");
+    let publish = log
+        .iter()
+        .position(|l| l == "publish")
+        .expect("publish logged");
+    assert!(
+        parse < hook && hook < publish,
+        "hook must fire after parse and before publish: {log:?}"
+    );
+    assert_eq!(
+        publish,
+        hook + 1,
+        "nothing runs between the hook and the publish dispatch: {log:?}"
+    );
+}
+
+/// EGL-782 R2: a parse rejection fails before publication, so the
+/// pre-publication hook must never fire.
+#[test]
+fn on_before_publish_does_not_fire_on_parse_rejection() {
+    let fx = Fixture::new("before-publish-parse", CFGDIR, 0);
+    fx.gw.seed_deployed_group(0);
+    fx.gw.parse_rc.set(1);
+    let calls = Rc::new(Cell::new(0usize));
+    let counter = calls.clone();
+    let err = apply_gateway_allowlist(
+        &fx.backend,
+        &fx.request(false),
+        &GatewayApplyPolicy::instant(),
+        &fx.scope,
+        |_| {},
+        || counter.set(counter.get() + 1),
+    )
+    .expect_err("a parse rejection is PreCommit");
+    assert_eq!(
+        err.kind,
+        GatewayApplyErrorKind::ParseRejected {
+            detail: PARSE_DETAIL.to_owned(),
+        }
+    );
+    assert_eq!(calls.get(), 0, "the hook must not fire before publication");
+    assert!(!fx.gw.log_contains("publish"));
 }
 
 #[test]
@@ -1149,6 +1224,7 @@ fn lost_rename_that_landed_is_proven_by_the_re_reads_and_notes_sp6() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("a landed rename is published, not unknown");
     assert_eq!(out.activation, GatewayActivationKind::Reloaded);
@@ -1179,6 +1255,7 @@ fn lost_rename_landing_at_the_sweep_is_proven_published() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the sweep-window proof publishes the landed rename");
     assert_eq!(out.activation, GatewayActivationKind::Reloaded);
@@ -1247,6 +1324,7 @@ fn unprovable_publication_is_s_p4_never_owning_never_restoring() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect_err("an unprovable rename is never blessed");
     assert_eq!(err.kind, GatewayApplyErrorKind::PublicationUnknown);
@@ -1280,6 +1358,7 @@ fn unreadable_ident_is_committed_unactivated_and_owned() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect_err("an unreadable ident is committed but unactivated");
     assert_eq!(err.kind, GatewayApplyErrorKind::PublicationIdentUnreadable);
@@ -1308,6 +1387,7 @@ fn deployed_conf_swap_after_publication_fails_the_activation() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect_err("a swapped deployed conf fails the activation proof");
     assert_eq!(
@@ -1343,6 +1423,7 @@ fn cache_log_rotation_is_terminal_and_falls_back_to_restart() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the fallback restart still activates the config");
     assert_eq!(
@@ -1374,6 +1455,7 @@ fn cache_log_replacement_is_terminal_and_falls_back_to_restart() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the fallback restart still activates the config");
     assert_eq!(
@@ -1403,6 +1485,7 @@ fn missing_cache_log_falls_back_to_restart_with_the_problem_named() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the fallback restart still activates the config");
     assert_eq!(
@@ -1435,6 +1518,7 @@ fn gateway_restart_mid_reload_waits_for_the_new_instance_and_reports() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the restarted instance is proven on the new bytes");
     assert_eq!(
@@ -1472,6 +1556,7 @@ fn cold_bootstrap_gateway_restarts_silently_without_a_reload_warning() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the cold restart activates the config");
     assert_eq!(out.activation, GatewayActivationKind::RestartedCold);
@@ -1501,6 +1586,7 @@ fn force_restart_skips_the_warm_gate_and_cold_restarts() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect("the cold restart activates the config");
     assert_eq!(out.activation, GatewayActivationKind::RestartedCold);
@@ -1523,6 +1609,7 @@ fn restart_that_never_comes_back_is_committed_unactivated() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect_err("a gateway that never answers is committed but unactivated");
     assert_eq!(
@@ -1550,6 +1637,7 @@ fn failed_restart_is_committed_unactivated_with_the_runtime_cause() {
         &GatewayApplyPolicy::instant(),
         &fx.scope,
         |gw| sink.borrow_mut().push(gw.to_owned()),
+        || {},
     )
     .expect_err("a failed restart is committed but unactivated");
     assert_eq!(

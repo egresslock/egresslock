@@ -147,7 +147,7 @@ struct EnsureConverged {
 /// going; it must never reach
 /// [`EnsureUnwindTracker::run_failure_unwind`] and tear down live,
 /// verified enforcement.
-fn record_io(deferred: &mut Option<io::Error>, result: io::Result<()>) {
+pub(super) fn record_io(deferred: &mut Option<io::Error>, result: io::Result<()>) {
     if let Err(err) = result {
         deferred.get_or_insert(err);
     }
@@ -706,42 +706,52 @@ fn ensure_profile_body<B: RuntimeBackend>(
         force_restart: force_gateway_restart,
         state_dir: &state_dir,
     };
-    let bound =
-        match apply_gateway_allowlist(backend, &request, &budgets.gateway_apply, scope, |gw| {
-            tracker.own_container(gw)
-        }) {
-            Ok(outcome) => {
-                // EGL-389/394 (`GW_APPLY_ACTIVE=1`): the armed proxy
-                // lane records the committed+activated rung FIRST, so
-                // neither a later failure's disclosure nor a signal
-                // between here and the note lines restores the source.
-                if let Some(DisallowLane::Proxy(proxy)) = &mut *lane {
-                    proxy.record_apply_progress(GatewayApplyProgress::Activated);
-                }
-                for note in &outcome.notes_and_warnings {
-                    record_io(&mut deferred_io, writeln!(stderr, "{note}"));
-                }
-                outcome.bound
+    let bound = match apply_gateway_allowlist(
+        backend,
+        &request,
+        &budgets.gateway_apply,
+        scope,
+        |gw| tracker.own_container(gw),
+        || {
+            // EGL-782: once the publication script is dispatched, a
+            // signal must never restore the revoked pre-image.
+            if let Some(DisallowLane::Proxy(proxy)) = lane.as_mut() {
+                proxy.disarm_signal_cleanup();
             }
-            Err(err) => {
-                // The `GW_APPLY_*` triple the EXIT disclosure selects
-                // on (`:10310-10312`): the error's own progress class
-                // (PreCommit restores; PublicationUnknown never does).
-                if let Some(DisallowLane::Proxy(proxy)) = &mut *lane {
-                    proxy.record_apply_progress(err.progress);
-                }
-                // A replayed generation line carries its own `Error: `
-                // (the frozen `die` already printed it verbatim); the
-                // generic kinds need the caller-owned prefix.
-                let line = err.to_string();
-                return Err(vec![if line.starts_with("Error: ") {
-                    line
-                } else {
-                    format!("Error: {line}")
-                }]
-                .into());
+        },
+    ) {
+        Ok(outcome) => {
+            // EGL-389/394 (`GW_APPLY_ACTIVE=1`): the armed proxy
+            // lane records the committed+activated rung FIRST, so
+            // neither a later failure's disclosure nor a signal
+            // between here and the note lines restores the source.
+            if let Some(DisallowLane::Proxy(proxy)) = &mut *lane {
+                proxy.record_apply_progress(GatewayApplyProgress::Activated);
             }
-        };
+            for note in &outcome.notes_and_warnings {
+                record_io(&mut deferred_io, writeln!(stderr, "{note}"));
+            }
+            outcome.bound
+        }
+        Err(err) => {
+            // The `GW_APPLY_*` triple the EXIT disclosure selects
+            // on (`:10310-10312`): the error's own progress class
+            // (PreCommit restores; PublicationUnknown never does).
+            if let Some(DisallowLane::Proxy(proxy)) = &mut *lane {
+                proxy.record_apply_progress(err.progress);
+            }
+            // A replayed generation line carries its own `Error: `
+            // (the frozen `die` already printed it verbatim); the
+            // generic kinds need the caller-owned prefix.
+            let line = err.to_string();
+            return Err(vec![if line.starts_with("Error: ") {
+                line
+            } else {
+                format!("Error: {line}")
+            }]
+            .into());
+        }
+    };
 
     // `gw_log_cap` (`:7537-7560`, ARC-32-D1): the ensure path holds
     // the EXCLUSIVE engine lock — the cap runs unconditionally; the

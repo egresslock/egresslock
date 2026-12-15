@@ -66,7 +66,7 @@ use egl_sys::fs::{
 };
 
 use super::common::{apply_scope_hints, resolve_tool, scan_revoke_pending_file, PendingScan};
-use super::ensure::ensure_profile;
+use super::ensure::{ensure_profile, record_io};
 use crate::argv::{cfg_is_ipv4, validate_host_port, DirectDest};
 
 // --- the shared lane output helpers (`egresslock:9703-9736`) ----------
@@ -316,11 +316,18 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
         }
     };
     let plan = plan_allowlist_add(&bytes, &entries);
+    // EGL-783: post-decision/post-mutation output writes must never
+    // abort before the re-ensure converges — record the first error
+    // and report it (rc 1) after convergence.
+    let mut deferred_io: Option<io::Error> = None;
     if plan.new_bytes.is_none() {
         // The clean no-op: the full read proved every requested entry
         // an exact line and the source needs no heal — no write.
         for entry in dests {
-            writeln!(ctx.stdout, "entry already present: {entry}")?;
+            record_io(
+                &mut deferred_io,
+                writeln!(ctx.stdout, "entry already present: {entry}"),
+            );
         }
     } else {
         // The staging window: the symlink / strict-`0600` gates refuse
@@ -356,7 +363,7 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
                 // The rename is the source commit; a stage-directory
                 // that cannot be removed afterward is a warning.
                 if let Some(warning) = outcome.cleanup_warning {
-                    writeln!(ctx.stderr, "warning: {warning}")?;
+                    record_io(&mut deferred_io, writeln!(ctx.stderr, "warning: {warning}"));
                 }
             }
         }
@@ -365,10 +372,16 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
         for status in &statuses {
             match status {
                 AllowAddItemStatus::Added(entry) => {
-                    writeln!(ctx.stdout, "added: {entry} to {src_display}")?;
+                    record_io(
+                        &mut deferred_io,
+                        writeln!(ctx.stdout, "added: {entry} to {src_display}"),
+                    );
                 }
                 AllowAddItemStatus::AlreadyPresent(entry) => {
-                    writeln!(ctx.stdout, "entry already present: {entry}")?;
+                    record_io(
+                        &mut deferred_io,
+                        writeln!(ctx.stdout, "entry already present: {entry}"),
+                    );
                 }
             }
         }
@@ -376,15 +389,25 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
     // EGL-365-D8: the advice prints after the entry lines, before
     // the re-ensure, in both paths.
     for entry in dests {
-        lane_port_hint(profile.as_str(), entry, ctx.stderr)?;
+        record_io(
+            &mut deferred_io,
+            lane_port_hint(profile.as_str(), entry, ctx.stderr),
+        );
     }
-    re_ensuring(profile.as_str(), ctx.stderr)?;
-    ensure_profile(
+    record_io(&mut deferred_io, re_ensuring(profile.as_str(), ctx.stderr));
+    match ensure_profile(
         ctx, conf, false,
         // A proxy allow never forces the gateway restart — the warm
         // reload applies the broader allowlist (EGL-394).
         false, None,
-    )
+    ) {
+        Ok(ExitCode::Ok) => match deferred_io {
+            Some(err) => Err(err),
+            None => Ok(ExitCode::Ok),
+        },
+        Ok(code) => Ok(code),
+        Err(ensure_io) => Err(deferred_io.unwrap_or(ensure_io)),
+    }
 }
 
 /// The proxy `disallow` refusal for an unreadable source: the
@@ -541,13 +564,19 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
     // The rename is the source commit (`:10419`) — the EGL-389
     // disclosure window opens here.
     state.mark_source_committed();
+    // EGL-783: every post-mutation output write is deferred; the
+    // re-ensure must run and converge even when stdout/stderr closed.
+    let mut deferred_io: Option<io::Error> = None;
     if let Some(warning) = outcome.cleanup_warning {
         // EGL-402-D4: the S3 stage warning, neutral.
-        writeln!(ctx.stderr, "warning: {warning}")?;
+        record_io(&mut deferred_io, writeln!(ctx.stderr, "warning: {warning}"));
     }
-    lane_disclose_proxy(&src_display, ctx.stdout)?;
-    re_ensuring(profile.as_str(), ctx.stderr)?;
-    let code = ensure_profile(
+    record_io(
+        &mut deferred_io,
+        lane_disclose_proxy(&src_display, ctx.stdout),
+    );
+    record_io(&mut deferred_io, re_ensuring(profile.as_str(), ctx.stderr));
+    match ensure_profile(
         ctx,
         conf,
         false,
@@ -555,20 +584,43 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
         // force the apply's container-restart path.
         true,
         Some(DisallowLane::Proxy(&mut state)),
-    )?;
-    if code != ExitCode::Ok {
-        // The pre-image restore or the S-P disclosure already ran
-        // inside ensure_profile, consuming the lane.
-        return Ok(code);
+    ) {
+        Ok(ExitCode::Ok) => {
+            // EGL-389-D6: success only — clear the recovery context,
+            // drop the backup, then the `removed:` lines LAST.
+            state.mark_completed();
+            state.remove_backup_on_success();
+            for entry in dests {
+                record_io(
+                    &mut deferred_io,
+                    writeln!(ctx.stdout, "removed: {entry} from {src_display}"),
+                );
+            }
+            match deferred_io {
+                Some(err) => Err(err),
+                None => Ok(ExitCode::Ok),
+            }
+        }
+        Ok(code) => {
+            // The pre-image restore or the S-P disclosure already ran
+            // inside ensure_profile, consuming the lane.
+            Ok(code)
+        }
+        Err(ensure_io) => {
+            // EGL-774: ensure_profile only returns Err(io::Error)
+            // after convergence and verification. Run the same
+            // success cleanup (D2) and report the lost output.
+            state.mark_completed();
+            state.remove_backup_on_success();
+            for entry in dests {
+                record_io(
+                    &mut deferred_io,
+                    writeln!(ctx.stdout, "removed: {entry} from {src_display}"),
+                );
+            }
+            Err(deferred_io.unwrap_or(ensure_io))
+        }
     }
-    // EGL-389-D6: success only — clear the recovery context, drop
-    // the backup, then the `removed:` lines LAST.
-    state.mark_completed();
-    state.remove_backup_on_success();
-    for entry in dests {
-        writeln!(ctx.stdout, "removed: {entry} from {src_display}")?;
-    }
-    Ok(ExitCode::Ok)
 }
 
 // --- the direct lane (`egresslock:9853-9979`) -------------------------
@@ -604,6 +656,10 @@ fn direct_allow_mutation<B: RuntimeBackend>(
     // The frozen editor scans `<"$conf"` — an unreadable conf scans
     // empty and dies block-not-found inside.
     let bytes = fs::read(&conf_path).unwrap_or_default();
+    // EGL-783: every post-decision/post-mutation output write is
+    // deferred; the re-ensure must run and converge even when
+    // stdout/stderr closed.
+    let mut deferred_io: Option<io::Error> = None;
     match insert_direct_rule(
         &bytes,
         &conf_display,
@@ -612,7 +668,10 @@ fn direct_allow_mutation<B: RuntimeBackend>(
         &rule,
     ) {
         Ok(ConfInsertOutcome::AlreadyPresent) => {
-            writeln!(ctx.stdout, "entry already present: {host}:{port}")?;
+            record_io(
+                &mut deferred_io,
+                writeln!(ctx.stdout, "entry already present: {host}:{port}"),
+            );
         }
         Ok(ConfInsertOutcome::Inserted(new_bytes)) => {
             // EGL-539-D1: only a write that would actually happen
@@ -632,28 +691,41 @@ fn direct_allow_mutation<B: RuntimeBackend>(
             ) {
                 return die_line(ctx.stderr, format!("Error: {err}"));
             }
-            writeln!(
-                ctx.stdout,
-                "added: rule allow-host {host}:{port} to {conf_display}"
-            )?;
+            record_io(
+                &mut deferred_io,
+                writeln!(
+                    ctx.stdout,
+                    "added: rule allow-host {host}:{port} to {conf_display}"
+                ),
+            );
         }
         Err(err) => return die_line(ctx.stderr, format!("Error: {err}")),
     }
     // EGL-18-D2: the mutation-time hint, IPv4 only — a duplicate
     // still hints (the operator may have missed the recreate).
     if cfg_is_ipv4(host) {
-        writeln!(
-            ctx.stderr,
-            "note: IPv4 direct pins are included in proxy-env NO_PROXY; recreate running \
-             workloads to pick up the new env."
-        )?;
+        record_io(
+            &mut deferred_io,
+            writeln!(
+                ctx.stderr,
+                "note: IPv4 direct pins are included in proxy-env NO_PROXY; recreate running \
+                 workloads to pick up the new env."
+            ),
+        );
     }
-    re_ensuring(name, ctx.stderr)?;
+    record_io(&mut deferred_io, re_ensuring(name, ctx.stderr));
     let fresh_conf = match reparse_conf(&conf_path, confdir) {
         Ok(conf) => conf,
         Err(rendered) => return die_line(ctx.stderr, rendered),
     };
-    ensure_profile(ctx, &fresh_conf, false, false, None)
+    match ensure_profile(ctx, &fresh_conf, false, false, None) {
+        Ok(ExitCode::Ok) => match deferred_io {
+            Some(err) => Err(err),
+            None => Ok(ExitCode::Ok),
+        },
+        Ok(code) => Ok(code),
+        Err(ensure_io) => Err(deferred_io.unwrap_or(ensure_io)),
+    }
 }
 
 /// The conf mode a `--direct` write preserves (`chmod "$(stat -c %a
@@ -824,31 +896,44 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
                 );
             }
         };
-    if atomic_write(
+    match atomic_write(
         &AtomicWriteSpec {
             path: pending_path.clone(),
             dir_sync: true,
             mode: 0o600,
         },
         &record.to_bytes(),
-    )
-    .is_err()
-    {
-        return direct_lane_fail(
-            ctx,
-            &nft_bin,
-            profile,
-            &mut state,
-            pending_record_refusal(&pending_path, name, host, port),
-        );
+    ) {
+        Ok(()) => {
+            // Same-key writes union: the flush/confirmation scope below is
+            // the UNION, so this run severs earlier members too.
+            state.set_pin_ips(union_ips);
+            state.arm_pending_unwind(PendingRevocationUnwind {
+                path: pending_path.clone(),
+                token,
+            });
+        }
+        Err(err) => {
+            if matches!(&err, FsError::DirSync { .. }) {
+                // EGL-781: atomic_write only returns DirSync after the
+                // rename landed, so `.revoke-pending` already holds the
+                // new entry. Arm the state transition so the PreDelete
+                // rewind cleans it up instead of stranding the record.
+                state.set_pin_ips(union_ips);
+                state.arm_pending_unwind(PendingRevocationUnwind {
+                    path: pending_path.clone(),
+                    token,
+                });
+            }
+            return direct_lane_fail(
+                ctx,
+                &nft_bin,
+                profile,
+                &mut state,
+                pending_record_refusal(&pending_path, name, host, port),
+            );
+        }
     }
-    // Same-key writes union: the flush/confirmation scope below is
-    // the UNION, so this run severs earlier members too.
-    state.set_pin_ips(union_ips);
-    state.arm_pending_unwind(PendingRevocationUnwind {
-        path: pending_path.clone(),
-        token,
-    });
     // (6) The byte-preserving conf delete (EGL-397/EGL-476) with the
     //     complete preimage held for the S1 restore (EGL-305).
     let pre_bytes = match fs::read(&conf_path) {
@@ -874,6 +959,14 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
                 },
                 &new_bytes,
             ) {
+                if matches!(&err, FsError::DirSync { .. }) {
+                    // EGL-781: the conf delete rename landed before the
+                    // directory-fsync failure. Record the committed delete
+                    // so direct_lane_fail runs the S1 restore (or the
+                    // durability-uncertain / S2 disclosure) instead of
+                    // silently rewinding `.revoke-pending`.
+                    state.mark_conf_deleted(pre_bytes);
+                }
                 return direct_lane_fail(
                     ctx,
                     &nft_bin,
@@ -902,46 +995,87 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     }
     // (7) Disclose, then the re-ensure with the armed lane — its
     //     EGL-460 slots flush the revoked flows and confirm the kill.
-    lane_disclose_direct(&conf_display, ctx.stdout)?;
-    re_ensuring(name, ctx.stderr)?;
+    //     EGL-783: post-mutation output writes are deferred; the
+    //     re-ensure and unwind must run even when stdout/stderr closed.
+    let mut deferred_io: Option<io::Error> = None;
+    record_io(
+        &mut deferred_io,
+        lane_disclose_direct(&conf_display, ctx.stdout),
+    );
+    record_io(&mut deferred_io, re_ensuring(name, ctx.stderr));
     let fresh_conf = match reparse_conf(&conf_path, confdir) {
         Ok(conf) => conf,
         Err(rendered) => {
             return direct_lane_fail(ctx, &nft_bin, profile, &mut state, rendered);
         }
     };
-    let code = ensure_profile(
+    match ensure_profile(
         ctx,
         &fresh_conf,
         false,
         false,
         Some(DisallowLane::Host(&mut state)),
-    )?;
-    if code != ExitCode::Ok {
-        // The EXIT-trap replay (the S1 restore or the EGL-460
-        // ladder) already ran inside ensure_profile.
-        return Ok(code);
+    ) {
+        Ok(ExitCode::Ok) => {
+            // (8) EGL-460-D6: `removed:` stays gated on the
+            //     post-verification confirmation — no fallible work
+            //     between the successful ensure and the tail.
+            if !state.is_kill_proven() {
+                return direct_lane_fail(
+                    ctx,
+                    &nft_bin,
+                    profile,
+                    &mut state,
+                    "Error: internal: direct-lane revocation returned without the post-verification \
+                     confirmation (the kill is not proven)"
+                        .to_owned(),
+                );
+            }
+            state.mark_completed();
+            record_io(
+                &mut deferred_io,
+                writeln!(
+                    ctx.stdout,
+                    "removed: rule allow-host {host}:{port} from {conf_display}"
+                ),
+            );
+            match deferred_io {
+                Some(err) => Err(err),
+                None => Ok(ExitCode::Ok),
+            }
+        }
+        Ok(code) => {
+            // The EXIT-trap replay (the S1 restore or the EGL-460
+            // ladder) already ran inside ensure_profile.
+            Ok(code)
+        }
+        Err(ensure_io) => {
+            // EGL-774: ensure_profile only returns Err(io::Error)
+            // after convergence and verification. Keep the belt
+            // check, run the success tail, and report the lost
+            // output.
+            if !state.is_kill_proven() {
+                return direct_lane_fail(
+                    ctx,
+                    &nft_bin,
+                    profile,
+                    &mut state,
+                    "Error: internal: direct-lane revocation returned without the post-verification \
+                     confirmation (the kill is not proven)"
+                        .to_owned(),
+                );
+            }
+            state.mark_completed();
+            record_io(
+                &mut deferred_io,
+                writeln!(
+                    ctx.stdout,
+                    "removed: rule allow-host {host}:{port} from {conf_display}"
+                ),
+            );
+            Err(deferred_io.unwrap_or(ensure_io))
+        }
     }
-    // (8) EGL-460-D6: `removed:` stays gated on the
-    //     post-verification confirmation — no fallible work between
-    //     the successful ensure and the tail.
-    if !state.is_kill_proven() {
-        return direct_lane_fail(
-            ctx,
-            &nft_bin,
-            profile,
-            &mut state,
-            "Error: internal: direct-lane revocation returned without the post-verification \
-             confirmation (the kill is not proven)"
-                .to_owned(),
-        );
-    }
-    state.mark_completed();
-    writeln!(
-        ctx.stdout,
-        "removed: rule allow-host {host}:{port} from {conf_display}"
-    )?;
-    Ok(ExitCode::Ok)
 }
 
 /// A direct-lane failure before (or, on the unreachable belt, after)
@@ -958,7 +1092,9 @@ fn direct_lane_fail<B: RuntimeBackend>(
     state: &mut DisallowHostState,
     line: String,
 ) -> io::Result<ExitCode> {
-    writeln!(ctx.stderr, "{line}")?;
+    // EGL-783: best-effort stderr (EGL-774 parity) — a broken
+    // stderr must never skip the failure unwind.
+    let _ = writeln!(ctx.stderr, "{line}");
     let mut tracker = EnsureUnwindTracker::new();
     for unwind_line in tracker.run_failure_unwind(
         ctx.backend,
@@ -967,7 +1103,7 @@ fn direct_lane_fail<B: RuntimeBackend>(
         ctx.scope,
         Some(DisallowLane::Host(state)),
     ) {
-        writeln!(ctx.stderr, "{unwind_line}")?;
+        let _ = writeln!(ctx.stderr, "{unwind_line}");
     }
     Ok(ExitCode::FailClosed)
 }

@@ -53,7 +53,7 @@ use egl_model::pins::{
     unwind_pending_entry, PinKey, RevokePendingRecord, RevokePendingScan, RevokeUnwindToken,
 };
 use egl_model::policy::{DirectHost, ProfileName};
-use egl_sys::fs::{atomic_write, AtomicWriteSpec, HardLinkBackup};
+use egl_sys::fs::{atomic_write, AtomicWriteSpec, FsError, HardLinkBackup};
 use egl_sys::signal::SignalCleanup;
 
 use crate::backend::RuntimeBackend;
@@ -564,8 +564,9 @@ pub enum DisallowHostProgress {
     /// nothing (leg L6).
     PreDelete,
     /// The conf delete is committed but the ruleset is not replaced:
-    /// a failure restores the byte-exact preimage (S1) or names the
-    /// partial state (S2 + S2w).
+    /// a failure restores the byte-exact preimage (S1), discloses a
+    /// restored preimage with uncertain crash durability (retaining
+    /// `.revoke-pending`), or names the partial state (S2 + S2w).
     DeletedPreSwap {
         /// The complete pre-delete conf, byte-exact (the in-memory
         /// `CONF_DELETED_PREIMAGE_FILE`, R-EGL-397-5).
@@ -780,9 +781,10 @@ impl DisallowHostState {
 
     /// `disallow_host_failure_disclose` parity (`:2028-2102`) — the
     /// EGL-305 recovery, verbatim. Pre-delete: the silent rewind. The
-    /// pre-swap rungs: the S1 restore (plus the record rewind and
-    /// the anchor note) or the S2 pair. The post-swap rungs: the
-    /// `EGL-460-D6` ladder with the F5/F7 gateway fact, each rung
+    /// pre-swap rungs: the S1 restore (plus the record rewind and the
+    /// anchor note), the durability-uncertain restore (record
+    /// retained, EGL-781-D2), or the S2 pair. The post-swap rungs:
+    /// the `EGL-460-D6` ladder with the F5/F7 gateway fact, each rung
     /// claiming only what the run proved.
     fn disclose_failure(
         &mut self,
@@ -808,45 +810,91 @@ impl DisallowHostState {
                 self.unwind_pending_record();
             }
             DisallowHostProgress::DeletedPreSwap { preimage_bytes } => {
-                if restore_conf_preimage(&self.conf_path, &preimage_bytes) {
-                    lines.push(format!(
-                        "disallow --direct: nothing was revoked — the reinstall failed before \
-                         the policy was replaced and the rule was put back — state: rule \
-                         restored, ruleset not replaced (the rule is back in the config; the \
-                         revocation ended no connection) — next action: fix the underlying \
-                         failure, then retry: egresslock disallow {profile} {host}:{port} \
-                         --direct"
-                    ));
-                    // The rule is back, so the revocation did not
-                    // commit — restore the record's prior line (or
-                    // drop its entry); die-free.
-                    self.unwind_pending_record();
-                    if tracker.removed_contains(&anchor) {
+                let conf_display = self.conf_path.display();
+                match restore_conf_preimage(&self.conf_path, &preimage_bytes) {
+                    PreimageRestoreOutcome::Restored => {
                         lines.push(format!(
-                            "disallow --direct: note: the failed reinstall removed containers \
-                             it had started for profile '{profile}' — if the profile is not \
-                             running now, start it again {scope}egresslock ensure {profile}"
+                            "disallow --direct: nothing was revoked — the reinstall failed \
+                             before the policy was replaced and the rule was put back — \
+                             state: rule restored, ruleset not replaced (the rule is back in \
+                             the config; the revocation ended no connection) — next action: \
+                             fix the underlying failure, then retry: egresslock disallow \
+                             {profile} {host}:{port} --direct"
                         ));
+                        // The rule is back, so the revocation did not
+                        // commit — restore the record's prior line (or
+                        // drop its entry); die-free.
+                        self.unwind_pending_record();
+                        if tracker.removed_contains(&anchor) {
+                            lines.push(format!(
+                                "disallow --direct: note: the failed reinstall removed \
+                                 containers it had started for profile '{profile}' — if the \
+                                 profile is not running now, start it again {scope}egresslock \
+                                 ensure {profile}"
+                            ));
+                        }
                     }
-                } else {
-                    lines.push(format!(
-                        "disallow --direct: nothing was revoked — the reinstall failed before \
-                         the policy was replaced, and the rule could not be put back — state: \
-                         config line removed, ruleset not replaced (the revocation ended no \
-                         connection) — next action: fix the underlying failure, then put the \
-                         rule back and retry: egresslock allow {profile} {host}:{port} \
-                         --direct, then egresslock disallow {profile} {host}:{port} --direct"
-                    ));
-                    lines.push(format!(
-                        "disallow --direct: warning: a pending-revocation record is in place, \
-                         so a plain 'egresslock ensure {profile}' will finish the revocation \
-                         (it removes the rule from the firewall and ends the connections the \
-                         policy no longer allows). To abort instead, restore the rule first \
-                         (the allow command above)."
-                    ));
-                    // R-EGL-397-5 F4: the preimage has served its
-                    // purpose once the partial state is disclosed —
-                    // the in-memory copy is dropped with the state.
+                    PreimageRestoreOutcome::Failed => {
+                        lines.push(format!(
+                            "disallow --direct: nothing was revoked — the reinstall failed \
+                             before the policy was replaced, and the rule could not be put \
+                             back — state: config line removed, ruleset not replaced (the \
+                             revocation ended no connection) — next action: fix the underlying \
+                             failure, then put the rule back and retry: egresslock allow \
+                             {profile} {host}:{port} --direct, then egresslock disallow \
+                             {profile} {host}:{port} --direct"
+                        ));
+                        lines.push(format!(
+                            "disallow --direct: warning: a pending-revocation record is in \
+                             place, so a plain 'egresslock ensure {profile}' will finish the \
+                             revocation (it removes the rule from the firewall and ends the \
+                             connections the policy no longer allows). To abort instead, \
+                             restore the rule first (the allow command above)."
+                        ));
+                        // R-EGL-397-5 F4: the preimage has served its
+                        // purpose once the partial state is disclosed —
+                        // the in-memory copy is dropped with the state.
+                    }
+                    PreimageRestoreOutcome::DurabilityUncertain { errno } => {
+                        // EGL-781: the restore rename landed, but its
+                        // parent-directory fsync failed. Disclose the
+                        // true on-disk state and keep `.revoke-pending`
+                        // armed (fail-closed): a crash that drops the
+                        // unsynced restore is finished by the next
+                        // ensure, while a surviving rule is seen accepted
+                        // and cleared without dropping allowed flows.
+                        lines.push(format!(
+                            "disallow --direct: nothing was revoked — the reinstall failed \
+                             before the policy was replaced and the rule was put back in \
+                             {conf_display}, but the parent-directory fsync failed (error \
+                             {errno}), so the restore may not survive a crash — state: rule \
+                             restored (durability unconfirmed — directory fsync failed with \
+                             error {errno}), ruleset not replaced (the rule is back in the \
+                             config; the revocation ended no connection) — next action: \
+                             inspect {conf_display} before running ensure or retrying: fix \
+                             the underlying failure, then either retry: egresslock disallow \
+                             {profile} {host}:{port} --direct or clear the pending record: \
+                             egresslock ensure {profile}"
+                        ));
+                        lines.push(format!(
+                            "disallow --direct: warning: a pending-revocation record is still \
+                             in place, so a plain 'egresslock ensure {profile}' will finish \
+                             the revocation if a crash dropped the restored rule (it removes \
+                             the rule from the firewall and ends the connections the policy \
+                             no longer allows); if the restored rule survives, the ensure sees \
+                             it accepted and clears the record without dropping allowed \
+                             connections. To abort instead, restore the rule first: \
+                             egresslock allow {profile} {host}:{port} --direct"
+                        ));
+                        if tracker.removed_contains(&anchor) {
+                            lines.push(format!(
+                                "disallow --direct: note: the failed reinstall removed \
+                                 containers it had started for profile '{profile}' — if the \
+                                 profile is not running now, start it again {scope}egresslock \
+                                 ensure {profile}"
+                            ));
+                        }
+                    }
                 }
             }
             rung if rung.is_post_swap() => {
@@ -918,30 +966,50 @@ impl DisallowHostState {
     }
 }
 
+/// The three outcomes of the S1 preimage restore (EGL-781-D2):
+/// `Restored` (the rename landed and its directory fsync succeeded),
+/// `DurabilityUncertain` (the rename landed but the parent-directory
+/// fsync failed — the rule is back on disk, but a crash may revert it),
+/// or `Failed` (a pre-rename refusal: symlink/non-file/stat failure or
+/// another `FsError`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PreimageRestoreOutcome {
+    Restored,
+    DurabilityUncertain { errno: i32 },
+    Failed,
+}
+
 /// `conf_restore_allow_host` parity (`egresslock:10728-10747`) — the
 /// die-free S1 restore: never flatten a symlink (EGL-539-D1), never
 /// move into a non-file, and put back the byte-exact pre-delete conf
 /// with one same-directory atomic write that preserves the conf's
-/// existing mode. Best-effort: every failure is the caller's S2.
-fn restore_conf_preimage(conf: &Path, preimage_bytes: &[u8]) -> bool {
+/// existing mode. Best-effort: every pre-rename failure is the
+/// caller's S2, while a post-rename directory-fsync failure is the
+/// honest durability-uncertain arm (EGL-781-D2).
+fn restore_conf_preimage(conf: &Path, preimage_bytes: &[u8]) -> PreimageRestoreOutcome {
     let Ok(link_meta) = fs::symlink_metadata(conf) else {
-        return false;
+        return PreimageRestoreOutcome::Failed;
     };
     if link_meta.is_symlink() || !link_meta.is_file() {
-        return false;
+        return PreimageRestoreOutcome::Failed;
     }
     let mode = fs::metadata(conf)
         .map(|m| m.mode() & 0o777)
         .unwrap_or(0o600);
-    atomic_write(
+    match atomic_write(
         &AtomicWriteSpec {
             path: conf.to_path_buf(),
             dir_sync: true,
             mode,
         },
         preimage_bytes,
-    )
-    .is_ok()
+    ) {
+        Ok(()) => PreimageRestoreOutcome::Restored,
+        Err(FsError::DirSync { errno, .. }) => {
+            PreimageRestoreOutcome::DurabilityUncertain { errno }
+        }
+        Err(_) => PreimageRestoreOutcome::Failed,
+    }
 }
 
 // --- the proxy lane (EGL-389 / EGL-394 / EGL-395) -----------------------
@@ -1017,6 +1085,20 @@ impl DisallowProxyState {
         // unwind takes over), a signal must put the pre-image back and
         // name the restore. The handler cannot probe containers, so
         // the message uses the honest "could not be determined" state.
+        let Some(backup_path) = self.backup.as_ref().map(|b| b.path().to_path_buf()) else {
+            return;
+        };
+        let (ok, err) = self.signal_restore_messages(&backup_path);
+        self.restore_signal = SignalCleanup::disallow_restore(&backup_path, &self.src, &ok, &err);
+    }
+
+    /// The two pre-formatted signal-time disclosures for the source
+    /// commit window (EGL-701 D1 / EGL-782). The failure arm matches
+    /// the documented `ensure --replace-gateway` recovery contract:
+    /// plain `ensure` only reloads the running gateway, so established
+    /// proxied sessions to the revoked destinations may keep running
+    /// until they close.
+    fn signal_restore_messages(&self, backup_path: &Path) -> (String, String) {
         let ok = format!(
             "disallow: nothing was revoked — the reinstall failed before the new allowlist was \
              applied and the allowlist was put back — state: allowlist restored; gateway \
@@ -1025,21 +1107,20 @@ impl DisallowProxyState {
             profile = self.profile,
             entries = self.entries.join(" ")
         );
-        let backup_path = self.backup.as_ref().map(|b| b.path().to_path_buf());
-        if let Some(backup_path) = backup_path {
-            let err = format!(
-                "disallow: the reinstall was interrupted by a signal after the allowlist was \
-                 rewritten, and the allowlist could not be put back — state: the requested \
-                 entries are no longer in {src}; the previous file is kept at {backup} — next \
-                 action: inspect it, then either put the entries back and retry or apply the \
-                 current configuration egresslock ensure {profile}\n",
-                src = self.src_display,
-                backup = backup_path.display(),
-                profile = self.profile
-            );
-            self.restore_signal =
-                SignalCleanup::disallow_restore(&backup_path, &self.src, &ok, &err);
-        }
+        let err = format!(
+            "disallow: the reinstall was interrupted by a signal after the allowlist was \
+             rewritten, and the allowlist could not be put back — state: the requested \
+             entries are no longer in {src}; the previous file is kept at {backup} — next \
+             action: inspect it, then either put the entries back and retry, or apply the \
+             removal by replacing the gateway (this drops every proxied session on the \
+             profile): egresslock ensure --replace-gateway {profile}; a plain \"egresslock \
+             ensure {profile}\" only reloads the running gateway, so established proxied \
+             sessions to those destinations may keep running until they close\n",
+            src = self.src_display,
+            backup = backup_path.display(),
+            profile = self.profile
+        );
+        (ok, err)
     }
 
     /// Record how far the follow-up apply reached (`GW_APPLY_*`):
@@ -1418,7 +1499,7 @@ mod tests {
     use crate::backend::RuntimeError;
     use crate::mock::{MockBackend, MockOp, MockValue};
     use egl_model::pins::{union_pending_entry, PinKey};
-    use egl_sys::fs::HardLinkBackup;
+    use egl_sys::fs::{set_dirsync_fail_for_path, set_dirsync_fails, HardLinkBackup};
     use egl_sys::signal::MAX_SIGNAL_MESSAGE;
     use std::os::unix::fs::PermissionsExt;
     use std::str::FromStr;
@@ -1440,6 +1521,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    /// Clear the injected directory-sync failure hooks even when an
+    /// assertion panics, so `--test-threads=1` cannot leak one into the
+    /// next test on the same thread.
+    struct ClearInjectedFailures;
+
+    impl Drop for ClearInjectedFailures {
+        fn drop(&mut self) {
+            set_dirsync_fails(false);
+            set_dirsync_fail_for_path(None, 0, 0);
+        }
     }
 
     /// A cleanup harness with a scripted `ps` list answer.
@@ -1646,22 +1739,31 @@ mod tests {
         );
     }
 
-    /// EGL-707 F4 / EGL-751 P1: the pin line grows three bytes per
-    /// profile byte (`473 + 3*|profile|`), so 98 bytes is the longest
-    /// name whose line still fits the fixed signal slot exactly. Pin
-    /// that boundary: a later line edit that pushed it over would
-    /// silently start cutting the honesty tail for names that fit
-    /// today. Longer names are the pre-existing `encode_msg`
-    /// truncation the F4 row records (no profile-name cap is added).
+    /// EGL-707 F4 / EGL-751 P1 / EGL-782: the pin line grows three
+    /// bytes per profile byte (`473 + 3*|profile|`), so derive the
+    /// longest name whose line still fits the fixed signal slot after
+    /// EGL-782 raised `MSG_LEN` to 1024. Pin that boundary: a later
+    /// line edit that pushed it over would silently start cutting the
+    /// honesty tail for names that fit today. Longer names are the
+    /// pre-existing `encode_msg` truncation the F4 row records (no
+    /// profile-name cap is added).
     #[test]
     fn signal_lines_fit_the_longest_supported_profile_name() {
-        let name = "p".repeat(98);
+        let one = ProfileName::from_str("p").unwrap();
+        let fixed = pin_signal_line(&one, false).len() - 3;
+        let name_len = (MAX_SIGNAL_MESSAGE - fixed) / 3;
+        let name = "p".repeat(name_len);
         let maximal = ProfileName::from_str(&name).unwrap();
         let pin = pin_signal_line(&maximal, false);
         assert_eq!(
             pin.len(),
-            MAX_SIGNAL_MESSAGE,
-            "the longest fitting pin line fills the slot exactly"
+            fixed + 3 * name_len,
+            "the pin line grows three bytes per profile byte"
+        );
+        assert!(pin.len() <= MAX_SIGNAL_MESSAGE);
+        assert!(
+            pin.len() + 3 > MAX_SIGNAL_MESSAGE,
+            "this is the longest profile name whose pin line still fits"
         );
         assert!(
             pin.ends_with(&format!("next action: re-run egresslock ensure {name}\n")),
@@ -2168,6 +2270,90 @@ mod tests {
         assert!(pending_path.exists());
     }
 
+    /// EGL-781 R2: `FsError::DirSync` from the preimage restore is the
+    /// honest durability-uncertain arm, not S2: the restored rule is on
+    /// disk, the record stays armed (fail-closed), and the disclosure
+    /// names both outcomes without claiming "config line removed".
+    #[test]
+    fn deleted_pre_swap_restore_dirsync_failure_discloses_durability_uncertain() {
+        let dir = scratch_dir("s1-dirsync");
+        let conf = dir.join("egresslock.conf");
+        let preimage = b"rule allow-host example.com 443\n".to_vec();
+        fs::write(&conf, &preimage).unwrap();
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o640)).unwrap();
+        let pending_path = dir.join("main.revoke-pending");
+        let key = PinKey {
+            host: DirectHost::from_str("example.com").unwrap(),
+            port: Port::from_str("443").unwrap(),
+        };
+        let (record, _, token) = union_pending_entry(
+            None,
+            key.clone(),
+            &[egl_model::net::StrictIpv4::from_str("203.0.113.7").unwrap()],
+        )
+        .unwrap();
+        fs::write(&pending_path, record.to_bytes()).unwrap();
+        // The delete rewrote the conf; the failed reinstall triggers the
+        // restore, whose own rename lands but whose directory fsync fails.
+        fs::write(&conf, b"rule allow-host other.example 8443\n").unwrap();
+        let mut host = DisallowHostState::new(profile(), conf.clone(), key.host.clone(), key.port);
+        host.arm_pending_unwind(PendingRevocationUnwind {
+            path: pending_path.clone(),
+            token,
+        });
+        host.mark_conf_deleted(preimage.clone());
+        let mut tracker = EnsureUnwindTracker::new();
+        tracker
+            .removed_containers
+            .push("egresslock-anchor-main".to_owned());
+        let mut lines = Vec::new();
+        let _clear = ClearInjectedFailures;
+        set_dirsync_fail_for_path(Some(&conf), 0, 1);
+        host.disclose_failure(&tracker, &scope(), &mut lines);
+        let conf_display = conf.display();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            format!(
+                "disallow --direct: nothing was revoked — the reinstall failed before the \
+                 policy was replaced and the rule was put back in {conf_display}, but the \
+                 parent-directory fsync failed (error 13), so the restore may not survive a \
+                 crash — state: rule restored (durability unconfirmed — directory fsync failed \
+                 with error 13), ruleset not replaced (the rule is back in the config; the \
+                 revocation ended no connection) — next action: inspect {conf_display} before \
+                 running ensure or retrying: fix the underlying failure, then either retry: \
+                 egresslock disallow main example.com:443 --direct or clear the pending record: \
+                 egresslock ensure main"
+            )
+        );
+        assert_eq!(
+            lines[1],
+            concat!(
+                "disallow --direct: warning: a pending-revocation record is still in place, so ",
+                "a plain 'egresslock ensure main' will finish the revocation if a crash dropped ",
+                "the restored rule (it removes the rule from the firewall and ends the ",
+                "connections the policy no longer allows); if the restored rule survives, the ",
+                "ensure sees it accepted and clears the record without dropping allowed ",
+                "connections. To abort instead, restore the rule first: egresslock allow main ",
+                "example.com:443 --direct"
+            )
+            .to_owned()
+        );
+        assert_eq!(
+            lines[2],
+            concat!(
+                "disallow --direct: note: the failed reinstall removed containers it had ",
+                "started for profile 'main' — if the profile is not running now, start it ",
+                "again as the account: egresslock ensure main"
+            )
+            .to_owned()
+        );
+        // The restore rename landed on disk, and the pending record was
+        // NOT unwound (fail-closed).
+        assert_eq!(fs::read(&conf).unwrap(), preimage);
+        assert_eq!(fs::read(&pending_path).unwrap(), record.to_bytes());
+    }
+
     // --- DisallowHostState: EGL-460 post-swap rungs + F5/F7 --------------
 
     #[test]
@@ -2279,6 +2465,61 @@ mod tests {
     }
 
     // --- DisallowProxyState: restore branch -------------------------------
+
+    /// EGL-782 R3: the signal-time restore-failure guidance prescribes
+    /// the documented `ensure --replace-gateway` recovery with the
+    /// surviving-session warning, and the expanded text fits the
+    /// raised `MSG_LEN` slot with realistic 120+ char paths (no
+    /// silent `encode_msg` truncation).
+    #[test]
+    fn disallow_signal_restore_error_prescribes_replace_gateway_without_truncation() {
+        let dir = scratch_dir("signal-msg");
+        let pad_len = 120usize.saturating_sub(dir.as_os_str().len() + 1 + "main-allowlist".len());
+        let confdir = dir.join("p".repeat(pad_len));
+        fs::create_dir_all(&confdir).unwrap();
+        let src = confdir.join("main-allowlist");
+        fs::write(&src, b"example.test\nkeep.test\n").unwrap();
+        let src_display = src.display().to_string();
+        assert!(
+            src_display.len() >= 120,
+            "a realistic path length: {}",
+            src_display.len()
+        );
+        let backup = HardLinkBackup::freeze_next_to(&src).unwrap();
+        let backup_path = backup.path().to_path_buf();
+        let proxy =
+            DisallowProxyState::new(profile(), src, backup, vec!["example.test".to_owned()]);
+        let (ok, err) = proxy.signal_restore_messages(&backup_path);
+        assert!(
+            ok.len() <= MAX_SIGNAL_MESSAGE,
+            "the restore-success line fits the slot: {} > {}",
+            ok.len(),
+            MAX_SIGNAL_MESSAGE
+        );
+        assert!(
+            err.len() <= MAX_SIGNAL_MESSAGE,
+            "the restore-failure line with realistic paths must fit without truncation: {} > {}",
+            err.len(),
+            MAX_SIGNAL_MESSAGE
+        );
+        assert!(
+            err.contains("egresslock ensure --replace-gateway main"),
+            "the prescribed recovery replaces the gateway: {err}"
+        );
+        assert!(
+            err.contains("this drops every proxied session on the profile"),
+            "the session-disruption warning is present: {err}"
+        );
+        assert!(
+            err.contains(
+                "a plain \"egresslock ensure main\" only reloads the running gateway, so \
+                 established proxied sessions to those destinations may keep running until \
+                 they close"
+            ),
+            "the plain-ensure caveat is present: {err}"
+        );
+        assert!(err.ends_with('\n'), "one-line disclosure keeps its newline");
+    }
 
     #[test]
     fn proxy_uncommitted_and_completed_states_stay_silent() {

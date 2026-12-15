@@ -70,7 +70,10 @@ pub const MAX_SIGNAL_SLOTS: usize = 8;
 /// The fixed path length: `PATH_MAX` on Linux is 4096 including NUL.
 const PATH_LEN: usize = 4096;
 /// The fixed stderr-message length (pre-formatted at arm time).
-const MSG_LEN: usize = 768;
+/// EGL-782: 1024 bytes keeps the full `disallow` interrupted-recovery
+/// guidance (including two realistic paths and the
+/// `--replace-gateway` + surviving-session warning) untruncated.
+const MSG_LEN: usize = 1024;
 /// The longest message a disclosure slot can carry (`MSG_LEN` minus
 /// the NUL terminator): composed lines are pinned below this bound.
 pub const MAX_SIGNAL_MESSAGE: usize = MSG_LEN - 1;
@@ -895,6 +898,22 @@ mod tests {
             stdout.contains("1 passed; 0 failed"),
             "{context}: child reported no passing leg\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+
+    /// EGL-782 R3: the raised message slot holds a full
+    /// `MAX_SIGNAL_MESSAGE`-byte disclosure (including the
+    /// `--replace-gateway` guidance with realistic paths) without
+    /// `encode_msg` truncating it.
+    #[test]
+    fn msg_slot_holds_the_full_disallow_recovery_message_length() {
+        const { assert!(MAX_SIGNAL_MESSAGE >= 1023, "EGL-782: MSG_LEN is 1024 bytes") };
+        let text = "d".repeat(MAX_SIGNAL_MESSAGE);
+        let dst = [const { AtomicU8::new(0) }; MSG_LEN];
+        let len = AtomicUsize::new(0);
+        assert!(encode_msg(&dst, &len, &text));
+        assert_eq!(len.load(Ordering::Relaxed), text.len());
+        assert_eq!(dst[text.len() - 1].load(Ordering::Relaxed), b'd');
+        assert_eq!(dst[text.len()].load(Ordering::Relaxed), 0);
     }
 
     /// EGL-707 F5 / EGL-751 D1: the cap leg asserts on the

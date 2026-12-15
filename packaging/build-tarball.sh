@@ -166,7 +166,43 @@ _cargo_target_dir() {
     done
     printf '%s\n' "$dir"
 }
-_prebuilt_for() { # <arch> — print a prebuilt path when one is present
+# EGL-786: EGL-759 freshness predicate for packaging resolvers. In a
+# Rust source checkout a candidate engine ELF is accepted only when no
+# release-build input is newer than it; a failed `find` scan is never
+# treated as fresh (fail closed). Inputs are every entry under crates/
+# plus root Cargo.toml, Cargo.lock, .cargo/config.toml, and VERSION_BASE
+# (stamped into the packaged artifact by this producer).
+_bin_is_fresh() { # <bin>
+    local bin="$1" input scan_out scan_rc=0
+    [[ -f "$bin" ]] || return 1
+    for input in "$repo/Cargo.toml" "$repo/Cargo.lock" "$repo/.cargo/config.toml" "$repo/VERSION_BASE"; do
+        if [[ -e "$input" && "$input" -nt "$bin" ]]; then
+            return 1
+        fi
+    done
+    if [[ -d "$repo/crates" ]]; then
+        scan_out="$(find "$repo/crates" -newer "$bin" -print -quit 2>/dev/null)" || scan_rc=$?
+        if (( scan_rc != 0 )) || [[ -n "$scan_out" ]]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+_prebuilt_for() { # <arch> — print a fresh prebuilt path in a source checkout
+    local arch="$1" target cand
+    target="$(_rust_target_for "$arch")"
+    for cand in "$(_cargo_target_dir)/$target/release/egresslock" \
+                "$kit/bin/$arch/egresslock"; do
+        if [[ -f "$cand" ]] && _elf_arch_of "$cand" >/dev/null 2>&1; then
+            if [[ ! -f "$repo/Cargo.toml" ]] || _bin_is_fresh "$cand"; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+_present_prebuilt_for() { # <arch> — print the first present candidate (stale or not)
     local arch="$1" target cand
     target="$(_rust_target_for "$arch")"
     for cand in "$(_cargo_target_dir)/$target/release/egresslock" \
@@ -180,12 +216,18 @@ _prebuilt_for() { # <arch> — print a prebuilt path when one is present
 }
 _build_host_binary() { # <arch> — cargo build on the host only
     local arch="$1" target
+    local -a cargo_args
     target="$(_rust_target_for "$arch")"
     [[ "$arch" == "$host_arch" ]] || return 1
     [[ -f "$repo/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1 || return 1
+    cargo_args=(build --manifest-path "$repo/Cargo.toml" \
+        --release --locked --target "$target")
+    if [[ -f "$repo/.cargo/config.toml" ]] \
+       && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$repo/.cargo/config.toml"; then
+        cargo_args+=(--offline)
+    fi
     echo "build-tarball: building target/$target/release/egresslock" >&2
-    ( cd "$repo" && cargo build --manifest-path "$repo/Cargo.toml" \
-        --release --locked --target "$target" --offline ) || return 1
+    ( cd "$repo" && cargo "${cargo_args[@]}" ) || return 1
     printf '%s\n' "$(_cargo_target_dir)/$target/release/egresslock"
 }
 
@@ -237,29 +279,72 @@ unit_src="${EGRESSLOCK_UNIT_SRC:-$kit/systemd}"
 stage="$(mktemp -d "${TMPDIR:-/tmp}/egresslock-tarball.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
-# Stage the kit tree (same file set the repo carries) + the templates.
+# EGL-786: explicit allowlist payload manifest. Only declared kit files
+# are staged (never an exclusion sweep), so stray checkout files
+# (.rgignore, untracked scratch, private test trees) and unselected
+# bin/<other-arch>/ trees cannot ride into the tarball. Required files
+# must be regular files (no symlinks); a missing or wrong-shape payload
+# fails closed (rc 2) before any tarball is written.
+_manifest_fail() {
+    echo "build-tarball: FAIL - $*" >&2
+    exit 2
+}
+_stage_regular() { # <src> <rel> <mode>
+    local _src="$1" _rel="$2" _mode="$3" _dir
+    [[ -f "$_src" && ! -L "$_src" ]] \
+        || _manifest_fail "required payload file is missing or not a regular file: $_src"
+    _dir="$(dirname "$_rel")"
+    if [[ "$_dir" != "." ]]; then
+        install -d -m 0755 "$stage/egresslock/$_dir"
+    fi
+    install -m "$_mode" "$_src" "$stage/egresslock/$_rel"
+}
+_stage_tree_regular() { # <src-root> <rel-root> <mode> — all regular files
+    local _root="$1" _relroot="$2" _mode="$3" _f _rel _list="$stage/.manifest-files"
+    [[ -d "$_root" && ! -L "$_root" ]] \
+        || _manifest_fail "required payload directory is missing or not a real directory: $_root"
+    find "$_root" -type f -print0 > "$_list" \
+        || _manifest_fail "could not enumerate required payload directory: $_root"
+    while IFS= read -r -d '' _f; do
+        _rel="$_relroot/${_f#"$_root/"}"
+        _stage_regular "$_f" "$_rel" "$_mode"
+    done < "$_list"
+    rm -f "$_list"
+}
 mkdir -p "$stage/egresslock/systemd"
-(
-    cd "$kit"
-    # Copy everything at the kit root (the repo root since the EGL-1
-    # flatten) except the packaging build outputs, the Rust source tree
-    # (the tarball ships prebuilt bin/<arch>/ binaries instead — EGL-703
-    # D2), the root Bash entry points removed from HEAD in Chunk 1.8c
-    # (EGL-704; the symlinked applets replace them here) and the repo-only
-    # process files (git dir, CI workflows, AGENTS.md, .gitignore). The
-    # shipped tarball carries kit payload only plus bin/<arch>/egresslock.
-    # EGL-772-D5: a public build has no private directory to exclude, so
-    # the old private-path exclude is gone (EGL-483-D1 accepted the
-    # private-checkout consequence; the publisher's stage gate remains the
-    # never-shipped boundary).
-    tar -cf - --exclude=./packaging --exclude=./.git \
-        --exclude=./.forgejo \
-        --exclude=./target --exclude=./Cargo.toml --exclude=./Cargo.lock \
-        --exclude=./crates --exclude=./.cargo \
-        --exclude=./egresslock --exclude=./egresslock-setup \
-        --exclude=./egresslock-verify --exclude=./egresslock-start \
-        --exclude=./AGENTS.md --exclude=./.gitignore . | tar -xf - -C "$stage/egresslock"
-)
+for _f in README.md SECURITY.md LICENSE CHANGELOG.md VERSION_BASE lib-version.sh; do
+    _stage_regular "$kit/$_f" "$_f" 0644
+done
+_stage_regular "$kit/install-kit.sh" install-kit.sh 0755
+_stage_regular "$kit/uninstall-kit.sh" uninstall-kit.sh 0755
+for _f in gateway/Containerfile gateway/entrypoint.sh gateway/security-floor gateway/squid.conf \
+          apparmor/README.md apparmor/usr.bin.pasta.local \
+          examples/main.conf examples/main-allowlist \
+          examples/egl-base/Containerfile examples/egl-base/README.md examples/egl-base/security-floor; do
+    _stage_regular "$kit/$_f" "$_f" 0644
+done
+_stage_regular "$kit/examples/egl-base/build-egl-base" examples/egl-base/build-egl-base 0755
+[[ -f "$kit/examples/recipes/agent-container-example/Containerfile" \
+   && ! -L "$kit/examples/recipes/agent-container-example/Containerfile" ]] \
+    || _manifest_fail "required payload file is missing or not a regular file: $kit/examples/recipes/agent-container-example/Containerfile"
+_stage_tree_regular "$kit/examples/recipes" examples/recipes 0644
+if [[ ! -d "$kit/docs" || -L "$kit/docs" ]]; then
+    _manifest_fail "required payload directory is missing or not a real directory: $kit/docs"
+fi
+_docs_list="$stage/.manifest-docs"
+find "$kit/docs" -type f -name '*.md' \
+    ! -path "$kit/docs/tickets/*" \
+    ! -path "$kit/docs/BOARD.md" -print0 > "$_docs_list" \
+    || _manifest_fail "could not enumerate required payload directory: $kit/docs"
+_docs_count=0
+while IFS= read -r -d '' _f; do
+    _rel="docs/${_f#"$kit/docs/"}"
+    _stage_regular "$_f" "$_rel" 0644
+    _docs_count=$((_docs_count + 1))
+done < "$_docs_list"
+rm -f "$_docs_list"
+(( _docs_count > 0 )) || _manifest_fail "required payload directory has no .md files: $kit/docs"
+unset _f _rel _docs_count _docs_list
 # Stage the static engine(s) under bin/<arch>/ (EGL-703 D2). The .deb and
 # tarball producers share the same fail-closed static-ELF gate.
 for _arch in "${archs[@]}"; do
@@ -268,7 +353,22 @@ for _arch in "${archs[@]}"; do
     else
         _bin="$(_prebuilt_for "$_arch" || true)"
         if [[ -z "$_bin" ]]; then
-            _bin="$(_build_host_binary "$_arch" || true)"
+            _stale=""
+            if [[ -f "$repo/Cargo.toml" ]]; then
+                _stale="$(_present_prebuilt_for "$_arch" || true)"
+            fi
+            if [[ -n "$_stale" ]]; then
+                if [[ "$_arch" == "$host_arch" ]] && command -v cargo >/dev/null 2>&1; then
+                    echo "build-tarball: $_stale is older than the tree (a crates/, Cargo.toml, Cargo.lock, VERSION_BASE, or .cargo/config.toml input is newer) — rebuilding" >&2
+                    _bin="$(_build_host_binary "$_arch" || true)"
+                else
+                    echo "build-tarball: FAIL - stale egresslock binary for $_arch: $_stale is older than the tree (a crates/, Cargo.toml, Cargo.lock, VERSION_BASE, or .cargo/config.toml input is newer); refusing to package it" >&2
+                    echo "  rebuild target/$(_rust_target_for "$_arch")/release/egresslock where cargo is available, set EGRESSLOCK_BIN to the path of a freshly built ELF, or drop $_arch from EGRESSLOCK_TARBALL_ARCHS; nothing was written." >&2
+                    exit 2
+                fi
+            else
+                _bin="$(_build_host_binary "$_arch" || true)"
+            fi
         fi
     fi
     [[ -n "$_bin" ]] || {
@@ -279,7 +379,7 @@ for _arch in "${archs[@]}"; do
     install -d -m 0755 "$stage/egresslock/bin/$_arch"
     install -m 0755 "$_bin" "$stage/egresslock/bin/$_arch/egresslock"
 done
-unset _arch _bin
+unset _arch _bin _stale
 # EGL-550-D9: the private-material tripwires are retired. No private-
 # checkout tarball is distributed: this is a public tool, the published
 # tree carries none of those paths, and the publisher's source/stage

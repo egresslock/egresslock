@@ -593,10 +593,11 @@ pub fn set_stage_cleanup_fails(fail: bool) {
     STAGE_CLEANUP_FAILS.with(|flag| flag.set(fail));
 }
 
-/// Test-only: force the commit rename to fail with `EACCES`, so the
-/// `EGL-699` S25/S4 backup-kept disclosure is provable without a
-/// contrived filesystem race. Compiled only for `cfg(test)` or the
-/// `test-hooks` feature (never a release build).
+/// Test-only: force commit renames (staged allowlist and atomic
+/// writes) to fail with `EACCES`, so the `EGL-699` S25/S4
+/// backup-kept disclosure and the pre-rename refusal paths are
+/// provable without a contrived filesystem race. Compiled only for
+/// `cfg(test)` or the `test-hooks` feature (never a release build).
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn set_rename_fails(fail: bool) {
@@ -608,6 +609,8 @@ thread_local! {
     static RENAME_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DIRSYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIRSYNC_FAIL_TARGET: std::cell::RefCell<Option<(PathBuf, usize, usize)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Test-only: force the commit rename to succeed but the following
@@ -621,9 +624,54 @@ pub fn set_dirsync_fails(fail: bool) {
     DIRSYNC_FAILS.with(|flag| flag.set(fail));
 }
 
-/// Test-only: force the staged candidate `write_all` to fail with
-/// `EACCES`, so the `EGL-726` pre-commit refusal (`Unchanged` cleanup
-/// arm) is provable at the CLI without a contrived filesystem fault.
+/// Test-only targeted directory-sync failure: for atomic writes whose
+/// destination path equals `target`, skip the next `skip` parent-directory
+/// fsyncs and then fail the next `times` with `EACCES`. `None` (or
+/// `times == 0`) disables and clears the hook. Compiled only for
+/// `cfg(test)` or the `test-hooks` feature (never a release build), and
+/// reset by tests so thread-local state cannot leak.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_dirsync_fail_for_path(target: Option<&Path>, skip: usize, times: usize) {
+    DIRSYNC_FAIL_TARGET.with(|slot| {
+        *slot.borrow_mut() = match target {
+            Some(path) if times > 0 => Some((path.to_owned(), skip, times)),
+            _ => None,
+        };
+    });
+}
+
+/// Test-only: consume one targeted directory-sync failure when `target`
+/// matches the configured path and its skip budget is exhausted.
+#[cfg(any(test, feature = "test-hooks"))]
+fn take_targeted_dirsync_failure(target: &Path) -> bool {
+    DIRSYNC_FAIL_TARGET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let exhausted = {
+            let Some((path, skip, remaining)) = slot.as_mut() else {
+                return false;
+            };
+            if path.as_path() != target || *remaining == 0 {
+                return false;
+            }
+            if *skip > 0 {
+                *skip -= 1;
+                return false;
+            }
+            *remaining -= 1;
+            *remaining == 0
+        };
+        if exhausted {
+            *slot = None;
+        }
+        true
+    })
+}
+
+/// Test-only: force temp `write_all` (staged candidate and atomic
+/// writes) to fail with `EACCES`, so the `EGL-726` pre-commit refusal
+/// (`Unchanged` cleanup arm) and the atomic-write pre-rename refusal
+/// paths are provable at the CLI without a contrived filesystem fault.
 /// Compiled only for `cfg(test)` or the `test-hooks` feature (never a
 /// release build).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -766,6 +814,13 @@ pub fn atomic_write(spec: &AtomicWriteSpec, bytes: &[u8]) -> Result<(), FsError>
         .unwrap_or_else(|| "egl-file".to_owned());
     let (mut temp, mut file) = TempFileGuard::create(&parent, &stem, spec.mode)?;
     ignore_sigxfsz();
+    #[cfg(any(test, feature = "test-hooks"))]
+    if TEMP_WRITE_FAILS.with(std::cell::Cell::get) {
+        return Err(FsError::TempWrite {
+            path: temp.path().to_owned(),
+            errno: EACCES,
+        });
+    }
     file.write_all(bytes).map_err(|e| FsError::TempWrite {
         path: temp.path().to_owned(),
         errno: raw_errno(&e),
@@ -789,12 +844,26 @@ pub fn atomic_write(spec: &AtomicWriteSpec, bytes: &[u8]) -> Result<(), FsError>
         }
     }
     classify_target_for_replacement(&spec.path)?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    if RENAME_FAILS.with(std::cell::Cell::get) {
+        return Err(FsError::RenameFailed {
+            path: spec.path.clone(),
+            errno: EACCES,
+        });
+    }
     std::fs::rename(temp.path(), &spec.path).map_err(|e| FsError::RenameFailed {
         path: spec.path.clone(),
         errno: raw_errno(&e),
     })?;
     temp.disarm();
     if spec.dir_sync {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if take_targeted_dirsync_failure(&spec.path) {
+            return Err(FsError::DirSync {
+                path: parent,
+                errno: EACCES,
+            });
+        }
         sync_parent_dir(&parent)?;
     }
     Ok(())
@@ -3972,6 +4041,7 @@ mod tests {
             RENAME_FAILS.with(|flag| flag.set(false));
             DIRSYNC_FAILS.with(|flag| flag.set(false));
             TEMP_WRITE_FAILS.with(|flag| flag.set(false));
+            set_dirsync_fail_for_path(None, 0, 0);
             set_source_not_writable(false);
             set_source_uid_override(None);
         }

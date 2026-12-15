@@ -27985,10 +27985,10 @@ if [[ "$rc" == 1 && "$o" == *"state: firewall presence could not be read (holder
 else
     e391 fail "L18: running holder + failed chain read reports presence unreadable (rc=$rc, out: $o)"
 fi
-# R-EGL-391-3 F3: `anchor_running` stays boolean liveness for
-# ensure/verify. The disclosure-local observer above is the only
-# tri-state path; a failed container listing here must still read as
-# "not running", never the disclosure's `state unknown`.
+# R-EGL-391-3 F3: the disclosure-local observer above is the only
+# tri-state path; a failed container listing in verify is the EGL-620
+# named fail-closed refusal below (never the disclosure's `state
+# unknown` and never a false "anchor not running" claim).
 else
     skip "static-engine-bash-injection" "EGL-391 S3 holder-state legs arm through the pin mktemp shim, inert for the static engine"
 fi
@@ -27996,11 +27996,13 @@ fi
 reset391
 : > "$S391/l18-arm"
 o="$(run391p holder-ps-fail verify e391 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"verify: anchor egresslock-anchor-e391 not running"* \
+if [[ "$rc" == 1 \
+      && "$o" == *"Error: cannot list running Podman containers while checking anchor 'egresslock-anchor-e391':"* \
+      && "$o" != *"verify: anchor egresslock-anchor-e391 not running"* \
       && "$o" != *"holder container state unknown"* ]]; then
     e391 pass
 else
-    e391 fail "L18: anchor_running stays boolean for verify liveness (rc=$rc, out: $o)"
+    e391 fail "L18: verify fails closed on a failed container listing (EGL-620) (rc=$rc, out: $o)"
 fi
 
 # --- Control: the armed launcher and shims with non-matching names leave

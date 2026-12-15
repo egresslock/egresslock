@@ -345,30 +345,96 @@ _kit_cargo_target_dir() {
     printf '%s\n' "$dir"
 }
 
+# EGL-786: EGL-759 freshness predicate for the kit resolver. In a Rust
+# source checkout an auto-resolved engine ELF is accepted only when no
+# release-build input is newer than it; a failed `find` scan is never
+# treated as fresh (fail closed). Inputs are every entry under crates/
+# plus root Cargo.toml, Cargo.lock, .cargo/config.toml, and VERSION_BASE
+# (stamped into the installed kit by this installer).
+_kit_bin_is_fresh() { # <bin>
+    local bin="$1" input scan_out scan_rc=0
+    [[ -f "$bin" ]] || return 1
+    for input in "$repo/Cargo.toml" "$repo/Cargo.lock" "$repo/.cargo/config.toml" "$repo/VERSION_BASE"; do
+        if [[ -e "$input" && "$input" -nt "$bin" ]]; then
+            return 1
+        fi
+    done
+    if [[ -d "$repo/crates" ]]; then
+        scan_out="$(find "$repo/crates" -newer "$bin" -print -quit 2>/dev/null)" || scan_rc=$?
+        if (( scan_rc != 0 )) || [[ -n "$scan_out" ]]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # Resolution order (EGL-703 D2): EGRESSLOCK_BIN -> bin/<arch>/egresslock
 # (tarball) -> target/<triple>/release/egresslock (cargo-built when
 # absent and the toolchain is present) -> a kit-root egresslock that is
 # already an ELF. The frozen Bash egresslock is not an ELF and is never
-# deployed as the engine.
+# deployed as the engine. EGL-786: in a source checkout, a stale
+# auto-resolved ELF is rebuilt when cargo is available or refused (rc 1)
+# when it cannot be rebuilt; EGRESSLOCK_BIN and extracted tarballs (no
+# Cargo.toml) bypass the freshness check.
 kit_egl_bin="${EGRESSLOCK_BIN:-}"
 if [[ -z "$kit_egl_bin" ]]; then
     kit_cargo_target_dir="$(_kit_cargo_target_dir)"
-    if [[ -f "$src/bin/$kit_deb_arch/egresslock" ]]; then
-        kit_egl_bin="$src/bin/$kit_deb_arch/egresslock"
+    if [[ ! -f "$repo/Cargo.toml" ]]; then
+        if [[ -f "$src/bin/$kit_deb_arch/egresslock" ]]; then
+            kit_egl_bin="$src/bin/$kit_deb_arch/egresslock"
+        else
+            kit_egl_bin="$kit_cargo_target_dir/$kit_rust_target/release/egresslock"
+            if [[ ! -f "$kit_egl_bin" ]]; then
+                kit_egl_bin="$src/egresslock"
+            fi
+        fi
     else
-        kit_egl_bin="$kit_cargo_target_dir/$kit_rust_target/release/egresslock"
-        if [[ ! -f "$kit_egl_bin" && -f "$repo/Cargo.toml" ]] \
-           && command -v cargo >/dev/null 2>&1; then
+        _kit_target_bin="$kit_cargo_target_dir/$kit_rust_target/release/egresslock"
+        _kit_staged_bin="$src/bin/$kit_deb_arch/egresslock"
+        _kit_root_bin="$src/egresslock"
+        _kit_found=""
+        _kit_stale_bin=""
+        for _kit_cand in "$_kit_staged_bin" "$_kit_target_bin" "$_kit_root_bin"; do
+            [[ -f "$_kit_cand" ]] || continue
+            if _kit_bin_is_fresh "$_kit_cand"; then
+                _kit_found="$_kit_cand"
+                break
+            fi
+            [[ -n "$_kit_stale_bin" ]] || _kit_stale_bin="$_kit_cand"
+        done
+        _kit_cargo_args=(build --manifest-path "$repo/Cargo.toml" \
+            --release --locked --target "$kit_rust_target")
+        if [[ -f "$repo/.cargo/config.toml" ]] \
+           && grep -Eq '^[[:space:]]*offline[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$repo/.cargo/config.toml"; then
+            _kit_cargo_args+=(--offline)
+        fi
+        if [[ -n "$_kit_found" ]]; then
+            kit_egl_bin="$_kit_found"
+        elif [[ -n "$_kit_stale_bin" ]]; then
+            if command -v cargo >/dev/null 2>&1; then
+                echo "install-kit: $_kit_stale_bin is older than the tree (a crates/, Cargo.toml, Cargo.lock, VERSION_BASE, or .cargo/config.toml input is newer) — rebuilding" >&2
+                if ! ( cd "$repo" && cargo "${_kit_cargo_args[@]}" ); then
+                    echo "install-kit: FAIL - cargo build failed for $kit_rust_target" >&2
+                    exit 1
+                fi
+                kit_egl_bin="$_kit_target_bin"
+            else
+                echo "install-kit: FAIL - stale egresslock binary for $kit_deb_arch: $_kit_stale_bin is older than the tree (a crates/, Cargo.toml, Cargo.lock, VERSION_BASE, or .cargo/config.toml input is newer) and cargo is unavailable to rebuild it" >&2
+                echo "  rebuild target/$kit_rust_target/release/egresslock where cargo is available, or set EGRESSLOCK_BIN to the path of a freshly built ELF; nothing was written." >&2
+                exit 1
+            fi
+        elif command -v cargo >/dev/null 2>&1; then
             echo "install-kit: building $kit_cargo_target_dir/$kit_rust_target/release/egresslock" >&2
-            if ! ( cd "$repo" && cargo build --manifest-path "$repo/Cargo.toml" \
-                    --release --locked --target "$kit_rust_target" --offline ); then
+            if ! ( cd "$repo" && cargo "${_kit_cargo_args[@]}" ); then
                 echo "install-kit: FAIL - cargo build failed for $kit_rust_target" >&2
                 exit 1
             fi
+            kit_egl_bin="$_kit_target_bin"
+        else
+            kit_egl_bin="$_kit_root_bin"
         fi
-        if [[ ! -f "$kit_egl_bin" ]]; then
-            kit_egl_bin="$src/egresslock"
-        fi
+        unset _kit_target_bin _kit_staged_bin _kit_root_bin _kit_found \
+            _kit_stale_bin _kit_cand _kit_cargo_args
     fi
 fi
 # R-EGL-703-2 F3: the override is verified from the caller's cwd, but the

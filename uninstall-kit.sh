@@ -16,7 +16,10 @@
 #      VERSION) and this prefix's PATH wrappers, then daemon-reloads.
 #      The host-wide instanced verify unit templates are removed only
 #      when --prefix is the kit being removed or is absent; a foreign
-#      non-kit --prefix keeps them and names them.
+#      non-kit --prefix keeps them and names them. If --prefix is not a
+#      kit and the verify service points at another live installation,
+#      the run refuses (rc 1) before stopping any timer or removing any
+#      template and names the live prefix to use instead.
 #
 # What it deliberately does NOT touch (account-owned):
 #   - ~/.config/egresslock/ (conf, allowlist) — operator
@@ -51,6 +54,14 @@
 #   EGRESSLOCK_UNIT_DIR=<dir>         remove unit templates here in test mode
 #                                (default: /etc/systemd/system; requires
 #                                EGRESSLOCK_KIT_ALLOW_NON_ROOT=1)
+#   EGRESSLOCK_DEB_UNIT_DIR=<dir>     .deb verify template dir for the
+#                                live-installation guard in test mode
+#                                (default: /usr/lib/systemd/system;
+#                                requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1)
+#   EGRESSLOCK_DEB_LIBDIR=<dir>       .deb engine dir for the
+#                                live-installation guard in test mode
+#                                (default: /usr/lib/egresslock; requires
+#                                EGRESSLOCK_KIT_ALLOW_NON_ROOT=1)
 #   EGRESSLOCK_ACCOUNT_HOME=<dir>     account home override in test mode
 #                                (requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1;
 #                                honored as root in test mode too)
@@ -74,13 +85,22 @@
 #   - the host-global instanced verify unit templates are removed only
 #     when --prefix is the kit being removed or is absent; a foreign
 #     non-kit prefix keeps them (they are not prefix-scoped)
+#   - when --prefix is not a real kit and the host verify service
+#     (egresslock-verify@.service, under /etc/systemd/system or the .deb's
+#     /usr/lib/systemd/system) points at another live installation,
+#     the run refuses (exit 1) before stopping any timer or removing any
+#     template, and names the live prefix (or the apt/dpkg removal
+#     command for a .deb installation at /usr/lib/egresslock); an
+#     unreadable verify service template also refuses (exit 1) before
+#     Section 1, naming the path (chmod 644 and re-run)
 #   - account data (conf, allowlist) is preserved by default;
 #     only --purge-account-data removes it
 #   - Podman state (anchors/gateways/networks/images) is never touched;
 #     run `egresslock teardown all --yes` and then `egresslock teardown
 #     --orphans` as the account, while the engine still exists
 #
-# Exit codes: 0 ok, 1 preflight failure (non-root, unknown account),
+# Exit codes: 0 ok, 1 preflight/refusal failure (non-root, unknown
+#   account, mistyped --prefix against a live installation),
 #   2 usage/environment error.
 
 set -euo pipefail
@@ -243,11 +263,18 @@ if [[ -e "$prefix_probe" || -L "$prefix_probe" ]]; then
         exit 1
     fi
 fi
+# EGL-785-D3: the summary and the changed-prefix refusal report template
+# removal from the branch that actually ran, not from the hoisted class.
+templates_removed=0
 # EGL-555-D2: one cause line for a prefix that no longer matches the probe.
 _kit_prefix_refuse_changed() {
     printf -v q_prefix '%q' "$prefix"
     echo "uninstall-kit: refusing: --prefix changed while the kit checked it: $q_prefix" >&2
-    echo "  no kit files were removed from it; the instanced timer templates are already removed. Name the real kit prefix and re-run." >&2
+    if (( templates_removed )); then
+        echo "  no kit files were removed from it; the instanced timer templates are already removed. Name the real kit prefix and re-run." >&2
+    else
+        echo "  no kit files were removed from it; the instanced timer templates were kept. Name the real kit prefix and re-run." >&2
+    fi
     exit 1
 }
 
@@ -266,6 +293,123 @@ if [[ -d "$prefix_probe" \
     prefix_kind=kit
 elif [[ -e "$prefix_probe" || -L "$prefix_probe" ]]; then
     prefix_kind=foreign
+fi
+
+# EGL-434-D1/D3: the unit dir is a test-only hook. Without the flag an
+# inherited value is ignored and the production default is used, exactly
+# as if the variable were unset. Resolved above Section 1 (EGL-785-D2,
+# also EGL-535-D2): the live-installation guard, the stop sweep, and
+# template removal all read this one resolved dir.
+unit_dest="/etc/systemd/system"
+if kit_test_mode; then
+    if [[ -n "${EGRESSLOCK_UNIT_DIR:-}" ]]; then unit_dest="$EGRESSLOCK_UNIT_DIR"; fi
+else
+    egl491_warn_ignored_hook EGRESSLOCK_UNIT_DIR "${EGRESSLOCK_UNIT_DIR:-}"
+fi
+
+# EGL-785-R4/F1: the .deb ships its verify templates under
+# /usr/lib/systemd/system and its engine under /usr/lib/egresslock. A
+# .deb-only host has no /etc template, so the live-installation guard
+# must also consult the deb unit dir and libdir; systemd load precedence
+# is /etc/systemd/system over /usr/lib/systemd/system. Both are test-only
+# hooks gated like EGRESSLOCK_UNIT_DIR. An existing unit-dir fixture is
+# hermetic unless the deb unit-dir hook is set explicitly, so a host
+# .deb cannot steer a kit test.
+deb_unit_dest="/usr/lib/systemd/system"
+deb_unit_guard=1
+if kit_test_mode; then
+    if [[ -n "${EGRESSLOCK_DEB_UNIT_DIR:-}" ]]; then
+        deb_unit_dest="$EGRESSLOCK_DEB_UNIT_DIR"
+    elif [[ -n "${EGRESSLOCK_UNIT_DIR:-}" ]]; then
+        deb_unit_guard=0
+    fi
+else
+    egl491_warn_ignored_hook EGRESSLOCK_DEB_UNIT_DIR "${EGRESSLOCK_DEB_UNIT_DIR:-}"
+fi
+deb_libdir="/usr/lib/egresslock"
+if kit_test_mode; then
+    if [[ -n "${EGRESSLOCK_DEB_LIBDIR:-}" ]]; then deb_libdir="$EGRESSLOCK_DEB_LIBDIR"; fi
+else
+    egl491_warn_ignored_hook EGRESSLOCK_DEB_LIBDIR "${EGRESSLOCK_DEB_LIBDIR:-}"
+fi
+
+# EGL-785-D1: when --prefix is not a real kit, a mistyped prefix must not
+# stop every account's verify timer or remove the host-wide templates
+# while egresslock-verify@.service still points at another valid live
+# installation. Refuse before Section 1 touches systemd or Section 2
+# removes any file. EGL-785-R4/F1: consult the .deb unit dir alongside
+# /etc so a .deb-only host is protected too.
+if [[ "$prefix_kind" != kit ]]; then
+    _guard_svcs=()
+    if [[ -f "$unit_dest/egresslock-verify@.service" ]]; then
+        _guard_svcs+=("$unit_dest/egresslock-verify@.service")
+    fi
+    if (( deb_unit_guard )) \
+       && [[ "$deb_unit_dest/egresslock-verify@.service" != "$unit_dest/egresslock-verify@.service" ]] \
+       && [[ -f "$deb_unit_dest/egresslock-verify@.service" ]]; then
+        _guard_svcs+=("$deb_unit_dest/egresslock-verify@.service")
+    fi
+    _prefix_cmp="$prefix"
+    while [[ "$_prefix_cmp" == */ && "$_prefix_cmp" != "/" ]]; do
+        _prefix_cmp="${_prefix_cmp%/}"
+    done
+    for _svc_file in "${_guard_svcs[@]:-}"; do
+        [[ -n "$_svc_file" ]] || continue
+        if [[ ! -r "$_svc_file" ]]; then
+            printf -v q_unit '%q' "$_svc_file"
+            echo "uninstall-kit: refusing: cannot read the host verify service template $q_unit, so the live-installation guard cannot run" >&2
+            echo "  nothing was stopped, disabled, or removed. Make it readable (chmod 644) and re-run." >&2
+            exit 1
+        fi
+        _svc_exec=""
+        while IFS= read -r _svc_line || [[ -n "$_svc_line" ]]; do
+            case "$_svc_line" in
+                ExecStart=*)
+                    _svc_val="${_svc_line#ExecStart=}"
+                    # strip leading whitespace, an optional systemd `-`, then
+                    # whitespace again; take the executable token
+                    _svc_val="${_svc_val#"${_svc_val%%[![:space:]]*}"}"
+                    _svc_val="${_svc_val#-}"
+                    _svc_val="${_svc_val#"${_svc_val%%[![:space:]]*}"}"
+                    _svc_exec="${_svc_val%%[[:space:]]*}"
+                    break
+                    ;;
+            esac
+        done < "$_svc_file"
+        _svc_prefix=""
+        if [[ "$_svc_exec" == */egresslock-verify ]]; then
+            _svc_prefix="${_svc_exec%/egresslock-verify}"
+        fi
+        while [[ "$_svc_prefix" == */ && "$_svc_prefix" != "/" ]]; do
+            _svc_prefix="${_svc_prefix%/}"
+        done
+        _svc_live=0
+        if [[ "$_svc_prefix" == "$deb_libdir" \
+              && -x "$deb_libdir/egresslock" \
+              && -f "$deb_libdir/VERSION" ]]; then
+            _svc_live=1
+        elif [[ -n "$_svc_prefix" && "$_svc_prefix" == /* \
+                && -d "$_svc_prefix" \
+                && -f "$_svc_prefix/egresslock" && -x "$_svc_prefix/egresslock" \
+                && -f "$_svc_prefix/egresslock-verify" \
+                && -f "$_svc_prefix/VERSION" \
+                && -f "$_svc_prefix/gateway/Containerfile" ]]; then
+            _svc_live=1
+        fi
+        if (( _svc_live )) && [[ "$_svc_prefix" != "$_prefix_cmp" ]]; then
+            printf -v q_prefix '%q' "$prefix"
+            printf -v q_svc_prefix '%q' "$_svc_prefix"
+            echo "uninstall-kit: refusing: --prefix $q_prefix is not a real kit prefix, and the host verify service points at a live installation at $q_svc_prefix" >&2
+            echo "  nothing was stopped, disabled, or removed." >&2
+            if [[ "$_svc_prefix" == "$deb_libdir" ]]; then
+                echo "  To remove that .deb installation, re-run: sudo apt remove egresslock (or: sudo dpkg -r egresslock)" >&2
+            else
+                echo "  To remove that kit, re-run: uninstall-kit.sh --prefix $q_svc_prefix" >&2
+            fi
+            exit 1
+        fi
+    done
+    unset _guard_svcs _svc_file _svc_exec _svc_line _svc_val _svc_prefix _prefix_cmp _svc_live
 fi
 
 # 1. Stop/disable the per-account timers (D2: conservative, explicit).
@@ -301,16 +445,8 @@ done
 # R-017-1 F4: an installed-but-unnamed account would otherwise keep a
 # stale wants-symlink pointing at the removed template — disable every
 # enabled instance of the timer, not just the named ones.
-# EGL-434-D1/D3: the unit dir is a test-only hook. Without the flag an
-# inherited value is ignored and the production default is used, exactly
-# as if the variable were unset. Resolved here, above the sweep
-# (EGL-535-D2): the sweep's path sources read the same resolved dir.
-unit_dest="/etc/systemd/system"
-if kit_test_mode; then
-    if [[ -n "${EGRESSLOCK_UNIT_DIR:-}" ]]; then unit_dest="$EGRESSLOCK_UNIT_DIR"; fi
-else
-    egl491_warn_ignored_hook EGRESSLOCK_UNIT_DIR "${EGRESSLOCK_UNIT_DIR:-}"
-fi
+# unit_dest was resolved above, before the live-installation guard and
+# the stop sweep (EGL-434/EGL-535/EGL-785).
 # EGL-535-D1: every name any source yields passes this one attempt path —
 # shape filter, bare-template skip, attempted-set de-dup, then the
 # existing `_stop_disable`. The filters are load-bearing: a mock (or an
@@ -404,6 +540,7 @@ if [[ "$prefix_kind" != foreign ]]; then
         echo "uninstall-kit: removed dangling timer enablement: $_want"
     done
     unset _want
+    templates_removed=1
 fi
 # R-017-1 F5 / EGL-89-D1: only remove a directory that IS a kit prefix —
 # an absolute, charset-clean path (checked above) carrying all four
@@ -416,8 +553,12 @@ fi
 # (relative names, never `rm -rf "$prefix"`, never a trailing `/`), and
 # the emptied name is then rmdir'd from the parent: a substituted link
 # fails ENOTDIR and a repopulated directory ENOTEMPTY, both fail closed.
+# EGL-785-D3: only a prefix classified `kit` above may enter the anchored
+# removal, so a `foreign` path that gains markers mid-run cannot be
+# deleted while the templates were kept (EGL-745 F1).
 prefix_removed=0
-if [[ -d "$prefix_probe" \
+if [[ "$prefix_kind" == kit \
+      && -d "$prefix_probe" \
       && -f "$prefix_probe/egresslock" && -x "$prefix_probe/egresslock" \
       && -f "$prefix_probe/egresslock-verify" \
       && -f "$prefix_probe/VERSION" \
@@ -501,11 +642,11 @@ done
 # Together with the stop outcome above it drives the closing timer clause
 # (D5, EGL-463-D2): `timers stopped` requires every stop attempt and this
 # reload to be confirmed. The captured text is not echoed.
-# EGL-745-D3: the foreign path keeps the templates, so there is nothing to
-# reload; skip the call and its EGL-121 warning, and treat the reload as
-# satisfied for the summary.
+# EGL-745-D3 / EGL-785-D3: the foreign path keeps the templates
+# (`templates_removed == 0`), so there is nothing to reload; skip the call
+# and its EGL-121 warning, and treat the reload as satisfied for the summary.
 _reload_confirmed=1
-if [[ "$prefix_kind" != foreign ]]; then
+if (( templates_removed )); then
     _reload_rc=0
     _reload_out="$(systemctl daemon-reload 2>&1)" || _reload_rc=$?
     _reload_confirmed=0
@@ -557,12 +698,17 @@ if (( timer_stop_confirmed && _reload_confirmed )); then
 else
     _timer_clause="timer stop not confirmed"
 fi
-if (( prefix_removed )); then
-    echo "uninstall-kit: kit removed from $prefix; instanced templates removed; $_timer_clause"
-elif [[ "$prefix_kind" == foreign ]]; then
-    echo "uninstall-kit: done — $prefix left in place (see warning above); instanced templates kept; $_timer_clause"
-elif [[ -e "$prefix" ]]; then
-    echo "uninstall-kit: done — $prefix left in place (see warning above); instanced templates removed; $_timer_clause"
+if (( templates_removed )); then
+    _templates_clause="instanced templates removed"
 else
-    echo "uninstall-kit: done — no kit at $prefix; instanced templates removed; $_timer_clause"
+    _templates_clause="instanced templates kept"
+fi
+if (( prefix_removed )); then
+    echo "uninstall-kit: kit removed from $prefix; $_templates_clause; $_timer_clause"
+elif [[ "$prefix_kind" == foreign ]]; then
+    echo "uninstall-kit: done — $prefix left in place (see warning above); $_templates_clause; $_timer_clause"
+elif [[ -e "$prefix" ]]; then
+    echo "uninstall-kit: done — $prefix left in place (see warning above); $_templates_clause; $_timer_clause"
+else
+    echo "uninstall-kit: done — no kit at $prefix; $_templates_clause; $_timer_clause"
 fi

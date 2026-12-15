@@ -1079,6 +1079,251 @@ e89_out="$(e89run "$u17/no-kit-egl745")"; e89_rc=$?
 grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
     && a17 pass || a17 fail "absent prefix still reloads the units"
 
+# 8. EGL-785: a mistyped --prefix (nonexistent or non-kit) refuses rc 1
+#    BEFORE Section 1 when the verify service points at another live
+#    installation: zero systemctl calls, both templates kept, live kit
+#    untouched, refusal names the live prefix and next action.
+mkdir -p "$u17/livekit/gateway"
+cp "$OPT/egresslock" "$u17/livekit/" 2>/dev/null \
+    || { : > "$u17/livekit/egresslock"; chmod +x "$u17/livekit/egresslock"; }
+: > "$u17/livekit/egresslock-verify"
+: > "$u17/livekit/VERSION"
+: > "$u17/livekit/gateway/Containerfile"
+printf 'ExecStart=%s/egresslock-verify\n' "$u17/livekit" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e89run "$u17/egreslock")"; e785_rc=$?
+[[ "$e785_rc" == 1 && ! -e "$u17/egreslock" \
+    && ! -s "$STATE/systemctl.log" \
+    && -f "$u17/units/egresslock-verify@.service" \
+    && -f "$u17/units/egresslock-verify@.timer" \
+    && -f "$u17/livekit/egresslock" && -f "$u17/livekit/egresslock-verify" \
+    && -f "$u17/livekit/VERSION" && -f "$u17/livekit/gateway/Containerfile" \
+    && "$e785_out" == *"uninstall-kit: refusing: --prefix $u17/egreslock is not a real kit prefix, and the host verify service points at a live installation at $u17/livekit"* \
+    && "$e785_out" == *"nothing was stopped, disabled, or removed."* \
+    && "$e785_out" == *"To remove that kit, re-run: uninstall-kit.sh --prefix $u17/livekit"* ]] \
+    && a17 pass || a17 fail "absent mistyped prefix against live kit refuses before systemctl (rc=$e785_rc, out: $e785_out)"
+mkdir -p "$u17/victim-typo"
+printf 'ExecStart=%s/egresslock-verify\n' "$u17/livekit" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e89run "$u17/victim-typo")"; e785_rc=$?
+[[ "$e785_rc" == 1 && -d "$u17/victim-typo" \
+    && ! -s "$STATE/systemctl.log" \
+    && -f "$u17/units/egresslock-verify@.service" \
+    && -f "$u17/units/egresslock-verify@.timer" \
+    && -f "$u17/livekit/egresslock" \
+    && "$e785_out" == *"uninstall-kit: refusing: --prefix $u17/victim-typo is not a real kit prefix, and the host verify service points at a live installation at $u17/livekit"* \
+    && "$e785_out" == *"nothing was stopped, disabled, or removed."* ]] \
+    && a17 pass || a17 fail "foreign mistyped prefix against live kit refuses before systemctl (rc=$e785_rc, out: $e785_out)"
+# An optional systemd `-` / whitespace prefix on ExecStart is parsed too.
+printf 'ExecStart= - %s/egresslock-verify\n' "$u17/livekit" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e89run "$u17/egreslock")"; e785_rc=$?
+[[ "$e785_rc" == 1 && ! -s "$STATE/systemctl.log" \
+    && -f "$u17/units/egresslock-verify@.service" \
+    && -f "$u17/units/egresslock-verify@.timer" \
+    && "$e785_out" == *"points at a live installation at $u17/livekit"* ]] \
+    && a17 pass || a17 fail "ExecStart leading '-'/whitespace still refuses (rc=$e785_rc, out: $e785_out)"
+# R-EGL-785-3: an unreadable verify service template fails closed: rc 1
+# before Section 1 (zero systemctl calls, both templates kept, live kit
+# untouched), naming the unreadable path and the fix.
+printf 'ExecStart=%s/egresslock-verify\n' "$u17/livekit" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+chmod 000 "$u17/units/egresslock-verify@.service"
+: > "$STATE/systemctl.log"
+e785_out="$(e89run "$u17/egreslock")"; e785_rc=$?
+chmod 644 "$u17/units/egresslock-verify@.service"
+[[ "$e785_rc" == 1 && ! -e "$u17/egreslock" \
+    && ! -s "$STATE/systemctl.log" \
+    && -f "$u17/units/egresslock-verify@.service" \
+    && -f "$u17/units/egresslock-verify@.timer" \
+    && -f "$u17/livekit/egresslock" && -f "$u17/livekit/egresslock-verify" \
+    && -f "$u17/livekit/VERSION" && -f "$u17/livekit/gateway/Containerfile" \
+    && "$e785_out" == *"uninstall-kit: refusing: cannot read the host verify service template $u17/units/egresslock-verify@.service, so the live-installation guard cannot run"* \
+    && "$e785_out" == *"nothing was stopped, disabled, or removed. Make it readable (chmod 644) and re-run."* ]] \
+    && a17 pass || a17 fail "unreadable verify service against mistyped prefix refuses before systemctl (rc=$e785_rc, out: $e785_out)"
+
+# 9. EGL-785: genuine stale-template cleanup still works when ExecStart
+#    points at a deleted/absent kit (or at the absent --prefix itself):
+#    rc 0, templates removed, timer stopped, daemon-reload ran.
+printf 'ExecStart=%s/deleted-kit/egresslock-verify\n' "$u17" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e89run "$u17/no-kit-stale")"; e785_rc=$?
+[[ "$e785_rc" == 0 \
+    && ! -e "$u17/units/egresslock-verify@.service" \
+    && ! -e "$u17/units/egresslock-verify@.timer" \
+    && "$e785_out" == *"uninstall-kit: done — no kit at $u17/no-kit-stale; instanced templates removed; timers stopped"* ]] \
+    && a17 pass || a17 fail "stale ExecStart to deleted kit still removes templates (rc=$e785_rc, out: $e785_out)"
+grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
+    && a17 pass || a17 fail "stale deleted-kit cleanup reloads the units"
+grep -q "disable --now egresslock-verify@root.timer" "$STATE/systemctl.log" \
+    && a17 pass || a17 fail "stale deleted-kit cleanup stops the named timer"
+printf 'ExecStart=%s/egresslock-verify\n' "$u17/no-kit-self" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e89run "$u17/no-kit-self")"; e785_rc=$?
+[[ "$e785_rc" == 0 \
+    && ! -e "$u17/units/egresslock-verify@.service" \
+    && ! -e "$u17/units/egresslock-verify@.timer" \
+    && "$e785_out" == *"uninstall-kit: done — no kit at $u17/no-kit-self; instanced templates removed; timers stopped"* ]] \
+    && a17 pass || a17 fail "stale ExecStart pointing at absent --prefix still removes templates (rc=$e785_rc, out: $e785_out)"
+
+# 10. EGL-785: a real kit whose prefix matches ExecStart uninstalls normally
+#     (rc 0, kit + templates removed), including a trailing '/' on --prefix.
+for e785_case in plain slash; do
+    e785_kit="$u17/kitmatch-$e785_case"
+    mkdir -p "$e785_kit/gateway"
+    cp "$OPT/egresslock" "$e785_kit/" 2>/dev/null \
+        || { : > "$e785_kit/egresslock"; chmod +x "$e785_kit/egresslock"; }
+    : > "$e785_kit/egresslock-verify"
+    : > "$e785_kit/VERSION"
+    : > "$e785_kit/gateway/Containerfile"
+    printf 'ExecStart=%s/egresslock-verify\n' "$e785_kit" \
+        > "$u17/units/egresslock-verify@.service"
+    : > "$u17/units/egresslock-verify@.timer"
+    : > "$STATE/systemctl.log"
+    e785_arg="$e785_kit"
+    [[ "$e785_case" == slash ]] && e785_arg="$e785_kit/"
+    e785_out="$(e89run "$e785_arg")"; e785_rc=$?
+    [[ "$e785_rc" == 0 && ! -e "$e785_kit" \
+        && ! -e "$u17/units/egresslock-verify@.service" \
+        && ! -e "$u17/units/egresslock-verify@.timer" \
+        && "$e785_out" == *"uninstall-kit: kit removed from $e785_arg; instanced templates removed; timers stopped"* \
+        && "$e785_out" != *"refusing:"* ]] \
+        && a17 pass || a17 fail "matching live kit ($e785_case prefix) uninstalls normally (rc=$e785_rc, out: $e785_out)"
+    grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
+        && a17 pass || a17 fail "matching live kit ($e785_case prefix) reloads units"
+done
+
+# 11. EGL-785/EGL-745 F1: a foreign path that gains kit markers mid-run is
+#     still NOT removed while the templates stay kept (hoisted class and
+#     authoritative fence agree).
+e785_race="$u17/race-foreign"; mkdir -p "$e785_race" "$u17/race-shim"
+: > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+cat > "$u17/race-shim/systemctl" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == "disable" && ! -e "$e785_race/egresslock" ]]; then
+    mkdir -p "$e785_race/gateway"
+    : > "$e785_race/egresslock"; chmod +x "$e785_race/egresslock"
+    : > "$e785_race/egresslock-verify"
+    : > "$e785_race/VERSION"
+    : > "$e785_race/gateway/Containerfile"
+fi
+exec "$TESTROOT/bin/systemctl" "\$@"
+EOF
+chmod +x "$u17/race-shim/systemctl"
+: > "$STATE/systemctl.log"
+e785_out="$(PATH="$u17/race-shim:$PATH" e89run "$e785_race")"; e785_rc=$?
+[[ "$e785_rc" == 0 \
+    && -d "$e785_race" && -f "$e785_race/egresslock" \
+    && -f "$e785_race/gateway/Containerfile" \
+    && -f "$u17/units/egresslock-verify@.service" \
+    && -f "$u17/units/egresslock-verify@.timer" \
+    && "$e785_out" == *"left in place (see warning above); instanced templates kept; timers stopped"* \
+    && "$e785_out" != *"kit removed from"* ]] \
+    && a17 pass || a17 fail "foreign mid-run kit acquisition not removed; templates kept (rc=$e785_rc, out: $e785_out)"
+grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
+    && a17 fail "foreign mid-run race must skip daemon-reload" || a17 pass
+
+# 12. EGL-785-R4/F1: the live-installation guard also consults the .deb
+#     unit dir (/usr/lib/systemd/system) and libdir (/usr/lib/egresslock).
+#     A .deb-only host has no /etc template, so a mistyped prefix must
+#     still refuse before Section 1 (zero systemctl calls, deb templates
+#     and libdir untouched, apt/dpkg next action).
+mkdir -p "$u17/debunits" "$u17/deblib"
+cp "$OPT/egresslock" "$u17/deblib/" 2>/dev/null \
+    || { : > "$u17/deblib/egresslock"; chmod +x "$u17/deblib/egresslock"; }
+: > "$u17/deblib/VERSION"
+printf 'ExecStart=%s/egresslock-verify\n' "$u17/deblib" \
+    > "$u17/debunits/egresslock-verify@.service"
+: > "$u17/debunits/egresslock-verify@.timer"
+e785_debrun() {
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$u17/units" \
+        EGRESSLOCK_DEB_UNIT_DIR="$u17/debunits" \
+        EGRESSLOCK_DEB_LIBDIR="$u17/deblib" \
+        EGRESSLOCK_ACCOUNT_HOME="$u17/home/runner" \
+        EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
+        "$UKIT" --prefix "$1" --account root 2>&1
+}
+# .deb-only: no /etc templates at all.
+rm -f "$u17/units/egresslock-verify@.service" "$u17/units/egresslock-verify@.timer"
+mkdir -p "$u17/victim-typo"
+for e785_debcase in absent foreign; do
+    if [[ "$e785_debcase" == absent ]]; then
+        e785_debprefix="$u17/egreslock"
+    else
+        e785_debprefix="$u17/victim-typo"
+    fi
+    : > "$STATE/systemctl.log"
+    e785_out="$(e785_debrun "$e785_debprefix")"; e785_rc=$?
+    [[ "$e785_rc" == 1 && ! -s "$STATE/systemctl.log" \
+        && -f "$u17/debunits/egresslock-verify@.service" \
+        && -f "$u17/debunits/egresslock-verify@.timer" \
+        && -f "$u17/deblib/egresslock" && -f "$u17/deblib/VERSION" \
+        && ! -e "$u17/units/egresslock-verify@.service" \
+        && ! -e "$u17/units/egresslock-verify@.timer" \
+        && "$e785_out" == *"uninstall-kit: refusing: --prefix $e785_debprefix is not a real kit prefix, and the host verify service points at a live installation at $u17/deblib"* \
+        && "$e785_out" == *"nothing was stopped, disabled, or removed."* \
+        && "$e785_out" == *"To remove that .deb installation, re-run: sudo apt remove egresslock (or: sudo dpkg -r egresslock)"* ]] \
+        && a17 pass || a17 fail ".deb-only host refuses $e785_debcase mistyped prefix before systemctl (rc=$e785_rc, out: $e785_out)"
+done
+# Unreadable .deb template fails closed too, naming its path.
+chmod 000 "$u17/debunits/egresslock-verify@.service"
+: > "$STATE/systemctl.log"
+e785_out="$(e785_debrun "$u17/egreslock")"; e785_rc=$?
+chmod 644 "$u17/debunits/egresslock-verify@.service"
+[[ "$e785_rc" == 1 && ! -s "$STATE/systemctl.log" \
+    && -f "$u17/debunits/egresslock-verify@.service" \
+    && -f "$u17/debunits/egresslock-verify@.timer" \
+    && "$e785_out" == *"uninstall-kit: refusing: cannot read the host verify service template $u17/debunits/egresslock-verify@.service, so the live-installation guard cannot run"* \
+    && "$e785_out" == *"nothing was stopped, disabled, or removed. Make it readable (chmod 644) and re-run."* ]] \
+    && a17 pass || a17 fail "unreadable .deb verify template against mistyped prefix refuses before systemctl (rc=$e785_rc, out: $e785_out)"
+# A non-live .deb template (deleted target) does not over-refuse: stale
+# /etc cleanup still runs, while the package-owned deb template stays.
+printf 'ExecStart=%s/deleted-deb/egresslock-verify\n' "$u17" \
+    > "$u17/debunits/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e785_debrun "$u17/no-kit-deb-stale")"; e785_rc=$?
+[[ "$e785_rc" == 0 \
+    && ! -e "$u17/units/egresslock-verify@.service" \
+    && ! -e "$u17/units/egresslock-verify@.timer" \
+    && -f "$u17/debunits/egresslock-verify@.service" \
+    && -f "$u17/debunits/egresslock-verify@.timer" \
+    && "$e785_out" == *"uninstall-kit: done — no kit at $u17/no-kit-deb-stale; instanced templates removed; timers stopped"* \
+    && "$e785_out" != *"refusing:"* ]] \
+    && a17 pass || a17 fail "stale .deb ExecStart target still cleans /etc templates without refusal (rc=$e785_rc, out: $e785_out)"
+grep -q '^systemctl daemon-reload$' "$STATE/systemctl.log" \
+    && a17 pass || a17 fail "stale .deb cleanup reloads the units"
+# Both dirs: a stale /etc template must not hide a live .deb template.
+printf 'ExecStart=%s/egresslock-verify\n' "$u17/deblib" \
+    > "$u17/debunits/egresslock-verify@.service"
+printf 'ExecStart=%s/deleted-kit/egresslock-verify\n' "$u17" \
+    > "$u17/units/egresslock-verify@.service"
+: > "$u17/units/egresslock-verify@.timer"
+: > "$STATE/systemctl.log"
+e785_out="$(e785_debrun "$u17/egreslock")"; e785_rc=$?
+[[ "$e785_rc" == 1 && ! -s "$STATE/systemctl.log" \
+    && -f "$u17/units/egresslock-verify@.service" \
+    && -f "$u17/units/egresslock-verify@.timer" \
+    && -f "$u17/debunits/egresslock-verify@.service" \
+    && -f "$u17/debunits/egresslock-verify@.timer" \
+    && "$e785_out" == *"points at a live installation at $u17/deblib"* \
+    && "$e785_out" == *"To remove that .deb installation, re-run: sudo apt remove egresslock (or: sudo dpkg -r egresslock)"* ]] \
+    && a17 pass || a17 fail "live .deb template refuses even when a stale /etc template shadows it (rc=$e785_rc, out: $e785_out)"
+
 # EGL-382: the account-home hook is test-only. Fake root (id -u -> 0)
 # plus a getent passwd stub: without the flag the passwd-resolved home is
 # used and the hook home is untouched; with the flag the hook wins.
@@ -5032,17 +5277,6 @@ grep -q '^Package: egresslock$' "$p22/stage/DEBIAN/control" \
 grep -q '^Depends:.*\bbash\b' "$p22/stage/DEBIAN/control" \
     && a22 fail "control: Depends still carries bash (EGL-703 D1)" \
     || a22 pass
-# R-EGL-703-2 F1: the tier-0 Multi-arch deb step must normalize dpkg-deb's
-# space-separated Depends field before its comma-adjacency checks; the raw
-# field can only ever match the first token, so a correct package read as
-# missing netavark/nftables/conntrack.
-if [[ -f "$TREE_ROOT/.forgejo/workflows/ci.yml" ]]; then
-    grep -qF 'depends="$(dpkg-deb -f "$pkg" Depends | tr -d' \
-        "$TREE_ROOT/.forgejo/workflows/ci.yml" \
-        && a22 pass || a22 fail "ci.yml multi-arch deb step normalizes Depends before the token checks (F1)"
-else
-    skip "ci-workflow absent" "F1 tier-0 Depends-normalization pin — .forgejo/workflows/ci.yml is not on this tree"
-fi
 # EGL-703 D1/R1 negative gates: a non-ELF file, a dynamically linked
 # ELF, and a wrong-arch ELF are all refused rc 2 and produce no
 # artifact. EGL-704: use a plain shell fixture rather than the retired
@@ -10924,6 +11158,8 @@ mount --bind "$d/default-sbin" /usr/local/sbin
 export PATH="$d/bin:$E491_TESTBIN:$PATH"
 exec env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
     EGRESSLOCK_UNIT_DIR="$d/hook-units" \
+    EGRESSLOCK_DEB_UNIT_DIR="$d/hook-debunits" \
+    EGRESSLOCK_DEB_LIBDIR="$d/hook-deblib" \
     EGRESSLOCK_PATH_BINDIR="$d/hook-bin" \
     EGRESSLOCK_PATH_SBINDIR="$d/hook-sbin" \
     EGRESSLOCK_ACCOUNT_HOME="$d/decoyhome" \
@@ -10933,7 +11169,7 @@ chmod +x "$e491u/run.sh"
 if command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
     e491uout="$(E491_TESTBIN="$TESTROOT/bin" unshare -rm bash "$e491u/run.sh" "$e491u" "$UKIT" 2>&1)"; e491urc=$?
     e491_ok=1
-    for e491_v in UNIT_DIR PATH_BINDIR PATH_SBINDIR ACCOUNT_HOME; do
+    for e491_v in UNIT_DIR DEB_UNIT_DIR DEB_LIBDIR PATH_BINDIR PATH_SBINDIR ACCOUNT_HOME; do
         e491_named_warning "$e491uout" "uninstall-kit: WARNING - " "EGRESSLOCK_$e491_v" || e491_ok=0
         [[ "$(e491_count "$e491uout" "EGRESSLOCK_$e491_v")" == 1 ]] || e491_ok=0
     done
@@ -10951,6 +11187,8 @@ if command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
         && ! -e "$e491u/accthome/.config/egresslock" \
         && -e "$e491u/decoyhome/.config/egresslock/e491-keep" \
         && "$e491uout" != *"$e491u/hook-units"* \
+        && "$e491uout" != *"$e491u/hook-debunits"* \
+        && "$e491uout" != *"$e491u/hook-deblib"* \
         && "$e491uout" != *"$e491u/hook-bin"* \
         && "$e491uout" != *"$e491u/hook-sbin"* \
         && "$e491uout" != *"$e491u/decoyhome"* \
@@ -11503,6 +11741,436 @@ fi
 rm -rf "$e759root"
 section_end egl759
 
+# --- EGL-786: stale checkout ELFs + explicit tarball manifest ------------
+# Both shipped resolvers must refuse a stale checkout engine ELF when it
+# cannot be rebuilt (or rebuild it when cargo is available), and the
+# tarball producer must stage only its explicit allowlist payload (never
+# stray checkout files or unselected bin/<arch>/ trees).
+section_begin egl786 "EGL-786 stale checkout ELF freshness + tarball manifest"
+e786() { assert "$@"; }
+e786root="$(mktemp -d /var/tmp/egl786.XXXXXX)"
+case "$(uname -m)" in
+    x86_64|amd64)  e786_triple="x86_64-unknown-linux-musl";  e786_arch="amd64"; e786_other="arm64"; e786_other_machine=183; e786_other_triple="aarch64-unknown-linux-musl" ;;
+    aarch64|arm64) e786_triple="aarch64-unknown-linux-musl"; e786_arch="arm64"; e786_other="amd64"; e786_other_machine=62;  e786_other_triple="x86_64-unknown-linux-musl" ;;
+    *)             e786_triple=""; e786_arch=""; e786_other=""; e786_other_machine=""; e786_other_triple="" ;;
+esac
+if [[ "$HAVE_BUILD_TARBALL" != 1 || -z "$e786_triple" \
+      || -z "${EGRESSLOCK_BIN:-}" || ! -f "$EGRESSLOCK_BIN" ]]; then
+    skip "$PKG_SKIP_TAG" "EGL-786 stale checkout ELF/manifest pins — packaging/build-tarball.sh, a supported host arch, or an ELF engine is absent"
+else
+    e786_fakebin="$e786root/fakebin"
+    mkdir -p "$e786_fakebin"
+    cat > "$e786_fakebin/cargo" <<'EOF'
+#!/usr/bin/env bash
+# Fake cargo: log the call, then stage the rebuilt engine where cargo would.
+set -euo pipefail
+printf '%s\n' "$*" >> "${E786_CARGO_LOG:?E786_CARGO_LOG}"
+target=""; prev=""
+for arg in "$@"; do
+    [[ "$prev" == "--target" ]] && target="$arg"
+    prev="$arg"
+done
+[[ -n "$target" ]]
+dir="${CARGO_TARGET_DIR:-$PWD/target}"
+mkdir -p "$dir/$target/release"
+cp "${E786_BUILD_PAYLOAD:?E786_BUILD_PAYLOAD}" "$dir/$target/release/egresslock"
+chmod 0755 "$dir/$target/release/egresslock"
+EOF
+    chmod 0755 "$e786_fakebin/cargo"
+    e786_nocargo=""
+    e786_rest="$PATH"
+    while [[ -n "$e786_rest" ]]; do
+        if [[ "$e786_rest" == *:* ]]; then
+            e786_dir="${e786_rest%%:*}"
+            e786_rest="${e786_rest#*:}"
+        else
+            e786_dir="$e786_rest"
+            e786_rest=""
+        fi
+        [[ -n "$e786_dir" && ! -x "$e786_dir/cargo" ]] || continue
+        e786_nocargo+="${e786_nocargo:+:}$e786_dir"
+    done
+    e786_mktree() { # <dir>: source checkout copy (kit payload + Rust inputs)
+        local d="$1"
+        mkdir -p "$d/packaging"
+        cp -a "$TREE_ROOT/Cargo.toml" "$TREE_ROOT/Cargo.lock" \
+            "$TREE_ROOT/VERSION_BASE" "$TREE_ROOT/lib-version.sh" \
+            "$TREE_ROOT/README.md" "$TREE_ROOT/SECURITY.md" \
+            "$TREE_ROOT/LICENSE" "$TREE_ROOT/CHANGELOG.md" \
+            "$TREE_ROOT/install-kit.sh" "$TREE_ROOT/uninstall-kit.sh" \
+            "$TREE_ROOT/gateway" "$TREE_ROOT/apparmor" \
+            "$TREE_ROOT/examples" "$TREE_ROOT/docs" \
+            "$TREE_ROOT/systemd" "$TREE_ROOT/crates" "$d/"
+        cp -a "$TREE_ROOT/packaging/build-tarball.sh" "$d/packaging/"
+        if [[ -d "$TREE_ROOT/.cargo" ]]; then
+            cp -a "$TREE_ROOT/.cargo" "$d/"
+        fi
+        mkdir -p "$d/crates/egl-cli/src"
+        printf 'fn main() {}\n' > "$d/crates/egl-cli/src/main.rs"
+    }
+    e786_plant_stale() { # <tree>: stale target ELF (older than crates/Cargo)
+        local bin="$1/target/$e786_triple/release/egresslock"
+        mkdir -p "$(dirname "$bin")"
+        cp "$EGRESSLOCK_BIN" "$bin"
+        chmod 0755 "$bin"
+        touch -d '2020-01-01 00:00:00' "$bin"
+        touch "$1/crates/egl-cli/src/main.rs"
+    }
+    e786_plant_fresh() { # <tree>: fresh target ELF (newer than all inputs)
+        local bin="$1/target/$e786_triple/release/egresslock"
+        mkdir -p "$(dirname "$bin")"
+        cp "$EGRESSLOCK_BIN" "$bin"
+        chmod 0755 "$bin"
+        touch -d '2030-01-01 00:00:00' "$bin"
+    }
+    e786_hooks() { # <root> — test-mode kit destinations
+        mkdir -p "$1/units" "$1/wbin" "$1/wsbin"
+    }
+    e786_mk_other_elf() { # <path>: minimal static 64-bit ELF with e_machine
+        local f="$1" m="$2"
+        printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000' > "$f"
+        printf '\000\000' >> "$f"
+        printf "\\$(printf '%03o' "$(( m & 255 ))")\\$(printf '%03o' "$(( m >> 8 ))")" >> "$f"
+        printf '\000\000\000\000\000\000\000\000\000\000\000\000' >> "$f"
+        printf '\100\000\000\000\000\000\000\000' >> "$f"
+        printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000' >> "$f"
+        printf '\070\000\001\000' >> "$f"
+        printf '\000\000\000\000\000\000' >> "$f"
+        printf '\001\000\000\000' >> "$f"
+        head -c 52 /dev/zero >> "$f"
+        chmod 0755 "$f"
+    }
+
+    # R1a — build-tarball: stale target ELF + no cargo refuses rc 2.
+    e786_t="$e786root/bt-nocargo"; e786_mktree "$e786_t"; e786_plant_stale "$e786_t"
+    e786_out="$e786root/bt-nocargo.tgz"
+    e786_log="$e786root/bt-nocargo.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 2 && ! -e "$e786_out" ]] || e786_ok=0
+    [[ "$e786_o" == *"$e786_t/target/$e786_triple/release/egresslock"* ]] || e786_ok=0
+    [[ "$e786_o" == *"older than the tree"* && "$e786_o" == *"EGRESSLOCK_BIN to the path of a freshly built ELF"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 build-tarball refuses stale ELF rc 2 when cargo is absent (rc=$e786_rc, out: $e786_o)"
+
+    # R1b — build-tarball: stale target ELF + cargo rebuilds and packages it.
+    e786_t="$e786root/bt-cargo"; e786_mktree "$e786_t"; e786_plant_stale "$e786_t"
+    e786_out="$e786root/bt-cargo.tgz"
+    e786_log="$e786root/bt-cargo.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_fakebin:$PATH" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        E786_CARGO_LOG="$e786_log" E786_BUILD_PAYLOAD="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -f "$e786_out" ]] || e786_ok=0
+    [[ "$(grep -c . "$e786_log")" == 1 ]] || e786_ok=0
+    [[ "$e786_o" == *"older than the tree"* && "$e786_o" == *"rebuilding"* ]] || e786_ok=0
+    tar -tzf "$e786_out" | grep -qx "egresslock/bin/$e786_arch/egresslock" || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 build-tarball rebuilds a stale ELF with cargo and packages it (rc=$e786_rc, out: $e786_o)"
+
+    # R1c — build-tarball: fresh target ELF succeeds without invoking cargo.
+    e786_t="$e786root/bt-fresh"; e786_mktree "$e786_t"; e786_plant_fresh "$e786_t"
+    e786_out="$e786root/bt-fresh.tgz"
+    e786_log="$e786root/bt-fresh.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_fakebin:$PATH" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        E786_CARGO_LOG="$e786_log" E786_BUILD_PAYLOAD="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -f "$e786_out" ]] || e786_ok=0
+    [[ ! -s "$e786_log" ]] || e786_ok=0
+    [[ "$e786_o" != *"older than the tree"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 build-tarball accepts a fresh ELF without invoking cargo (rc=$e786_rc, out: $e786_o)"
+
+    # R1d — install-kit: stale target ELF + no cargo refuses rc 1, no write.
+    e786_t="$e786root/ik-nocargo"; e786_mktree "$e786_t"; e786_plant_stale "$e786_t"
+    e786_hooks "$e786root/ik-nocargo-h"
+    e786_pfx="$e786root/ik-nocargo-prefix"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$e786root/ik-nocargo-h/units" \
+        EGRESSLOCK_PATH_BINDIR="$e786root/ik-nocargo-h/wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$e786root/ik-nocargo-h/wsbin" \
+        bash "$e786_t/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 1 && ! -e "$e786_pfx" ]] || e786_ok=0
+    [[ "$e786_o" == *"$e786_t/target/$e786_triple/release/egresslock"* ]] || e786_ok=0
+    [[ "$e786_o" == *"older than the tree"* && "$e786_o" == *"cargo is unavailable"* \
+       && "$e786_o" == *"EGRESSLOCK_BIN to the path of a freshly built ELF"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 install-kit refuses stale ELF rc 1 when cargo is absent (rc=$e786_rc, out: $e786_o)"
+
+    # R1e — install-kit: stale target ELF + cargo rebuilds and deploys it.
+    e786_t="$e786root/ik-cargo"; e786_mktree "$e786_t"; e786_plant_stale "$e786_t"
+    e786_hooks "$e786root/ik-cargo-h"
+    e786_pfx="$e786root/ik-cargo-prefix"
+    e786_log="$e786root/ik-cargo.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_fakebin:$PATH" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        E786_CARGO_LOG="$e786_log" E786_BUILD_PAYLOAD="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$e786root/ik-cargo-h/units" \
+        EGRESSLOCK_PATH_BINDIR="$e786root/ik-cargo-h/wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$e786root/ik-cargo-h/wsbin" \
+        bash "$e786_t/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -x "$e786_pfx/egresslock" ]] || e786_ok=0
+    [[ "$(grep -c . "$e786_log")" == 1 ]] || e786_ok=0
+    [[ "$e786_o" == *"older than the tree"* && "$e786_o" == *"rebuilding"* ]] || e786_ok=0
+    [[ "$(head -c4 "$e786_pfx/egresslock" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == 7f454c46 ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 install-kit rebuilds a stale ELF with cargo and deploys it (rc=$e786_rc, out: $e786_o)"
+
+    # R1f — install-kit: fresh target ELF succeeds without invoking cargo.
+    e786_t="$e786root/ik-fresh"; e786_mktree "$e786_t"; e786_plant_fresh "$e786_t"
+    e786_hooks "$e786root/ik-fresh-h"
+    e786_pfx="$e786root/ik-fresh-prefix"
+    e786_log="$e786root/ik-fresh.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_fakebin:$PATH" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        E786_CARGO_LOG="$e786_log" E786_BUILD_PAYLOAD="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$e786root/ik-fresh-h/units" \
+        EGRESSLOCK_PATH_BINDIR="$e786root/ik-fresh-h/wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$e786root/ik-fresh-h/wsbin" \
+        bash "$e786_t/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -x "$e786_pfx/egresslock" ]] || e786_ok=0
+    [[ ! -s "$e786_log" ]] || e786_ok=0
+    [[ "$e786_o" != *"older than the tree"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 install-kit accepts a fresh ELF without invoking cargo (rc=$e786_rc, out: $e786_o)"
+
+    # R1g — install-kit: a stale staged bin/<arch>/egresslock inside a
+    # source checkout is refused too (not silently deployed).
+    e786_t="$e786root/ik-staged"; e786_mktree "$e786_t"
+    mkdir -p "$e786_t/bin/$e786_arch"
+    cp "$EGRESSLOCK_BIN" "$e786_t/bin/$e786_arch/egresslock"
+    chmod 0755 "$e786_t/bin/$e786_arch/egresslock"
+    touch -d '2020-01-01 00:00:00' "$e786_t/bin/$e786_arch/egresslock"
+    touch "$e786_t/crates/egl-cli/src/main.rs"
+    e786_hooks "$e786root/ik-staged-h"
+    e786_pfx="$e786root/ik-staged-prefix"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$e786root/ik-staged-h/units" \
+        EGRESSLOCK_PATH_BINDIR="$e786root/ik-staged-h/wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$e786root/ik-staged-h/wsbin" \
+        bash "$e786_t/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 1 && ! -e "$e786_pfx" ]] || e786_ok=0
+    [[ "$e786_o" == *"$e786_t/bin/$e786_arch/egresslock"* && "$e786_o" == *"older than the tree"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 install-kit refuses a stale staged bin/<arch> ELF in a checkout (rc=$e786_rc, out: $e786_o)"
+
+    # R1h — an unreadable crates/ scan is never freshness: both scripts
+    # fail closed to the rebuild/refuse path (EGL-759 F1 twin).
+    e786_t="$e786root/bt-unreadable"; e786_mktree "$e786_t"; e786_plant_fresh "$e786_t"
+    chmod 000 "$e786_t/crates"
+    e786_out="$e786root/bt-unreadable.tgz"
+    e786_log="$e786root/bt-unreadable.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_fakebin:$PATH" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        E786_CARGO_LOG="$e786_log" E786_BUILD_PAYLOAD="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    chmod 0755 "$e786_t/crates"
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -f "$e786_out" ]] || e786_ok=0
+    [[ "$(grep -c . "$e786_log")" == 1 ]] || e786_ok=0
+    [[ "$e786_o" == *"older than the tree"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 build-tarball treats an unreadable crates/ as stale (rc=$e786_rc, out: $e786_o)"
+
+    e786_t="$e786root/ik-unreadable"; e786_mktree "$e786_t"; e786_plant_fresh "$e786_t"
+    chmod 000 "$e786_t/crates"
+    e786_hooks "$e786root/ik-unreadable-h"
+    e786_pfx="$e786root/ik-unreadable-prefix"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$e786root/ik-unreadable-h/units" \
+        EGRESSLOCK_PATH_BINDIR="$e786root/ik-unreadable-h/wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$e786root/ik-unreadable-h/wsbin" \
+        bash "$e786_t/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+    chmod 0755 "$e786_t/crates"
+    e786_ok=1
+    [[ "$e786_rc" == 1 && ! -e "$e786_pfx" ]] || e786_ok=0
+    [[ "$e786_o" == *"older than the tree"* && "$e786_o" == *"cargo is unavailable"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 install-kit treats an unreadable crates/ as stale (rc=$e786_rc, out: $e786_o)"
+
+    # R1i (F2) — .cargo/config.toml is a release-build input too: an ELF
+    # newer than the other inputs but older than the cargo config is stale
+    # for both scripts (no cargo -> refuse; nothing written).
+    e786_t="$e786root/cargo-config"; e786_mktree "$e786_t"; e786_plant_fresh "$e786_t"
+    mkdir -p "$e786_t/.cargo"
+    printf '[net]\noffline = false\n' > "$e786_t/.cargo/config.toml"
+    touch -d '2031-01-01 00:00:00' "$e786_t/.cargo/config.toml"
+    e786_out="$e786root/cargo-config.tgz"
+    e786_rc_bt=0
+    e786_o_bt="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc_bt=$?
+    e786_ok=1
+    [[ "$e786_rc_bt" == 2 && ! -e "$e786_out" ]] || e786_ok=0
+    [[ "$e786_o_bt" == *"$e786_t/target/$e786_triple/release/egresslock"* \
+       && "$e786_o_bt" == *"older than the tree"* ]] || e786_ok=0
+    e786_hooks "$e786root/cargo-config-h"
+    e786_pfx="$e786root/cargo-config-prefix"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$e786root/cargo-config-h/units" \
+        EGRESSLOCK_PATH_BINDIR="$e786root/cargo-config-h/wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$e786root/cargo-config-h/wsbin" \
+        bash "$e786_t/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+    [[ "$e786_rc" == 1 && ! -e "$e786_pfx" ]] || e786_ok=0
+    [[ "$e786_o" == *"$e786_t/target/$e786_triple/release/egresslock"* \
+       && "$e786_o" == *"older than the tree"* && "$e786_o" == *"cargo is unavailable"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 .cargo/config.toml newer than the ELF is stale for both scripts (bt_rc=$e786_rc_bt, ik_rc=$e786_rc, out: $e786_o_bt | $e786_o)"
+
+    # D2 — explicit cross-arch stale binary refuses rc 2 even with cargo
+    # on PATH (only the host arch can be rebuilt).
+    e786_t="$e786root/bt-cross"; e786_mktree "$e786_t"
+    mkdir -p "$e786_t/target/$e786_other_triple/release"
+    e786_mk_other_elf "$e786_t/target/$e786_other_triple/release/egresslock" "$e786_other_machine"
+    touch -d '2020-01-01 00:00:00' "$e786_t/target/$e786_other_triple/release/egresslock"
+    touch "$e786_t/crates/egl-cli/src/main.rs"
+    e786_out="$e786root/bt-cross.tgz"
+    e786_log="$e786root/bt-cross.cargo"; : > "$e786_log"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_fakebin:$PATH" \
+        CARGO_TARGET_DIR="$e786_t/target" \
+        E786_CARGO_LOG="$e786_log" E786_BUILD_PAYLOAD="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_TARBALL_ARCHS="$e786_other" \
+        EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 2 && ! -e "$e786_out" ]] || e786_ok=0
+    [[ ! -s "$e786_log" ]] || e786_ok=0
+    [[ "$e786_o" == *"$e786_t/target/$e786_other_triple/release/egresslock"* \
+       && "$e786_o" == *"older than the tree"* ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 explicit stale cross-arch refuses rc 2 without rebuilding (rc=$e786_rc, out: $e786_o)"
+
+    # D2 — auto-arch selection ignores a stale other-arch binary: only the
+    # fresh host binary rides into the tarball.
+    e786_t="$e786root/bt-auto"; e786_mktree "$e786_t"; e786_plant_fresh "$e786_t"
+    mkdir -p "$e786_t/target/$e786_other_triple/release"
+    e786_mk_other_elf "$e786_t/target/$e786_other_triple/release/egresslock" "$e786_other_machine"
+    touch -d '2020-01-01 00:00:00' "$e786_t/target/$e786_other_triple/release/egresslock"
+    e786_out="$e786root/bt-auto.tgz"
+    e786_rc=0
+    e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+        CARGO_TARGET_DIR="$e786_t/target" EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -f "$e786_out" ]] || e786_ok=0
+    tar -tzf "$e786_out" | grep -qx "egresslock/bin/$e786_arch/egresslock" || e786_ok=0
+    tar -tzf "$e786_out" | grep -qE 'egresslock/bin/[^/]+/egresslock$' || e786_ok=0
+    [[ "$(tar -tzf "$e786_out" | grep -cE 'egresslock/bin/[^/]+/egresslock$')" == 1 ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 auto-arch selection ignores a stale other-arch ELF (rc=$e786_rc, out: $e786_o)"
+
+    # R2 — explicit manifest: stray checkout files and unselected arch
+    # binaries never enter the tarball; the extracted tree carries exactly
+    # the declared payload and installs cleanly with no cargo/Cargo.toml.
+    e786_t="$e786root/manifest"; e786_mktree "$e786_t"
+    printf 'stray\n' > "$e786_t/stray-file.txt"
+    printf 'stray\n' > "$e786_t/scratch.tmp"
+    printf 'stray\n' > "$e786_t/gateway/stray.tmp"
+    mkdir -p "$e786_t/tests"
+    printf 'stray\n' > "$e786_t/tests/planted.txt"
+    mkdir -p "$e786_t/bin/$e786_other"
+    cp "$EGRESSLOCK_BIN" "$e786_t/bin/$e786_other/egresslock"
+    chmod 0755 "$e786_t/bin/$e786_other/egresslock"
+    e786_out="$e786root/manifest.tgz"
+    e786_rc=0
+    e786_o="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
+        EGRESSLOCK_TARBALL_OUT="$e786_out" \
+        bash "$e786_t/packaging/build-tarball.sh" 2>&1)" || e786_rc=$?
+    e786_ok=1
+    [[ "$e786_rc" == 0 && -f "$e786_out" ]] || e786_ok=0
+    (( e786_ok )) && e786 pass || e786 fail "EGL-786 manifest tarball build from a checkout with strays (rc=$e786_rc, out: $e786_o)"
+
+    if tar -tzf "$e786_out" \
+        | grep -qE '(^|/)(\.rgignore|stray-file\.txt|scratch\.tmp|planted\.txt|gateway/stray\.tmp)$|egresslock/bin/'"$e786_other"'/'; then
+        e786 fail "EGL-786 tarball leaked a stray checkout file or unselected arch binary"
+    else
+        e786 pass
+    fi
+
+    e786_x="$e786root/manifest-x"
+    mkdir -p "$e786_x"
+    tar -xzf "$e786_out" -C "$e786_x"
+    e786_expected_files() { # <tree> <arch>
+        {
+            printf '%s\n' README.txt \
+                egresslock/README.md egresslock/SECURITY.md egresslock/LICENSE \
+                egresslock/CHANGELOG.md egresslock/VERSION_BASE \
+                egresslock/lib-version.sh egresslock/install-kit.sh \
+                egresslock/uninstall-kit.sh egresslock/KIT_VERSION \
+                egresslock/gateway/Containerfile egresslock/gateway/entrypoint.sh \
+                egresslock/gateway/security-floor egresslock/gateway/squid.conf \
+                egresslock/apparmor/README.md egresslock/apparmor/usr.bin.pasta.local \
+                egresslock/examples/main.conf egresslock/examples/main-allowlist \
+                egresslock/examples/egl-base/Containerfile \
+                egresslock/examples/egl-base/README.md \
+                egresslock/examples/egl-base/build-egl-base \
+                egresslock/examples/egl-base/security-floor \
+                egresslock/systemd/egresslock-verify@.service \
+                egresslock/systemd/egresslock-verify@.timer \
+                "egresslock/bin/$2/egresslock"
+            find "$1/examples/recipes" -type f \
+                -printf 'egresslock/examples/recipes/%P\n'
+            find "$1/docs" -type f -name '*.md' \
+                ! -path "$1/docs/tickets/*" ! -path "$1/docs/BOARD.md" \
+                -printf 'egresslock/docs/%P\n'
+        } | LC_ALL=C sort
+    }
+    e786_expected="$(e786_expected_files "$e786_t" "$e786_arch")"
+    e786_actual="$( (cd "$e786_x" && find . -type f -printf '%P\n') | LC_ALL=C sort )"
+    e786_links="$(find "$e786_x" -type l -print -quit)"
+    if [[ "$e786_actual" == "$e786_expected" && -z "$e786_links" ]]; then
+        e786 pass
+    else
+        e786 fail "EGL-786 tarball file set matches the explicit manifest (diff: $(diff <(printf '%s\n' "$e786_expected") <(printf '%s\n' "$e786_actual") | tr '\n' '|'), links: $e786_links)"
+    fi
+
+    if [[ ! -f "$e786_x/egresslock/Cargo.toml" && ! -d "$e786_x/egresslock/crates" ]]; then
+        e786_hooks "$e786root/manifest-h"
+        e786_pfx="$e786root/manifest-prefix"
+        e786_rc=0
+        e786_o="$(env -u EGRESSLOCK_BIN PATH="$e786_nocargo" \
+            EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+            EGRESSLOCK_UNIT_DIR="$e786root/manifest-h/units" \
+            EGRESSLOCK_PATH_BINDIR="$e786root/manifest-h/wbin" \
+            EGRESSLOCK_PATH_SBINDIR="$e786root/manifest-h/wsbin" \
+            bash "$e786_x/egresslock/install-kit.sh" --prefix "$e786_pfx" 2>&1)" || e786_rc=$?
+        if [[ "$e786_rc" == 0 && -x "$e786_pfx/egresslock" \
+              && -f "$e786_pfx/docs/setup/install.md" \
+              && -f "$e786_pfx/examples/recipes/agent-container-example/Containerfile" \
+              && -f "$e786_pfx/gateway/Containerfile" && -f "$e786_pfx/VERSION" \
+              && -f "$e786root/manifest-h/units/egresslock-verify@.service" ]]; then
+            e786 pass
+        else
+            e786 fail "EGL-786 extracted tarball installs cleanly with no cargo/Cargo.toml (rc=$e786_rc, out: $e786_o)"
+        fi
+    else
+        e786 fail "EGL-786 extracted tarball unexpectedly carries Rust source inputs (Cargo.toml/crates)"
+    fi
+fi
+rm -rf "$e786root"
+section_end egl786
+
 echo
 results_emit arc16
 results_emit egl85
@@ -11549,6 +12217,7 @@ results_emit egl581
 results_emit egl491
 results_emit egl558
 results_emit egl759
+results_emit egl786
 # EGL-352: unconditional tail check — a leak books a fail-only counted
 # egl352_guard section and reds TOTAL without moving a green count.
 harness_stderr_guard_check

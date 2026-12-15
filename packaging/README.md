@@ -138,9 +138,16 @@ The tarball is the kit tree (gateway, examples, docs, apparmor,
 templates) plus the prebuilt static engine under
 `bin/amd64/egresslock` and/or `bin/arm64/egresslock`, so an extracted
 tarball needs no Rust toolchain and an on-box uninstall needs no repo
-clone. `EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"` pins the staged arch
-set (default: both when both static targets are available, else the
-host arch); `EGRESSLOCK_BIN=<path>` stages that one binary's arch.
+clone. `EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"` pins the staged arch set
+(default: each arch whose static target is available and fresh, else
+the host arch); `EGRESSLOCK_BIN=<path>` stages that one binary's arch
+without the freshness check. In a source checkout an arch whose
+existing ELF is older than `crates/`, `Cargo.toml`, `Cargo.lock`,
+`.cargo/config.toml`, or `VERSION_BASE` is rebuilt when `cargo` is
+available (host arch only); otherwise `build-tarball.sh` refuses
+(rc 2, nothing written), naming the stale ELF and the remedies:
+rebuild `target/<triple>/release/egresslock`, set `EGRESSLOCK_BIN` to
+a freshly built ELF, or drop that arch from `EGRESSLOCK_TARBALL_ARCHS`.
 Before the uninstaller runs, per account: stop that account's verify
 timer (stopping the timer also stops a verify run it already started)
 and tear down its runtime (`egresslock teardown all --yes` then
@@ -157,7 +164,7 @@ sudo ./uninstall-kit.sh --prefix /opt/egresslock
 |---|---|
 | `EGRESSLOCK_DEB_OUT` / `EGRESSLOCK_TARBALL_OUT` | redirect the artifact path |
 | `EGRESSLOCK_DEB_ARCH=amd64\|arm64` | package architecture override (default: mapped from `uname -m`; unsupported values are refused rc 2) |
-| `EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"` | tarball engine arches to stage (default: both when available, else the host arch) |
+| `EGRESSLOCK_TARBALL_ARCHS="amd64 arm64"` | tarball engine arches to stage (default: each available and fresh arch, else the host arch; a stale other-arch ELF without `cargo` refuses rc 2) |
 | `EGRESSLOCK_BIN=<path>` | explicit static engine override for the .deb/tarball producers and `install-kit.sh`; a relative path resolves from the caller's cwd. The ELF class/arch is verified (the .deb/tarball producers also require static, no `PT_INTERP`) |
 | `EGRESSLOCK_DEB_KEEP_STAGE=<dir>` | keep the staged .deb tree instead of building (file-set asserts without dpkg); the value is classified at its lexical path (`.`/`..` resolved without following symlinks) and must be absent or an empty real directory — a symlink, a non-empty directory, a regular file, or any other shape is refused rc 2 before anything is written; a failed `readlink`/`realpath`/`dirname` is refused rather than trusted (even if it printed a complete record); only an empty real directory is replaced (with `rmdir`, never a recursive delete), a leaf this run creates is copied into, and the success line names that lexical destination (shell-quoted), not the input spelling |
 | `EGRESSLOCK_UNIT_SRC=<dir>` | build-time builder input (not a runtime test hook): selects the unit-template source at build time. The packaging builds run as any user, so there is no `EGRESSLOCK_KIT_ALLOW_NON_ROOT` test-mode gate here; `install-kit.sh` keeps its own gated runtime hook. |

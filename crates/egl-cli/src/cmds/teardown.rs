@@ -93,28 +93,41 @@ fn network_names<B: RuntimeBackend>(backend: &B) -> Result<Vec<String>, ()> {
 /// glob saw zero confs. An absent confdir is the legitimate
 /// zero-conf case.
 ///
+/// EGL-784: only `ErrorKind::NotFound` proves the confdir is absent
+/// (an unsearchable parent's `EACCES` is not absence), and
+/// searchability (`+x`) is proved by stating `confdir/.` — on Linux
+/// `read_dir` succeeds on a readable-but-non-searchable `0400`
+/// directory.
+///
 /// `Err` carries the two exact stderr lines; the caller owns the rc
 /// (`all` refuses rc 2, `--orphans` rc 1 — the frozen forms differ).
 fn teardown_confdir_preflight(confdir: &Path) -> Result<(), Vec<String>> {
-    // `[[ -e ]]`: absent → the legitimate zero-conf case.
-    if fs::symlink_metadata(confdir).is_err() {
-        return Ok(());
+    let refusal = || {
+        vec![
+            format!(
+                "Error: cannot list the config directory '{}'; cannot tell which profiles still \
+                 own kit objects, so nothing was removed.",
+                confdir.display()
+            ),
+            "Fix the directory permissions and re-run: egresslock teardown all --yes".to_owned(),
+        ]
+    };
+    // `[[ -e ]]`: only a genuinely absent path is the legitimate
+    // zero-conf case; any other metadata error cannot prove absence.
+    match fs::symlink_metadata(confdir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(refusal()),
+        Ok(_) => {}
     }
-    // `[[ -d && -r && -x ]]`: a successful read_dir is exactly the
-    // readable+searchable pair.
-    let listable =
-        fs::metadata(confdir).is_ok_and(|meta| meta.is_dir()) && fs::read_dir(confdir).is_ok();
+    // `[[ -d && -r && -x ]]`: read_dir proves readable; stating
+    // `confdir/.` traverses into the directory and requires `+x`.
+    let listable = fs::metadata(confdir).is_ok_and(|meta| meta.is_dir())
+        && fs::read_dir(confdir).is_ok()
+        && fs::metadata(confdir.join(".")).is_ok();
     if listable {
         return Ok(());
     }
-    Err(vec![
-        format!(
-            "Error: cannot list the config directory '{}'; cannot tell which profiles still own \
-             kit objects, so nothing was removed.",
-            confdir.display()
-        ),
-        "Fix the directory permissions and re-run: egresslock teardown all --yes".to_owned(),
-    ])
+    Err(refusal())
 }
 
 /// The D8 ownership oracle (`teardown_conf_owner`, `:11034-11044`):
@@ -122,6 +135,8 @@ fn teardown_confdir_preflight(confdir: &Path) -> Result<(), Vec<String>> {
 /// owns nothing; an existing path — or a BROKEN SYMLINK, which
 /// still owns (`EGL-519-D8`) — owns; a profile named `all` owns with
 /// its own note shape; readability only decides silent vs named.
+/// EGL-784: only `NotFound` proves a config is absent; any other
+/// metadata error yields [`Owner::Unknown`] (fail closed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Owner {
     /// No conf path: the caller may sweep the objects.
@@ -132,19 +147,26 @@ enum Owner {
     All,
     /// Owned, but the conf is not readable.
     Unreadable,
+    /// Ownership cannot be verified (permission/I/O/loop error): the
+    /// object and the shared table are kept, and the run fails closed.
+    Unknown,
 }
 
 fn teardown_conf_owner(confdir: &Path, profile: &str) -> Owner {
     let conf = confdir.join(format!("{profile}.conf"));
-    // `[[ -d ]]` follows symlinks.
-    if fs::metadata(&conf).is_ok_and(|meta| meta.is_dir()) {
-        return Owner::None;
+    // Only `NotFound` proves the conf path is absent; an unsearchable
+    // confdir or any other metadata error cannot prove that.
+    match fs::symlink_metadata(&conf) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Owner::None,
+        Err(_) => return Owner::Unknown,
+        Ok(_) => {}
     }
-    // `[[ -e || -L ]]`: the metadata read follows; the symlink read
-    // keeps a broken link (D8 — it still owns).
-    let exists = fs::metadata(&conf).is_ok() || fs::symlink_metadata(&conf).is_ok();
-    if !exists {
-        return Owner::None;
+    // `[[ -d ]]` follows symlinks.
+    match fs::metadata(&conf) {
+        Ok(meta) if meta.is_dir() => return Owner::None,
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Owner::Unknown,
     }
     if profile == "all" {
         return Owner::All;
@@ -161,18 +183,27 @@ fn teardown_conf_owner(confdir: &Path, profile: &str) -> Owner {
 /// `:11050-11058`): every non-directory `*.conf` entry — including
 /// an unreadable file and a symlink whose target is gone; a
 /// directory that merely ends `.conf` is skipped (F1) — in
-/// LC_ALL=C basename order (the glob's order).
-fn teardown_conf_paths(confdir: &Path) -> Vec<PathBuf> {
-    confdir_entries(confdir, ConfdirEntry::PresentNonDir).unwrap_or_default()
+/// LC_ALL=C basename order (the glob's order). A genuinely absent
+/// confdir (`NotFound`) is the zero-conf case; any other listing
+/// error is returned instead of collapsing to an empty list.
+fn teardown_conf_paths(confdir: &Path) -> io::Result<Vec<PathBuf>> {
+    match confdir_entries(confdir, ConfdirEntry::PresentNonDir) {
+        Ok(paths) => Ok(paths),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
 }
 
 /// The once-per-run keep notes of the orphan sweep's ownership
 /// oracle (`all_note` / `unreadable_note`, dynamic-scope flags in
-/// the frozen engine).
+/// the frozen engine), plus the EGL-784 `unknown` flag that keeps
+/// the shared table and fails the sweep closed.
 #[derive(Default)]
 struct SweepNotes {
     all_note: bool,
     unreadable_note: bool,
+    unknown_note: bool,
+    unknown: bool,
 }
 
 /// `teardown_sweep_kept` (`:11064-11092`, EGL-519-D8): one
@@ -223,6 +254,24 @@ fn teardown_sweep_kept(
                 )?;
                 notes.unreadable_note = true;
             }
+            Ok(true)
+        }
+        Owner::Unknown => {
+            writeln!(
+                stdout,
+                "kept {kind} {name} (cannot verify ownership of config '{conf_display}')"
+            )?;
+            if !notes.unknown_note {
+                writeln!(
+                    stdout,
+                    "note: cannot verify ownership of config '{conf_display}'; fix the \
+                     permissions on '{}' / '{conf_display}' and re-run: egresslock teardown \
+                     --orphans",
+                    confdir.display()
+                )?;
+                notes.unknown_note = true;
+            }
+            notes.unknown = true;
             Ok(true)
         }
     }
@@ -355,8 +404,26 @@ fn cmd_teardown_all<B: RuntimeBackend>(
         )?;
         return Ok(ExitCode::Usage);
     }
+    let conf_paths = match teardown_conf_paths(confdir) {
+        Ok(paths) => paths,
+        Err(_) => {
+            // EGL-784: a non-NotFound listing error cannot prove
+            // there are zero configs — fail closed, nothing removed.
+            writeln!(
+                ctx.stderr,
+                "Error: cannot list the config directory '{}'; cannot tell which profiles still \
+                 own kit objects, so nothing was removed.",
+                confdir.display()
+            )?;
+            writeln!(
+                ctx.stderr,
+                "Fix the directory permissions and re-run: egresslock teardown all --yes"
+            )?;
+            return Ok(ExitCode::FailClosed);
+        }
+    };
     let mut names: Vec<String> = Vec::new();
-    for path in teardown_conf_paths(confdir) {
+    for path in conf_paths {
         let base = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -643,7 +710,18 @@ fn cmd_teardown_orphans<B: RuntimeBackend>(
     }
 
     // 4. The shared table (`:11216-11255`).
-    let conf_paths = teardown_conf_paths(confdir);
+    let conf_paths = match teardown_conf_paths(confdir) {
+        Ok(paths) => Some(paths),
+        Err(_) => {
+            // EGL-784 D3: a non-NotFound listing error cannot prove
+            // there are zero configs — keep the table, fail closed.
+            listings_ok = false;
+            None
+        }
+    };
+    if notes.unknown {
+        listings_ok = false;
+    }
     if nft_blind {
         writeln!(
             stdout,
@@ -660,9 +738,24 @@ fn cmd_teardown_orphans<B: RuntimeBackend>(
         }
     } else if table_present {
         let cause = kept_table_cause(&kept_network_names, &kept_chains, &foreign_chains);
-        if let Some(cause) = cause {
+        if conf_paths.is_none() {
+            writeln!(
+                stdout,
+                "kept nft table inet {NFT_TABLE} (could not list the config directory '{}'; \
+                 fix the permissions and re-run: egresslock teardown --orphans)",
+                confdir.display()
+            )?;
+        } else if notes.unknown {
+            writeln!(
+                stdout,
+                "kept nft table inet {NFT_TABLE} (cannot verify ownership of configs in '{}'; \
+                 fix the permissions on '{}' and re-run: egresslock teardown --orphans)",
+                confdir.display(),
+                confdir.display()
+            )?;
+        } else if let Some(cause) = cause {
             writeln!(stdout, "kept nft table inet {NFT_TABLE} ({cause})")?;
-        } else if !conf_paths.is_empty() {
+        } else if !conf_paths.as_deref().unwrap_or_default().is_empty() {
             // Expected: a remaining profile config keeps the table,
             // silently.
         } else if !rm_failed_names.is_empty() {
@@ -702,7 +795,8 @@ fn cmd_teardown_orphans<B: RuntimeBackend>(
         writeln!(
             stdout,
             "incomplete sweep: could not list every kit container, network, or firewall \
-             table; some objects may remain (see the notes above)"
+             table, or could not verify ownership of every profile config; some objects may \
+             remain (see the notes above)"
         )?;
         return Ok(ExitCode::FailClosed);
     }
@@ -1004,11 +1098,11 @@ fn teardown_all_refused(n: usize, stderr: &mut dyn Write) -> io::Result<ExitCode
     Ok(ExitCode::FailClosed)
 }
 
-/// `^egresslock-(gateway|anchor)-[a-z0-9-]+$` → the profile token
-/// (the frozen `p="${name#egresslock-gateway-}"; p="${p#egresslock-anchor-}"`
-/// double strip is preserved verbatim, so a composite name like
-/// `egresslock-gateway-egresslock-anchor-x` derives `x`, exactly
-/// like the Bash).
+/// `^egresslock-(gateway|anchor)-[a-z0-9-]+$` → the profile token.
+/// Exactly one prefix is stripped (EGL-784 D1): a profile named
+/// `egresslock-anchor-x` retains its full name from
+/// `egresslock-gateway-egresslock-anchor-x`, intentionally retiring
+/// the frozen Bash double-strip quirk.
 fn profile_of_container(name: &str) -> Option<String> {
     let rest = name
         .strip_prefix("egresslock-gateway-")
@@ -1020,9 +1114,7 @@ fn profile_of_container(name: &str) -> Option<String> {
     {
         return None;
     }
-    let p = name.strip_prefix("egresslock-gateway-").unwrap_or(name);
-    let p = p.strip_prefix("egresslock-anchor-").unwrap_or(p);
-    Some(p.to_owned())
+    Some(rest.to_owned())
 }
 
 /// `^p_[a-z0-9][a-z0-9_]*$` → the chain's profile base.
@@ -1118,4 +1210,239 @@ fn nft_delete_table<B: RuntimeBackend>(backend: &B, nft_bin: Option<&Path>) -> b
     backend
         .unshare_netns(&argv, Some(LISTING_BOUND))
         .is_ok_and(|out| out.is_success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("egl784-td-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn profile_of_container_strips_exactly_one_prefix() {
+        assert_eq!(
+            profile_of_container("egresslock-gateway-main").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            profile_of_container("egresslock-anchor-main").as_deref(),
+            Some("main")
+        );
+        // A profile literally named `egresslock-anchor-x` keeps its
+        // whole name from either container prefix.
+        assert_eq!(
+            profile_of_container("egresslock-gateway-egresslock-anchor-x").as_deref(),
+            Some("egresslock-anchor-x")
+        );
+        assert_eq!(
+            profile_of_container("egresslock-anchor-egresslock-anchor-x").as_deref(),
+            Some("egresslock-anchor-x")
+        );
+        assert_eq!(
+            profile_of_container("egresslock-gateway-egresslock-gateway-x").as_deref(),
+            Some("egresslock-gateway-x")
+        );
+        assert_eq!(profile_of_container("egresslock-gateway-"), None);
+        assert_eq!(profile_of_container("egresslock-anchor-"), None);
+        assert_eq!(profile_of_container("egresslock-gateway-Upper"), None);
+        assert_eq!(profile_of_container("egresslock-gateway-a_b"), None);
+        assert_eq!(profile_of_container("egresslock-other-main"), None);
+        assert_eq!(profile_of_container("unrelated"), None);
+    }
+
+    #[test]
+    fn confdir_preflight_accepts_absent_and_listable_dirs() {
+        let base = tempdir("preflight-ok");
+        // Absent confdir (NotFound) is the legitimate zero-conf case.
+        assert!(teardown_confdir_preflight(&base.join("missing")).is_ok());
+        let dir = base.join("conf");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(teardown_confdir_preflight(&dir).is_ok());
+        // A regular file at the confdir path is refused.
+        let file = base.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(teardown_confdir_preflight(&file).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confdir_preflight_refuses_0400_confdir_and_0000_parent() {
+        let base = tempdir("preflight-perm");
+        if fs::metadata(&base).unwrap().uid() == 0 {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let dir = base.join("conf");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("main.conf"), b"x").unwrap();
+        // 0400: readable (read_dir succeeds) but not searchable.
+        chmod(&dir, 0o400);
+        let refused = teardown_confdir_preflight(&dir).is_err();
+        chmod(&dir, 0o700);
+        assert!(refused, "0400 confdir must be refused");
+
+        // 0000 parent: metadata itself is EACCES, not NotFound.
+        let parent = base.join("parent");
+        fs::create_dir_all(parent.join("conf")).unwrap();
+        chmod(&parent, 0o000);
+        let refused_parent = teardown_confdir_preflight(&parent.join("conf")).is_err();
+        chmod(&parent, 0o700);
+        assert!(refused_parent, "unsearchable parent must be refused");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn conf_owner_missing_is_none_and_owned_paths_keep_their_shapes() {
+        let dir = tempdir("owner-shapes");
+        // Absent confdir: NotFound -> Owner::None.
+        assert_eq!(
+            teardown_conf_owner(&dir.join("missing"), "main"),
+            Owner::None
+        );
+        // Absent conf: Owner::None.
+        assert_eq!(teardown_conf_owner(&dir, "main"), Owner::None);
+        // Readable conf: Owner::Silent.
+        fs::write(dir.join("main.conf"), b"x").unwrap();
+        assert_eq!(teardown_conf_owner(&dir, "main"), Owner::Silent);
+        // A directory named `.conf` owns nothing (F1).
+        fs::create_dir(dir.join("dir.conf")).unwrap();
+        assert_eq!(teardown_conf_owner(&dir, "dir"), Owner::None);
+        // Dangling symlink still owns with the unreadable shape (D8).
+        symlink(dir.join("gone"), dir.join("dangling.conf")).unwrap();
+        assert_eq!(teardown_conf_owner(&dir, "dangling"), Owner::Unreadable);
+        // The reserved profile name `all`: Owner::All.
+        fs::write(dir.join("all.conf"), b"x").unwrap();
+        assert_eq!(teardown_conf_owner(&dir, "all"), Owner::All);
+        // Unreadable file inside a searchable confdir: Unreadable.
+        if fs::metadata(&dir).unwrap().uid() != 0 {
+            let locked = dir.join("locked.conf");
+            fs::write(&locked, b"x").unwrap();
+            chmod(&locked, 0o000);
+            let owner = teardown_conf_owner(&dir, "locked");
+            chmod(&locked, 0o600);
+            assert_eq!(owner, Owner::Unreadable);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conf_owner_unsearchable_confdir_and_loop_are_unknown_never_none() {
+        let dir = tempdir("owner-unknown");
+        // A self-referential symlink: lstat succeeds, stat(2) fails
+        // with ELOOP — ownership cannot be proved either way.
+        symlink(dir.join("loop.conf"), dir.join("loop.conf")).unwrap();
+        assert_eq!(teardown_conf_owner(&dir, "loop"), Owner::Unknown);
+
+        if fs::metadata(&dir).unwrap().uid() == 0 {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::write(dir.join("main.conf"), b"x").unwrap();
+        chmod(&dir, 0o400);
+        let owner = teardown_conf_owner(&dir, "main");
+        // Even an absent-looking name must be Unknown, not None.
+        let owner_none = teardown_conf_owner(&dir, "other");
+        chmod(&dir, 0o700);
+        assert_eq!(owner, Owner::Unknown);
+        assert_eq!(owner_none, Owner::Unknown);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conf_paths_treats_notfound_as_empty_but_other_errors_as_err() {
+        let dir = tempdir("conf-paths");
+        // Absent confdir -> empty (zero-conf case).
+        assert!(teardown_conf_paths(&dir.join("missing"))
+            .unwrap()
+            .is_empty());
+        // A regular file at the confdir path is not "zero configs".
+        let file = dir.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert!(teardown_conf_paths(&file).is_err());
+        // Existing confs are listed.
+        let conf = dir.join("conf");
+        fs::create_dir_all(&conf).unwrap();
+        fs::write(conf.join("main.conf"), b"x").unwrap();
+        assert_eq!(
+            teardown_conf_paths(&conf).unwrap(),
+            vec![conf.join("main.conf")]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conf_paths_unsearchable_confdir_is_err_not_empty() {
+        let dir = tempdir("conf-paths-0400");
+        if fs::metadata(&dir).unwrap().uid() == 0 {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let conf = dir.join("conf");
+        fs::create_dir_all(&conf).unwrap();
+        fs::write(conf.join("main.conf"), b"x").unwrap();
+        // EGL-784 F5: read_dir lists the name on a 0400 directory, but
+        // the per-entry stat fails EACCES — that cannot collapse to
+        // the zero-config empty list.
+        chmod(&conf, 0o400);
+        let result = teardown_conf_paths(&conf);
+        chmod(&conf, 0o700);
+        assert!(
+            result.is_err(),
+            "a readable-but-non-searchable confdir must be Err, got {result:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_kept_unknown_keeps_object_notes_once_and_sets_unknown() {
+        let dir = tempdir("sweep-unknown");
+        symlink(dir.join("loop.conf"), dir.join("loop.conf")).unwrap();
+        let mut notes = SweepNotes::default();
+        let mut out = Vec::new();
+        let kept = teardown_sweep_kept(
+            "container",
+            "egresslock-gateway-loop",
+            &dir,
+            "loop",
+            &mut notes,
+            &mut out,
+        )
+        .unwrap();
+        let kept_again = teardown_sweep_kept(
+            "container",
+            "egresslock-anchor-loop",
+            &dir,
+            "loop",
+            &mut notes,
+            &mut out,
+        )
+        .unwrap();
+        assert!(kept && kept_again && notes.unknown && notes.unknown_note);
+        let conf = dir.join("loop.conf");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "kept container egresslock-gateway-loop (cannot verify ownership of config '{0}')\n\
+                 note: cannot verify ownership of config '{0}'; fix the permissions on '{1}' / \
+                 '{0}' and re-run: egresslock teardown --orphans\n\
+                 kept container egresslock-anchor-loop (cannot verify ownership of config \
+                 '{0}')\n",
+                conf.display(),
+                dir.display()
+            )
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

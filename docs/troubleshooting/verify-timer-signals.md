@@ -158,14 +158,26 @@ Signal semantics (learned the hard way — check for these):
   disk) but the netns policy is gone (volatile). Heal with `ensure
   <profile>` **as the account**; the timer never re-ensures. This is
   the default sweep-mode timer's post-reboot drift signal.
-- SILENT exit 0 from `--ensured` means "no profile with a running
-  anchor **and** no stale leftovers" — if you expected anchors, that
-  itself is the signal (e.g. wrong XDG_RUNTIME_DIR context; the kit
-  entry scripts resolve it from the uid, so check how the unit was
-  invoked). A post-reboot stale profile is **not** silent: it fails
-  named with the line above. A stopped anchor whose chain is still
-  installed is silent too — silence does not mean nothing is ensured
-  (see [after-a-reboot](after-a-reboot.md)).
+- `Error: cannot list running Podman containers ...` / exit 1:
+  `podman ps` failed while `verify --ensured` or a named `verify`
+  was probing anchor liveness (a runtime, storage, permission, or
+  exec failure). Verify fails closed instead of reading the failed
+  listing as "no anchors running": the timer does not silently exit
+  0, and a named verify does not skip the anchor-hardening check.
+  This is not drift and not a clean sweep. Check `podman ps` **as the
+  account** (the line prints the scoped command), fix the runtime,
+  then re-run `egresslock verify --ensured` or the named verify.
+- SILENT exit 0 from `--ensured` means "the container listing
+  succeeded and no profile with a running anchor **and** no stale
+  leftovers exist" — if you expected anchors, that itself is the
+  signal (e.g. wrong XDG_RUNTIME_DIR context; the kit entry scripts
+  resolve it from the uid, so check how the unit was invoked). If
+  `podman ps` itself fails, the sweep is **not** silent: it fails
+  closed with the named refusal above. A post-reboot stale profile is
+  **not** silent: it fails named with the `verify: network exists but
+  policy does not` line above. A stopped anchor
+  whose chain is still installed is silent too — silence does not
+  mean nothing is ensured (see [after-a-reboot](after-a-reboot.md)).
 - `egresslock denied PROFILE` lists hosts the gateway blocked
   (de-duplicated) — feed candidates to `allow <profile> <host:port>`
   (see [gateway-logs](gateway-logs.md)).

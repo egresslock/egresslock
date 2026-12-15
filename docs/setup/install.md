@@ -235,10 +235,15 @@ $ cd ~/egresslock
 $ git pull
 Already up to date.
 $ ./packaging/build-deb.sh
-build-deb: version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>
-build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+build-deb: version <VERSION>
+build-deb: built packaging/egresslock_<VERSION>_<ARCH>.deb (version <VERSION>)
 </pre>
 </details>
+
+Stabilized releases stamp the bare `<VERSION>`; dev-line builds
+(those whose `VERSION_BASE` still carries `~dev`) stamp
+`<VERSION>~dev+git<YYYYMMDDHHMMSS>.<short12>` (with `-dirty` on an
+uncommitted tree).
 
 <details><summary>Alternative: build the tarball instead</summary>
 From the same checkout, build the self-contained tarball and unpack it
@@ -259,7 +264,7 @@ tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
 
 <pre>
 $ ./packaging/build-tarball.sh
-build-tarball: built packaging/egresslock_<VERSION>.tar.gz (version <VERSION>+git<YYYYMMDDHHMMSS>.<short12>)
+build-tarball: built packaging/egresslock_<VERSION>.tar.gz (version <VERSION>)
 $ tar -xzf ./packaging/egresslock_*.tar.gz -C ~/egresslock-tarball
 </pre>
 </details>
@@ -330,7 +335,7 @@ PATH wrapper installed: /usr/local/bin/egresslock to /opt/egresslock/egresslock
 PATH wrapper installed: /usr/local/sbin/egresslock-setup to /opt/egresslock/egresslock-setup
 
 successfully installed! kit is at: /opt/egresslock
-  0.11.0+git20261108123456.a1b2c3d4e5f6
+  version: <VERSION> commit: <full-sha> deployed: <UTC>
 
 AppArmor: podman labeled; confirm pasta compatibility: sudo /opt/egresslock/egresslock-setup apparmor check
 
