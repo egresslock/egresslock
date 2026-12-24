@@ -25,7 +25,7 @@ required (see the opencode recipe for the full explanation).
 The only file this recipe changes is the allowlist:
 
 > ```
-> # ~/.config/egresslock/main-allowlist
+> # ~/.config/egresslock/profiles/main/proxy.allowlist
 > deb.debian.org:80            # (from the opencode recipe; needed for apt)
 > deb.debian.org:443           # (from the opencode recipe; needed for apt)
 > hermes-agent.nousresearch.com

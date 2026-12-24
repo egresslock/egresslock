@@ -12,9 +12,9 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::Path;
 
-use egl_model::allowlist::scan_allowlist_bytes;
+use crate::preflight::ParsedConf;
+use egl_model::allowlist_v1::parse_proxy_allowlist;
 use egl_model::compiler::compile_profile_rules;
-use egl_model::conf::ParsedConf;
 use egl_model::diag::ExitCode;
 use egl_model::policy::{DirectHost, ProfileConfig};
 use egl_runtime::backend::RuntimeBackend;
@@ -286,17 +286,16 @@ pub fn cmd_allowlist(
         allowlist_render(
             name,
             "direct",
-            "profile conf",
+            "direct.allowlist",
             "pinned to addresses at ensure; traffic is not proxied",
             &entries,
             stdout,
         )?;
         return Ok(ExitCode::Ok);
     }
-    // `allowlist_src` (`:4522`): the `<profile>-allowlist` sibling of
-    // the conf, resolved against the confdir (EGL-381-D2). The
-    // shared read helper carries the two exact frozen dies so the
-    // read verb and the ensure apply path cannot drift.
+    // `profiles/<name>/proxy.allowlist` (EGL-795 D1/D2): the shared
+    // read helper carries the missing/unreadable dies so the read
+    // verb and the ensure apply path cannot drift.
     let bytes = match super::common::read_allowlist_bytes(confdir, profile) {
         Ok(bytes) => bytes,
         Err(line) => {
@@ -304,26 +303,28 @@ pub fn cmd_allowlist(
             return Ok(ExitCode::FailClosed);
         }
     };
-    let scanned = match scan_allowlist_bytes(&bytes) {
-        Ok(scanned) => scanned,
-        // EGL-375-D4: the shared validator's die — the render already
-        // carries the `Error: ` prefix and the ensure-time remediation.
+    let src_display = super::common::proxy_allowlist_path(confdir, name)
+        .display()
+        .to_string();
+    let parsed = match parse_proxy_allowlist(&bytes, &profile.name, &src_display) {
+        Ok(entries) => entries,
+        // EGL-795 D3: proxy.allowlist parse errors map to rc 1 with
+        // the line-attributed render.
         Err(err) => {
-            let src_display = confdir
-                .join(&profile.gateway.allowlist_filename)
-                .to_string_lossy()
-                .into_owned();
-            let rendered = err.render_for_ensure(&profile.name, &src_display);
-            writeln!(stderr, "{rendered}")?;
+            writeln!(stderr, "{}", err.render())?;
             return Ok(ExitCode::FailClosed);
         }
     };
+    let entries: Vec<String> = parsed
+        .into_iter()
+        .map(|entry| entry.stored_target)
+        .collect();
     allowlist_render(
         name,
         "proxy",
         "allowlist file",
         "the proxy resolves each entry per request",
-        &scanned.stored_entries,
+        &entries,
         stdout,
     )?;
     Ok(ExitCode::Ok)
@@ -356,10 +357,12 @@ fn allowlist_render(
 mod tests {
     use super::*;
     use crate::preflight::MapEnv;
-    use egl_model::conf::parse_conf_bytes;
+    use egl_model::net::ProfileSubnet;
+    use egl_model::policy::{DirectRule, GatewayConfig, ProfileConfig};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::str::FromStr;
 
     /// The preflight convention scratch dir.
     fn tempdir(tag: &str) -> PathBuf {
@@ -369,32 +372,28 @@ mod tests {
         dir
     }
 
-    /// Parse a conf fixture as the preflight would (basename main).
-    fn fixture(body: &str) -> ParsedConf {
-        parse_conf_bytes(
-            body.as_bytes(),
-            "/confs/main.conf",
-            "/confs",
-            Some("main"),
-            "as the account: ",
-        )
-        .unwrap()
-    }
-
     fn plain() -> ParsedConf {
-        fixture(
-            "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout 30\n",
-        )
+        ParsedConf {
+            profile: ProfileConfig::new(
+                "main".parse().unwrap(),
+                ProfileSubnet::from_str("10.100.0.0/24").unwrap(),
+                GatewayConfig {
+                    ip: "10.100.0.2".parse().unwrap(),
+                    port: "3128".parse().unwrap(),
+                },
+            ),
+        }
     }
 
     fn pinned() -> ParsedConf {
-        fixture(
-            "profile main 10.100.0.0/24\n    \
-             rule allow-host api.example.com:443\n    \
-             rule allow-host 10.0.0.5:8443\n    \
-             rule allow-host 10.0.0.5:9443\n\
-             gateway 10.100.0.2 3128 main-allowlist\n",
-        )
+        let mut conf = plain();
+        conf.profile.read_timeout_secs = 30;
+        conf.profile.direct_rules = vec![
+            DirectRule::from_str("api.example.com:443").unwrap(),
+            DirectRule::from_str("10.0.0.5:8443").unwrap(),
+            DirectRule::from_str("10.0.0.5:9443").unwrap(),
+        ];
+        conf
     }
 
     fn run_network(profile: &str) -> (ExitCode, String, String) {
@@ -562,7 +561,8 @@ mod tests {
     fn allowlist_prints_the_stored_proxy_view_in_collected_order() {
         let dir = tempdir("stored");
         let conf = plain();
-        let src = dir.join("main-allowlist");
+        let src = dir.join("profiles/main/proxy.allowlist");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
         fs::write(&src, "example.com\nservice.example:8443\nexample.com\n").unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -589,7 +589,7 @@ mod tests {
         assert!(err.is_empty());
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "profile 'main' — 3 direct entries from the profile conf (pinned to addresses \
+            "profile 'main' — 3 direct entries from the direct.allowlist (pinned to addresses \
              at ensure; traffic is not proxied):\napi.example.com:443\n10.0.0.5:8443\n\
              10.0.0.5:9443\n"
         );
@@ -607,8 +607,8 @@ mod tests {
         assert_eq!(
             String::from_utf8(err).unwrap(),
             format!(
-                "Error: allowlist file missing: {} (check the profile's 'gateway' directive)\n",
-                dir.join("main-allowlist").display()
+                "Error: allowlist file missing: {} (expected profiles/main/proxy.allowlist)\n",
+                dir.join("profiles/main/proxy.allowlist").display()
             )
         );
         let _ = fs::remove_dir_all(&dir);
@@ -618,7 +618,8 @@ mod tests {
     fn allowlist_fails_closed_on_an_unreadable_file() {
         let dir = tempdir("unreadable");
         let conf = plain();
-        let src = dir.join("main-allowlist");
+        let src = dir.join("profiles/main/proxy.allowlist");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
         fs::write(&src, "example.com\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).unwrap();
@@ -647,20 +648,23 @@ mod tests {
     fn allowlist_fails_closed_on_an_invalid_entry() {
         let dir = tempdir("invalid");
         let conf = plain();
-        let src = dir.join("main-allowlist");
+        let src = dir.join("profiles/main/proxy.allowlist");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
         fs::write(&src, "example.com\n10.0.0.5:443\n").unwrap();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = cmd_allowlist(&conf.profile, &dir, false, &mut out, &mut err).unwrap();
         assert_eq!(code, ExitCode::FailClosed);
         assert!(out.is_empty());
-        // The shared validator's ensure-time remediation (EGL-375-D4).
+        // EGL-795 D3: line-attributed v1 editor render, rc 1.
         assert_eq!(
             String::from_utf8(err).unwrap(),
             format!(
-                "Error: allowlist entry '10.0.0.5:443' is an IPv4 literal; the proxy path \
-                 cannot carry it — remove that line from {}, then add the direct pin: \
-                 egresslock allow main 10.0.0.5:443 --direct\n",
+                "Error: {}:2: allowlist entry '10.0.0.5:443' is an IPv4 literal; the proxy \
+                 path cannot carry it\n  offending line: 10.0.0.5:443\n  fix: remove that \
+                 line from {}, then add the direct pin: egresslock allow main 10.0.0.5:443 \
+                 --direct\n",
+                src.display(),
                 src.display()
             )
         );

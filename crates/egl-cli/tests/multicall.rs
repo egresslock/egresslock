@@ -87,6 +87,47 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+const V1_CONF: &str = "schema = 1\n[network]\nsubnet = 10.100.0.0/24\n\
+gateway_ip = 10.100.0.2\ngateway_port = 3128\n";
+
+fn profile_dir(home: &Path, profile: &str) -> PathBuf {
+    home.join(".config/egresslock/profiles").join(profile)
+}
+
+fn profile_conf(home: &Path, profile: &str) -> PathBuf {
+    profile_dir(home, profile).join("profile.conf")
+}
+
+fn proxy_allowlist(home: &Path, profile: &str) -> PathBuf {
+    profile_dir(home, profile).join("proxy.allowlist")
+}
+
+/// Write a v1 profile directory for the integration fixtures.
+fn write_profile(
+    home: &Path,
+    profile: &str,
+    conf: &str,
+    proxy: Option<&[u8]>,
+    direct: Option<&[u8]>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = profile_dir(home, profile);
+    std::fs::create_dir_all(&dir).expect("profile dir");
+    std::fs::write(dir.join("profile.conf"), conf).expect("profile.conf");
+    if let Some(bytes) = proxy {
+        let path = dir.join("proxy.allowlist");
+        std::fs::write(&path, bytes).expect("proxy.allowlist");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod proxy.allowlist");
+    }
+    if let Some(bytes) = direct {
+        let path = dir.join("direct.allowlist");
+        std::fs::write(&path, bytes).expect("direct.allowlist");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod direct.allowlist");
+    }
+}
+
 /// Write an executable `/bin/sh` script.
 fn write_script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -177,7 +218,7 @@ fn engine_config_refusal_wins_over_everything() {
         assert!(stdout.is_empty(), "stdout for {args:?}");
         assert!(
             stderr.starts_with(
-                "Error: --config has been removed (v0.9.0); a profile's config is always ACCOUNT_HOME/.config/egresslock/PROFILE.conf"
+                "Error: --config has been removed (v0.9.0); a profile's config is always ACCOUNT_HOME/.config/egresslock/profiles/PROFILE/profile.conf"
             ),
             "EGL-325 line for {args:?}: {stderr}"
         );
@@ -330,11 +371,18 @@ fn engine_bare_verb_shapes_are_usage_errors() {
         // carry the contract.
     }
     // The lock-free `doctor`/`build-gateway` verbs are real now
-    // (EGL-687). With a clean environment doctor reports the missing
-    // runtime; the test binary has no neighbor gateway context.
-    let (code, stdout, _) = run(spawn(&dir, "egresslock", &["doctor"]));
+    // (EGL-687). Isolate the synthetic account home so the D4 legacy
+    // guard cannot see any real-home configs; with a clean environment
+    // doctor reports the missing runtime.
+    let home = scratch("doctor-missing");
+    let mut doctor = spawn(&dir, "egresslock", &["doctor"]);
+    doctor
+        .env("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+        .env("ARCMOCK_PASSWD_HOME", &home);
+    let (code, stdout, _) = run(doctor);
     assert_eq!(code, 1, "rc for doctor");
     assert!(stdout.contains("podman: MISSING\n"), "{stdout}");
+    cleanup(&home);
     let (code, stdout, stderr) = run(spawn(&dir, "egresslock", &["build-gateway"]));
     assert_eq!(code, 1, "rc for build-gateway");
     assert!(stdout.is_empty());
@@ -353,13 +401,7 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
     // with one valid conf on disk.
     let home = std::env::temp_dir().join(format!("egl-cli-multicall-kit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
-    let confdir = home.join(".config/egresslock");
-    std::fs::create_dir_all(&confdir).unwrap();
-    std::fs::write(
-        confdir.join("main.conf"),
-        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
-    )
-    .unwrap();
+    write_profile(&home, "main", V1_CONF, None, None);
     // A no-op `podman` on PATH: `init` lists networks once up front
     // (EGL-383) and proceeds with an empty network set.
     let shim_dir = home.join("bin");
@@ -383,7 +425,7 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
     assert_eq!(stdout, "egresslock-main\n");
     assert_eq!(
         stderr,
-        format!("using config {}\n", confdir.join("main.conf").display())
+        format!("using config {}\n", profile_conf(&home, "main").display())
     );
 
     // EGL-686 (Chunk 1.6c): the detect-and-allow lane verbs run for
@@ -405,10 +447,10 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
     assert_eq!(
         stderr,
         format!(
-            "using config {}\nError: proxy path: allowlist file missing: {} (check the \
-             profile's 'gateway' directive)\n",
-            confdir.join("main.conf").display(),
-            confdir.join("main-allowlist").display()
+            "using config {}\nError: proxy path: allowlist file missing: {} (expected \
+             profiles/main/proxy.allowlist)\n",
+            profile_conf(&home, "main").display(),
+            proxy_allowlist(&home, "main").display()
         ),
         "allow refusal: {stderr}"
     );
@@ -426,7 +468,7 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
         format!(
             "using config {}\nnote: this view covers one lane and may be incomplete — a \
              short or empty list is not proof nothing was denied. See: egresslock help denied.\n",
-            confdir.join("main.conf").display()
+            profile_conf(&home, "main").display()
         ),
         "denied disclosure + caveat: {stderr}"
     );
@@ -441,11 +483,16 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
         stderr,
         format!(
             "using config {}\nError: NFT_BIN='{}' is not executable\n",
-            confdir.join("main.conf").display(),
+            profile_conf(&home, "main").display(),
             no_nft.display()
         ),
         "drop-unauthorized refusal: {stderr}"
     );
+
+    // EGL-826: verify validates the required on-disk proxy.allowlist
+    // before its preflight; materialize it now that the earlier
+    // allow-missing refusal has been asserted.
+    write_profile(&home, "main", V1_CONF, Some(b""), None);
 
     // EGL-685 (1.6b) + EGL-698: `ensure`/`verify` still fail closed
     // at the `nft` tool-resolution preflight (after the ARC-26 netns
@@ -462,7 +509,7 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
         assert!(
             stderr.starts_with(&format!(
                 "using config {}\n",
-                confdir.join("main.conf").display()
+                profile_conf(&home, "main").display()
             )),
             "disclosure for {argv:?}: {stderr}"
         );
@@ -490,15 +537,16 @@ fn engine_lane_verbs_run_after_the_full_preflight_in_kit_mode() {
         );
     }
 
-    // `init` writes the starter pair end to end.
+    // `init` writes the starter profile directory end to end.
     let (code, stdout, stderr) = run(kit(&["init", "web"]));
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.starts_with(&format!(
         "init: wrote {}\n",
-        confdir.join("web.conf").display()
+        profile_conf(&home, "web").display()
     )));
-    assert!(confdir.join("web.conf").is_file());
-    assert!(confdir.join("web-allowlist").is_file());
+    assert!(profile_conf(&home, "web").is_file());
+    assert!(proxy_allowlist(&home, "web").is_file());
+    assert!(profile_dir(&home, "web").join("direct.allowlist").is_file());
     let _ = std::fs::remove_dir_all(&home);
     cleanup(&dir);
 }
@@ -1237,21 +1285,30 @@ fn engine_doctor_userns_rows_and_the_ignored_override_warning() {
         "{stdout}"
     );
 
-    // Production ignores the test hook but warns once (EGL-491).
+    // Production ignores the test hook but warns once (EGL-491). EGL-795
+    // F8 runs the D4 legacy config guard before the tool rows, so on a
+    // host whose real passwd home still carries legacy `*.conf` the guard
+    // legitimately refuses first and the userns hook is never resolved.
     std::fs::write(&sysctl, "1\n").unwrap();
     let (_, _, stderr) = run(doctor(Some(&sysctl), false));
-    assert!(
-        stderr.contains(
-            "Warning: EGRESSLOCK_USERNS_SYSCTL is set but ignored: it is a test-harness \
-             override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default \
-             applies."
-        ),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains(&format!("{}", sysctl.display())),
-        "the hook value never leaks: {stderr}"
-    );
+    if stderr.contains("unmigrated v0.15 profile config(s)") {
+        eprintln!(
+            "SKIP doctor production hook-warning leg: real passwd home has an unmigrated legacy confdir"
+        );
+    } else {
+        assert!(
+            stderr.contains(
+                "Warning: EGRESSLOCK_USERNS_SYSCTL is set but ignored: it is a test-harness \
+                 override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default \
+                 applies."
+            ),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains(&format!("{}", sysctl.display())),
+            "the hook value never leaks: {stderr}"
+        );
+    }
 
     cleanup(&bin);
     cleanup(&home);
@@ -1737,20 +1794,14 @@ fn ensure_signal_fixture(
     PathBuf,
     PathBuf,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-
     let home = scratch(tag);
-    let confdir = home.join(".config/egresslock");
-    std::fs::create_dir_all(&confdir).unwrap();
-    std::fs::write(
-        confdir.join("main.conf"),
-        "profile main 10.100.0.0/24\n    rule allow-host example.test:443\n    \
-         gateway 10.100.0.2 3128 main-allowlist\n",
-    )
-    .unwrap();
-    let allowlist = confdir.join("main-allowlist");
-    std::fs::write(&allowlist, b"example.test\n").unwrap();
-    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_profile(
+        &home,
+        "main",
+        V1_CONF,
+        Some(b"example.test\n"),
+        Some(b"example.test:443\n"),
+    );
     let shim = home.join("bin");
     std::fs::create_dir_all(&shim).unwrap();
     ensure_podman(&shim);
@@ -1909,20 +1960,14 @@ fn lane_pin_signal_fixture(
     PathBuf,
     PathBuf,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-
     let home = scratch(tag);
-    let confdir = home.join(".config/egresslock");
-    std::fs::create_dir_all(&confdir).unwrap();
-    std::fs::write(
-        confdir.join("main.conf"),
-        "profile main 10.100.0.0/24\n    rule allow-host example.test:443\n    \
-         gateway 10.100.0.2 3128 main-allowlist\n",
-    )
-    .unwrap();
-    let allowlist = confdir.join("main-allowlist");
-    std::fs::write(&allowlist, b"example.test\nkeep.test\n").unwrap();
-    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_profile(
+        &home,
+        "main",
+        V1_CONF,
+        Some(b"example.test\nkeep.test\n"),
+        Some(b"example.test:443\n"),
+    );
     let shim = home.join("bin");
     std::fs::create_dir_all(&shim).unwrap();
     ensure_podman(&shim);
@@ -2000,7 +2045,7 @@ fn ensure_lane_pin_window_uses_the_in_lane_line() {
         "the lane's own restore disclosure leads: {stderr}"
     );
     assert_eq!(
-        std::fs::read(home.join(".config/egresslock/main-allowlist")).unwrap(),
+        std::fs::read(proxy_allowlist(&home, "main")).unwrap(),
         b"example.test\nkeep.test\n",
         "the signal handler restores the disallow pre-image"
     );
@@ -2070,16 +2115,28 @@ fn signal_pid(pid: u32, sig: i32) {
 }
 
 /// The `.egresslock-stage.*` / `.egresslock-disallow-backup.*`
-/// leftovers in a confdir (EGL-701 R1/R2: a signal must leave none).
+/// leftovers under a confdir (EGL-701 R1/R2: a signal must leave none;
+/// EGL-795: v1 stages/backups live beside profiles/<name>/*.allowlist).
 fn rewrite_leftovers(confdir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(confdir)
-        .expect("confdir")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| {
-            name.contains(".egresslock-stage.") || name.contains(".egresslock-disallow-backup.")
-        })
-        .collect();
+    fn walk(dir: &Path, out: &mut Vec<String>, depth: usize) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".egresslock-stage.") || name.contains(".egresslock-disallow-backup.")
+            {
+                out.push(name);
+            } else if entry.path().is_dir() {
+                walk(&entry.path(), out, depth + 1);
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(confdir, &mut names, 0);
     names.sort();
     names
 }
@@ -2087,16 +2144,13 @@ fn rewrite_leftovers(confdir: &Path) -> Vec<String> {
 fn disallow_signal_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     let home = scratch(tag);
     let confdir = home.join(".config/egresslock");
-    std::fs::create_dir_all(&confdir).unwrap();
-    std::fs::write(
-        confdir.join("main.conf"),
-        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
-    )
-    .unwrap();
-    let allowlist = confdir.join("main-allowlist");
-    std::fs::write(&allowlist, b"example.test\nkeep.test\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_profile(
+        &home,
+        "main",
+        V1_CONF,
+        Some(b"example.test\nkeep.test\n"),
+        None,
+    );
     let shim = home.join("bin");
     std::fs::create_dir_all(&shim).unwrap();
     blocking_podman(&shim);
@@ -2312,19 +2366,15 @@ esac
 }
 
 fn gateway_boundary_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-
     let home = scratch(tag);
     let confdir = home.join(".config/egresslock");
-    std::fs::create_dir_all(&confdir).unwrap();
-    std::fs::write(
-        confdir.join("main.conf"),
-        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
-    )
-    .unwrap();
-    let allowlist = confdir.join("main-allowlist");
-    std::fs::write(&allowlist, b"example.test\nkeep.test\n").unwrap();
-    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_profile(
+        &home,
+        "main",
+        V1_CONF,
+        Some(b"example.test\nkeep.test\n"),
+        None,
+    );
     let shim = home.join("bin");
     std::fs::create_dir_all(&shim).unwrap();
     gateway_apply_podman(&shim);
@@ -2366,17 +2416,27 @@ fn spawn_gateway_boundary(
 }
 
 fn disallow_backup_paths(confdir: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(confdir)
-        .expect("confdir")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name().is_some_and(|name| {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| {
                 name.to_string_lossy()
                     .contains(".egresslock-disallow-backup.")
-            })
-        })
-        .collect();
+            }) {
+                out.push(path);
+            } else if path.is_dir() {
+                walk(&path, out, depth + 1);
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    walk(confdir, &mut paths, 0);
     paths.sort();
     paths
 }
@@ -2385,7 +2445,7 @@ fn assert_disallow_not_restored_at_gateway_boundary(tag: &str, block: &str) {
     use std::os::unix::process::ExitStatusExt;
 
     let (dir, home, confdir, marker, shim, root) = gateway_boundary_fixture(tag);
-    let allowlist = confdir.join("main-allowlist");
+    let allowlist = proxy_allowlist(&home, "main");
     let mut child = spawn_gateway_boundary(&dir, &home, &shim, &root, &marker, block);
     wait_for_marker(&marker, &mut child);
     assert_eq!(
@@ -2398,7 +2458,7 @@ fn assert_disallow_not_restored_at_gateway_boundary(tag: &str, block: &str) {
         backups_before.len(),
         1,
         "the frozen pre-image backup must exist before the signal: {:?}",
-        std::fs::read_dir(&confdir)
+        std::fs::read_dir(profile_dir(&home, "main"))
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.file_name())
@@ -2479,10 +2539,13 @@ fn assert_disallow_restored(tag: &str, sig: i32) {
     use std::os::unix::process::ExitStatusExt;
 
     let (dir, home, confdir, marker, shim) = disallow_signal_fixture(tag);
-    let mut child = spawn_disallow_direct(&dir, &home, &shim, &marker);
-    let allowlist = confdir.join("main-allowlist");
+    let allowlist = proxy_allowlist(&home, "main");
+    // Capture the pre-image before spawning: the child rewrites the live
+    // allowlist before blocking at the marker, so reading it after spawn can
+    // race with that rewrite.
     let before_bytes = std::fs::read(&allowlist).unwrap();
     let before_ino = std::fs::metadata(&allowlist).unwrap().ino();
+    let mut child = spawn_disallow_direct(&dir, &home, &shim, &marker);
 
     wait_for_marker(&marker, &mut child);
     // The source commit must already have landed: the frozen engine's
@@ -2615,7 +2678,7 @@ fn disallow_preserved_ignores_stay_ignored_and_a_later_signal_unwinds() {
     use std::os::unix::process::ExitStatusExt;
 
     let (dir, home, confdir, marker, shim) = disallow_signal_fixture("sigignored");
-    let allowlist = confdir.join("main-allowlist");
+    let allowlist = proxy_allowlist(&home, "main");
     let before = std::fs::read(&allowlist).unwrap();
     let mut child = spawn_disallow_direct(&dir, &home, &shim, &marker);
     wait_for_marker(&marker, &mut child);
@@ -2652,7 +2715,7 @@ fn inherited_sigint_ignore_is_preserved() {
     use std::os::unix::process::ExitStatusExt;
 
     let (dir, home, confdir, marker, shim) = disallow_signal_fixture("sigign");
-    let allowlist = confdir.join("main-allowlist");
+    let allowlist = proxy_allowlist(&home, "main");
     let before = std::fs::read(&allowlist).unwrap();
     // The run is launched through a shell that sets SIG_IGN before
     // exec, the POSIX background-job mask the frozen suite pins.
@@ -2689,26 +2752,18 @@ fn inherited_sigint_ignore_is_preserved() {
 }
 
 fn assert_allow_signal_removes_the_stage(sig: i32) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::ExitStatusExt;
 
     let home = scratch("allow-stage-signal");
     let confdir = home.join(".config/egresslock");
-    std::fs::create_dir_all(&confdir).unwrap();
-    std::fs::write(
-        confdir.join("main.conf"),
-        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\n",
-    )
-    .unwrap();
-    let allowlist = confdir.join("main-allowlist");
-    // A large valid source keeps the private stage window open long
-    // enough to land the signal inside it deterministically enough.
-    let mut body = Vec::with_capacity(48 * 1024 * 1024 + 16);
-    while body.len() < 48 * 1024 * 1024 {
-        body.extend_from_slice(b"host.example\n");
-    }
-    std::fs::write(&allowlist, &body).unwrap();
-    std::fs::set_permissions(&allowlist, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // A large valid comment line keeps the private stage window open
+    // long enough to land the signal inside it deterministically; the
+    // leading '#' makes v1 parsing O(1) per line regardless of size.
+    let mut body = vec![b'#'; 48 * 1024 * 1024];
+    body.push(b'\n');
+    write_profile(&home, "main", V1_CONF, Some(&body), None);
+    let allowlist = proxy_allowlist(&home, "main");
     let before = std::fs::read(&allowlist).unwrap();
     let before_ino = std::fs::metadata(&allowlist).unwrap().ino();
 
@@ -2725,15 +2780,17 @@ fn assert_allow_signal_removes_the_stage(sig: i32) {
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let staged = std::fs::read_dir(&confdir).expect("confdir").any(|entry| {
-            entry
-                .map(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .starts_with("main-allowlist.egresslock-stage.")
-                })
-                .unwrap_or(false)
-        });
+        let staged = std::fs::read_dir(profile_dir(&home, "main"))
+            .expect("profile dir")
+            .any(|entry| {
+                entry
+                    .map(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("proxy.allowlist.egresslock-stage.")
+                    })
+                    .unwrap_or(false)
+            });
         if staged {
             break;
         }

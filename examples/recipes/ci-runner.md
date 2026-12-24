@@ -24,41 +24,56 @@ subnet `10.199.3.0/24` with gateway `10.199.3.2`, domains
 `vcs.example.test` and `git.example.test`, and uid `1000`; replace them
 with your own (`id -u egl-runner` for the uid).
 
-## 1. Create the profile pair
+## 1. Create the profile directory
 
-As the account, create `~/.config/egresslock/runner.conf` and an empty
-0600 allowlist beside it (the `allow` commands below fill it):
+As the account, create `~/.config/egresslock/profiles/runner/` with its
+`profile.conf` and empty `proxy.allowlist`/`direct.allowlist` (the
+`allow` commands below fill the proxy allowlist):
 
 ```sh
 # account — run as the dedicated account: sudo -iu egl-runner
 # prompt: egl-runner@host:~$
 
-install -d -m 0700 ~/.config/egresslock
-cat > ~/.config/egresslock/runner.conf <<'EOF'
-profile runner 10.199.3.0/24
-    gateway 10.199.3.2 3128 runner-allowlist
+install -d -m 0700 ~/.config/egresslock ~/.config/egresslock/profiles \
+    ~/.config/egresslock/profiles/runner
+cat > ~/.config/egresslock/profiles/runner/profile.conf <<'EOF'
+# egresslock v1 profile configuration (schema = 1).
+schema = 1
+
+[network]
+subnet = 10.199.3.0/24
+gateway_ip = 10.199.3.2
+gateway_port = 3128
 EOF
-: >> ~/.config/egresslock/runner-allowlist
-chmod 0600 ~/.config/egresslock/runner-allowlist
+: > ~/.config/egresslock/profiles/runner/proxy.allowlist
+: > ~/.config/egresslock/profiles/runner/direct.allowlist
+chmod 0600 ~/.config/egresslock/profiles/runner/{profile.conf,proxy.allowlist,direct.allowlist}
 ```
 
 <details><summary>Expected output:</summary>
-none — the commands create the directory and the two files.
+none — the commands create the profile directory and its three files.
 
 <pre>
-egl-runner@host:~$ install -d -m 0700 ~/.config/egresslock
-egl-runner@host:~$ cat > ~/.config/egresslock/runner.conf <<'EOF'
-profile runner 10.199.3.0/24
-    gateway 10.199.3.2 3128 runner-allowlist
+egl-runner@host:~$ install -d -m 0700 ~/.config/egresslock ~/.config/egresslock/profiles \
+    ~/.config/egresslock/profiles/runner
+egl-runner@host:~$ cat > ~/.config/egresslock/profiles/runner/profile.conf <<'EOF'
+# egresslock v1 profile configuration (schema = 1).
+schema = 1
+
+[network]
+subnet = 10.199.3.0/24
+gateway_ip = 10.199.3.2
+gateway_port = 3128
 EOF
-egl-runner@host:~$ : >> ~/.config/egresslock/runner-allowlist
-egl-runner@host:~$ chmod 0600 ~/.config/egresslock/runner-allowlist
+egl-runner@host:~$ : > ~/.config/egresslock/profiles/runner/proxy.allowlist
+egl-runner@host:~$ : > ~/.config/egresslock/profiles/runner/direct.allowlist
+egl-runner@host:~$ chmod 0600 ~/.config/egresslock/profiles/runner/{profile.conf,proxy.allowlist,direct.allowlist}
 </pre>
 </details>
 
 ## 2. Wire the account
 
-As root from your own shell, `egresslock-setup` validates the pair,
+As root from your own shell, `egresslock-setup` validates the profile,
 builds the gateway image, and arms linger and the verify timer:
 
 ```sh
@@ -70,7 +85,7 @@ sudo egresslock-setup init egl-runner --enable
 
 <details><summary>Expected output:</summary>
 first run builds the gateway image (a few minutes; the stream is in
-`/home/egl-runner/.config/egresslock/gateway-build.log`); re-runs print
+`/home/egl-runner/.local/state/egresslock/gateway-build.log`); re-runs print
 `SKIP` for steps already done. `FAIL` is always the last line if a step
 fails. The `next steps` block names the first profile in the account's
 list — on a fresh account that is `runner`, as shown; with an existing
@@ -83,7 +98,7 @@ $ sudo egresslock-setup init egl-runner --enable
 enabling linger for egl-runner
 2) linger … OK
 3) user manager … OK
-egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: /home/egl-runner/.config/egresslock/gateway-build.log
+egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: /home/egl-runner/.local/state/egresslock/gateway-build.log
 4) gateway image … OK
 enabling verify timer for egl-runner (egresslock-verify@egl-runner.timer)
 5) timer … OK
@@ -98,13 +113,17 @@ read more: egresslock-setup help
 </details>
 
 > [!TIP]
-> **Deploy tooling can import the pair**
+> **Deploy tooling can import the profile directory**
 >
-> When deploy tooling distributes a pre-made pair (for example
-> `/srv/egl-runner/runner.conf`), use the `init --from` form:
-> `sudo egresslock-setup init egl-runner --from /srv/egl-runner/runner.conf --enable`.
-> It imports the pair first, then validates and wires it; the expected
-> output is the same five-step map.
+> When deploy tooling distributes a pre-made profile directory (for example
+> `/srv/egl-runner/runner-profile/` containing `profile.conf`,
+> `proxy.allowlist`, and optional `direct.allowlist`), use the `init
+> --from` form:
+> `sudo egresslock-setup init egl-runner --from /srv/egl-runner/runner-profile --profile runner --enable`.
+> The destination profile name defaults to the source directory basename
+> (`runner-profile` here) unless `--profile runner` overrides it. It
+> imports the profile directory first, then validates and wires it; the
+> expected output is the same five-step map.
 
 ## 3. Ensure the profile and allow the VCS host
 
@@ -123,7 +142,7 @@ same ready lines.
 
 <pre>
 egl-runner@host:~$ egresslock ensure runner
-using config /home/egl-runner/.config/egresslock/runner.conf
+using config /home/egl-runner/.config/egresslock/profiles/runner/profile.conf
 created network egresslock-runner (10.199.3.0/24)
 started anchor egresslock-anchor-runner
 gateway 'egresslock-gateway-runner' ready (allowlist applied, health verified)
@@ -147,10 +166,10 @@ An entry already present prints `entry already present:` instead.
 
 <pre>
 egl-runner@host:~$ egresslock allow runner vcs.example.test:443 git.example.test:443
-using config /home/egl-runner/.config/egresslock/runner.conf
-path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/runner-allowlist
-added: vcs.example.test:443 to /home/egl-runner/.config/egresslock/runner-allowlist
-added: git.example.test:443 to /home/egl-runner/.config/egresslock/runner-allowlist
+using config /home/egl-runner/.config/egresslock/profiles/runner/profile.conf
+path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/profiles/runner/proxy.allowlist
+added: vcs.example.test:443 to /home/egl-runner/.config/egresslock/profiles/runner/proxy.allowlist
+added: git.example.test:443 to /home/egl-runner/.config/egresslock/profiles/runner/proxy.allowlist
 re-ensuring profile 'runner' ...
 gateway 'egresslock-gateway-runner' ready (allowlist applied, health verified)
 profile 'runner' ready (network egresslock-runner, policy verified)
@@ -170,7 +189,7 @@ egresslock network runner
 
 <pre>
 egl-runner@host:~$ egresslock network runner
-using config /home/egl-runner/.config/egresslock/runner.conf
+using config /home/egl-runner/.config/egresslock/profiles/runner/profile.conf
 egresslock-runner
 </pre>
 </details>
@@ -285,12 +304,17 @@ The uid appears in three places — `XDG_RUNTIME_DIR`, `DOCKER_HOST` and
 the config's `env_file` — and must be the same number; use
 `id -u egl-runner`.
 
-`example runner.conf` — the profile pair; the allowlist beside it is
-built by the `allow` commands above:
+`example profile.conf` — the profile's INI config; its proxy allowlist
+is built by the `allow` commands above:
 
 ```ini
-profile runner 10.199.3.0/24
-    gateway 10.199.3.2 3128 runner-allowlist
+# ~/.config/egresslock/profiles/runner/profile.conf
+schema = 1
+
+[network]
+subnet = 10.199.3.0/24
+gateway_ip = 10.199.3.2
+gateway_port = 3128
 ```
 
 `example config.yml` — only the keys this recipe sets;
@@ -433,7 +457,7 @@ reads a 0600 file and is mutually exclusive with `token:`.
 
 One account can carry several profiles and daemons — for example a
 second profile for a different build lane. Give each instance its own
-profile pair, runner config, unit, generated env path, and its own
+profile directory, runner config, unit, generated env path, and its own
 identity from the Forgejo instance; repeat this recipe's steps per
 instance. The verify timer covers every profile with a running anchor.
 </details>

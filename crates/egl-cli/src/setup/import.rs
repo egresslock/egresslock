@@ -1,50 +1,41 @@
-//! `egresslock-setup import` — the pair writer (EGL-691 D3 /
-//! EGL-328/366/381/418).
+//! `egresslock-setup import` — the profile-directory writer (EGL-795
+//! D8, replacing the EGL-691 pair writer).
 //!
-//! Exact parity with `egresslock-setup:2324-2654`:
-//! source/gateway pre-checks -> exclusive account lock -> destination
-//! classification -> account-owned staging at `0600` -> validation as
-//! the account (a private `CLONE_NEWNS` bind mount in root mode, a
-//! temporary symlink home in the kit hook) -> pre-commit
-//! re-classification -> allowlist-first atomic commit with backup and
-//! rollback. Nothing is ever copied onto the live destination, no
-//! symlink or directory is absorbed, and a failed restore preserves
-//! the backup directory.
+//! Source rules: `--from <PROFILE_DIR>` is a directory containing
+//! readable regular files `profile.conf` (required) and
+//! `proxy.allowlist` (required unless `--allowlist PATH` overrides it),
+//! plus optional `direct.allowlist` (absent materializes an empty
+//! `0600` file). The profile name defaults to the directory basename
+//! and is overridable with `--profile NAME`.
+//!
+//! Commit rules: the staged profile directory is validated through the
+//! account's engine (`network`, `allowlist`, `allowlist --direct`),
+//! then either atomically renamed into `<confdir>/profiles/<name>`
+//! (fresh destination) or, with `--force`, replaces the three policy
+//! files in an existing profile directory allowlist-first with a
+//! pre-backup and rollback. A failed restore preserves and discloses
+//! the `.import-backup.<rand>` directory fail-closed.
 
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::str::FromStr;
 
 use egl_model::diag::ExitCode;
+use egl_model::policy::ProfileName;
 use egl_sys::fs::{create_dir_0700_for_account, fsync_dir, write_new_file_0600_for_account};
+use egl_sys::lock::validate_profile_state_dir;
 use egl_sys::process::{
-    account_can_read, effective_uid, AccountExec, AccountIdentity, MountOverlay,
+    account_can_read, effective_uid, revoke_pending_path, AccountExec, AccountIdentity,
+    MountOverlay,
 };
 
-use super::{acquire_writer_lock, bash_printf_q, ensure_account_confdir_0700, SetupContext};
-
-// Test-only: force the account-readability gate to refuse even when
-// the importing process can read the source. The production shape
-// (root `setup` acting for an account that cannot read the source)
-// cannot be built as a non-root test, and the later `fs::read` would
-// mask the same refusal.
-#[cfg(test)]
-thread_local! {
-    static FORCE_UNREADABLE_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn source_readability_override() -> bool {
-    #[cfg(test)]
-    {
-        FORCE_UNREADABLE_SOURCE.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
+use super::{
+    acquire_writer_lock, ensure_account_confdir_0700, ensure_account_profiles_dir,
+    legacy_guard_confdir, SetupContext,
+};
 
 /// One `import` request (the CLI parser resolves the paths; this
 /// module owns every write).
@@ -52,21 +43,24 @@ fn source_readability_override() -> bool {
 pub struct ImportRequest<'a> {
     /// The account/prefix/share/lock context.
     pub ctx: &'a SetupContext,
-    /// `--from`: the absolute source conf path.
-    pub source_conf: &'a Path,
-    /// `--allowlist`: the optional explicit allowlist override.
+    /// `--from`: the absolute profile directory.
+    pub source_dir: &'a Path,
+    /// `--profile`: optional destination profile override.
+    pub profile_name: Option<&'a str>,
+    /// `--allowlist`: the optional explicit proxy allowlist override.
     pub allowlist_source: Option<&'a Path>,
-    /// `--force`: replace a differing or torn regular destination pair.
+    /// `--force`: replace a differing or torn regular destination
+    /// profile directory.
     pub force: bool,
 }
 
-/// The writer outcome; `profile` is the source conf's profile (EGL-333
-/// names it in the post-`init` next-steps block).
+/// The writer outcome; `profile` is the resolved profile name
+/// (EGL-333 names it in the post-`init` next-steps block).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ImportOutcome {
     /// `0` success / `1` refusal / `2` usage.
     pub exit: ExitCode,
-    /// The profile the source declared, once it parsed.
+    /// The destination profile once resolved from `--profile` / basename.
     pub profile: Option<String>,
 }
 
@@ -77,55 +71,41 @@ impl ImportOutcome {
             profile: None,
         }
     }
-}
 
-/// The per-half destination shape (`dest_half_kind`, EGL-418).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum HalfKind {
-    Absent,
-    Regular,
-    Symlink,
-    Directory,
-    Special,
-}
-
-impl HalfKind {
-    fn is_regular_or_absent(self) -> bool {
-        matches!(self, Self::Regular | Self::Absent)
+    fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
     }
 
-    fn what(self) -> &'static str {
-        match self {
-            Self::Directory => "a directory",
-            Self::Symlink => "a symbolic link",
-            _ => "not a regular file",
+    fn with_exit(mut self, exit: ExitCode) -> Self {
+        self.exit = exit;
+        self
+    }
+
+    fn ok(profile: Option<String>) -> Self {
+        Self {
+            exit: ExitCode::Ok,
+            profile,
         }
     }
 }
 
-/// The pair state one run must classify once (before staging) and
-/// again immediately before commit.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct DestState {
-    conf: HalfKind,
-    allowlist: HalfKind,
+/// Readable bytes for the three source files.
+struct SourceFiles {
+    profile: String,
+    conf: Vec<u8>,
+    proxy: Vec<u8>,
+    direct: Vec<u8>,
 }
 
-impl DestState {
-    fn conf_exists(self) -> bool {
-        self.conf == HalfKind::Regular
-    }
-
-    fn allowlist_exists(self) -> bool {
-        self.allowlist == HalfKind::Regular
-    }
-}
-
-/// `import_pair` (`egresslock-setup:2324-2654`).
+/// `import_pair`: validate the source profile directory, stage an
+/// account-owned copy, validate it as the account through the deployed
+/// engine, then commit it atomically (or with backup/rollback under
+/// `--force`).
 ///
 /// # Errors
 /// Only an output-sink failure; every policy/OS refusal is a returned
-/// [`ExitCode::FailClosed`] after the exact diagnostic.
+/// `ExitCode` after the diagnostic.
 pub fn import_pair(
     request: &ImportRequest<'_>,
     stdout: &mut dyn Write,
@@ -133,336 +113,238 @@ pub fn import_pair(
 ) -> io::Result<ImportOutcome> {
     let ctx = request.ctx;
     let account = &ctx.account;
-    let src_conf = request.source_conf;
 
-    // --- source checks (before the lock; no confdir mutation) ---
-    if src_conf.as_os_str().is_empty() {
+    // D4: fail closed on an unmigrated v0.15 confdir before mutating.
+    if let Some(code) = legacy_guard_confdir(ctx, stderr)? {
+        return Ok(ImportOutcome::fail().with_exit(code));
+    }
+
+    // --- source directory shape (no confdir mutation) ---
+    if request.source_dir.as_os_str().is_empty() {
         writeln!(stderr, "egresslock-setup: import: --from is required")?;
-        return Ok(ImportOutcome {
-            exit: ExitCode::Usage,
-            profile: None,
-        });
+        return Ok(ImportOutcome::fail().with_exit(ExitCode::Usage));
     }
-    if !src_conf.is_file() {
-        writeln!(
-            stderr,
-            "egresslock-setup: import: conf not found: {}",
-            src_conf.display()
-        )?;
-        return Ok(ImportOutcome::fail());
-    }
-    if !account_can_read(src_conf, account) || source_readability_override() {
-        writeln!(
-            stderr,
-            "egresslock-setup: import: account {} cannot read {} (owner/permissions?)",
-            account.name,
-            src_conf.display()
-        )?;
-        return Ok(ImportOutcome::fail());
-    }
-
-    // --- one scan for the profile and gateway directives ---
-    let source_text = match fs::read(src_conf) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => {
+    let src_dir_meta = match fs::symlink_metadata(request.source_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
             writeln!(
                 stderr,
-                "egresslock-setup: import: account {} cannot read {} (owner/permissions?)",
-                account.name,
-                src_conf.display()
+                "egresslock-setup: import: profile directory not found: {}",
+                request.source_dir.display()
+            )?;
+            return Ok(ImportOutcome::fail());
+        }
+        Err(err) => {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: cannot inspect --from {}: {err}",
+                request.source_dir.display()
             )?;
             return Ok(ImportOutcome::fail());
         }
     };
-    let (src_profile, gateway_line) = scan_source(&source_text);
-    let Some(profile) = src_profile.filter(|name| valid_profile_name(name)) else {
+    if !src_dir_meta.is_dir() {
+        let kind = if src_dir_meta.file_type().is_symlink() {
+            "a symbolic link"
+        } else if src_dir_meta.is_file() {
+            "a regular file"
+        } else {
+            "not a directory"
+        };
         writeln!(
             stderr,
-            "egresslock-setup: import: cannot determine a valid profile from {} \
-             (expected a 'profile NAME' line with [a-z0-9][a-z0-9-]*)",
-            src_conf.display()
+            "egresslock-setup: import: --from expects a profile directory, got {kind}: {}",
+            request.source_dir.display()
         )?;
-        return Ok(ImportOutcome::fail());
+        return Ok(ImportOutcome::fail().with_exit(ExitCode::Usage));
+    }
+
+    // --- resolve + validate the profile name ---
+    let profile = match request.profile_name {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => match request.source_dir.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => {
+                writeln!(
+                    stderr,
+                    "egresslock-setup: import: cannot derive a profile name from --from {}; pass --profile NAME",
+                    request.source_dir.display()
+                )?;
+                return Ok(ImportOutcome::fail().with_exit(ExitCode::Usage));
+            }
+        },
     };
+    if !ProfileName::is_valid_syntax(&profile) {
+        writeln!(
+            stderr,
+            "egresslock-setup: import: invalid profile name '{profile}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
+        )?;
+        return Ok(ImportOutcome::fail()
+            .with_exit(ExitCode::Usage)
+            .with_profile(Some(profile)));
+    }
     if profile == "all" {
         writeln!(
             stderr,
             "egresslock-setup: import: profile name 'all' is reserved (the word is used by \
-             'egresslock teardown all'); choose another name ({})",
-            src_conf.display()
+             'egresslock teardown all'); choose another name"
         )?;
-        return Ok(ImportOutcome::fail());
+        return Ok(ImportOutcome::fail()
+            .with_exit(ExitCode::Usage)
+            .with_profile(Some(profile)));
     }
     if profile == "v6deny" {
         writeln!(
             stderr,
             "egresslock-setup: import: profile name 'v6deny' is reserved (the name derives the \
-             shared IPv6-deny chain 'p_v6deny'); choose another name ({})",
-            src_conf.display()
+             shared IPv6-deny chain 'p_v6deny'); choose another name"
         )?;
-        return Ok(ImportOutcome::fail());
+        return Ok(ImportOutcome::fail()
+            .with_exit(ExitCode::Usage)
+            .with_profile(Some(profile)));
     }
-
-    let dest_conf = ctx.confdir.join(format!("{profile}.conf"));
-    let allowlist_name = format!("{profile}-allowlist");
-    let dest_al = ctx.confdir.join(&allowlist_name);
-
-    // --- gateway pair pre-checks ---
-    let mut check_al = false;
-    let mut src_al: Option<PathBuf> = None;
-    if let Some(gateway) = gateway_line {
-        let fields: Vec<&str> = gateway.split_whitespace().collect();
-        let al_name = fields.get(3).copied().unwrap_or("");
-        if al_name != allowlist_name {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: gateway allowlist must be '{allowlist_name}' \
-                 (the pair next to the conf), got '{al_name}' ({})",
-                src_conf.display()
-            )?;
-            writeln!(
-                stderr,
-                "  fix: edit the gateway line in {} to name '{allowlist_name}'",
-                src_conf.display()
-            )?;
-            writeln!(
-                stderr,
-                "       first compare the named file with '{}': copy the entries you intend and \
-                 merge into an existing file; if the named file is shared, outside the confdir, \
-                 or still used by another conf, keep it in place and copy — do not move or \
-                 overwrite it",
-                src_conf
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(&allowlist_name)
-                    .display()
-            )?;
-            return Ok(ImportOutcome::fail());
-        }
-        check_al = true;
-        let resolved = match request.allowlist_source {
-            Some(explicit) => explicit.to_path_buf(),
-            None => src_conf
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(&allowlist_name),
-        };
-        if !resolved.is_file() {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: allowlist not found: {} (the conf's gateway line \
-                 names '{al_name}'; expected next to --from)",
-                resolved.display()
-            )?;
-            return Ok(ImportOutcome::fail());
-        }
-        if !account_can_read(&resolved, account) {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: account {} cannot read {} (owner/permissions?)",
-                account.name,
-                resolved.display()
-            )?;
-            return Ok(ImportOutcome::fail());
-        }
-        src_al = Some(resolved);
-    } else if request.allowlist_source.is_some() {
+    if ProfileName::from_str(&profile).is_err() {
         writeln!(
             stderr,
-            "egresslock-setup: import: --allowlist was passed but {} has no gateway line to \
-             reference it",
-            src_conf.display()
+            "egresslock-setup: import: invalid profile name '{profile}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
         )?;
-        return Ok(ImportOutcome::fail());
+        return Ok(ImportOutcome::fail()
+            .with_exit(ExitCode::Usage)
+            .with_profile(Some(profile)));
     }
 
-    // --- EGL-316: serialized writer ---
+    // --- source files ---
+    let src_conf_path = request.source_dir.join("profile.conf");
+    let src_proxy_path = match request.allowlist_source {
+        Some(path) => path.to_path_buf(),
+        None => request.source_dir.join("proxy.allowlist"),
+    };
+    let src_direct_path = request.source_dir.join("direct.allowlist");
+
+    let conf = match read_source_file(&src_conf_path, "profile.conf", account, stderr, true)? {
+        Some(bytes) => bytes,
+        None => return Ok(ImportOutcome::fail().with_profile(Some(profile))),
+    };
+    let proxy_label = if request.allowlist_source.is_some() {
+        "--allowlist file"
+    } else {
+        "proxy.allowlist"
+    };
+    let proxy = match read_source_file(&src_proxy_path, proxy_label, account, stderr, true)? {
+        Some(bytes) => bytes,
+        None => return Ok(ImportOutcome::fail().with_profile(Some(profile))),
+    };
+    let direct =
+        match read_source_file(&src_direct_path, "direct.allowlist", account, stderr, false)? {
+            Some(bytes) => bytes,
+            None => return Ok(ImportOutcome::fail().with_profile(Some(profile))),
+        };
+    let source = SourceFiles {
+        profile: profile.clone(),
+        conf,
+        proxy,
+        direct,
+    };
+
+    // --- serialized writer ---
     let _guard = match acquire_writer_lock(ctx, stderr)? {
         Ok(guard) => guard,
         Err(code) => {
-            return Ok(ImportOutcome {
-                exit: code,
-                profile: Some(profile),
-            })
+            return Ok(ImportOutcome::fail()
+                .with_exit(code)
+                .with_profile(Some(profile)))
         }
     };
 
-    // --- files-in-place: `--from` is already the destination ---
-    if src_conf == dest_conf {
-        return files_in_place(
-            ctx, stdout, stderr, &dest_conf, &dest_al, &profile, check_al,
-        );
+    // Re-check D4 under the lock: a legacy file appearing between the
+    // first guard and the commit still stops the import before staging.
+    if let Some(code) = legacy_guard_confdir(ctx, stderr)? {
+        return Ok(ImportOutcome::fail()
+            .with_exit(code)
+            .with_profile(Some(profile)));
     }
 
-    // --- pre-stage destination classification ---
-    let state = DestState {
-        conf: dest_half_kind(&dest_conf),
-        allowlist: if check_al {
-            dest_half_kind(&dest_al)
-        } else {
-            HalfKind::Absent
-        },
-    };
-    let mut bad = false;
-    if !state.conf.is_regular_or_absent() {
-        refuse_nonregular(stderr, "conf", &dest_conf, state.conf)?;
-        bad = true;
+    let profiles_dir = ctx.confdir.join("profiles");
+    match fs::symlink_metadata(&profiles_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: refusing: {} is not a directory (or is a symbolic link)",
+                profiles_dir.display()
+            )?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
+        Ok(_) | Err(_) => {}
     }
-    if check_al && !state.allowlist.is_regular_or_absent() {
-        refuse_nonregular(stderr, "allowlist", &dest_al, state.allowlist)?;
-        bad = true;
-    }
-    if bad {
-        return Ok(ImportOutcome {
-            exit: ExitCode::FailClosed,
-            profile: Some(profile),
-        });
+    let dest_dir = profiles_dir.join(&profile);
+    let existing_dest_kind = dest_kind(&dest_dir);
+
+    // EGL-825 D2: a fresh destination (profiles/<profile> absent) creates
+    // a new profile even with --force. Refuse fail-closed when runtime
+    // state from a prior incarnation survives under the account state
+    // directory; an existing profile directory replaced with --force is
+    // intentionally allowed to keep its state (see D3 disclosure below).
+    if existing_dest_kind == DestKind::Absent {
+        if let Err(conflict) =
+            crate::cmds::common::check_absent_profile_runtime_state(account, &profile)
+        {
+            write_profile_state_conflict(&conflict, &profile, account, stderr)?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
     }
 
-    let conf_same = state.conf_exists() && same_bytes(src_conf, &dest_conf);
-    let al_same = check_al
-        && state.allowlist_exists()
-        && src_al
-            .as_deref()
-            .is_some_and(|src| same_bytes(src, &dest_al));
-
+    // Existing destination without --force: no-op if identical, else
+    // refuse as torn/differing (destination untouched).
     if !request.force {
-        if check_al {
-            if state.conf_exists() && state.allowlist_exists() && conf_same && al_same {
-                if !validate_live_pair(ctx, &profile, true, src_conf, &dest_conf, stderr)? {
-                    return Ok(ImportOutcome {
-                        exit: ExitCode::FailClosed,
-                        profile: Some(profile),
-                    });
-                }
-                writeln!(
+        match existing_dest_kind {
+            DestKind::Absent => {}
+            DestKind::Directory => {
+                if let Some(outcome) = compare_existing_destination(
+                    ctx,
+                    &dest_dir,
+                    &source,
+                    &src_conf_path,
+                    &src_proxy_path,
                     stdout,
-                    "egresslock-setup: import: unchanged ({} and {} already match)",
-                    dest_conf.display(),
-                    dest_al.display()
-                )?;
-                return Ok(ImportOutcome {
-                    exit: ExitCode::Ok,
-                    profile: Some(profile),
-                });
-            }
-            if state.conf_exists() && !state.allowlist_exists() {
-                writeln!(
                     stderr,
-                    "egresslock-setup: import: refusing: destination pair is torn: present {}, \
-                     missing {}",
-                    dest_conf.display(),
-                    dest_al.display()
-                )?;
-                writeln!(
-                    stderr,
-                    "  fix: re-run with --force to replace the whole pair (both halves must be \
-                     regular files), or restore the missing half first"
-                )?;
-                return Ok(ImportOutcome {
-                    exit: ExitCode::FailClosed,
-                    profile: Some(profile),
-                });
-            }
-            if !state.conf_exists() && state.allowlist_exists() {
-                writeln!(
-                    stderr,
-                    "egresslock-setup: import: refusing: destination pair is torn: missing {}, \
-                     present {}",
-                    dest_conf.display(),
-                    dest_al.display()
-                )?;
-                writeln!(
-                    stderr,
-                    "  fix: re-run with --force to replace the whole pair (both halves must be \
-                     regular files), or move the stray allowlist aside"
-                )?;
-                return Ok(ImportOutcome {
-                    exit: ExitCode::FailClosed,
-                    profile: Some(profile),
-                });
-            }
-            if state.conf_exists() && !conf_same {
-                writeln!(
-                    stderr,
-                    "egresslock-setup: import: refusing: destination conf differs: {}",
-                    dest_conf.display()
-                )?;
-                writeln!(
-                    stderr,
-                    "  fix: re-run with --force to replace the whole pair (both destination \
-                     halves must be regular files), or move the destination pair aside"
-                )?;
-                return Ok(ImportOutcome {
-                    exit: ExitCode::FailClosed,
-                    profile: Some(profile),
-                });
-            }
-            if state.conf_exists() && state.allowlist_exists() && !al_same {
-                writeln!(
-                    stderr,
-                    "egresslock-setup: import: refusing: destination allowlist differs: {}",
-                    dest_al.display()
-                )?;
-                writeln!(
-                    stderr,
-                    "  fix: re-run with --force to replace the whole pair (both destination \
-                     halves must be regular files), or move the destination pair aside"
-                )?;
-                return Ok(ImportOutcome {
-                    exit: ExitCode::FailClosed,
-                    profile: Some(profile),
-                });
-            }
-        } else if state.conf_exists() {
-            if conf_same {
-                if !validate_live_pair(ctx, &profile, false, src_conf, &dest_conf, stderr)? {
-                    return Ok(ImportOutcome {
-                        exit: ExitCode::FailClosed,
-                        profile: Some(profile),
-                    });
+                )? {
+                    return Ok(outcome);
                 }
-                writeln!(
-                    stdout,
-                    "egresslock-setup: import: unchanged ({} already matches)",
-                    dest_conf.display()
-                )?;
-                return Ok(ImportOutcome {
-                    exit: ExitCode::Ok,
-                    profile: Some(profile),
-                });
             }
-            writeln!(
-                stderr,
-                "egresslock-setup: import: refusing: destination conf differs: {}",
-                dest_conf.display()
-            )?;
-            writeln!(
-                stderr,
-                "  fix: re-run with --force to replace it (the destination conf must be a \
-                 regular file), or move the destination conf aside"
-            )?;
-            return Ok(ImportOutcome {
-                exit: ExitCode::FailClosed,
-                profile: Some(profile),
-            });
+            DestKind::Symlink => {
+                refuse_dest_nonregular(stderr, &dest_dir, "a symbolic link")?;
+                return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+            }
+            DestKind::Other => {
+                refuse_dest_nonregular(stderr, &dest_dir, "not a directory")?;
+                return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+            }
+        }
+    } else {
+        match existing_dest_kind {
+            DestKind::Absent | DestKind::Directory => {}
+            DestKind::Symlink => {
+                refuse_dest_nonregular(stderr, &dest_dir, "a symbolic link")?;
+                return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+            }
+            DestKind::Other => {
+                refuse_dest_nonregular(stderr, &dest_dir, "not a directory")?;
+                return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+            }
         }
     }
 
-    // --- account-owned staging ---
-    if let Err(e) = ensure_account_confdir_0700(ctx) {
+    // --- stage `<confdir>/.import.<rand>/profiles/<name>/...` ---
+    if let Err(err) = ensure_account_confdir_0700(ctx) {
         writeln!(
             stderr,
-            "egresslock-setup: import: cannot create {} as {} ({e})",
+            "egresslock-setup: import: cannot create {} as {} ({err})",
             ctx.confdir.display(),
             account.name
         )?;
-        return Ok(ImportOutcome {
-            exit: ExitCode::FailClosed,
-            profile: Some(profile),
-        });
+        return Ok(ImportOutcome::fail().with_profile(Some(profile)));
     }
-    let stage = match make_private_dir(&ctx.confdir, ".import.", &ctx.account) {
+    let stage = match make_private_dir(&ctx.confdir, ".import.", account) {
         Ok(path) => path,
         Err(_) => {
             writeln!(
@@ -470,277 +352,273 @@ pub fn import_pair(
                 "egresslock-setup: import: cannot create a staging directory in {}",
                 ctx.confdir.display()
             )?;
-            return Ok(ImportOutcome {
-                exit: ExitCode::FailClosed,
-                profile: Some(profile),
-            });
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
         }
     };
-    let stage_conf = stage.join(format!("{profile}.conf"));
-    let stage_al = stage.join(&allowlist_name);
-    let staged_bytes = read_bytes(src_conf).and_then(|conf| {
-        let al = if check_al {
-            Some(read_bytes(src_al.as_deref().expect("resolved allowlist"))?)
-        } else {
-            None
-        };
-        Ok((conf, al))
-    });
-    let (conf_bytes, al_bytes) = match staged_bytes {
-        Ok(pair) => pair,
-        Err(_) => {
-            import_cleanup(&stage, CleanupOutcome::Unchanged, &[], stderr)?;
-            writeln!(
-                stderr,
-                "egresslock-setup: import: could not stage the pair as {}",
-                account.name
-            )?;
-            return Ok(ImportOutcome {
-                exit: ExitCode::FailClosed,
-                profile: Some(profile),
-            });
-        }
-    };
-    // `write_new_file_0600_for_account` already pins mode/owner on its
-    // own exclusive descriptor; no post-write path reopen is needed
-    // (EGL-691 F14).
-    let staged =
-        write_new_file_0600_for_account(&stage_conf, &conf_bytes, account.uid, account.gid)
-            .and_then(|()| match (&al_bytes, &src_al) {
-                (Some(bytes), Some(_)) => {
-                    write_new_file_0600_for_account(&stage_al, bytes, account.uid, account.gid)
-                }
-                _ => Ok(()),
-            });
-    if staged.is_err() {
-        import_cleanup(
-            &stage,
-            CleanupOutcome::Unchanged,
-            &stage_known_names(&profile, check_al),
-            stderr,
-        )?;
+    let stage_profiles = stage.join("profiles");
+    let stage_profile_dir = stage_profiles.join(&profile);
+    if let Err(err) = stage_profile_tree(ctx, &stage_profiles, &stage_profile_dir, &source) {
+        cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
         writeln!(
             stderr,
-            "egresslock-setup: import: could not stage the pair as {}",
+            "egresslock-setup: import: could not stage the profile as {}: {err}",
             account.name
         )?;
-        return Ok(ImportOutcome {
-            exit: ExitCode::FailClosed,
-            profile: Some(profile),
-        });
+        return Ok(ImportOutcome::fail().with_profile(Some(profile)));
     }
     #[cfg(test)]
     run_after_stage_hook(&ctx.confdir);
 
-    // --- staged validation ---
-    let validation = match validate_staged_pair(
+    // --- staged validation as the account ---
+    match validate_staged(
         ctx,
         stderr,
         &stage,
-        &profile,
-        check_al,
-        src_conf,
-        src_al.as_deref(),
+        &stage_profile_dir,
+        &source,
+        &src_conf_path,
+        &src_proxy_path,
+        &src_direct_path,
     ) {
-        Ok(result) => result,
+        Ok(true) => {}
+        Ok(false) => {
+            cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
         Err(err) => {
-            import_cleanup(
-                &stage,
-                CleanupOutcome::Unchanged,
-                &stage_known_names(&profile, check_al),
-                stderr,
-            )?;
+            cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
             return Err(err);
         }
-    };
-    if !validation {
-        import_cleanup(
-            &stage,
-            CleanupOutcome::Unchanged,
-            &stage_known_names(&profile, check_al),
-            stderr,
-        )?;
-        return Ok(ImportOutcome {
-            exit: ExitCode::FailClosed,
-            profile: Some(profile),
-        });
     }
 
-    // --- EGL-418-D3: re-classify immediately before commit ---
-    let now = DestState {
-        conf: dest_half_kind(&dest_conf),
-        allowlist: if check_al {
-            dest_half_kind(&dest_al)
-        } else {
-            HalfKind::Absent
-        },
+    // --- pre-commit reclassification ---
+    let now = dest_kind(&dest_dir);
+    match (request.force, now) {
+        (false, DestKind::Absent) => {}
+        (false, DestKind::Directory) => {
+            // A directory appeared while staging: with no --force, treat
+            // it like any existing destination (refuse, nothing kept).
+            writeln!(
+                stderr,
+                "egresslock-setup: import: refusing: destination profile appeared during the import: {}",
+                dest_dir.display()
+            )?;
+            writeln!(
+                stderr,
+                "  fix: re-run this import to apply the normal profile rules; nothing from this run was kept"
+            )?;
+            cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
+        (_, DestKind::Symlink) => {
+            refuse_dest_nonregular(stderr, &dest_dir, "a symbolic link")?;
+            cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
+        (_, DestKind::Other) => {
+            refuse_dest_nonregular(stderr, &dest_dir, "not a directory")?;
+            cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
+        (true, DestKind::Absent | DestKind::Directory) => {}
+    }
+
+    // --- commit ---
+    let profiles_dir = match ensure_account_profiles_dir(ctx) {
+        Ok(path) => path,
+        Err(err) => {
+            cleanup_stage_tree(&stage, &profile, stderr, "the destination was not changed")?;
+            writeln!(
+                stderr,
+                "egresslock-setup: import: cannot create {} as {} ({err})",
+                profiles_dir.display(),
+                account.name
+            )?;
+            return Ok(ImportOutcome::fail().with_profile(Some(profile)));
+        }
     };
-    let mut bad = false;
-    if request.force {
-        if !now.conf.is_regular_or_absent() {
-            refuse_changed(stderr, "conf", &dest_conf, now.conf)?;
-            bad = true;
-        }
-        if check_al && !now.allowlist.is_regular_or_absent() {
-            refuse_changed(stderr, "allowlist", &dest_al, now.allowlist)?;
-            bad = true;
-        }
+
+    if existing_dest_kind == DestKind::Absent && now == DestKind::Absent {
+        commit_fresh(
+            ctx,
+            stdout,
+            stderr,
+            &stage,
+            &stage_profile_dir,
+            &profiles_dir,
+            &dest_dir,
+            &profile,
+        )
     } else {
-        if now.conf != HalfKind::Absent {
-            refuse_appeared(stderr, "conf", &dest_conf)?;
-            bad = true;
-        }
-        if check_al && now.allowlist != HalfKind::Absent {
-            refuse_appeared(stderr, "allowlist", &dest_al)?;
-            bad = true;
-        }
-    }
-    if bad {
-        import_cleanup(
-            &stage,
-            CleanupOutcome::Unchanged,
-            &stage_known_names(&profile, check_al),
+        commit_replace(
+            ctx,
+            stdout,
             stderr,
-        )?;
-        return Ok(ImportOutcome {
-            exit: ExitCode::FailClosed,
-            profile: Some(profile),
-        });
+            &stage,
+            &stage_profile_dir,
+            &dest_dir,
+            &profile,
+        )
     }
-
-    // --- backup & atomic commit (allowlist first, conf last) ---
-    commit_pair(
-        ctx,
-        stdout,
-        stderr,
-        &profile,
-        &stage_conf,
-        &stage_al,
-        &dest_conf,
-        &dest_al,
-        check_al,
-        now,
-        &stage,
-    )
 }
 
-/// The files-in-place branch (`egresslock-setup:2423-2453`).
-#[allow(clippy::too_many_arguments)]
-fn files_in_place(
+/// Compare an existing destination directory against the source profile
+/// and either succeed as a no-op (validated live) or refuse fail-closed.
+fn compare_existing_destination(
     ctx: &SetupContext,
+    dest_dir: &Path,
+    source: &SourceFiles,
+    src_conf_path: &Path,
+    src_proxy_path: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-    dest_conf: &Path,
-    dest_al: &Path,
-    profile: &str,
-    check_al: bool,
-) -> io::Result<ImportOutcome> {
-    let fail = || ImportOutcome {
-        exit: ExitCode::FailClosed,
-        profile: Some(profile.to_owned()),
-    };
-    if check_al && !dest_al.is_file() {
-        writeln!(
-            stderr,
-            "egresslock-setup: import: refusing: destination pair is torn (source --from is the \
-             destination): present {}, missing {}",
-            dest_conf.display(),
-            dest_al.display()
-        )?;
-        writeln!(
-            stderr,
-            "  fix: create the missing allowlist at {} as {} (an empty file is the valid \
-             deny-all starter), then re-run this import; nothing was changed.",
-            dest_al.display(),
-            ctx.account.name
-        )?;
-        return Ok(fail());
-    }
-    let network = run_engine(ctx, &["network", profile], None)?;
-    if !network.success() {
-        writeln!(
-            stderr,
-            "egresslock-setup: import: conf failed validation in place: {}",
-            dest_conf.display()
-        )?;
-        relay_indented(stderr, &network.stderr)?;
-        writeln!(
-            stderr,
-            "  fix: correct the conf at {} (the --from source is also the destination), then \
-             re-run this import; nothing was changed.",
-            dest_conf.display()
-        )?;
-        return Ok(fail());
-    }
-    if check_al {
-        let allowlist = run_engine(ctx, &["allowlist", profile], None)?;
-        if !allowlist.success() {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: allowlist failed validation in place: {}",
-                dest_al.display()
-            )?;
-            relay_indented(stderr, &allowlist.stderr)?;
-            writeln!(
-                stderr,
-                "  fix: correct the allowlist at {} (the --from source is also the destination), \
-                 then re-run this import; nothing was changed.",
-                dest_al.display()
-            )?;
-            return Ok(fail());
+) -> io::Result<Option<ImportOutcome>> {
+    let profile = &source.profile;
+    let dest_conf = dest_dir.join("profile.conf");
+    let dest_proxy = dest_dir.join("proxy.allowlist");
+    let dest_direct = dest_dir.join("direct.allowlist");
+
+    let mut nonregular = None;
+    for (label, path) in [
+        ("profile.conf", &dest_conf),
+        ("proxy.allowlist", &dest_proxy),
+        ("direct.allowlist", &dest_direct),
+    ] {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                nonregular = Some((label, path.clone(), meta));
+                break;
+            }
         }
+    }
+    if let Some((label, path, meta)) = nonregular {
+        let kind = if meta.file_type().is_symlink() {
+            "a symbolic link"
+        } else if meta.is_dir() {
+            "a directory"
+        } else {
+            "not a regular file"
+        };
+        writeln!(
+            stderr,
+            "egresslock-setup: import: refusing: destination {label} is {kind}: {}",
+            path.display()
+        )?;
+        writeln!(
+            stderr,
+            "  fix: move it aside (only that path moves), then re-run this import; --force cannot replace it"
+        )?;
+        return Ok(Some(
+            ImportOutcome::fail().with_profile(Some(profile.clone())),
+        ));
+    }
+
+    let conf_present = dest_conf.is_file();
+    let proxy_present = dest_proxy.is_file();
+    if !conf_present || !proxy_present {
+        writeln!(
+            stderr,
+            "egresslock-setup: import: refusing: destination profile is torn: {}{}{}",
+            if conf_present {
+                format!("present {}, ", dest_conf.display())
+            } else {
+                format!("missing {}, ", dest_conf.display())
+            },
+            if proxy_present {
+                format!("present {}", dest_proxy.display())
+            } else {
+                format!("missing {}", dest_proxy.display())
+            },
+            if dest_direct.exists() {
+                format!(", present {}", dest_direct.display())
+            } else {
+                String::new()
+            }
+        )?;
+        writeln!(
+            stderr,
+            "  fix: re-run with --force to replace the whole profile, or restore the missing file first"
+        )?;
+        return Ok(Some(
+            ImportOutcome::fail().with_profile(Some(profile.clone())),
+        ));
+    }
+
+    let conf_same = same_bytes(&dest_conf, source.conf.as_slice());
+    let proxy_same = same_bytes(&dest_proxy, source.proxy.as_slice());
+    let direct_same = if dest_direct.is_file() {
+        same_bytes(&dest_direct, source.direct.as_slice())
+    } else {
+        source.direct.is_empty()
+    };
+    if !(conf_same && proxy_same && direct_same) {
+        writeln!(
+            stderr,
+            "egresslock-setup: import: refusing: destination profile differs: {}",
+            dest_dir.display()
+        )?;
+        writeln!(
+            stderr,
+            "  fix: re-run with --force to replace the profile, or move the destination profile aside"
+        )?;
+        return Ok(Some(
+            ImportOutcome::fail().with_profile(Some(profile.clone())),
+        ));
+    }
+
+    if !validate_live_pair(
+        ctx,
+        profile,
+        src_conf_path,
+        src_proxy_path,
+        dest_dir,
+        stderr,
+    )? {
+        return Ok(Some(
+            ImportOutcome::fail().with_profile(Some(profile.clone())),
+        ));
     }
     writeln!(
         stdout,
-        "egresslock-setup: import: unchanged ({}; source is the destination)",
-        dest_conf.display()
+        "egresslock-setup: import: unchanged ({})",
+        dest_dir.display()
     )?;
-    Ok(ImportOutcome {
-        exit: ExitCode::Ok,
-        profile: Some(profile.to_owned()),
-    })
+    Ok(Some(ImportOutcome::ok(Some(profile.clone()))))
 }
 
-/// Validate the live destination pair without touching it
-/// (`validate_live_pair`, EGL-366 F3).
+/// Run the live destination profile through the engine (no staged
+/// overlay; the account home already points at the destination).
 fn validate_live_pair(
     ctx: &SetupContext,
     profile: &str,
-    check_al: bool,
     src_conf: &Path,
-    dest_conf: &Path,
+    src_proxy: &Path,
+    dest_dir: &Path,
     stderr: &mut dyn Write,
 ) -> io::Result<bool> {
-    let network = run_engine(ctx, &["network", profile], None)?;
-    if !network.success() {
-        writeln!(
-            stderr,
-            "egresslock-setup: import: destination pair failed validation: {}",
-            dest_conf.display()
-        )?;
-        relay_indented(stderr, &network.stderr)?;
-        writeln!(
-            stderr,
-            "  fix: edit the source conf {} (and the allowlist next to it), then re-run this \
-             import with --force; the destination was not changed.",
-            src_conf.display()
-        )?;
-        return Ok(false);
-    }
-    if check_al {
-        let allowlist = run_engine(ctx, &["allowlist", profile], None)?;
-        if !allowlist.success() {
+    let runs = [
+        vec!["network", profile],
+        vec!["allowlist", profile],
+        vec!["allowlist", profile, "--direct"],
+    ];
+    for args in runs {
+        let run = run_engine(ctx, &args, None)?;
+        if !run.success() {
             writeln!(
                 stderr,
-                "egresslock-setup: import: destination pair failed validation: {}",
-                dest_conf.display()
+                "egresslock-setup: import: destination profile failed validation: {}",
+                dest_dir.display()
             )?;
-            relay_indented(stderr, &allowlist.stderr)?;
+            let shown = ctx.confdir.clone();
+            let stage = ctx.confdir.join("profiles").join(profile);
+            for line in String::from_utf8_lossy(&run.stderr).lines() {
+                let relayed = relay_paths(line, &shown, &stage, profile, src_conf, src_proxy);
+                writeln!(stderr, "  {relayed}")?;
+            }
             writeln!(
                 stderr,
-                "  fix: edit the source conf {} (and the allowlist next to it), then re-run this \
-                 import with --force; the destination was not changed.",
-                src_conf.display()
+                "  fix: edit the source profile directory {} (profile.conf and its allowlists), then re-run this import; the destination was not changed.",
+                src_conf.parent().unwrap_or_else(|| Path::new(".")).display()
             )?;
             return Ok(false);
         }
@@ -748,16 +626,54 @@ fn validate_live_pair(
     Ok(true)
 }
 
-/// The staged-pair validation (EGL-418 / EGL-366 F4).
+/// Write the staged profile tree (`0700` dirs, `0600` account-owned
+/// files) under the fresh stage directory.
+fn stage_profile_tree(
+    ctx: &SetupContext,
+    stage_profiles: &Path,
+    stage_profile_dir: &Path,
+    source: &SourceFiles,
+) -> io::Result<()> {
+    let account = &ctx.account;
+    create_dir_0700_for_account(stage_profiles, account.uid, account.gid)?;
+    create_dir_0700_for_account(stage_profile_dir, account.uid, account.gid)?;
+    // Allowlists first, profile.conf last (same publish discipline as
+    // init): a partial staging tree never has a conf without an
+    // allowlist.
+    write_new_file_0600_for_account(
+        &stage_profile_dir.join("proxy.allowlist"),
+        &source.proxy,
+        account.uid,
+        account.gid,
+    )?;
+    write_new_file_0600_for_account(
+        &stage_profile_dir.join("direct.allowlist"),
+        &source.direct,
+        account.uid,
+        account.gid,
+    )?;
+    write_new_file_0600_for_account(
+        &stage_profile_dir.join("profile.conf"),
+        &source.conf,
+        account.uid,
+        account.gid,
+    )?;
+    Ok(())
+}
+
+/// Validate the staged profile as the account through the deployed
+/// engine: `network <name>`, `allowlist <name>`, and
+/// `allowlist <name> --direct`.
 #[allow(clippy::too_many_arguments)]
-fn validate_staged_pair(
+fn validate_staged(
     ctx: &SetupContext,
     stderr: &mut dyn Write,
     stage: &Path,
-    profile: &str,
-    check_al: bool,
+    stage_profile_dir: &Path,
+    source: &SourceFiles,
     src_conf: &Path,
-    src_al: Option<&Path>,
+    src_proxy: &Path,
+    src_direct: &Path,
 ) -> io::Result<bool> {
     let mut result = ValidationResult::default();
     if using_root_mount() {
@@ -766,24 +682,29 @@ fn validate_staged_pair(
             target: ctx.confdir.clone(),
         };
         result.shown_prefix = Some(ctx.confdir.clone());
-        let network = run_engine(ctx, &["network", profile], Some(&overlay))?;
-        if network.sentinel_mount() {
-            result.stderr =
-                "egresslock-setup: import: cannot validate the staged pair: mount namespaces \
-                 are unavailable on this host (unshare -m failed); refusing to touch the \
-                 destination\n"
-                    .as_bytes()
-                    .to_vec();
-            result.rc = Some(1);
-            result.mount_unavailable = true;
-        } else {
-            let network_ok = network.success();
-            result.rc = network.code;
-            result.stderr = network.stderr;
-            if network_ok && check_al {
-                let allowlist = run_engine(ctx, &["allowlist", profile], Some(&overlay))?;
-                result.rc = allowlist.code;
-                result.stderr.extend_from_slice(&allowlist.stderr);
+        let args_list: [Vec<&str>; 3] = [
+            vec!["network", &source.profile],
+            vec!["allowlist", &source.profile],
+            vec!["allowlist", &source.profile, "--direct"],
+        ];
+        for args in args_list {
+            let run = run_engine(ctx, &args, Some(&overlay))?;
+            if run.sentinel_mount() {
+                result.stderr =
+                    "egresslock-setup: import: cannot validate the staged profile: mount namespaces \
+                     are unavailable on this host (unshare -m failed); refusing to touch the \
+                     destination\n"
+                        .as_bytes()
+                        .to_vec();
+                result.rc = Some(1);
+                result.mount_unavailable = true;
+                break;
+            }
+            let success = run.success();
+            result.rc = run.code;
+            result.stderr = run.stderr;
+            if !success {
+                break;
             }
         }
     } else {
@@ -791,20 +712,24 @@ fn validate_staged_pair(
             return Ok(false);
         };
         result.shown_prefix = Some(home.join(".config/egresslock"));
-        let network = run_engine_with_home(ctx, &["network", profile], &home)?;
-        let network_ok = network.success();
-        result.rc = network.code;
-        result.stderr = network.stderr;
-        if network_ok && check_al {
-            let allowlist = run_engine_with_home(ctx, &["allowlist", profile], &home)?;
-            result.rc = allowlist.code;
-            result.stderr.extend_from_slice(&allowlist.stderr);
+        let args_list: [Vec<&str>; 3] = [
+            vec!["network", &source.profile],
+            vec!["allowlist", &source.profile],
+            vec!["allowlist", &source.profile, "--direct"],
+        ];
+        for args in args_list {
+            let run = run_engine_with_home(ctx, &args, &home)?;
+            let success = run.success();
+            result.rc = run.code;
+            result.stderr = run.stderr;
+            if !success {
+                break;
+            }
         }
         cleanup_validation_home(&home, &mut result.leftover)?;
     }
 
     if result.mount_unavailable {
-        // The exact frozen diagnostic is printed below (header-free).
         let text = String::from_utf8_lossy(&result.stderr).into_owned();
         for line in text.lines() {
             writeln!(stderr, "{line}")?;
@@ -814,7 +739,7 @@ fn validate_staged_pair(
     if !result.success() {
         writeln!(
             stderr,
-            "egresslock-setup: import: staged pair failed validation as {}:",
+            "egresslock-setup: import: staged profile failed validation as {}:",
             ctx.account.name
         )?;
         let shown_prefix = result.shown_prefix.clone().unwrap_or_default();
@@ -822,14 +747,37 @@ fn validate_staged_pair(
             if line.starts_with("  fix: ") || line.starts_with("       (") {
                 continue;
             }
-            let relayed = relay_source_paths(line, &shown_prefix, stage, profile, src_conf, src_al);
+            let relayed = relay_paths(
+                line,
+                &shown_prefix,
+                stage_profile_dir,
+                &source.profile,
+                src_conf,
+                src_proxy,
+            );
+            let relayed = relayed
+                .replace(
+                    &stage_profile_dir
+                        .join("direct.allowlist")
+                        .display()
+                        .to_string(),
+                    &src_direct.display().to_string(),
+                )
+                .replace(
+                    &shown_prefix
+                        .join("profiles")
+                        .join(&source.profile)
+                        .join("direct.allowlist")
+                        .display()
+                        .to_string(),
+                    &src_direct.display().to_string(),
+                );
             writeln!(stderr, "  {relayed}")?;
         }
         writeln!(
             stderr,
-            "  fix: edit the source conf {} (and the allowlist next to it), then re-run this \
-             import; the destination was not changed.",
-            src_conf.display()
+            "  fix: edit the source profile directory {} (profile.conf and its allowlists), then re-run this import; the destination was not changed.",
+            src_conf.parent().unwrap_or_else(|| Path::new(".")).display()
         )?;
         for leftover in &result.leftover {
             writeln!(
@@ -873,16 +821,10 @@ impl ValidationResult {
     }
 }
 
-/// A root-mode validation always uses the mount overlay (EGL-691 F13:
-/// `euid == 0` is unconditional, matching the frozen
-/// `egresslock-setup:2239` root check — the kit hook can never make
-/// root skip `CLONE_NEWNS`).
 fn using_root_mount() -> bool {
     effective_uid() == 0
 }
 
-/// One engine run result (`spawn` errors become a non-zero rc with the
-/// OS text as the only stderr line).
 struct EngineRun {
     code: Option<i32>,
     stderr: Vec<u8>,
@@ -916,8 +858,6 @@ fn run_engine(
     run_command(cmd)
 }
 
-/// The kit-hook validation run: a throwaway passwd home whose
-/// `.config/egresslock` symlinks the staged directory (EGL-418).
 fn run_engine_with_home(ctx: &SetupContext, args: &[&str], home: &Path) -> io::Result<EngineRun> {
     let mut cmd = Command::new(ctx.prefix.join("egresslock"));
     cmd.args(args);
@@ -929,20 +869,11 @@ fn run_engine_with_home(ctx: &SetupContext, args: &[&str], home: &Path) -> io::R
             stderr: format!("Error: {e}\n").into_bytes(),
         });
     }
-    // `ARCMOCK_PASSWD_HOME` is the validation home; `HOME` stays the
-    // account home, exactly like the frozen `env ARCMOCK_PASSWD_HOME
-    // "$sh" HOME "$home"` invocation.
     cmd.env("ARCMOCK_PASSWD_HOME", home);
     run_command(cmd)
 }
 
 fn run_command(mut cmd: Command) -> io::Result<EngineRun> {
-    // Test builds only: a sibling test thread's fork can briefly clone
-    // an open write descriptor onto a freshly written mock engine
-    // (`$prefix/egresslock`), and `execve` then fails `ETXTBSY` until
-    // that child reaches its own `execve` (the EGL-683 class; the
-    // integration harness retries the same window). The shipped binary
-    // keeps the frozen fail-closed behavior.
     #[cfg(test)]
     {
         for _ in 0..50 {
@@ -970,8 +901,6 @@ fn engine_run(result: io::Result<std::process::Output>) -> io::Result<EngineRun>
     }
 }
 
-/// Create the non-root validation home: `<tmp>/<rand>`, `.config`
-/// `0700`, and `.config/egresslock` -> `stage`.
 fn make_validation_home(stage: &Path) -> io::Result<Option<PathBuf>> {
     for _ in 0..8 {
         let suffix = match egl_sys::fs::random_suffix_12() {
@@ -993,7 +922,6 @@ fn make_validation_home(stage: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Non-recursive validation-home cleanup (`EGL-418`, `:2223-2233`).
 fn cleanup_validation_home(home: &Path, leftover: &mut Vec<String>) -> io::Result<()> {
     let _ = fs::remove_file(home.join(".config/egresslock"));
     let _ = fs::remove_dir(home.join(".config"));
@@ -1003,59 +931,57 @@ fn cleanup_validation_home(home: &Path, leftover: &mut Vec<String>) -> io::Resul
     Ok(())
 }
 
-/// `relay_source_paths` (EGL-366 F1): single-pass longest-token-first
-/// replacement, so an inserted source path is never rewritten twice.
-fn relay_source_paths(
+/// Rewrite staged/shown paths back to the operator's source profile
+/// directory so validation errors point at the files to fix.
+fn relay_paths(
     line: &str,
     shown_prefix: &Path,
-    stage: &Path,
+    stage_profile_dir: &Path,
     profile: &str,
     src_conf: &Path,
-    src_al: Option<&Path>,
+    src_proxy: &Path,
 ) -> String {
     let src_dir = src_conf.parent().unwrap_or_else(|| Path::new("."));
     let mut tokens: Vec<String> = Vec::new();
     let mut values: Vec<String> = Vec::new();
-    if !stage.as_os_str().is_empty() {
+    for (profile_dir, prefix) in [
+        (stage_profile_dir, None),
+        (
+            &shown_prefix.join("profiles").join(profile),
+            Some(shown_prefix),
+        ),
+    ] {
+        let _ = prefix;
         push_pair(
             &mut tokens,
             &mut values,
-            stage.join(format!("{profile}.conf")),
+            profile_dir.join("profile.conf"),
             src_conf.to_path_buf(),
         );
-        if let Some(al) = src_al {
-            push_pair(
-                &mut tokens,
-                &mut values,
-                stage.join(format!("{profile}-allowlist")),
-                al.to_path_buf(),
-            );
-        }
+        push_pair(
+            &mut tokens,
+            &mut values,
+            profile_dir.join("proxy.allowlist"),
+            src_proxy.to_path_buf(),
+        );
+        push_pair(
+            &mut tokens,
+            &mut values,
+            profile_dir.join("direct.allowlist"),
+            src_dir.join("direct.allowlist"),
+        );
     }
+    if !stage_profile_dir.as_os_str().is_empty() {
+        push_pair(
+            &mut tokens,
+            &mut values,
+            stage_profile_dir.to_path_buf(),
+            src_dir.to_path_buf(),
+        );
+    }
+    let shown_dir = shown_prefix.join("profiles").join(profile);
     if !shown_prefix.as_os_str().is_empty() {
-        push_pair(
-            &mut tokens,
-            &mut values,
-            shown_prefix.join(format!("{profile}.conf")),
-            src_conf.to_path_buf(),
-        );
-        if let Some(al) = src_al {
-            push_pair(
-                &mut tokens,
-                &mut values,
-                shown_prefix.join(format!("{profile}-allowlist")),
-                al.to_path_buf(),
-            );
-        }
-    }
-    tokens.push(src_conf.display().to_string());
-    values.push(src_conf.display().to_string());
-    if let Some(al) = src_al {
-        tokens.push(al.display().to_string());
-        values.push(al.display().to_string());
-    }
-    if !stage.as_os_str().is_empty() {
-        push_pair(&mut tokens, &mut values, stage.join(""), src_dir.join(""));
+        push_pair(&mut tokens, &mut values, shown_dir, src_dir.to_path_buf());
     }
     if !shown_prefix.as_os_str().is_empty() {
         push_pair(
@@ -1065,20 +991,24 @@ fn relay_source_paths(
             src_dir.join(""),
         );
     }
+    tokens.push(src_conf.display().to_string());
+    values.push(src_conf.display().to_string());
+    tokens.push(src_proxy.display().to_string());
+    values.push(src_proxy.display().to_string());
 
     let mut relayed = line.to_owned();
     for (index, token) in tokens.iter().enumerate() {
         if token.is_empty() {
             continue;
         }
-        let placeholder = format!("\u{1f}EGL366M{index}\u{1e}");
+        let placeholder = format!("\u{1f}EGL795M{index}\u{1e}");
         relayed = relayed.replace(token, &placeholder);
     }
     for (index, value) in values.iter().enumerate() {
         if tokens[index].is_empty() {
             continue;
         }
-        let placeholder = format!("\u{1f}EGL366M{index}\u{1e}");
+        let placeholder = format!("\u{1f}EGL795M{index}\u{1e}");
         relayed = relayed.replace(&placeholder, value);
     }
     relayed
@@ -1089,45 +1019,66 @@ fn push_pair(tokens: &mut Vec<String>, values: &mut Vec<String>, token: PathBuf,
     values.push(value.display().to_string());
 }
 
-/// Indent every engine stderr line with two spaces (the frozen
-/// `sed 's/^/  /'` relay, including its blank-line behavior).
-fn relay_indented(stderr: &mut dyn Write, engine_stderr: &[u8]) -> io::Result<()> {
-    let text = String::from_utf8_lossy(engine_stderr);
-    if text.is_empty() {
-        return Ok(());
+/// Fresh destination: atomic directory rename + fsync of `profiles/`.
+#[allow(clippy::too_many_arguments)]
+fn commit_fresh(
+    _ctx: &SetupContext,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    stage: &Path,
+    stage_profile_dir: &Path,
+    profiles_dir: &Path,
+    dest_dir: &Path,
+    profile: &str,
+) -> io::Result<ImportOutcome> {
+    let fail = || ImportOutcome::fail().with_profile(Some(profile.to_owned()));
+    if let Err(err) = rename_or_fault(CommitFault::FreshDir, stage_profile_dir, dest_dir) {
+        cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
+        writeln!(
+            stderr,
+            "egresslock-setup: import: could not commit the profile directory: {err}"
+        )?;
+        return Ok(fail());
     }
-    for line in text.lines() {
-        writeln!(stderr, "  {line}")?;
+    if let Err(err) = fsync_dir(profiles_dir) {
+        // Undo the just-installed directory (known profile files) and
+        // report fail-closed.
+        let _ = cleanup_profile_dir(dest_dir, profile, stderr, "the destination was not changed");
+        cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
+        writeln!(
+            stderr,
+            "egresslock-setup: import: could not sync {} after installing the profile: {err}",
+            profiles_dir.display()
+        )?;
+        return Ok(fail());
     }
-    Ok(())
+    cleanup_stage_tree(stage, profile, stderr, "the profile was installed")?;
+    writeln!(
+        stdout,
+        "egresslock-setup: import: installed profile '{profile}' at {}",
+        dest_dir.display()
+    )?;
+    Ok(ImportOutcome::ok(Some(profile.to_owned())))
 }
 
-/// The backup + commit + rollback state machine
-/// (`egresslock-setup:2558-2653`).
+/// `--force` replacement of an existing regular profile directory:
+/// back up the trio, replace allowlist-first, roll back on any failure.
 #[allow(clippy::too_many_arguments)]
-fn commit_pair(
+fn commit_replace(
     ctx: &SetupContext,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-    profile: &str,
-    stage_conf: &Path,
-    stage_al: &Path,
-    dest_conf: &Path,
-    dest_al: &Path,
-    check_al: bool,
-    now: DestState,
     stage: &Path,
+    stage_profile_dir: &Path,
+    dest_dir: &Path,
+    profile: &str,
 ) -> io::Result<ImportOutcome> {
     let account = &ctx.account;
-    let stage_known = stage_known_names(profile, check_al);
-    let fail = || ImportOutcome {
-        exit: ExitCode::FailClosed,
-        profile: Some(profile.to_owned()),
-    };
+    let fail = || ImportOutcome::fail().with_profile(Some(profile.to_owned()));
     let backup = match make_private_dir(&ctx.confdir, ".import-backup.", account) {
         Ok(path) => path,
         Err(_) => {
-            import_cleanup(stage, CleanupOutcome::Unchanged, &stage_known, stderr)?;
+            cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
             writeln!(
                 stderr,
                 "egresslock-setup: import: cannot create a backup directory in {}",
@@ -1136,209 +1087,344 @@ fn commit_pair(
             return Ok(fail());
         }
     };
-    let backup_conf = backup.join("conf");
-    let backup_al = backup.join("allowlist");
-    let mut had_conf = false;
-    let mut had_al = false;
 
-    if now.conf == HalfKind::Regular {
-        match rename_or_fault(
-            stage_fault(CommitFault::BackupConf),
-            dest_conf,
-            &backup_conf,
-        ) {
-            Ok(()) => had_conf = true,
+    // Verify every pre-existing policy file is a regular file before
+    // moving anything (a symlink/dir/special file is refused and
+    // --force cannot replace it).
+    let names = ["profile.conf", "proxy.allowlist", "direct.allowlist"];
+    let mut present = [false; 3];
+    for (index, name) in names.iter().enumerate() {
+        match fs::symlink_metadata(dest_dir.join(name)) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                refuse_dest_nonregular(stderr, &dest_dir.join(name), "not a regular file")?;
+                cleanup_backup_dir(&backup, stderr, "the destination was not changed")?;
+                cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
+                return Ok(fail());
+            }
+            Ok(_) => present[index] = true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(_) => {
-                import_cleanup(
-                    &backup,
-                    CleanupOutcome::Unchanged,
-                    &["conf".to_owned(), "allowlist".to_owned()],
-                    stderr,
-                )?;
-                import_cleanup(stage, CleanupOutcome::Unchanged, &stage_known, stderr)?;
                 writeln!(
                     stderr,
-                    "egresslock-setup: import: could not set the destination conf aside; \
-                     nothing changed"
+                    "egresslock-setup: import: cannot inspect {}",
+                    dest_dir.join(name).display()
                 )?;
+                cleanup_backup_dir(&backup, stderr, "the destination was not changed")?;
+                cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
                 return Ok(fail());
             }
         }
     }
-    if check_al && now.allowlist == HalfKind::Regular {
-        match rename_or_fault(
-            stage_fault(CommitFault::BackupAllowlist),
-            dest_al,
-            &backup_al,
-        ) {
-            Ok(()) => had_al = true,
+
+    // Backup: rename each pre-existing policy file into the private
+    // backup directory.
+    let mut backed_up = [false; 3];
+    for (index, name) in names.iter().enumerate() {
+        if !present[index] {
+            continue;
+        }
+        let fault = match index {
+            0 => CommitFault::BackupConf,
+            1 => CommitFault::BackupProxy,
+            _ => CommitFault::BackupDirect,
+        };
+        match rename_or_fault(fault, &dest_dir.join(name), &backup.join(name)) {
+            Ok(()) => backed_up[index] = true,
             Err(_) => {
-                if had_conf && !rename_or_fault(false, &backup_conf, dest_conf).is_ok() {
-                    import_cleanup(stage, CleanupOutcome::Unchanged, &stage_known, stderr)?;
+                let restore_ok = restore_backups(&backup, dest_dir, &names, &backed_up);
+                if restore_ok {
+                    cleanup_backup_dir(&backup, stderr, "the destination was not changed")?;
+                } else {
                     writeln!(
                         stderr,
-                        "egresslock-setup: import: could not restore {}; the pre-run bytes are \
-                         preserved in {}",
-                        dest_conf.display(),
+                        "egresslock-setup: import: could not back up the existing profile, and automatic restore failed; pre-run bytes are preserved in {}",
                         backup.display()
                     )?;
                     writeln!(
                         stderr,
-                        "  fix: move {}/conf back to {}",
-                        backup.display(),
-                        dest_conf.display()
+                        "  fix: restore the pre-run files from {} before retrying",
+                        backup.display()
                     )?;
-                    return Ok(fail());
                 }
-                import_cleanup(
-                    &backup,
-                    CleanupOutcome::Unchanged,
-                    &["conf".to_owned(), "allowlist".to_owned()],
-                    stderr,
-                )?;
-                import_cleanup(stage, CleanupOutcome::Unchanged, &stage_known, stderr)?;
-                writeln!(
-                    stderr,
-                    "egresslock-setup: import: could not set the destination allowlist aside; \
-                     nothing changed"
-                )?;
+                cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
+                if restore_ok {
+                    writeln!(
+                        stderr,
+                        "egresslock-setup: import: could not back up the existing profile; nothing changed"
+                    )?;
+                }
                 return Ok(fail());
             }
         }
     }
 
-    let mut new_al = false;
-    let mut new_conf = false;
-    let mut rc = 0;
-    if check_al {
-        if rename_or_fault(stage_fault(CommitFault::CommitAllowlist), stage_al, dest_al).is_ok() {
-            new_al = true;
-        } else {
-            rc = 1;
+    // Commit: proxy.allowlist, direct.allowlist, then profile.conf last.
+    let commit_order = [1usize, 2, 0];
+    let mut installed = [false; 3];
+    let mut failed = false;
+    for index in commit_order {
+        let name = names[index];
+        let fault = match index {
+            0 => CommitFault::CommitConf,
+            1 => CommitFault::CommitProxy,
+            _ => CommitFault::CommitDirect,
+        };
+        match rename_or_fault(fault, &stage_profile_dir.join(name), &dest_dir.join(name)) {
+            Ok(()) => installed[index] = true,
+            Err(_) => {
+                failed = true;
+                break;
+            }
         }
     }
-    if rc == 0 {
-        if rename_or_fault(stage_fault(CommitFault::CommitConf), stage_conf, dest_conf).is_ok() {
-            new_conf = true;
-        } else {
-            rc = 1;
-        }
+    if !failed
+        && (fsync_dir(dest_dir).is_err() || fsync_dir(&ctx.confdir.join("profiles")).is_err())
+    {
+        failed = true;
     }
-    if rc == 0 && fsync_dir(&ctx.confdir).is_err() {
-        rc = 1;
-    }
-    if rc != 0 {
-        let mut restore_failed = false;
-        if new_conf && fs::remove_file(dest_conf).is_err() {
-            restore_failed = true;
+
+    if failed {
+        let mut restore_ok = true;
+        for (index, name) in names.iter().enumerate() {
+            if installed[index] && fs::remove_file(dest_dir.join(name)).is_err() {
+                restore_ok = false;
+            }
         }
-        if had_conf
-            && rename_or_fault(
-                stage_fault(CommitFault::RestoreConf),
-                &backup_conf,
-                dest_conf,
-            )
-            .is_err()
-        {
-            restore_failed = true;
+        if !restore_backups(&backup, dest_dir, &names, &backed_up) {
+            restore_ok = false;
         }
-        if new_al && fs::remove_file(dest_al).is_err() {
-            restore_failed = true;
-        }
-        if had_al
-            && rename_or_fault(
-                stage_fault(CommitFault::RestoreAllowlist),
-                &backup_al,
-                dest_al,
-            )
-            .is_err()
-        {
-            restore_failed = true;
-        }
-        if restore_failed {
-            import_cleanup(stage, CleanupOutcome::Unchanged, &stage_known, stderr)?;
+        let _ = fsync_dir(dest_dir);
+        cleanup_stage_tree(stage, profile, stderr, "the destination was not changed")?;
+        if !restore_ok {
             writeln!(
                 stderr,
-                "egresslock-setup: import: could not commit the pair, and automatic restore \
-                 failed; pre-run bytes are preserved in {}",
+                "egresslock-setup: import: could not commit the profile, and automatic restore failed; pre-run bytes are preserved in {}",
                 backup.display()
             )?;
             writeln!(
                 stderr,
-                "  fix: restore the pre-run halves from {} before retrying",
+                "  fix: restore the pre-run files from {} before retrying",
                 backup.display()
             )?;
-            return Ok(fail());
+        } else {
+            cleanup_backup_dir(&backup, stderr, "the destination was not changed")?;
+            writeln!(
+                stderr,
+                "egresslock-setup: import: could not commit the profile; destination restored"
+            )?;
         }
-        import_cleanup(
-            &backup,
-            CleanupOutcome::Unchanged,
-            &["conf".to_owned(), "allowlist".to_owned()],
-            stderr,
-        )?;
-        import_cleanup(stage, CleanupOutcome::Unchanged, &stage_known, stderr)?;
-        writeln!(
-            stderr,
-            "egresslock-setup: import: could not commit the pair; destination restored"
-        )?;
         return Ok(fail());
     }
 
-    import_cleanup(
-        &backup,
-        CleanupOutcome::Installed,
-        &["conf".to_owned(), "allowlist".to_owned()],
-        stderr,
-    )?;
-    import_cleanup(stage, CleanupOutcome::Installed, &stage_known, stderr)?;
-    if check_al {
-        writeln!(
-            stdout,
-            "egresslock-setup: import: installed allowlist {}",
-            dest_al.display()
-        )?;
-    }
+    cleanup_backup_dir(&backup, stderr, "the profile was installed")?;
+    cleanup_stage_tree(stage, profile, stderr, "the profile was installed")?;
     writeln!(
         stdout,
-        "egresslock-setup: import: installed conf {} (profile '{profile}')",
-        dest_conf.display()
+        "egresslock-setup: import: installed profile '{profile}' at {}",
+        dest_dir.display()
     )?;
-    Ok(ImportOutcome {
-        exit: ExitCode::Ok,
-        profile: Some(profile.to_owned()),
-    })
+    // EGL-825 D3: replacing policy in place preserves the profile's
+    // runtime state; disclose a preserved unfinished revocation so the
+    // operator knows to run ensure to drain it under the replaced policy.
+    let pending = revoke_pending_path(&ctx.account.home, profile);
+    if validate_profile_state_dir(&ctx.account, profile).is_ok() {
+        if let Ok(meta) = fs::symlink_metadata(&pending) {
+            let regular = meta.file_type().is_file() && !meta.file_type().is_symlink();
+            if !regular || meta.len() > 0 {
+                writeln!(
+                    stdout,
+                    "egresslock-setup: import: note: preserved pending-revocation record {} for \
+                     profile '{}' — run as {}: egresslock ensure {} to apply the replaced \
+                     policy and complete unfinished revocations",
+                    pending.display(),
+                    profile,
+                    ctx.account.name,
+                    profile
+                )?;
+            }
+        }
+    }
+    Ok(ImportOutcome::ok(Some(profile.to_owned())))
 }
 
-/// `import_cleanup` (`egresslock-setup:2165-2208`): remove only known
-/// files, then the directory itself; an unexpected entry is left and
-/// named.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CleanupOutcome {
-    Installed,
-    Unchanged,
-}
-
-fn import_cleanup(
-    dir: &Path,
-    outcome: CleanupOutcome,
-    known: &[String],
+/// EGL-825 D2: render a fresh-destination profile-recreation conflict,
+/// naming the surviving state path(s) and the exact remediation.
+fn write_profile_state_conflict(
+    conflict: &crate::cmds::common::ProfileStateConflict,
+    profile: &str,
+    account: &AccountIdentity,
     stderr: &mut dyn Write,
 ) -> io::Result<()> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
+    match conflict {
+        crate::cmds::common::ProfileStateConflict::InvalidStatePath { detail } => {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: refusing: cannot verify runtime state for profile \
+                 '{profile}': {detail}"
+            )?;
+            writeln!(
+                stderr,
+                "  fix: move the symlink or non-directory aside (only that path moves) or fix \
+                 its permissions, then re-run this import; the destination was not changed"
+            )?;
+        }
+        crate::cmds::common::ProfileStateConflict::Unreadable { path, err } => {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: refusing: cannot inspect runtime state '{}' for \
+                 profile '{profile}': {err}",
+                path.display()
+            )?;
+            writeln!(
+                stderr,
+                "  fix: make the profile state directory inspectable by {}, then re-run this \
+                 import; the destination was not changed",
+                account.name
+            )?;
+        }
+        crate::cmds::common::ProfileStateConflict::ExistingState {
+            pending_path,
+            pin_path,
+        } => {
+            let mut found = Vec::new();
+            if let Some(pending) = pending_path {
+                found.push(format!("revoke-pending: '{}'", pending.display()));
+            }
+            if let Some(pins) = pin_path {
+                found.push(format!("pins: '{}'", pins.display()));
+            }
+            writeln!(
+                stderr,
+                "egresslock-setup: import: refusing: existing runtime state found for profile \
+                 '{profile}' ({})",
+                found.join("; ")
+            )?;
+            if let Some(pending) = pending_path {
+                writeln!(
+                    stderr,
+                    "  fix: confirm previous workloads/flows are gone via sudo -u {} egresslock \
+                     teardown {profile} and archive or remove the resolved pending-revocation \
+                     record '{}' before recreating '{profile}'",
+                    account.name,
+                    pending.display()
+                )?;
+            }
+            if let Some(pins) = pin_path {
+                writeln!(
+                    stderr,
+                    "  fix: run sudo -u {} egresslock teardown {profile} to sweep leftover \
+                     runtime objects and remove stale pins '{}'",
+                    account.name,
+                    pins.display()
+                )?;
+            }
+            writeln!(stderr, "  the destination was not changed (fail closed)")?;
+        }
     }
-    // Refuse to walk a stage/backup name that was swapped for a
-    // symlink: the known-name removals below must never be redirected
-    // at an attacker-chosen directory (Bash's `-d` would follow it).
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-        _ => return Ok(()),
-    }
-    for name in known {
-        if name.is_empty() {
+    Ok(())
+}
+
+/// Move backed-up files back to `dest_dir` (`Restore*` test faults).
+fn restore_backups(
+    backup: &Path,
+    dest_dir: &Path,
+    names: &[&str; 3],
+    backed_up: &[bool; 3],
+) -> bool {
+    let mut ok = true;
+    for (index, name) in names.iter().enumerate() {
+        if !backed_up[index] {
             continue;
         }
-        let _ = fs::remove_file(dir.join(name));
+        let fault = match index {
+            0 => CommitFault::RestoreConf,
+            1 => CommitFault::RestoreProxy,
+            _ => CommitFault::RestoreDirect,
+        };
+        if rename_or_fault(fault, &backup.join(name), &dest_dir.join(name)).is_err() {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn refuse_dest_nonregular(stderr: &mut dyn Write, path: &Path, kind: &str) -> io::Result<()> {
+    writeln!(
+        stderr,
+        "egresslock-setup: import: refusing: destination {} is {kind}",
+        path.display()
+    )?;
+    writeln!(
+        stderr,
+        "  fix: move it aside (only that path moves), then re-run this import; --force cannot replace it"
+    )
+}
+
+/// Remove our known stage tree, then the stage root. Unexpected entries
+/// are left in place and named.
+fn cleanup_stage_tree(
+    stage: &Path,
+    profile: &str,
+    stderr: &mut dyn Write,
+    outcome: &str,
+) -> io::Result<()> {
+    let profile_dir = stage.join("profiles").join(profile);
+    let _ = cleanup_profile_dir(&profile_dir, profile, stderr, outcome);
+    let profiles = stage.join("profiles");
+    match fs::symlink_metadata(&profiles) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            if fs::remove_dir(&profiles).is_err() {
+                writeln!(
+                    stderr,
+                    "egresslock-setup: import: leftover not empty: {}",
+                    profiles.display()
+                )?;
+                writeln!(stderr, "  inspect it, then remove it; {outcome}")?;
+                return Ok(());
+            }
+        }
+        Ok(_) => return Ok(()),
+        Err(_) => return Ok(()),
+    }
+    match fs::symlink_metadata(stage) {
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && fs::remove_dir(stage).is_err() =>
+        {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: leftover not empty: {}",
+                stage.display()
+            )?;
+            writeln!(stderr, "  inspect it, then remove it; {outcome}")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Remove the known `profile.conf` / allowlist files from a directory
+/// we own, leaving unexpected entries and naming them. Returns true if
+/// the directory was removed.
+fn cleanup_profile_dir(
+    dir: &Path,
+    _profile: &str,
+    stderr: &mut dyn Write,
+    outcome: &str,
+) -> io::Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(false),
+        Err(_) => return Ok(false),
+    }
+    for name in ["profile.conf", "proxy.allowlist", "direct.allowlist"] {
+        let path = dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
     if fs::remove_dir(dir).is_err() {
         writeln!(
@@ -1346,33 +1432,17 @@ fn import_cleanup(
             "egresslock-setup: import: leftover not empty: {}",
             dir.display()
         )?;
-        if outcome == CleanupOutcome::Installed {
-            writeln!(
-                stderr,
-                "  inspect it, then remove it; the destination pair was installed"
-            )?;
-        } else {
-            writeln!(
-                stderr,
-                "  inspect it, then remove it; the destination was not changed"
-            )?;
-        }
+        writeln!(stderr, "  inspect it, then remove it; {outcome}")?;
+        return Ok(false);
     }
+    Ok(true)
+}
+
+fn cleanup_backup_dir(backup: &Path, stderr: &mut dyn Write, outcome: &str) -> io::Result<()> {
+    cleanup_profile_dir(backup, "", stderr, outcome)?;
     Ok(())
 }
 
-/// The stage files this run may have created (the allowlist name is
-/// absent when no gateway line was declared).
-fn stage_known_names(profile: &str, check_al: bool) -> Vec<String> {
-    let mut names = vec![format!("{profile}.conf")];
-    if check_al {
-        names.push(format!("{profile}-allowlist"));
-    }
-    names
-}
-
-/// Create a private (0700, account-owned) sibling directory with a
-/// fresh random name.
 fn make_private_dir(parent: &Path, prefix: &str, account: &AccountIdentity) -> io::Result<PathBuf> {
     for _ in 0..8 {
         let suffix =
@@ -1388,180 +1458,104 @@ fn make_private_dir(parent: &Path, prefix: &str, account: &AccountIdentity) -> i
     Err(io::Error::from_raw_os_error(17))
 }
 
-/// `mv -T`-equivalent rename: `std::fs::rename` replaces a file or a
-/// symlink name and refuses to absorb a directory target (`EISDIR`).
-fn rename_or_fault(fault: bool, from: &Path, to: &Path) -> io::Result<()> {
-    if fault {
-        return Err(io::Error::other("injected commit fault"));
-    }
-    fs::rename(from, to)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DestKind {
+    Absent,
+    Directory,
+    Symlink,
+    Other,
 }
 
-fn dest_half_kind(path: &Path) -> HalfKind {
+fn dest_kind(path: &Path) -> DestKind {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => HalfKind::Symlink,
-        Ok(meta) if meta.is_dir() => HalfKind::Directory,
-        Ok(meta) if meta.is_file() => HalfKind::Regular,
-        Ok(_) => HalfKind::Special,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => HalfKind::Absent,
-        Err(_) => HalfKind::Special,
+        Ok(meta) if meta.file_type().is_symlink() => DestKind::Symlink,
+        Ok(meta) if meta.is_dir() => DestKind::Directory,
+        Ok(_) => DestKind::Other,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => DestKind::Absent,
+        Err(_) => DestKind::Other,
     }
 }
 
-fn same_bytes(a: &Path, b: &Path) -> bool {
-    match (fs::read(a), fs::read(b)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
+fn same_bytes(path: &Path, expected: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes == expected)
 }
 
-fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    fs::read(path)
-}
-
-/// `import_refuse_nonregular` (EGL-418 S2).
-fn refuse_nonregular(
-    stderr: &mut dyn Write,
-    label: &str,
+fn read_source_file(
     path: &Path,
-    kind: HalfKind,
-) -> io::Result<()> {
-    match kind {
-        HalfKind::Directory => {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: refusing: destination {label} is a directory: {}",
-                path.display()
-            )?;
-            writeln!(
-                stderr,
-                "  fix: move it aside (only that directory moves; its contents are not \
-                 deleted), then re-run this import; --force cannot replace it:"
-            )?;
-        }
-        HalfKind::Symlink => {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: refusing: destination {label} is a symbolic link: {}",
-                path.display()
-            )?;
-            writeln!(
-                stderr,
-                "  fix: move the link aside (only the link moves; the file it points to is not \
-                 touched), then re-run this import; --force cannot replace it:"
-            )?;
-        }
-        _ => {
-            writeln!(
-                stderr,
-                "egresslock-setup: import: refusing: destination {label} is not a regular file: {}",
-                path.display()
-            )?;
-            writeln!(
-                stderr,
-                "  fix: move it aside (only that path moves), then re-run this import; --force \
-                 cannot replace it:"
-            )?;
-        }
-    }
-    let q = bash_printf_q(&path.display().to_string());
-    writeln!(stderr, "         mv -n -T -- {q} {q}.bak")?;
-    writeln!(
-        stderr,
-        "  if that name already exists, nothing moves; pick another name."
-    )
-}
-
-/// `import_refuse_changed` (EGL-418 S5a).
-fn refuse_changed(
-    stderr: &mut dyn Write,
     label: &str,
-    path: &Path,
-    kind: HalfKind,
-) -> io::Result<()> {
-    writeln!(
-        stderr,
-        "egresslock-setup: import: refusing: destination {label} changed during the import and \
-         is now {}: {}",
-        kind.what(),
-        path.display()
-    )?;
-    writeln!(
-        stderr,
-        "  fix: move it aside (only that path moves), then re-run this import; nothing from \
-         this run was kept"
-    )
-}
-
-/// `import_refuse_appeared` (EGL-418 S5b).
-fn refuse_appeared(stderr: &mut dyn Write, label: &str, path: &Path) -> io::Result<()> {
-    writeln!(
-        stderr,
-        "egresslock-setup: import: refusing: destination {label} appeared during the import: {}",
-        path.display()
-    )?;
-    writeln!(
-        stderr,
-        "  fix: re-run this import to apply the normal pair rules; nothing from this run was kept"
-    )
-}
-
-/// The source scan (`egresslock-setup:2339-2363`): strip a `#` comment,
-/// trim `[[:space:]]`, then take the first `profile ` line's second
-/// token and the first `gateway ` line's whole trimmed text.
-fn scan_source(text: &str) -> (Option<String>, Option<String>) {
-    let mut profile: Option<String> = None;
-    let mut gateway: Option<String> = None;
-    for raw in text.split('\n') {
-        let no_comment = raw.split('#').next().unwrap_or("");
-        // Bash `[[:space:]]` includes the vertical tab; Rust's
-        // `is_ascii_whitespace` does not (EGL-381/R-EGL-381-8).
-        let line = no_comment.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{0b}');
-        if line.is_empty() {
-            continue;
-        }
-        if profile.is_none() {
-            if let Some(rest) = line.strip_prefix("profile ") {
-                profile = rest
-                    .split_whitespace()
-                    .next()
-                    .map(str::to_owned)
-                    .filter(|name| !name.is_empty());
+    account: &AccountIdentity,
+    stderr: &mut dyn Write,
+    required: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if required {
+                writeln!(
+                    stderr,
+                    "egresslock-setup: import: {label} not found: {}",
+                    path.display()
+                )?;
+                return Ok(None);
             }
+            return Ok(Some(Vec::new()));
         }
-        if gateway.is_none() && line.starts_with("gateway ") {
-            gateway = Some(line.to_owned());
+        Err(err) => {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: cannot inspect {label} {}: {err}",
+                path.display()
+            )?;
+            return Ok(None);
         }
-        if profile.is_some() && gateway.is_some() {
-            break;
-        }
-    }
-    (profile, gateway)
-}
-
-fn valid_profile_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
     };
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        writeln!(
+            stderr,
+            "egresslock-setup: import: {label} is not a readable regular file: {}",
+            path.display()
+        )?;
+        return Ok(None);
     }
-    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    if !account_can_read(path, account) {
+        writeln!(
+            stderr,
+            "egresslock-setup: import: account {} cannot read {} (owner/permissions?)",
+            account.name,
+            path.display()
+        )?;
+        return Ok(None);
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(_) => {
+            writeln!(
+                stderr,
+                "egresslock-setup: import: account {} cannot read {} (owner/permissions?)",
+                account.name,
+                path.display()
+            )?;
+            Ok(None)
+        }
+    }
 }
 
-// --- test-only fault injection (D3's injectable commit seams) ---
+// --- test-only fault injection (D8 / R4 commit seams) ---
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitFault {
     None,
     BackupConf,
-    BackupAllowlist,
-    CommitAllowlist,
+    BackupProxy,
+    BackupDirect,
     CommitConf,
+    CommitProxy,
+    CommitDirect,
     RestoreConf,
-    RestoreAllowlist,
+    RestoreProxy,
+    RestoreDirect,
+    FreshDir,
 }
 
 #[cfg(test)]
@@ -1570,20 +1564,23 @@ type StageHook = Box<dyn FnMut(&Path)>;
 #[cfg(test)]
 thread_local! {
     static COMMIT_FAULT: std::cell::Cell<CommitFault> = const { std::cell::Cell::new(CommitFault::None) };
-    static RESTORE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COMMIT_FAULT_NEXT: std::cell::Cell<CommitFault> = const { std::cell::Cell::new(CommitFault::None) };
     static AFTER_STAGE: std::cell::RefCell<Option<StageHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn stage_fault(fault: CommitFault) -> bool {
-    if matches!(
-        fault,
-        CommitFault::RestoreConf | CommitFault::RestoreAllowlist
-    ) {
-        return RESTORE_FAULT.with(std::cell::Cell::get);
+fn rename_or_fault(fault: CommitFault, from: &Path, to: &Path) -> io::Result<()> {
+    if COMMIT_FAULT.with(|current| current.get() == fault) {
+        let next = COMMIT_FAULT_NEXT.with(|pending| {
+            let value = pending.get();
+            pending.set(CommitFault::None);
+            value
+        });
+        COMMIT_FAULT.with(|current| current.set(next));
+        return Err(io::Error::other("injected commit fault"));
     }
-    COMMIT_FAULT.with(|current| current.get() == fault)
+    fs::rename(from, to)
 }
 
 #[cfg(test)]
@@ -1595,51 +1592,54 @@ fn run_after_stage_hook(confdir: &Path) {
     });
 }
 
-#[cfg(not(test))]
-#[derive(Clone, Copy)]
-enum CommitFault {
-    BackupConf,
-    BackupAllowlist,
-    CommitAllowlist,
-    CommitConf,
-    #[allow(dead_code)]
-    RestoreConf,
-    #[allow(dead_code)]
-    RestoreAllowlist,
+#[cfg(test)]
+fn set_commit_fault(fault: CommitFault) {
+    COMMIT_FAULT.with(|current| current.set(fault));
+    COMMIT_FAULT_NEXT.with(|pending| pending.set(CommitFault::None));
+}
+
+#[cfg(test)]
+fn set_commit_fault_sequence(first: CommitFault, second: CommitFault) {
+    COMMIT_FAULT.with(|current| current.set(first));
+    COMMIT_FAULT_NEXT.with(|pending| pending.set(second));
 }
 
 #[cfg(not(test))]
-fn stage_fault(_fault: CommitFault) -> bool {
-    false
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitFault {
+    BackupConf,
+    BackupProxy,
+    BackupDirect,
+    CommitConf,
+    CommitProxy,
+    CommitDirect,
+    RestoreConf,
+    RestoreProxy,
+    RestoreDirect,
+    FreshDir,
+}
+
+#[cfg(not(test))]
+fn rename_or_fault(_fault: CommitFault, from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::setup::SetupContext;
-    use egl_sys::process::effective_uid;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    /// EGL-691 F20 (used by EGL-702): these fixtures drive the engine
-    /// child through the synthetic `egl691-*` identity / non-root kit
-    /// hook. Under uid 0 the production passwd branch wins by design
-    /// (F13), so the venue cannot exercise them — skip, never fail.
-    fn skip_synthetic_root_fixture() -> bool {
-        effective_uid() == 0
-    }
+    use egl_sys::process::{effective_gid, effective_uid};
+    use std::os::unix::fs::PermissionsExt;
 
     struct Fixture {
         root: PathBuf,
-        home: PathBuf,
-        prefix: PathBuf,
-        share: PathBuf,
         ctx: SetupContext,
     }
 
     impl Fixture {
         fn new(tag: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
-                "egl691-import-{tag}-{}-{}",
+                "egl795-import-{tag}-{}-{}",
                 std::process::id(),
                 egl_sys::fs::random_suffix_12()
                     .map(|s| String::from_utf8_lossy(&s).into_owned())
@@ -1649,7 +1649,7 @@ mod tests {
             let home = root.join("home");
             let prefix = root.join("prefix");
             let share = root.join("share");
-            for dir in [&home, &prefix, &share.join("examples")] {
+            for dir in [&home, &prefix, &share] {
                 fs::create_dir_all(dir).unwrap();
             }
             let script = prefix.join("egresslock");
@@ -1659,8 +1659,7 @@ mod tests {
                 format!(
                     "#!/bin/sh\n\
                      if [ -f \"{}\" ]; then\n\
-                       stage=$(readlink \"$ARCMOCK_PASSWD_HOME/.config/egresslock\" 2>/dev/null)\n\
-                       echo \"Error: $stage/$2.conf:1: fake validation failure\" >&2\n\
+                       echo \"Error: ${{ARCMOCK_PASSWD_HOME:-$HOME}}/.config/egresslock/profiles/$2/profile.conf:1: fake validation failure\" >&2\n\
                        exit 1\n\
                      fi\n\
                      exit 0\n",
@@ -1670,36 +1669,38 @@ mod tests {
             .unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             let account = AccountIdentity {
-                name: format!("egl691-{tag}"),
+                name: format!("egl795-{tag}"),
                 uid: effective_uid(),
-                gid: egl_sys::process::effective_gid(),
+                gid: effective_gid(),
                 home: home.clone(),
             };
-            let ctx = SetupContext::new(account, prefix.clone(), share.clone(), true, 0);
-            Self {
-                root,
-                home,
-                prefix,
-                share,
-                ctx,
-            }
+            let ctx = SetupContext::new(account, prefix, share, true, 0);
+            Self { root, ctx }
         }
 
-        fn source_pair(&self, profile: &str, conf: &str, al: &str) -> (PathBuf, PathBuf) {
-            let dir = self.root.join("src");
+        fn source(&self, name: &str, conf: &str, proxy: &str, direct: Option<&str>) -> PathBuf {
+            let dir = self.root.join("sources").join(name);
             fs::create_dir_all(&dir).unwrap();
-            let conf_path = dir.join(format!("{profile}-source.conf"));
-            let al_path = dir.join(format!("{profile}-allowlist"));
-            fs::write(&conf_path, conf).unwrap();
-            fs::write(&al_path, al).unwrap();
-            (conf_path, al_path)
+            fs::write(dir.join("profile.conf"), conf).unwrap();
+            fs::write(dir.join("proxy.allowlist"), proxy).unwrap();
+            if let Some(direct) = direct {
+                fs::write(dir.join("direct.allowlist"), direct).unwrap();
+            }
+            dir
         }
 
-        fn run(&self, source: &Path, force: bool) -> (ExitCode, String, String) {
+        fn run(
+            &self,
+            source_dir: &Path,
+            profile: Option<&str>,
+            allowlist: Option<&Path>,
+            force: bool,
+        ) -> (ExitCode, String, String) {
             let request = ImportRequest {
                 ctx: &self.ctx,
-                source_conf: source,
-                allowlist_source: None,
+                source_dir,
+                profile_name: profile,
+                allowlist_source: allowlist,
                 force,
             };
             let mut out = Vec::new();
@@ -1711,6 +1712,10 @@ mod tests {
                 String::from_utf8(err).unwrap(),
             )
         }
+
+        fn dest(&self, profile: &str) -> PathBuf {
+            self.ctx.confdir.join("profiles").join(profile)
+        }
     }
 
     impl Drop for Fixture {
@@ -1719,635 +1724,453 @@ mod tests {
         }
     }
 
-    fn pair_conf(profile: &str) -> String {
-        format!("profile {profile} 10.99.0.0/24\n    gateway 10.99.0.2 3128 {profile}-allowlist\n")
-    }
+    const CONF: &str = "schema = 1\n[network]\nsubnet = 10.100.0.0/24\ngateway_ip = 10.100.0.2\ngateway_port = 3128\n";
 
-    fn import_leftovers(confdir: &Path) -> Vec<PathBuf> {
-        let mut leftovers: Vec<PathBuf> = fs::read_dir(confdir)
+    #[test]
+    fn fresh_import_stages_validates_and_atomically_renames_the_profile_dir() {
+        let fx = Fixture::new("fresh");
+        let src = fx.source("main", CONF, "api.example.test\n", None);
+        let (code, stdout, stderr) = fx.run(&src, None, None, false);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        let dest = fx.dest("main");
+        assert!(stdout.contains("installed profile 'main'"), "{stdout}");
+        assert_eq!(fs::read_to_string(dest.join("profile.conf")).unwrap(), CONF);
+        assert_eq!(
+            fs::read_to_string(dest.join("proxy.allowlist")).unwrap(),
+            "api.example.test\n"
+        );
+        assert_eq!(
+            fs::read(dest.join("direct.allowlist")).unwrap(),
+            Vec::<u8>::new()
+        );
+        for name in ["profile.conf", "proxy.allowlist", "direct.allowlist"] {
+            assert_eq!(
+                fs::metadata(dest.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(fs::read_dir(&fx.ctx.confdir)
             .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".import"))
-            })
-            .collect();
-        leftovers.sort();
-        leftovers
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".import")));
     }
 
     #[test]
-    fn writes_an_account_owned_0600_pair_and_no_unit_env() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("happy");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".ci.example.test\n");
-        let (code, stdout, stderr) = fx.run(&src, false);
+    fn profile_defaults_to_basename_and_override_is_honored() {
+        let fx = Fixture::new("name");
+        let src = fx.source("site-dir", CONF, "", Some(""));
+        let (code, _, stderr) = fx.run(&src, None, None, false);
         assert_eq!(code, ExitCode::Ok, "{stderr}");
-        let conf = fx.home.join(".config/egresslock/ci.conf");
-        let al = fx.home.join(".config/egresslock/ci-allowlist");
-        assert_eq!(fs::read(&conf).unwrap(), fs::read(&src).unwrap());
-        assert_eq!(fs::read_to_string(&al).unwrap(), ".ci.example.test\n");
-        for path in [&conf, &al] {
-            let meta = fs::symlink_metadata(path).unwrap();
-            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{path:?}");
-            assert_eq!(meta.uid(), effective_uid());
-        }
-        assert!(
-            stdout.find("installed allowlist").unwrap() < stdout.find("installed conf").unwrap(),
-            "allowlist commits first: {stdout}"
-        );
-        assert!(!fx.home.join(".config/egresslock/unit.env").exists());
-        assert_eq!(fx.ctx.confdir, fx.home.join(".config/egresslock"));
-    }
-
-    #[test]
-    fn identical_pair_is_unchanged_and_not_replaced() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("unchanged");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".ci.example.test\n");
-        assert_eq!(fx.run(&src, false).0, ExitCode::Ok);
-        let conf = fx.home.join(".config/egresslock/ci.conf");
-        let before = fs::symlink_metadata(&conf).unwrap().ino();
-        let (code, stdout, stderr) = fx.run(&src, false);
+        assert!(fx.dest("site-dir").is_dir());
+        let (code, _, stderr) = fx.run(&src, Some("chosen"), None, false);
         assert_eq!(code, ExitCode::Ok, "{stderr}");
-        assert!(stdout.contains("unchanged"));
-        assert_eq!(fs::symlink_metadata(&conf).unwrap().ino(), before);
-        assert!(!fx.ctx.confdir.join(".import").exists());
+        assert!(fx.dest("chosen").is_dir());
+        let (code, _, stderr) = fx.run(&src, Some("all"), None, false);
+        assert_eq!(code, ExitCode::Usage);
+        assert!(stderr.contains("reserved"), "{stderr}");
     }
 
     #[test]
-    fn missing_allowlist_and_non_pair_gateway_refuse_before_writes() {
-        let fx = Fixture::new("pairs");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".x\n");
-        fs::remove_file(fx.root.join("src/ci-allowlist")).unwrap();
-        let (code, _, stderr) = fx.run(&src, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(stderr.contains("allowlist not found"), "{stderr}");
-        assert!(!fx.ctx.confdir.join("ci.conf").exists());
-
-        // A gateway naming another basename is refused with the fix.
-        let (src2, _) = fx.source_pair(
-            "p2",
-            "profile p2 10.99.1.0/24\n    gateway 10.99.1.2 3128 other-allowlist\n",
-            ".x\n",
-        );
-        let (code, _, stderr) = fx.run(&src2, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("gateway allowlist must be 'p2-allowlist'"),
-            "{stderr}"
-        );
-        assert!(!fx.ctx.confdir.join("p2.conf").exists());
-
-        // --allowlist without a gateway line is refused.
-        let (src3, _) = fx.source_pair("p3", "profile p3 10.99.2.0/24\n", ".x\n");
-        let request = ImportRequest {
-            ctx: &fx.ctx,
-            source_conf: &src3,
-            allowlist_source: Some(&src3),
-            force: false,
-        };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let outcome = import_pair(&request, &mut out, &mut err).unwrap();
-        assert_eq!(outcome.exit, ExitCode::FailClosed);
-        assert!(
-            String::from_utf8(err).unwrap().contains("no gateway line"),
-            "allowlist override without gateway"
-        );
-    }
-
-    #[test]
-    fn differing_and_torn_destinations_refuse_without_force() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("differ");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        let conf = fx.ctx.confdir.join("ci.conf");
-        let al = fx.ctx.confdir.join("ci-allowlist");
-        fs::create_dir_all(&fx.ctx.confdir).unwrap();
-        fs::write(&conf, "profile ci 10.99.9.0/24\n").unwrap();
-        fs::write(&al, ".existing\n").unwrap();
-        let prior = fs::read(&conf).unwrap();
-        let (code, _, stderr) = fx.run(&src, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(stderr.contains("destination conf differs"), "{stderr}");
-        assert_eq!(fs::read(&conf).unwrap(), prior);
-
-        fs::remove_file(&conf).unwrap();
-        fs::write(&al, ".existing\n").unwrap();
-        let (code, _, stderr) = fx.run(&src, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("destination pair is torn: missing"),
-            "{stderr}"
-        );
-
-        let (code, _, stderr) = fx.run(&src, true);
-        assert_eq!(code, ExitCode::Ok, "{stderr}");
-        assert_eq!(fs::read_to_string(&al).unwrap(), ".new\n");
-    }
-
-    #[test]
-    fn non_regular_and_symlink_destinations_are_refused_with_force_too() {
-        let fx = Fixture::new("nonregular");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        fs::create_dir_all(fx.ctx.confdir.join("ci-allowlist")).unwrap();
-        fs::write(fx.ctx.confdir.join("ci-allowlist/marker"), "keep").unwrap();
-        for force in [false, true] {
-            let (code, _, stderr) = fx.run(&src, force);
-            assert_eq!(code, ExitCode::FailClosed);
-            assert!(
-                stderr.contains("destination allowlist is a directory"),
-                "{stderr}"
+    fn profile_name_cap_is_enforced_at_import_boundaries() {
+        let fx = Fixture::new("cap");
+        let src = fx.source("main", CONF, "", None);
+        for bad in ["p".repeat(64), "p".repeat(256)] {
+            let (code, stdout, stderr) = fx.run(&src, Some(&bad), None, false);
+            assert_eq!(code, ExitCode::Usage, "len {}", bad.len());
+            assert!(stdout.is_empty());
+            assert_eq!(
+                stderr.trim_end(),
+                format!(
+                    "egresslock-setup: import: invalid profile name '{bad}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
+                )
             );
-            assert!(stderr.contains("mv -n -T --"), "{stderr}");
-            assert!(fx.ctx.confdir.join("ci-allowlist/marker").exists());
+            assert!(!fx.ctx.confdir.exists(), "refusal before any write");
         }
-        fs::remove_dir_all(fx.ctx.confdir.join("ci-allowlist")).unwrap();
-        std::os::unix::fs::symlink("/nonexistent/egl691", fx.ctx.confdir.join("ci.conf")).unwrap();
-        for force in [false, true] {
-            let (code, _, stderr) = fx.run(&src, force);
-            assert_eq!(code, ExitCode::FailClosed);
-            assert!(
-                stderr.contains("destination conf is a symbolic link"),
-                "{stderr}"
-            );
-            assert!(fs::symlink_metadata(fx.ctx.confdir.join("ci.conf"))
-                .unwrap()
-                .file_type()
-                .is_symlink());
-        }
+        let max = "p".repeat(63);
+        let (code, _, stderr) = fx.run(&src, Some(&max), None, false);
+        assert_eq!(code, ExitCode::Ok, "63-byte name accepted: {stderr}");
+        assert!(fx.dest(&max).is_dir());
     }
 
     #[test]
-    fn files_in_place_are_validated_and_reported_unchanged() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("inplace");
-        fs::create_dir_all(&fx.ctx.confdir).unwrap();
-        let conf = fx.ctx.confdir.join("ci.conf");
-        fs::write(&conf, pair_conf("ci")).unwrap();
-        fs::write(fx.ctx.confdir.join("ci-allowlist"), ".ci\n").unwrap();
-        let (code, stdout, stderr) = fx.run(&conf, false);
-        assert_eq!(code, ExitCode::Ok, "{stderr}");
+    fn regular_file_from_is_a_usage_refusal_naming_profile_directory() {
+        let fx = Fixture::new("file");
+        let src = fx.source("main", CONF, "", None);
+        let file = src.join("profile.conf");
+        let (code, _, stderr) = fx.run(&file, None, None, false);
+        assert_eq!(code, ExitCode::Usage);
         assert!(
-            stdout.contains("unchanged") && stdout.contains("source is the destination"),
-            "{stdout}"
-        );
-
-        // A torn in-place pair is refused without healing. The
-        // gateway pre-check passes only via an explicit --allowlist
-        // (the destination sibling is the missing half).
-        let sibling = fx.root.join("inplace-al");
-        fs::write(&sibling, ".ci\n").unwrap();
-        fs::remove_file(fx.ctx.confdir.join("ci-allowlist")).unwrap();
-        let request = ImportRequest {
-            ctx: &fx.ctx,
-            source_conf: &conf,
-            allowlist_source: Some(&sibling),
-            force: false,
-        };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let outcome = import_pair(&request, &mut out, &mut err).unwrap();
-        let (code, stderr) = (outcome.exit, String::from_utf8(err).unwrap());
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("destination pair is torn (source --from is the destination)"),
-            "{stderr}"
-        );
-        assert!(!fx.ctx.confdir.join("ci-allowlist").exists());
-    }
-
-    #[test]
-    fn missing_profile_invalid_name_and_reserved_words_refuse_before_writes() {
-        let fx = Fixture::new("profile-rules");
-        for (tag, text, want) in [
-            (
-                "missing",
-                "gateway 10.99.0.2 3128 ci-allowlist\n",
-                "cannot determine a valid profile",
-            ),
-            (
-                "invalid",
-                "profile Bad 10.99.0.0/24\n",
-                "cannot determine a valid profile",
-            ),
-            (
-                "all",
-                "profile all 10.99.0.0/24\n",
-                "profile name 'all' is reserved",
-            ),
-            (
-                "v6deny",
-                "profile v6deny 10.99.0.0/24\n",
-                "profile name 'v6deny' is reserved",
-            ),
-        ] {
-            let dir = fx.root.join(format!("src-{tag}"));
-            fs::create_dir_all(&dir).unwrap();
-            let src = dir.join("site.conf");
-            fs::write(&src, text).unwrap();
-            let (code, _, stderr) = fx.run(&src, false);
-            assert_eq!(code, ExitCode::FailClosed, "{tag}");
-            assert!(stderr.contains(want), "{tag}: {stderr}");
-            assert!(!fx.ctx.confdir.exists(), "{tag} wrote nothing");
-        }
-    }
-
-    #[test]
-    fn unreadable_source_is_refused_as_the_account() {
-        if effective_uid() == 0 {
-            // Root can read anything; the check's non-root shape is
-            // the one under test here.
-            return;
-        }
-        let fx = Fixture::new("unreadable");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".ci\n");
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o000)).unwrap();
-        let (code, _, stderr) = fx.run(&src, false);
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("cannot read") && stderr.contains("owner/permissions?"),
+            stderr.contains("--from expects a profile directory"),
             "{stderr}"
         );
         assert!(!fx.ctx.confdir.exists());
     }
 
     #[test]
-    fn source_the_account_cannot_read_is_refused_even_when_the_caller_can() {
-        // G17: root `setup` can read the source while the target
-        // account cannot. The later `fs::read` would succeed here, so
-        // only the explicit account-readability gate refuses.
-        let fx = Fixture::new("account-unreadable");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".ci\n");
-        FORCE_UNREADABLE_SOURCE.with(|flag| flag.set(true));
-        let (code, _, stderr) = fx.run(&src, false);
-        FORCE_UNREADABLE_SOURCE.with(|flag| flag.set(false));
+    fn allowlist_override_replaces_proxy_source() {
+        let fx = Fixture::new("override");
+        let src = fx.source("main", CONF, "ignored.example.test\n", None);
+        let override_path = fx.root.join("override");
+        fs::write(&override_path, "override.example.test\n").unwrap();
+        let (code, _, stderr) = fx.run(&src, None, Some(&override_path), false);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert_eq!(
+            fs::read_to_string(fx.dest("main").join("proxy.allowlist")).unwrap(),
+            "override.example.test\n"
+        );
+    }
+
+    #[test]
+    fn legacy_flat_conf_guard_refuses_before_any_write() {
+        let fx = Fixture::new("legacy");
+        fs::create_dir_all(&fx.ctx.confdir).unwrap();
+        fs::write(fx.ctx.confdir.join("main.conf"), "profile main\n").unwrap();
+        let src = fx.source("main", CONF, "", None);
+        let (code, _, stderr) = fx.run(&src, None, None, false);
+        assert_eq!(code, ExitCode::Usage);
+        assert!(
+            stderr.contains("unmigrated v0.15 profile config"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("main.conf"), "{stderr}");
+        assert!(!fx.ctx.confdir.join("profiles").exists());
+    }
+
+    #[test]
+    fn force_replaces_existing_profile_and_backs_up_cleanly_on_fault() {
+        let fx = Fixture::new("force");
+        let old = fx.source("old", CONF, "old.example.test\n", Some("10.0.0.1:443\n"));
+        let (code, _, stderr) = fx.run(&old, Some("main"), None, false);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        let new = fx.source("new", CONF, "new.example.test\n", None);
+        set_commit_fault(CommitFault::CommitConf);
+        let (code, _, stderr) = fx.run(&new, Some("main"), None, true);
+        set_commit_fault(CommitFault::None);
         assert_eq!(code, ExitCode::FailClosed);
+        assert!(stderr.contains("destination restored"), "{stderr}");
+        let dest = fx.dest("main");
+        assert_eq!(
+            fs::read_to_string(dest.join("proxy.allowlist")).unwrap(),
+            "old.example.test\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("direct.allowlist")).unwrap(),
+            "10.0.0.1:443\n"
+        );
+        assert_eq!(fs::read_to_string(dest.join("profile.conf")).unwrap(), CONF);
+        let (code, _, stderr) = fx.run(&new, Some("main"), None, true);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert_eq!(
+            fs::read_to_string(dest.join("proxy.allowlist")).unwrap(),
+            "new.example.test\n"
+        );
+        assert_eq!(
+            fs::read(dest.join("direct.allowlist")).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn force_rollback_restore_failure_preserves_and_discloses_backup_dir() {
+        let fx = Fixture::new("restore-fail");
+        let old = fx.source("old", CONF, "old.example.test\n", Some("10.0.0.1:443\n"));
+        let (code, _, stderr) = fx.run(&old, Some("main"), None, false);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        let dest = fx.dest("main");
+        let old_conf = fs::read(dest.join("profile.conf")).unwrap();
+        let old_proxy = fs::read(dest.join("proxy.allowlist")).unwrap();
+        let old_direct = fs::read(dest.join("direct.allowlist")).unwrap();
+        let new = fx.source("new", CONF, "new.example.test\n", Some("10.0.0.2:443\n"));
+        // Commit fails at direct.allowlist after proxy installed, then the
+        // first backup restore (profile.conf) fails too.
+        set_commit_fault_sequence(CommitFault::CommitDirect, CommitFault::RestoreConf);
+        let (code, stdout, stderr) = fx.run(&new, Some("main"), None, true);
+        set_commit_fault(CommitFault::None);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(
+            stderr.contains("automatic restore failed; pre-run bytes are preserved in"),
+            "{stderr}"
+        );
+        let backups: Vec<PathBuf> = fs::read_dir(&fx.ctx.confdir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".import-backup."))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "backups: {backups:?}");
+        let backup = &backups[0];
         assert!(
             stderr.contains(&format!(
-                "account {} cannot read {} (owner/permissions?)",
-                fx.ctx.account.name,
-                src.display()
+                "pre-run bytes are preserved in {}",
+                backup.display()
             )),
-            "the named account cause is printed: {stderr}"
-        );
-        assert!(!fx.ctx.confdir.exists(), "nothing was written");
-    }
-
-    #[test]
-    fn staged_validation_failure_relays_the_source_path() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("relay");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".ci\n");
-        fs::write(fx.root.join("engine-fail"), "1").unwrap();
-        let (code, _, stderr) = fx.run(&src, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("staged pair failed validation as"),
             "{stderr}"
         );
         assert!(
-            stderr.contains(&format!("{}:1:", src.display())),
-            "the relayed source path is named: {stderr}"
-        );
-        assert!(!stderr.contains(".egresslock-import-"), "{stderr}");
-        assert!(
-            stderr.contains(&format!("fix: edit the source conf {}", src.display())),
+            stderr.contains(&format!(
+                "fix: restore the pre-run files from {}",
+                backup.display()
+            )),
             "{stderr}"
         );
-        assert!(!fx.ctx.confdir.join("ci.conf").exists());
-    }
-
-    #[test]
-    fn failed_commit_restores_the_prior_pair_and_cleans_up() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("rollback");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        fs::create_dir_all(&fx.ctx.confdir).unwrap();
-        let conf = fx.ctx.confdir.join("ci.conf");
-        let al = fx.ctx.confdir.join("ci-allowlist");
-        fs::write(&conf, "profile ci 10.99.8.0/24\n").unwrap();
-        fs::write(&al, ".prior\n").unwrap();
-        let prior_conf = fs::read(&conf).unwrap();
-        let prior_al = fs::read(&al).unwrap();
-        COMMIT_FAULT.with(|f| f.set(CommitFault::CommitConf));
-        let (code, _, stderr) = fx.run(&src, true);
-        COMMIT_FAULT.with(|f| f.set(CommitFault::None));
-        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(fs::read(backup.join("profile.conf")).unwrap(), old_conf);
+        assert_eq!(fs::read(dest.join("proxy.allowlist")).unwrap(), old_proxy);
+        assert_eq!(fs::read(dest.join("direct.allowlist")).unwrap(), old_direct);
+        assert!(!dest.join("profile.conf").exists());
         assert!(
-            stderr.contains("could not commit the pair; destination restored"),
-            "{stderr}"
-        );
-        assert_eq!(fs::read(&conf).unwrap(), prior_conf);
-        assert_eq!(fs::read(&al).unwrap(), prior_al);
-        let leftovers = fs::read_dir(&fx.ctx.confdir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".import"))
-            .count();
-        assert_eq!(leftovers, 0, "stage and backup cleaned");
-    }
-
-    #[test]
-    fn failed_restore_preserves_the_backup_directory() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("preserve");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        fs::create_dir_all(&fx.ctx.confdir).unwrap();
-        fs::write(fx.ctx.confdir.join("ci.conf"), "profile ci 10.99.7.0/24\n").unwrap();
-        fs::write(fx.ctx.confdir.join("ci-allowlist"), ".prior\n").unwrap();
-        // Commit fails and the restore rename is made to fail too: the
-        // backup directory must survive with the pre-run bytes.
-        let prior_conf = fs::read(fx.ctx.confdir.join("ci.conf")).unwrap();
-        COMMIT_FAULT.with(|f| {
-            f.set(CommitFault::CommitConf);
-        });
-        // The restore fault is checked second; `stage_fault` compares
-        // one value, so use a helper thread-local bit instead.
-        RESTORE_FAULT.with(|f| f.set(true));
-        let (code, _, stderr) = fx.run(&src, true);
-        COMMIT_FAULT.with(|f| f.set(CommitFault::None));
-        RESTORE_FAULT.with(|f| f.set(false));
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("automatic restore failed"),
-            "restore failure is named: {stderr}"
-        );
-        assert!(
-            stderr.contains("pre-run bytes are preserved in"),
-            "{stderr}"
-        );
-        let backup = fs::read_dir(&fx.ctx.confdir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with(".import-backup."))
-            })
-            .expect("backup preserved");
-        assert_eq!(fs::read(backup.join("conf")).unwrap(), prior_conf);
-        assert_eq!(
-            fs::read_to_string(backup.join("allowlist")).unwrap(),
-            ".prior\n"
+            fs::read_dir(&fx.ctx.confdir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with(".import.") || name.starts_with(".import-backup.")
+                }),
+            "stage directory left behind"
         );
     }
 
     #[test]
-    fn backup_conf_fault_leaves_the_pair_untouched() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        // F6: the BackupConf set-aside refusal is declared in the
-        // commit state machine but was never injected. A failure to
-        // move the existing conf must leave both halves byte-identical
-        // and clean up the stage/backup directories.
-        let fx = Fixture::new("backup-conf");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        fs::create_dir_all(&fx.ctx.confdir).unwrap();
-        let conf = fx.ctx.confdir.join("ci.conf");
-        let al = fx.ctx.confdir.join("ci-allowlist");
-        fs::write(&conf, "profile ci 10.99.6.0/24\n").unwrap();
-        fs::write(&al, ".prior\n").unwrap();
-        let prior_conf = fs::read(&conf).unwrap();
-        let prior_al = fs::read(&al).unwrap();
-        COMMIT_FAULT.with(|f| f.set(CommitFault::BackupConf));
-        let (code, _, stderr) = fx.run(&src, true);
-        COMMIT_FAULT.with(|f| f.set(CommitFault::None));
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("could not set the destination conf aside; nothing changed"),
-            "{stderr}"
-        );
-        assert_eq!(fs::read(&conf).unwrap(), prior_conf);
-        assert_eq!(fs::read(&al).unwrap(), prior_al);
-        assert_eq!(import_leftovers(&fx.ctx.confdir), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn backup_allowlist_fault_restores_the_conf_before_cleanup() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        // F6: the conf is set aside first, so an allowlist set-aside
-        // failure must restore that conf BEFORE deleting the backup
-        // directory; otherwise the only copy of the pre-run conf is
-        // lost. Both halves stay byte-identical and nothing is left
-        // behind.
-        let fx = Fixture::new("backup-al");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        fs::create_dir_all(&fx.ctx.confdir).unwrap();
-        let conf = fx.ctx.confdir.join("ci.conf");
-        let al = fx.ctx.confdir.join("ci-allowlist");
-        fs::write(&conf, "profile ci 10.99.5.0/24\n").unwrap();
-        fs::write(&al, ".prior\n").unwrap();
-        let prior_conf = fs::read(&conf).unwrap();
-        let prior_al = fs::read(&al).unwrap();
-        COMMIT_FAULT.with(|f| f.set(CommitFault::BackupAllowlist));
-        let (code, _, stderr) = fx.run(&src, true);
-        COMMIT_FAULT.with(|f| f.set(CommitFault::None));
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("could not set the destination allowlist aside; nothing changed"),
-            "{stderr}"
-        );
-        assert_eq!(
-            fs::read(&conf).unwrap(),
-            prior_conf,
-            "the set-aside conf is restored from the backup"
-        );
-        assert_eq!(fs::read(&al).unwrap(), prior_al);
-        assert_eq!(import_leftovers(&fx.ctx.confdir), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn import_cleanup_does_not_follow_a_swapped_symlink() {
-        // F5: a stage/backup name swapped for a symlink must make the
-        // cleanup a no-op, never redirecting the known-name removals at
-        // the link target. The guard is silent (no leftover warning:
-        // the directory itself was never entered).
-        let fx = Fixture::new("cleanup-link");
-        let victim = fx.root.join("victim");
-        fs::create_dir(&victim).unwrap();
-        fs::write(victim.join("keep"), "kept").unwrap();
-        let swapped = fx.root.join(".import.swapped");
-        std::os::unix::fs::symlink(&victim, &swapped).unwrap();
-        let mut stderr = Vec::new();
-        import_cleanup(
-            &swapped,
-            CleanupOutcome::Installed,
-            &["keep".to_owned()],
-            &mut stderr,
-        )
-        .unwrap();
-        assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
-        assert_eq!(
-            fs::read_to_string(victim.join("keep")).unwrap(),
-            "kept",
-            "the link target is never entered"
-        );
-        assert!(fs::symlink_metadata(&swapped)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-    }
-
-    #[test]
-    fn destination_appearing_after_staging_is_refused() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("appeared");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        let dest_al = fx.ctx.confdir.join("ci-allowlist");
-        AFTER_STAGE.with(|hook| {
-            let dest_al = dest_al.clone();
-            *hook.borrow_mut() = Some(Box::new(move |_confdir: &Path| {
-                fs::write(&dest_al, "appeared\n").unwrap();
-            }));
-        });
-        let (code, _, stderr) = fx.run(&src, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("destination allowlist appeared during the import"),
-            "{stderr}"
-        );
-        assert_eq!(fs::read_to_string(&dest_al).unwrap(), "appeared\n");
-        assert!(!fx.ctx.confdir.join("ci.conf").exists());
-    }
-
-    #[test]
-    fn lock_contention_fails_closed_before_staging() {
-        let fx = Fixture::new("locked");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".new\n");
-        let held = egl_sys::lock::acquire_exclusive_lock_for_account(&fx.ctx.account, 0)
-            .expect("hold the lock");
-        let (code, _, stderr) = fx.run(&src, false);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert!(
-            stderr.contains("another egresslock command is running"),
-            "{stderr}"
-        );
-        drop(held);
-        assert!(!fx.ctx.confdir.join("ci.conf").exists());
-    }
-
-    #[test]
-    fn successful_install_names_a_non_empty_stage_and_leaves_it() {
-        if skip_synthetic_root_fixture() {
-            return;
-        }
-        let fx = Fixture::new("leftover");
-        let (src, _) = fx.source_pair("ci", &pair_conf("ci"), ".ci\n");
-        let confdir = fx.ctx.confdir.clone();
-        AFTER_STAGE.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |_dir: &Path| {
-                let stage = fs::read_dir(&confdir)
-                    .unwrap()
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.file_name()
-                            .is_some_and(|n| n.to_string_lossy().starts_with(".import."))
-                    })
-                    .expect("stage dir exists");
-                fs::write(stage.join("unexpected"), "left").unwrap();
-            }));
-        });
-        let (code, stdout, stderr) = fx.run(&src, false);
+    fn differing_destination_is_refused_without_force_and_identical_is_unchanged() {
+        let fx = Fixture::new("nodiff");
+        let src = fx.source("main", CONF, "one.example.test\n", None);
+        let (code, _, stderr) = fx.run(&src, None, None, false);
         assert_eq!(code, ExitCode::Ok, "{stderr}");
-        assert!(stdout.contains("installed conf"));
+        let (code, stdout, stderr) = fx.run(&src, None, None, false);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert!(stdout.contains("unchanged"), "{stdout}");
+        let changed = fx.source("changed", CONF, "two.example.test\n", None);
+        let (code, _, stderr) = fx.run(&changed, Some("main"), None, false);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stderr.contains("destination profile differs"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(fx.dest("main").join("proxy.allowlist")).unwrap(),
+            "one.example.test\n"
+        );
+    }
+
+    #[test]
+    fn invalid_entry_failure_relays_source_paths_and_cleans_stage() {
+        let fx = Fixture::new("bad");
+        let src = fx.source("main", CONF, "bad\n", None);
+        fs::write(fx.root.join("engine-fail"), "x").unwrap();
+        let (code, _, stderr) = fx.run(&src, None, None, false);
+        assert_eq!(code, ExitCode::FailClosed);
         assert!(
-            stderr.contains("leftover not empty")
-                && stderr.contains("destination pair was installed"),
+            stderr.contains("staged profile failed validation"),
             "{stderr}"
         );
-        let leftover = fs::read_dir(&fx.ctx.confdir)
+        assert!(
+            stderr.contains(&src.join("profile.conf").display().to_string()),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(".import."), "{stderr}");
+        assert!(fs::read_dir(&fx.ctx.confdir)
             .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with(".import."))
-            })
-            .expect("leftover stage kept");
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".import")));
+    }
+
+    // --- EGL-825 D2/D3: runtime-state guard, preservation, disclosure ---
+
+    #[test]
+    fn fresh_import_refuses_existing_runtime_state_and_preserves_it() {
+        for (tag, force, pending_bytes, pins_bytes) in [
+            (
+                "pending",
+                false,
+                Some(&b"git.example.test|2222 192.0.2.10\n"[..]),
+                None,
+            ),
+            (
+                "pins",
+                false,
+                None,
+                Some(&b"git.example.test|2222 192.0.2.10\n"[..]),
+            ),
+            (
+                "both-force",
+                true,
+                Some(&b"cache.example.test|8080 192.0.2.11\n"[..]),
+                Some(&b"git.example.test|2222 192.0.2.10\n"[..]),
+            ),
+        ] {
+            let fx = Fixture::new(tag);
+            let src = fx.source("main", CONF, "api.example.test\n", None);
+            let state_dir = fx
+                .ctx
+                .account
+                .home
+                .join(".local/state/egresslock/profiles/main");
+            fs::create_dir_all(&state_dir).unwrap();
+            let pending = state_dir.join("revoke-pending");
+            let pins = state_dir.join("pins");
+            if let Some(bytes) = pending_bytes {
+                fs::write(&pending, bytes).unwrap();
+            }
+            if let Some(bytes) = pins_bytes {
+                fs::write(&pins, bytes).unwrap();
+            }
+            let (code, stdout, stderr) = fx.run(&src, None, None, force);
+            assert_eq!(code, ExitCode::FailClosed, "{tag}: {stderr}");
+            assert!(stdout.is_empty(), "{tag}: {stdout}");
+            assert!(
+                stderr.contains(
+                    "egresslock-setup: import: refusing: existing runtime state found for \
+                     profile 'main'"
+                ),
+                "{tag}: {stderr}"
+            );
+            assert!(
+                stderr.contains("the destination was not changed (fail closed)"),
+                "{tag}: {stderr}"
+            );
+            if let Some(bytes) = pending_bytes {
+                assert!(
+                    stderr.contains(&pending.display().to_string()),
+                    "{tag}: {stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!(
+                        "fix: confirm previous workloads/flows are gone via sudo -u {} \
+                         egresslock teardown main and archive or remove the resolved \
+                         pending-revocation record '{}' before recreating 'main'",
+                        fx.ctx.account.name,
+                        pending.display()
+                    )),
+                    "{tag}: {stderr}"
+                );
+                assert_eq!(fs::read(&pending).unwrap(), bytes);
+            }
+            if let Some(bytes) = pins_bytes {
+                assert!(
+                    stderr.contains(&pins.display().to_string()),
+                    "{tag}: {stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!(
+                        "fix: run sudo -u {} egresslock teardown main to sweep leftover runtime \
+                         objects and remove stale pins '{}'",
+                        fx.ctx.account.name,
+                        pins.display()
+                    )),
+                    "{tag}: {stderr}"
+                );
+                assert_eq!(fs::read(&pins).unwrap(), bytes);
+            }
+            assert!(!fx.dest("main").exists(), "{tag}: destination not created");
+            assert!(
+                !fx.ctx.confdir.exists(),
+                "{tag}: confdir not created by a refused fresh import"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_import_refuses_symlinked_runtime_state_path() {
+        let fx = Fixture::new("state-link");
+        let src = fx.source("main", CONF, "", None);
+        let victim = fx.root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("revoke-pending"), b"keep\n").unwrap();
+        let state_root = fx.ctx.account.home.join(".local/state/egresslock");
+        fs::create_dir_all(&state_root).unwrap();
+        std::os::unix::fs::symlink(&victim, state_root.join("profiles")).unwrap();
+        let (code, stdout, stderr) = fx.run(&src, None, None, false);
+        assert_eq!(code, ExitCode::FailClosed, "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(
+            stderr.contains(
+                "egresslock-setup: import: refusing: cannot verify runtime state for profile \
+                 'main':"
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains("symlink"), "{stderr}");
+        assert!(!fx.dest("main").exists());
+        assert_eq!(fs::read(victim.join("revoke-pending")).unwrap(), b"keep\n");
+    }
+
+    #[test]
+    fn force_import_preserves_state_and_discloses_nonempty_pending_record() {
+        let fx = Fixture::new("force-state");
+        let old = fx.source("old", CONF, "old.example.test\n", Some("10.0.0.1:443\n"));
+        let (code, _, stderr) = fx.run(&old, Some("main"), None, false);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        let state_dir = fx
+            .ctx
+            .account
+            .home
+            .join(".local/state/egresslock/profiles/main");
+        fs::create_dir_all(&state_dir).unwrap();
+        let pending = state_dir.join("revoke-pending");
+        let pins = state_dir.join("pins");
+        let pending_bytes = b"git.example.test|2222 192.0.2.10\n";
+        let pins_bytes = b"git.example.test|2222 192.0.2.10\n";
+        fs::write(&pending, pending_bytes).unwrap();
+        fs::write(&pins, pins_bytes).unwrap();
+        let new_conf = "schema = 1\n[network]\nsubnet = 10.101.0.0/24\ngateway_ip = \
+                        10.101.0.2\ngateway_port = 3128\n";
+        let new = fx.source(
+            "new",
+            new_conf,
+            "new.example.test\n",
+            Some("10.0.0.2:443\n"),
+        );
+        let (code, stdout, stderr) = fx.run(&new, Some("main"), None, true);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        let note = format!(
+            "egresslock-setup: import: note: preserved pending-revocation record {} for \
+             profile 'main' — run as {}: egresslock ensure main to apply the replaced policy \
+             and complete unfinished revocations",
+            pending.display(),
+            fx.ctx.account.name
+        );
+        assert!(stdout.contains(&note), "stdout: {stdout}");
+        let dest = fx.dest("main");
         assert_eq!(
-            fs::read_to_string(leftover.join("unexpected")).unwrap(),
-            "left"
+            fs::read_to_string(dest.join("profile.conf")).unwrap(),
+            new_conf
         );
-        let _ = fs::remove_dir_all(leftover);
-    }
-
-    #[test]
-    fn scan_and_profile_rules_match_the_frozen_scan() {
-        let (profile, gateway) = scan_source(
-            "# profile ignored\n  profile  ci  10.0.0.0/24\r\n\tgateway 10.0.0.2 3128 ci-allowlist\n",
-        );
-        assert_eq!(profile.as_deref(), Some("ci"));
         assert_eq!(
-            gateway.as_deref(),
-            Some("gateway 10.0.0.2 3128 ci-allowlist")
+            fs::read_to_string(dest.join("proxy.allowlist")).unwrap(),
+            "new.example.test\n"
         );
-        // Bash `[[:space:]]` trims VT/FF too (R-EGL-381-8 F1).
-        let (_, gateway) =
-            scan_source("profile vt 10.0.0.0/24\n\u{0b}    gateway 10.0.0.2 3128 vt-allowlist\n");
         assert_eq!(
-            gateway.as_deref(),
-            Some("gateway 10.0.0.2 3128 vt-allowlist")
+            fs::read_to_string(dest.join("direct.allowlist")).unwrap(),
+            "10.0.0.2:443\n"
         );
-        let (profile, _) = scan_source("profile Good 10.0.0.0/24\n");
-        assert_eq!(profile.as_deref(), Some("Good"));
-        assert!(!valid_profile_name("Good"));
-        assert!(valid_profile_name("a0-b"));
-        assert!(!valid_profile_name("a_b"));
-    }
+        assert_eq!(fs::read(&pending).unwrap(), pending_bytes);
+        assert_eq!(fs::read(&pins).unwrap(), pins_bytes);
 
-    #[test]
-    fn relay_source_paths_is_single_pass_for_nested_sources() {
-        let stage = Path::new("/conf/.import.x");
-        let shown = Path::new("/conf");
-        let src = Path::new("/conf/inbox/site.conf");
-        let al = Path::new("/conf/inbox/ci-allowlist");
-        let line = "Error: /conf/.import.x/ci.conf:1: bad and /conf/inbox/site.conf";
-        let relayed = relay_source_paths(line, shown, stage, "ci", src, Some(al));
-        assert!(relayed.contains("/conf/inbox/site.conf"), "{relayed}");
-        assert!(!relayed.contains("inbox/inbox"), "{relayed}");
-        assert!(!relayed.contains(".import.x"), "{relayed}");
-    }
+        // An empty regular revoke-pending (crashed clear) is preserved but
+        // emits no note.
+        fs::write(&pending, b"").unwrap();
+        let (code, stdout, stderr) = fx.run(&new, Some("main"), None, true);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert!(
+            !stdout.contains("preserved pending-revocation record"),
+            "{stdout}"
+        );
+        assert_eq!(fs::read(&pending).unwrap(), b"");
+        assert_eq!(fs::read(&pins).unwrap(), pins_bytes);
 
-    #[test]
-    fn bash_printf_q_matches_bash_shapes() {
-        assert_eq!(bash_printf_q("plain"), "plain");
-        assert_eq!(bash_printf_q("a b"), "a\\ b");
-        assert_eq!(bash_printf_q("a'b"), "a\\'b");
-        assert_eq!(bash_printf_q("a$(x)"), "a\\$\\(x\\)");
-        assert_eq!(bash_printf_q(""), "''");
-        assert_eq!(bash_printf_q("a\tb"), "$'a\\tb'");
-        assert_eq!(bash_printf_q("aéb"), "$'a\\303\\251b'");
-    }
-
-    // Keep the fixture share/prefix fields alive for Drop-based cleanup.
-    #[test]
-    fn fixture_paths_are_private() {
-        let fx = Fixture::new("paths");
-        assert!(fx.share.join("examples").is_dir());
-        assert!(fx.prefix.join("egresslock").is_file());
+        // A non-regular revoke-pending entry is preserved and disclosed.
+        fs::remove_file(&pending).unwrap();
+        fs::create_dir(&pending).unwrap();
+        let (code, stdout, stderr) = fx.run(&new, Some("main"), None, true);
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert!(stdout.contains(&note), "stdout: {stdout}");
+        assert!(pending.is_dir());
+        assert_eq!(fs::read(&pins).unwrap(), pins_bytes);
     }
 }

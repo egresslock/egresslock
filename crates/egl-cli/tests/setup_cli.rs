@@ -2,14 +2,14 @@
 //! (EGL-692 / EGL-704 D1).
 //!
 //! Every vector always runs the Rust multicall applet and asserts its
-//! contract; when `EGRESSLOCK_BASH_ORACLE_DIR` points at an extracted
-//! `v0.13.0-bash-final` tree (private tier-0 does this), the frozen
-//! `./egresslock-setup` is run with the SAME environment (and, for the
-//! AppArmor vectors, an identically rebuilt fixture root) and the two
-//! outputs are compared byte-for-byte. The AppArmor vectors also compare
-//! the resulting file tree (every profile, local include, backup and
-//! mode) so the pure-Rust editor is pinned as a true inverse, not just
-//! as matching output.
+//! contract. EGL-795 D10 retired the byte-for-byte Bash-oracle
+//! comparisons on the v1 layout/help/import surfaces (the setup usage
+//! and the init/import/doctor/env help pages intentionally diverge from
+//! `v0.13.0-bash-final`); standalone v1 assertions pin them instead, and
+//! the test still calls `oracle_script()` so an invalid
+//! `EGRESSLOCK_BASH_ORACLE_DIR` stays loud in private CI. The unchanged
+//! AppArmor and build-gateway vectors keep their optional oracle
+//! comparison and file-tree pin.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -132,10 +132,6 @@ enum Expect {
     TopicHelp(&'static str),
     /// A successful exec/alias: rc 0, clean stderr; the caller pins stdout.
     Success,
-    /// Only the public 0/1/2 contract (the census matrix: the same help
-    /// vectors run under hook environments whose warnings/refusals are
-    /// the subject, and are byte-compared to the oracle when present).
-    Contract,
     /// An invalid help topic: rc 2, empty stdout, `Error:` on stderr.
     HelpError,
     /// A usage/conflict/reserved-name refusal: rc 2, empty stdout,
@@ -195,13 +191,6 @@ fn assert_rust_and_optional_oracle_parity(
                 port.2.is_empty(),
                 "stderr for {context}: {args:?}: {}",
                 port.2
-            );
-        }
-        Expect::Contract => {
-            assert!(
-                (0..=2).contains(&port.0),
-                "rc for {context}: {args:?} left the 0/1/2 contract (rc={})",
-                port.0
             );
         }
         Expect::HelpError => {
@@ -282,8 +271,11 @@ fn base_env() -> Vec<(&'static str, String)> {
 }
 
 #[test]
-fn the_whole_help_and_usage_surface_is_byte_identical() {
-    let oracle = oracle_script();
+fn the_whole_help_and_usage_surface_is_pinned() {
+    // EGL-795 D10: the v1 help/usage text intentionally diverges from
+    // the frozen Bash heredocs; keep the oracle path validated but use
+    // the standalone contract assertions below.
+    let _ = oracle_script();
     let applets = applet_dir();
     // Deliberately absent: `--version`. Frozen `egresslock-setup` had no
     // `--version` arm, but Chunk 1.2a (EGL-666) gave every multicall
@@ -372,19 +364,49 @@ fn the_whole_help_and_usage_surface_is_byte_identical() {
     for (args, expect) in vectors {
         assert_rust_and_optional_oracle_parity(
             &applets,
-            oracle.as_deref(),
+            None,
             args,
             &base_env(),
             "help/usage",
             *expect,
         );
     }
+    // Standalone v1 layout spot-checks on the dispatched help pages.
+    for (args, needles) in [
+        (
+            &["help", "init"] as &[&str],
+            &["profiles/main/", "--from PROFILE_DIR"][..],
+        ),
+        (
+            &["help", "import"],
+            &["--from PROFILE_DIR", "proxy.allowlist", "direct.allowlist"],
+        ),
+        (
+            &["help", "doctor"],
+            &["profiles/<name>/", "profiles/PROFILE/profile.conf"],
+        ),
+        (&["help", "env"], &["profiles/main/"]),
+    ] {
+        let port = text(&run_port(&applets, args, &base_env()));
+        assert_eq!(port.0, 0, "rc for {args:?}");
+        assert!(port.2.is_empty(), "stderr for {args:?}: {}", port.2);
+        for needle in needles {
+            assert!(
+                port.1.contains(needle),
+                "stdout for {args:?} missing {needle:?}: {}",
+                port.1
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&applets);
 }
 
 #[test]
-fn the_conflict_matrix_and_root_gates_are_byte_identical() {
-    let oracle = oracle_script();
+fn the_conflict_matrix_and_root_gates_are_pinned() {
+    // EGL-795 D10: usage errors print the v1 SETUP_USAGE, which
+    // intentionally diverges from the frozen script; assert the
+    // standalone class for every vector.
+    let _ = oracle_script();
     let applets = applet_dir();
     let mut vectors: Vec<(&[&str], Expect)> = vec![
         // verb x legacy mode flag, in SETUP_VERBS order.
@@ -483,7 +505,7 @@ fn the_conflict_matrix_and_root_gates_are_byte_identical() {
     for (args, expect) in &vectors {
         assert_rust_and_optional_oracle_parity(
             &applets,
-            oracle.as_deref(),
+            None,
             args,
             &base_env(),
             "conflict/root",
@@ -493,66 +515,105 @@ fn the_conflict_matrix_and_root_gates_are_byte_identical() {
     let _ = std::fs::remove_dir_all(&applets);
 }
 
+type SetupEnvCase = (Vec<(&'static str, String)>, i32, String);
+
 #[test]
-fn the_egl491_startup_census_and_arc59_refusal_are_byte_identical() {
-    let oracle = oracle_script();
+fn the_egl491_startup_census_and_arc59_refusal_are_pinned() {
+    // EGL-795 D10: bare help output diverges for v1, so the env census
+    // is pinned standalone here (exact rc/stderr) instead of against
+    // the frozen script; the unit tests in `setup::env` own the same
+    // warning lines.
+    let _ = oracle_script();
     let applets = applet_dir();
-    let vectors: &[(&[&str], Expect)] = &[
-        (&[], Expect::Contract),
-        (&["-h"], Expect::Contract),
-        (&["help", "env"], Expect::Contract),
-        (&["help", "env", "test"], Expect::Contract),
+    let vectors: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["-h"],
+        vec!["help", "env"],
+        vec!["help", "env", "test"],
     ];
-    let environments: Vec<Vec<(&str, String)>> = vec![
-        {
-            let mut env = base_env();
-            env.push(("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "true".to_owned()));
-            env
-        },
-        {
-            let mut env = base_env();
-            env.push(("EGRESSLOCK_SHARE", "/tmp/ignored-share".to_owned()));
-            env
-        },
-        {
-            let mut env = base_env();
-            env.push(("EGRESSLOCK_UNIT_DIR", "/tmp/ignored-units".to_owned()));
-            env.push((
-                "EGRESSLOCK_DEFAULT_UNIT_DIR",
-                "/tmp/ignored-default".to_owned(),
-            ));
-            env.push(("EGRESSLOCK_DEB_UNIT_DIR", "/tmp/ignored-deb".to_owned()));
-            env.push(("EGRESSLOCK_ETC_UNIT_DIR", "/tmp/ignored-etc".to_owned()));
-            env.push(("EGRESSLOCK_GW_IMAGE", "localhost/ignored:1".to_owned()));
-            env
-        },
-        {
-            let mut env = base_env();
-            env.push(("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1".to_owned()));
-            env.push(("EGRESSLOCK_GW_IMAGE", "--force".to_owned()));
-            env
-        },
-        {
-            let mut env = base_env();
-            env.push(("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1".to_owned()));
-            env.push(("EGRESSLOCK_APPARMOR_D", "/tmp/ignored-aa".to_owned()));
-            env.push((
-                "EGRESSLOCK_APPARMOR_MODULE_DIR",
-                "/tmp/ignored-mod".to_owned(),
-            ));
-            env
-        },
+    let warning = |name: &str| {
+        format!(
+            "egresslock-setup: WARNING - {name} is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies.\n"
+        )
+    };
+    let cases: Vec<SetupEnvCase> = vec![
+        (
+            {
+                let mut env = base_env();
+                env.push(("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "true".to_owned()));
+                env
+            },
+            0,
+            "egresslock-setup: WARNING - EGRESSLOCK_KIT_ALLOW_NON_ROOT is set but is not the exact value 1, so test mode is off; test-harness overrides are ignored.\n".to_owned(),
+        ),
+        (
+            {
+                let mut env = base_env();
+                env.push(("EGRESSLOCK_SHARE", "/tmp/ignored-share".to_owned()));
+                env
+            },
+            0,
+            warning("EGRESSLOCK_SHARE"),
+        ),
+        (
+            {
+                let mut env = base_env();
+                env.push(("EGRESSLOCK_UNIT_DIR", "/tmp/ignored-units".to_owned()));
+                env.push((
+                    "EGRESSLOCK_DEFAULT_UNIT_DIR",
+                    "/tmp/ignored-default".to_owned(),
+                ));
+                env.push(("EGRESSLOCK_DEB_UNIT_DIR", "/tmp/ignored-deb".to_owned()));
+                env.push(("EGRESSLOCK_ETC_UNIT_DIR", "/tmp/ignored-etc".to_owned()));
+                env.push(("EGRESSLOCK_GW_IMAGE", "localhost/ignored:1".to_owned()));
+                env
+            },
+            0,
+            [
+                warning("EGRESSLOCK_UNIT_DIR"),
+                warning("EGRESSLOCK_DEFAULT_UNIT_DIR"),
+                warning("EGRESSLOCK_DEB_UNIT_DIR"),
+                warning("EGRESSLOCK_ETC_UNIT_DIR"),
+                warning("EGRESSLOCK_GW_IMAGE"),
+            ]
+            .concat(),
+        ),
+        (
+            {
+                let mut env = base_env();
+                env.push(("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1".to_owned()));
+                env.push(("EGRESSLOCK_GW_IMAGE", "--force".to_owned()));
+                env
+            },
+            2,
+            "egresslock-setup: EGRESSLOCK_GW_IMAGE value must not start with '-' (got '--force')\n"
+                .to_owned(),
+        ),
+        (
+            {
+                let mut env = base_env();
+                env.push(("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1".to_owned()));
+                env.push(("EGRESSLOCK_APPARMOR_D", "/tmp/ignored-aa".to_owned()));
+                env.push((
+                    "EGRESSLOCK_APPARMOR_MODULE_DIR",
+                    "/tmp/ignored-mod".to_owned(),
+                ));
+                env
+            },
+            0,
+            String::new(),
+        ),
     ];
-    for env in &environments {
-        for (args, expect) in vectors {
-            assert_rust_and_optional_oracle_parity(
-                &applets,
-                oracle.as_deref(),
-                args,
-                env,
-                "startup census",
-                *expect,
-            );
+    for (env, expected_rc, expected_stderr) in &cases {
+        for args in &vectors {
+            let port = text(&run_port(&applets, args, env));
+            assert_eq!(port.0, *expected_rc, "rc for {args:?} in {env:?}");
+            assert_eq!(port.2, *expected_stderr, "stderr for {args:?}");
+            if *expected_rc == 0 {
+                assert!(!port.1.is_empty(), "stdout for {args:?}");
+            } else {
+                assert!(port.1.is_empty(), "stdout for {args:?}: {}", port.1);
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&applets);
@@ -1129,7 +1190,11 @@ fn apparmor_check_and_add_refusals_match_the_frozen_editor() {
 
 #[test]
 fn apparmor_with_an_account_runs_the_action_then_the_account_bundle() {
-    let oracle = oracle_script();
+    // EGL-795 D10: the account bundle's empty-confdir diagnostic now
+    // names profiles/ and `--from PROFILE_DIR`; pin it standalone and
+    // keep the oracle env validation without byte-comparing the
+    // diverged message.
+    let _ = oracle_script();
     if egl_sys::process::effective_uid() == 0 {
         // The virtual account needs the non-root EGL-491 hook path; a
         // root runner stops at the passwd lookup on both sides before
@@ -1145,10 +1210,8 @@ fn apparmor_with_an_account_runs_the_action_then_the_account_bundle() {
         // The Rust applet always applies the AppArmor mutation and then
         // enters the account bundle (EGL-693), on its own fixture.
         let root = scratch("aa-account");
-        let port_root = root.display().to_string();
         let env = account_fixture_env(&root);
         let port = text(&run_port(&applets, args, &env));
-        let port_tree = normalized_snapshot(&root);
         let _ = std::fs::remove_dir_all(&root);
         assert!(
             (0..=2).contains(&port.0),
@@ -1160,30 +1223,20 @@ fn apparmor_with_an_account_runs_the_action_then_the_account_bundle() {
             "account bundle stdout for {args:?}: {}",
             port.1
         );
-
-        let Some(script) = oracle.as_deref() else {
-            continue;
-        };
-        let bash_root = scratch("aa-account-oracle");
-        let bash_root_str = bash_root.display().to_string();
-        let env = account_fixture_env(&bash_root);
-        let frozen = text(&run_bash(script, args, &env));
-        let frozen_tree = normalized_snapshot(&bash_root);
-        let _ = std::fs::remove_dir_all(&bash_root);
-        // Both apply the same AppArmor mutation and then enter the
-        // account bundle: byte-identical output, rc and tree.
-        assert_eq!(port.0, frozen.0, "rc for {args:?}");
-        assert_eq!(
-            port.1.replace(&port_root, "<root>"),
-            frozen.1.replace(&bash_root_str, "<root>"),
-            "stdout for {args:?}"
+        let confdir = root.join("home/.config/egresslock");
+        assert!(
+            port.2.contains(&format!(
+                "no profile configs in {}",
+                confdir.join("profiles").display()
+            )),
+            "stderr for {args:?} missing v1 aggregate path: {}",
+            port.2
         );
-        assert_eq!(
-            port.2.replace(&port_root, "<root>"),
-            frozen.2.replace(&bash_root_str, "<root>"),
-            "stderr for {args:?}"
+        assert!(
+            port.2.contains("--from PROFILE_DIR"),
+            "stderr for {args:?} missing v1 import hint: {}",
+            port.2
         );
-        assert_eq!(port_tree, frozen_tree, "file tree for {args:?}");
     }
     let _ = std::fs::remove_dir_all(&applets);
 }

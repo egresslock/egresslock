@@ -737,7 +737,6 @@ mod tests {
             GatewayConfig {
                 ip: gw_ip,
                 port: egl_model::net::Port::from_str("3128").unwrap(),
-                allowlist_filename: "main-allowlist".to_owned(),
             },
         )
     }

@@ -12,9 +12,10 @@
 #      /opt/egresslock): the static multicall egresslock engine plus the
 #      relative applet symlinks egresslock-start/-verify/-setup ->
 #      egresslock, gateway/ (image build context),
-#      examples/ (starter conf + empty allowlist for egresslock-setup
+#      examples/ (starter profile for egresslock-setup
 #      --init-conf, recipes/, egl-base/), apparmor/ (pasta snippet for
-#      --apparmor-add), docs/ (the installed copy of the shipped pages
+#      --apparmor-add), scripts/ (the standalone migration helper),
+#      docs/ (the installed copy of the shipped pages
 #      the engine/verify messages point at), README.md, SECURITY.md,
 #      LICENSE (the pages the shipped docs link to), and a VERSION stamp
 #      (version string + deployed commit SHA + UTC date). This is the
@@ -80,10 +81,10 @@
 # Defaults that are not parameter-changeable:
 #   - deployed kit file set: egresslock (static multicall ELF) plus the
 #     relative applet symlinks egresslock-start/-verify/-setup ->
-#     egresslock, gateway/, examples/ (starter
-#     conf + allowlist + recipes/ incl. the container example +
-#     egl-base/), apparmor/ (pasta snippet), docs/ (regular .md pages;
-#     no tickets/ or BOARD.md), README.md/SECURITY.md/LICENSE (the
+#     egresslock, gateway/, examples/ (starter profile + recipes/ incl. the container example +
+#     egl-base/), apparmor/ (pasta snippet), scripts/ (migration
+#     helper), docs/ (regular .md pages; no tickets/ or BOARD.md),
+#     README.md/SECURITY.md/LICENSE (the
 #     deployed docs' link targets), VERSION (all root-owned)
 #   - unit template names: egresslock-verify@.{service,timer}
 #   - the installed unit template's ExecStart is rewritten with the
@@ -472,8 +473,11 @@ link egresslock egresslock-start
 link egresslock egresslock-verify
 link egresslock egresslock-setup
 dir 0755 examples
-file 0644 examples/main.conf
-file 0644 examples/main-allowlist
+dir 0755 examples/profiles
+dir 0700 examples/profiles/main
+file 0600 examples/profiles/main/profile.conf
+file 0600 examples/profiles/main/proxy.allowlist
+file 0600 examples/profiles/main/direct.allowlist
 tree 0755 gateway
 file 0644 gateway/Containerfile
 file 0644 gateway/entrypoint.sh
@@ -482,6 +486,8 @@ file 0644 gateway/squid.conf
 tree 0755 apparmor
 file 0644 apparmor/README.md
 file 0644 apparmor/usr.bin.pasta.local
+dir 0755 scripts
+file 0755 scripts/migrate-v015-to-v016.sh
 tree 0755 examples/recipes
 dir 0755 examples/recipes/agent-container-example
 file 0644 examples/recipes/agent-container-example/Containerfile
@@ -703,6 +709,21 @@ done
 # 1. Shared kit — root:root, the only shared copy (ARC-16-D6: gateway
 #    build context ships with the kit so accounts build from the PREFIX,
 #    not a checkout).
+# EGL-807-D4: read the previously installed version from the held prefix
+# directory before the deploy replaces VERSION. Best-effort only: a
+# missing/symlinked/unparseable VERSION or an identity mismatch leaves
+# prior_version empty, stays silent, and never aborts the install.
+prior_version=""
+if [[ -n "$prefix_id" ]]; then
+    prior_version="$(
+        cd -- "$prefix_probe" 2>/dev/null || exit 1
+        _kit_prior_id="$(stat -c '%d:%i' . 2>/dev/null)" || exit 1
+        [[ "$_kit_prior_id" == "$prefix_id" ]] || exit 1
+        [[ -f VERSION && ! -L VERSION ]] || exit 1
+        awk '/^version:/{sub(/^version:[[:space:]]*/, ""); print; exit}' VERSION 2>/dev/null
+    )" || prior_version=""
+fi
+
 # EGL-555-D1: create/anchor the prefix without following a final link
 # (`install -d -m` follows a swapped link and chmods the referent;
 # `mkdir -p` returns 0 through a symlink-to-directory). A prefix absent at
@@ -821,7 +842,15 @@ while IFS=' ' read -r _kind _mode _rel; do
             ;;
     esac
 done <<<"$_kit_rows"
-# ARC-19-D3: starter conf + empty allowlist for egresslock-setup
+# EGL-823: remove obsolete v0.15 flat starter files on prefix upgrade
+# (regular files only; never touch symlinks or directories).
+for _obs in examples/main.conf examples/main-allowlist; do
+    if [[ -f "$_obs" && ! -L "$_obs" ]]; then
+        rm -f -- "$_obs"
+    fi
+done
+unset _obs
+# ARC-19-D3: starter profile for egresslock-setup
 # --init-conf. Root-owned, never installed into account homes.
 # Recipes and egl-base ship too so accounts can build from the PREFIX
 # without a checkout (same rationale as the gateway context, ARC-16-D6).
@@ -953,6 +982,14 @@ fi
 echo
 echo "successfully installed! kit is at: $prefix"
 echo "  $(tr '\n' ' ' < "$prefix/VERSION")"
+if [[ "$prior_version" =~ ^([0-9]+)\.([0-9]+) ]] \
+   && (( 10#${BASH_REMATCH[1]} == 0 && 10#${BASH_REMATCH[2]} < 16 )); then
+    echo
+    echo "NOTE: upgraded egresslock from $prior_version to v0.16+ (breaking profile layout change)."
+    echo "  Existing accounts must migrate before running egresslock (unmigrated accounts fail closed rc 2):"
+    echo "    sudo -iu ACCOUNT -- $prefix/scripts/migrate-v015-to-v016.sh"
+    echo "  See: $prefix/docs/setup/migrate-v015-to-v016.md"
+fi
 echo
 # EGL-39 / D39-2 surface 2: one-line AppArmor conditionality advisory
 # (read-only; recommend, never auto-apply — ARC-22-D3). The ERE is
@@ -986,8 +1023,8 @@ fi
 echo
 echo "next step — per-account setup (from the installed kit):"
 echo "  sudo $prefix/egresslock-setup init ACCOUNT --init-conf --enable"
-echo "  (or --from CONF to import a pair; import never overwrites a"
-echo "  differing/torn dest — use import --force deliberately; the starter"
-echo "  ships from examples/ only when the dest conf is missing)"
+echo "  (or --from PROFILE_DIR to import a profile directory; import never overwrites a"
+echo "  differing/torn destination — use import --force deliberately; the starter"
+echo "  ships from examples/ only when the dest profile directory is missing)"
 echo
 echo "or try the engine directly:  $prefix/egresslock --help"

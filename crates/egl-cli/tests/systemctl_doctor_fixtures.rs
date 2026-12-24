@@ -294,6 +294,13 @@ impl Kit {
         };
         kit.write_engine_and_conf();
         kit.write_stubs(systemctl_fixture_dir);
+        write(
+            &kit.data.join(format!(
+                "unit-active.user@{}.service",
+                egl_sys::process::effective_uid()
+            )),
+            "",
+        );
         kit
     }
 
@@ -303,23 +310,46 @@ impl Kit {
             "#!/bin/sh\n\
              case \"$1\" in\n\
              list) printf 'PROFILE SUBNET\\nmain 10.199.85.0/24\\n' ;;\n\
+             network) printf 'egresslock-main\\n' ;;\n\
              *) exit 0 ;;\n\
              esac\n\
              exit 0\n",
         );
+        write(
+            &self.prefix.join("gateway/Containerfile"),
+            &format!(
+                "FROM docker.io/library/debian:13-slim@sha256:{}\n",
+                "1".repeat(64)
+            ),
+        );
+        write(&self.prefix.join("gateway/security-floor"), "2000-01-01\n");
+        write(&self.data.join("image_exists"), "");
+        write(
+            &self.data.join("image_inspect"),
+            &format!("sha256:{} 2026-12-01T00:00:00Z\n", "1".repeat(64)),
+        );
+        write(&self.data.join("network_ls"), "egresslock-main\n");
         write(
             &self.units.join("egresslock-verify@.service"),
             "ExecStart=/bin/true/egresslock-verify\n",
         );
         write(&self.units.join("egresslock-verify@.timer"), "[Timer]\n");
         let confdir = self.home.join(".config/egresslock");
-        write(&confdir.join("main.conf"), "profile main 10.199.85.0/24\n");
-        write(&confdir.join("main-allowlist"), "");
-        for file in ["main.conf", "main-allowlist"] {
-            std::fs::set_permissions(confdir.join(file), std::fs::Permissions::from_mode(0o600))
+        let profiles = confdir.join("profiles");
+        let dir = profiles.join("main");
+        write(
+            &dir.join("profile.conf"),
+            "schema = 1\n[network]\nsubnet = 10.199.85.0/24\n             gateway_ip = 10.199.85.2\ngateway_port = 3128\n",
+        );
+        write(&dir.join("proxy.allowlist"), "");
+        write(&dir.join("direct.allowlist"), "");
+        for file in ["profile.conf", "proxy.allowlist", "direct.allowlist"] {
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
-        std::fs::set_permissions(&confdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for dir in [&confdir, &profiles, &dir] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     fn write_stubs(&self, systemctl_fixture_dir: &Path) {
@@ -346,7 +376,19 @@ impl Kit {
         );
         write_exec(
             &bin.join("podman"),
-            "#!/bin/sh\ncase \"$1\" in\nnetwork) exit 0 ;;\nimage) exit 1 ;;\nesac\nexit 0\n",
+            &format!(
+                "#!/bin/sh\nD='{data}'\n\
+                 case \"$1 $2\" in\n\
+                 \"image exists\") [ -e \"$D/image_exists\" ] && exit 0; exit 1 ;;\n\
+                 \"image inspect\") cat \"$D/image_inspect\"; exit 0 ;;\n\
+                 \"network ls\") cat \"$D/network_ls\"; exit 0 ;;\n\
+                 \"info --format\") printf 'netavark\\n'; exit 0 ;;\n\
+                 esac\n\
+                 case \"$1\" in\n\
+                 --version) printf 'podman version 5.0.0\\n'; exit 0 ;;\n\
+                 esac\n\
+                 exit 0\n"
+            ),
         );
     }
 
@@ -371,6 +413,7 @@ impl Kit {
                 self.root.join("etcunits").display().to_string(),
             ),
             ("EGRESSLOCK_ACCOUNT_HOME", self.home.display().to_string()),
+            ("ARCMOCK_PASSWD_HOME", self.home.display().to_string()),
             (
                 "EGRESSLOCK_SHARE",
                 self.root.join("share").display().to_string(),
@@ -527,6 +570,7 @@ impl WorkloadKit {
             ),
             ("EGRESSLOCK_SKIP_NETNS_PROBE", "1".to_owned()),
             ("HOME", self.home.display().to_string()),
+            ("ARCMOCK_PASSWD_HOME", self.home.display().to_string()),
         ]
     }
 }

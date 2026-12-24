@@ -1,7 +1,10 @@
 # How to: upgrade the kit
 
 Upgrade the installed kit to a new build. Accounts, allowlists, and
-enabled timers are not touched — no re-setup needed.
+enabled timers are not touched — no re-setup needed. An account still
+on the flat `v0.15` profile layout must run the one-shot migration in
+[Migrating from v0.15 to v0.16](migrate-v015-to-v016.md) after
+installing the new build and before re-ensuring profiles.
 
 ### 1. Check what is installed
 
@@ -307,7 +310,7 @@ egresslock ensure --replace-gateway all
 
 <pre>
 <account>@host:~$ egresslock ensure --replace-gateway all
-using configs in /home/<account>/.config/egresslock (2 profiles: main, staging)
+using configs in /home/<account>/.config/egresslock/profiles (2 profiles: main, staging)
 ensure all will ensure every profile listed above; continue? [y/N] y
 gateway 'egresslock-gateway-main' --replace-gateway — replacing the running container (profile sessions will drop)
 gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
@@ -363,7 +366,7 @@ and ends in one tally:
 
 <pre>
 <account>@host:~$ egresslock ensure all
-using configs in /home/<account>/.config/egresslock (2 profiles: main, staging)
+using configs in /home/<account>/.config/egresslock/profiles (2 profiles: main, staging)
 ensure all will ensure every profile listed above; continue? [y/N] y
 gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
@@ -382,6 +385,23 @@ Troubleshooting:
 - full per-layer health checks:
   [check-everything](../reference/check-everything.md).
 </details>
+
+## Downgrading
+
+Schema compatibility and downgrade rules are part of the policy contract:
+[Schema compatibility and downgrades](../reference/policy-reference.md#schema-compatibility-and-downgrades).
+`profile.conf`'s `schema = <N>` governs `profile.conf`,
+`proxy.allowlist`, and `direct.allowlist` collectively; an older engine
+refuses a newer schema fail closed, and forward-compatible syntax is
+limited to additive keys or attributes that the older engine already
+refuses. For restoring the pre-v0.16 flat layout before running a
+`v0.15` binary, follow
+[Roll back a successful migration or downgrade to v0.15](migrate-v015-to-v016.md#5-roll-back-a-successful-migration-or-downgrade-to-v015).
+
+Do **not** run a `v0.15` binary against a migrated account without
+rolling back first: `v0.15` only scans flat `*.conf`, sees zero
+profiles, and its `teardown --orphans` can tear down live migrated
+networks and gateways.
 
 ## Next
 

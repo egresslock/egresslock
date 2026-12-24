@@ -9,7 +9,7 @@ mean.
 
 The gateway image (`localhost/egresslock-gateway:latest` by default) is
 built once — at account setup (quiet; the stream goes to the account's
-`~/.config/egresslock/gateway-build.log`), or later by
+`~/.local/state/egresslock/gateway-build.log`), or later by
 `egresslock build-gateway`
 (or the `egresslock-setup build-gateway` alias) — from the deployed
 `gateway/Containerfile`. Its base is a single Debian digest pin; the
@@ -113,9 +113,9 @@ once, replace each:
   in the store; the engine doctor's `running gateway:` row names that
   profile.
 - List the account's profiles with `egresslock list`, and replace each
-  profile's gateway in turn — the profiles'
-  `gateway <ip> <port> <allowlist>` lines are defined in the
-  [policy reference](policy-reference.md).
+  profile's gateway in turn — each profile's gateway address, port, and
+  `proxy.allowlist` live in its `profiles/<name>/` directory (see the
+  [policy reference](policy-reference.md)).
 - A rebuilt image lives in **one account's store**. Build again in each
   other account's shell and replace that account's profiles —
   rebuilding as one account does not deploy the image elsewhere.

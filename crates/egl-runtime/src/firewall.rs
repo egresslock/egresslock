@@ -175,6 +175,14 @@ pub enum FirewallError {
     PinTargetSymlink { profile: ProfileName, path: PathBuf },
     /// EGL-391-D5: `<profile>.pins` exists but is not a regular file.
     PinTargetNotRegular { profile: ProfileName, path: PathBuf },
+    /// EGL-793 F10: the pin record target could not be inspected for
+    /// a reason other than absence (e.g. `EACCES` on the state path).
+    /// Refused before the swap rather than treated as absent.
+    PinTargetUnreadable {
+        profile: ProfileName,
+        path: PathBuf,
+        reason: String,
+    },
     /// The bridge interface could not be resolved (`profile_bridge_if`
     /// refusal, empty/missing/multi-line/ungrammatical name).
     BridgeUnresolvable {
@@ -339,6 +347,7 @@ impl FirewallError {
             Self::PinRecordBuild { .. } | Self::PinsWriteFailed { .. } => true,
             Self::PinTargetSymlink { .. }
             | Self::PinTargetNotRegular { .. }
+            | Self::PinTargetUnreadable { .. }
             | Self::BridgeUnresolvable { .. }
             | Self::BridgeUnconfirmed { .. }
             | Self::UnresolvedHost { .. }
@@ -374,6 +383,17 @@ impl fmt::Display for FirewallError {
                 f,
                 "the pin record path {} is not a regular file; refusing to replace it \
                  (the firewall was not changed; move it aside and re-run egresslock ensure {profile})",
+                path.display()
+            ),
+            Self::PinTargetUnreadable {
+                profile,
+                path,
+                reason,
+            } => write!(
+                f,
+                "the pin record path {} could not be inspected ({reason}); refusing to replace \
+                 it (the firewall was not changed; check the state directory permissions and \
+                 re-run egresslock ensure {profile})",
                 path.display()
             ),
             Self::BridgeUnresolvable {
@@ -589,6 +609,11 @@ impl FirewallError {
             Self::PinTargetNotRegular { path, .. } => Some(format!(
                 "the pin record path {} is not a regular file; refusing to replace it \
                  (the firewall was not changed)",
+                path.display()
+            )),
+            Self::PinTargetUnreadable { path, reason, .. } => Some(format!(
+                "the pin record path {} could not be inspected ({reason}); refusing to replace \
+                 it (the firewall was not changed)",
                 path.display()
             )),
             _ => None,
@@ -1137,6 +1162,52 @@ pub fn bridge_failure_lines(
     Some([first, second])
 }
 
+/// Whether the directory components of `pin_path` in the canonical
+/// profile-state layout are real directories (no symlink or
+/// non-directory component). Used as the runtime-layer defense for the
+/// zero-rule stale-record unlink (EGL-793 F9); the CLI validates the
+/// full account state chain before calling the installer.
+fn pin_state_path_is_safe(pin_path: &Path) -> bool {
+    let is_real_dir = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            .unwrap_or(false)
+    };
+    let Some(profile_dir) = pin_path.parent() else {
+        return false;
+    };
+    let Some(profiles_dir) = profile_dir.parent() else {
+        return false;
+    };
+    if !is_real_dir(profile_dir) {
+        return false;
+    }
+    // Flat test/legacy seams (`<dir>/<name>.pins`) have no `profiles`
+    // component; the immediate parent check above is all they carry.
+    if profiles_dir.file_name() != Some(OsStr::new("profiles")) {
+        return true;
+    }
+    if !is_real_dir(profiles_dir) {
+        return false;
+    }
+    let mut current = profiles_dir.parent();
+    for expected in ["egresslock", "state", ".local"] {
+        let Some(ancestor) = current else {
+            break;
+        };
+        if ancestor.file_name() != Some(OsStr::new(expected)) {
+            // Not the canonical chain (or a shorter test seam): the
+            // checked `profiles`/`<profile>` components still hold.
+            break;
+        }
+        if !is_real_dir(ancestor) {
+            return false;
+        }
+        current = ancestor.parent();
+    }
+    true
+}
+
 /// The EGL-391-D5 pre-swap target check (`ensure_pin_target_check`
 /// parity, `:2788-2806`).
 ///
@@ -1147,7 +1218,8 @@ pub fn bridge_failure_lines(
 /// any `nft` write.
 ///
 /// # Errors
-/// [`FirewallError::PinTargetSymlink`] / [`FirewallError::PinTargetNotRegular`].
+/// [`FirewallError::PinTargetSymlink`] / [`FirewallError::PinTargetNotRegular`] /
+/// [`FirewallError::PinTargetUnreadable`].
 pub fn check_pin_record_target(
     profile: &ProfileName,
     pin_path: &Path,
@@ -1158,8 +1230,16 @@ pub fn check_pin_record_target(
     }
     let meta = match std::fs::symlink_metadata(pin_path) {
         Ok(meta) => meta,
-        // Absent (or an unreadable parent): nothing to refuse.
-        Err(_) => return Ok(()),
+        // Only ENOENT proves the target absent. Any other metadata
+        // error (EACCES, ENOTDIR, …) refuses before the swap (F10).
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(FirewallError::PinTargetUnreadable {
+                profile: profile.clone(),
+                path: pin_path.to_path_buf(),
+                reason: err.to_string(),
+            });
+        }
     };
     let ftype = meta.file_type();
     if ftype.is_symlink() {
@@ -1285,14 +1365,27 @@ pub fn install_profile_policy<B: RuntimeBackend>(
     // (6) Commit the `.pins` witness.
     if profile.direct_rules.is_empty() {
         // A zero-rule profile keeps no record: remove a stale one
-        // (the S7 warning is non-fatal, EGL-391-D5).
-        if std::fs::symlink_metadata(pin_path).is_ok() && std::fs::remove_file(pin_path).is_err() {
-            notes.push(format!(
-                "warning: could not remove the stale pin record {} after the policy \
-                 changed to no allow-hosts; the policy and gateway are as installed, and \
-                 verify does not use the pin record for a profile with no allow-hosts",
-                pin_path.display()
-            ));
+        // (the S7 warning is non-fatal, EGL-391-D5). EGL-793 F9: never
+        // follow a symlinked state component to unlink a record in
+        // another profile's tree.
+        if std::fs::symlink_metadata(pin_path).is_ok() {
+            if !pin_state_path_is_safe(pin_path) {
+                notes.push(format!(
+                    "warning: could not remove the stale pin record {} after the policy \
+                     changed to no allow-hosts: the profile state path is not a real \
+                     directory tree (refusing to follow a symlink); the policy and gateway \
+                     are as installed, and verify does not use the pin record for a profile \
+                     with no allow-hosts",
+                    pin_path.display()
+                ));
+            } else if std::fs::remove_file(pin_path).is_err() {
+                notes.push(format!(
+                    "warning: could not remove the stale pin record {} after the policy \
+                     changed to no allow-hosts; the policy and gateway are as installed, and \
+                     verify does not use the pin record for a profile with no allow-hosts",
+                    pin_path.display()
+                ));
+            }
         }
         return Ok(InstallOutcome {
             progress: SwapProgress::SwappedAndPinned,
@@ -2021,7 +2114,6 @@ mod tests {
             egl_model::policy::GatewayConfig {
                 ip: ip("10.10.0.1"),
                 port: port(3128),
-                allowlist_filename: "allowlist.txt".to_owned(),
             },
         );
         profile.direct_rules = rules;
@@ -2169,6 +2261,41 @@ mod tests {
         );
         // A zero-rule profile is exempt even over a symlink.
         assert!(check_pin_record_target(&profile, &symlinked, false).is_ok());
+
+        // EGL-793 F10: a metadata error other than absence is a
+        // refusal, not "absent" — ENOTDIR (a file in the parent chain)
+        // and EACCES (unreadable parent, non-root only).
+        let file_parent = dir.join("not-a-dir");
+        std::fs::write(&file_parent, b"x").unwrap();
+        let obscured = file_parent.join("main.pins");
+        let err = check_pin_record_target(&profile, &obscured, true).unwrap_err();
+        assert!(
+            matches!(err, FirewallError::PinTargetUnreadable { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("could not be inspected"), "{err}");
+        assert!(err.pin_target_lane_line().is_some());
+        assert!(!err.is_post_swap());
+        if egl_sys::process::effective_uid() != 0 {
+            let private = dir.join("private");
+            std::fs::create_dir(&private).unwrap();
+            std::fs::set_permissions(
+                &private,
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+            let hidden = private.join("main.pins");
+            let err = check_pin_record_target(&profile, &hidden, true).unwrap_err();
+            assert!(
+                matches!(err, FirewallError::PinTargetUnreadable { .. }),
+                "{err:?}"
+            );
+            std::fs::set_permissions(
+                &private,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+        }
     }
 
     // --- install_profile_policy ----------------------------------------
@@ -2786,6 +2913,55 @@ mod tests {
             )]
         );
         assert!(pin_path.is_dir());
+    }
+
+    /// EGL-793 F9: the zero-rule stale-record unlink never follows a
+    /// symlinked per-profile state directory into another tree.
+    #[test]
+    fn zero_rule_install_does_not_unlink_through_a_symlinked_profile_dir() {
+        let mock = MockBackend::new();
+        mock.set_responder(Box::new(|argv, _| {
+            let t = toks(argv);
+            if t.contains(&"-f".to_owned()) {
+                return Ok(ok_out(""));
+            }
+            Ok(fail_out(1, "Error: No such file or directory"))
+        }));
+        let dir = fresh_dir("zero-symlink");
+        let victim = dir.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let victim_pin = victim.join("pins");
+        std::fs::write(&victim_pin, b"victim-record").unwrap();
+        let profiles = dir.join(".local/state/egresslock/profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::os::unix::fs::symlink(&victim, profiles.join("main")).unwrap();
+        let pin_path = profiles.join("main/pins");
+        let outcome = install_profile_policy(
+            &mock,
+            Path::new(NFT),
+            &profile_with(Vec::new()),
+            "podman9",
+            &pin_path,
+            no_env,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(outcome.progress, SwapProgress::SwappedAndPinned);
+        assert_eq!(outcome.notes.len(), 1, "{:?}", outcome.notes);
+        assert!(
+            outcome.notes[0].contains("refusing to follow a symlink"),
+            "{:?}",
+            outcome.notes
+        );
+        assert_eq!(
+            std::fs::read(&victim_pin).unwrap(),
+            b"victim-record",
+            "the stale-record cleanup must not delete through the link"
+        );
+        assert!(std::fs::symlink_metadata(profiles.join("main"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     // --- verify_profile_policy -----------------------------------------

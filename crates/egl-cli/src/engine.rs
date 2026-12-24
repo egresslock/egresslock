@@ -30,23 +30,23 @@ use crate::applet;
 use crate::argv::{argv_shape_check, VerbArgs, VerifyTarget};
 use crate::cmds;
 use crate::help;
+use crate::preflight::ParsedConf;
 use crate::preflight::{
-    self, acquire_engine_lock, confdir_for, probe_named_conf, resolve_account, AccountStage,
-    EnvSource, NamesMode, PreflightError,
+    self, acquire_engine_lock, confdir_for, probe_named_conf_with_guard, resolve_account,
+    AccountStage, EnvSource, NamesMode, PreflightError,
 };
 use crate::stdio::{StdinSource, VerbBudgets};
 use crate::usage;
 use crate::version;
-use egl_model::conf::ParsedConf;
 use egl_model::diag::ExitCode;
 use egl_model::env::scan_egresslock_env;
 use egl_runtime::backend::RuntimeBackend;
-use egl_runtime::context::ScopePrefix;
+use egl_runtime::context::{IgnoredHookTracker, ScopePrefix};
 use egl_runtime::podman::PodmanBackend;
 
 /// The EGL-325 refusal line, byte-identical to the frozen engine
 /// (`egresslock:12981`).
-const CONFIG_REMOVED_MESSAGE: &str = "--config has been removed (v0.9.0); a profile's config is always ACCOUNT_HOME/.config/egresslock/PROFILE.conf (no file selector, no config-directory option).";
+const CONFIG_REMOVED_MESSAGE: &str = "--config has been removed (v0.9.0); a profile's config is always ACCOUNT_HOME/.config/egresslock/profiles/PROFILE/profile.conf (no file selector, no config-directory option).";
 
 /// True if `arg` is `--config` or `--config=…` (EGL-325: rejected in
 /// ANY argv position, not only the first token — the old parsers
@@ -169,7 +169,22 @@ pub fn engine_exit<B: RuntimeBackend>(
             };
             let confdir = confdir_for(&account);
             let scope = ScopePrefix::from_account(env.euid(), Some(&account.name));
-            cmds::init::cmd_init(&rest, &confdir, backend, scope.as_str(), stdout, stderr)
+            let mut tracker = IgnoredHookTracker::default();
+            let mut legacy = cmds::common::LegacyGuard::Engine {
+                env,
+                kit_dir: Some(&kit_dir),
+                tracker: &mut tracker,
+            };
+            cmds::init::cmd_init_with_guard(
+                &rest,
+                &account,
+                &confdir,
+                backend,
+                scope.as_str(),
+                &mut legacy,
+                stdout,
+                stderr,
+            )
         }
         "doctor" => {
             if let Err(err) = preflight::require_nonroot(env) {
@@ -308,6 +323,15 @@ fn profile_class<B: RuntimeBackend>(
     let confdir = confdir_for(&account);
     let scope = ScopePrefix::from_account(env.euid(), Some(&account.name));
 
+    // EGL-795 D4: thread the EGL-556 share-root chain into the legacy
+    // config guard (lazily; ordinary commands never consult the hook).
+    let mut hook_tracker = IgnoredHookTracker::default();
+    let mut legacy_guard = cmds::common::LegacyGuard::Engine {
+        env,
+        kit_dir: Some(kit_dir),
+        tracker: &mut hook_tracker,
+    };
+
     // EGL-519-D3/D4/D8: no teardown form loads a conf — teardown is
     // the conf-less recovery path. Everyone else resolves the
     // account confdir (`:12128-12159`) exactly once per run.
@@ -329,15 +353,25 @@ fn profile_class<B: RuntimeBackend>(
             _ => None,
         };
         Some(match aggregate_mode {
-            Some(mode) => {
-                match preflight::aggregate_configs(&confdir, mode, scope.as_str(), stderr) {
-                    Ok(confs) => Conf::Aggregate(confs),
-                    Err(err) => return preflight_fail(err, stderr),
-                }
-            }
+            Some(mode) => match preflight::aggregate_configs_with_guard(
+                &confdir,
+                mode,
+                scope.as_str(),
+                &mut legacy_guard,
+                stderr,
+            ) {
+                Ok(confs) => Conf::Aggregate(confs),
+                Err(err) => return preflight_fail(err, stderr),
+            },
             None => {
                 let target = profile_target(&verb_args);
-                match probe_named_conf(&confdir, target, scope.as_str(), stderr) {
+                match probe_named_conf_with_guard(
+                    &confdir,
+                    target,
+                    scope.as_str(),
+                    &mut legacy_guard,
+                    stderr,
+                ) {
                     Ok(conf) => Conf::Named(conf),
                     Err(err) => return preflight_fail(err, stderr),
                 }
@@ -465,7 +499,9 @@ fn profile_class<B: RuntimeBackend>(
         }
         // EGL-519-D3: teardown loads no conf — the conf-less recovery
         // path, run under the exclusive lock it already holds.
-        (VerbArgs::Teardown(target), _) => cmds::teardown::cmd_teardown(&mut ctx, target, stdin),
+        (VerbArgs::Teardown(target), _) => {
+            cmds::teardown::cmd_teardown_with_guard(&mut ctx, target, stdin, &mut legacy_guard)
+        }
         // EGL-686 (1.6c): the detect-and-allow lane verbs and
         // `denied` / `drop-unauthorized`. The lane verbs own the
         // full mutation + re-ensure tail (the closing
@@ -588,10 +624,9 @@ mod tests {
 
     /// The preflight test fixture profile, plus one IP-literal
     /// allow-host (deterministic: no DNS in unit tests, ARC-51-D2).
-    const MAIN_CONF: &str =
-        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
-    const PINNED_CONF: &str =
-        "profile main 10.100.0.0/24\n    rule allow-host 10.0.0.5:8443\ngateway 10.100.0.2 3128 main-allowlist\n";
+    const MAIN_CONF: &str = "schema = 1\n[network]\nsubnet = 10.100.0.0/24\n\
+gateway_ip = 10.100.0.2\ngateway_port = 3128\n[gateway]\nread_timeout = 30\n";
+    const PINNED_CONF: &str = MAIN_CONF;
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
@@ -618,9 +653,15 @@ mod tests {
     }
 
     fn write_conf(home: &Path, profile: &str, body: &str) {
-        let dir = confdir(home);
+        let dir = confdir(home).join("profiles").join(profile);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{profile}.conf")), body).unwrap();
+        fs::write(dir.join("profile.conf"), body).unwrap();
+    }
+
+    fn write_direct_allowlist(home: &Path, profile: &str, body: &str) {
+        let dir = confdir(home).join("profiles").join(profile);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("direct.allowlist"), body).unwrap();
     }
 
     fn render_usage(f: fn(&mut Vec<u8>) -> io::Result<()>) -> String {
@@ -673,7 +714,9 @@ mod tests {
             // beat the census warning (EGL-325 before EGL-405).
             .set("EGRESSLOCK_MYSTERY", "zzz");
         let want = format!(
-            "Error: {CONFIG_REMOVED_MESSAGE}\n{}",
+            "Error: --config has been removed (v0.9.0); a profile's config is always \
+             ACCOUNT_HOME/.config/egresslock/profiles/PROFILE/profile.conf (no file selector, \
+             no config-directory option).\n{}",
             render_usage(usage::short_usage)
         );
         for list in [
@@ -721,7 +764,7 @@ mod tests {
         assert_eq!(code, ExitCode::Usage);
         assert_eq!(
             stderr,
-            "Error: invalid profile name '--version' (expected [a-z0-9][a-z0-9-]*, must not \
+            "Error: invalid profile name '--version' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not \
              start with '-').\n"
         );
         let _ = fs::remove_dir_all(&home);
@@ -813,9 +856,12 @@ mod tests {
         }
         // The exact escape hatch clears it: doctor is real now and
         // runs (rc 1 here only because the empty MapEnv has no PATH).
-        let env = MapEnv::new(0).set("EGRESSLOCK_ALLOW_ROOT", "1");
+        let env = MapEnv::new(0)
+            .set("EGRESSLOCK_ALLOW_ROOT", "1")
+            .set("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
+            .set("ARCMOCK_PASSWD_HOME", home.to_str().unwrap());
         let (code, stdout, stderr) = run(&["doctor"], &env, &MockBackend::new());
-        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(code, ExitCode::FailClosed, "stderr: {stderr}");
         assert!(stdout.starts_with("podman: mock-runtime 1.0\n"), "{stdout}");
         assert!(stderr.is_empty(), "{stderr}");
         let _ = fs::remove_dir_all(&home);
@@ -874,6 +920,64 @@ mod tests {
             "no lock dir for shape errors"
         );
         let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The anchor for the one recorded refusal-wording divergence
+    /// (EGL-811): the immutable `v0.13.0-bash-final` tag still prints
+    /// the pre-cap invalid-profile-name parenthetical, while D2
+    /// standardizes the wording to state `1-63 chars`. Only the
+    /// anchored line is aligned; the new wording is owned by the
+    /// `egl-model` `ProfileNameError::Syntax` unit pin.
+    const INVALID_PROFILE_NAME_ANCHOR: &str = "Error: invalid profile name ";
+
+    /// Align the frozen invalid-profile-name refusal line to the port's
+    /// printed line. Only the first line carrying the anchor is
+    /// replaced, and only while both sides print one; any other input is
+    /// returned unchanged, so a missing anchor on either side falls back
+    /// to the raw byte comparison and reds — fail-closed both ways.
+    fn align_invalid_profile_name_line(frozen: &str, port: &str) -> String {
+        let Some(port_line) = port
+            .lines()
+            .find(|line| line.contains(INVALID_PROFILE_NAME_ANCHOR))
+        else {
+            return frozen.to_owned();
+        };
+        let Some(anchor) = frozen.find(INVALID_PROFILE_NAME_ANCHOR) else {
+            return frozen.to_owned();
+        };
+        let start = frozen[..anchor].rfind('\n').map_or(0, |i| i + 1);
+        let end = frozen[anchor..]
+            .find('\n')
+            .map_or(frozen.len(), |i| anchor + i);
+        format!("{}{port_line}{}", &frozen[..start], &frozen[end..])
+    }
+
+    #[test]
+    fn the_invalid_profile_name_alignment_is_line_scoped_and_fail_closed() {
+        let frozen = "head\nError: invalid profile name '../x' (expected \
+                      [a-z0-9][a-z0-9-]*, must not start with '-').\ntail\n";
+        let port = "head\nError: invalid profile name '../x' (expected \
+                    [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\ntail\n";
+        assert_eq!(align_invalid_profile_name_line(frozen, port), port);
+
+        // A missing anchor on either side leaves the frozen bytes
+        // untouched, so the raw comparison still reds instead of
+        // silently passing.
+        assert_eq!(
+            align_invalid_profile_name_line(frozen, "head\ntail\n"),
+            frozen
+        );
+        assert_eq!(
+            align_invalid_profile_name_line("head\ntail\n", port),
+            "head\ntail\n"
+        );
+
+        // Only the first anchored line moves; a second one stays frozen
+        // and therefore still compares.
+        assert_eq!(
+            align_invalid_profile_name_line(&format!("{frozen}{frozen}"), &format!("{port}{port}")),
+            format!("{port}{frozen}")
+        );
     }
 
     /// EGL-684 R-EGL-684-2 F2 / EGL-704 D1: the `argv_shape_check`
@@ -981,8 +1085,9 @@ mod tests {
                         stdout,
                         "oracle stdout for {list:?}"
                     );
+                    let frozen_stderr = String::from_utf8_lossy(&out.stderr);
                     assert_eq!(
-                        String::from_utf8_lossy(&out.stderr).into_owned(),
+                        align_invalid_profile_name_line(&frozen_stderr, &stderr),
                         stderr,
                         "oracle stderr for {list:?}"
                     );
@@ -1131,7 +1236,7 @@ mod tests {
             ),
             (
                 vec!["init", "Bad"],
-                "Error: invalid profile name 'Bad' (expected [a-z0-9][a-z0-9-]*, must not start with '-').\n",
+                "Error: invalid profile name 'Bad' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n",
             ),
             (
                 vec!["init", "all"],
@@ -1158,36 +1263,58 @@ mod tests {
         let env = kit_env(&home);
         let (code, stdout, stderr) = run(&["init", "web"], &env, &MockBackend::new());
         let confdir = confdir(&home);
-        let conf = confdir.join("web.conf");
-        let allowlist = confdir.join("web-allowlist");
+        let profile_dir = confdir.join("profiles/web");
+        let conf = profile_dir.join("profile.conf");
+        let allowlist = profile_dir.join("proxy.allowlist");
+        let direct = profile_dir.join("direct.allowlist");
         assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
         assert!(stderr.is_empty());
         assert_eq!(
             stdout,
             format!(
-                "init: wrote {}\ninit: wrote {} (empty allowlist — deny all)\n\
+                "init: wrote {}\n\
+                 init: wrote {} (empty proxy allowlist — deny all)\n\
+                 init: wrote {} (empty direct allowlist — deny all)\n\
                  init: next: run as testuser: egresslock ensure web\n",
                 conf.display(),
-                allowlist.display()
+                allowlist.display(),
+                direct.display()
             )
         );
         assert_eq!(
             fs::read_to_string(&conf).unwrap(),
-            "# web.conf — starter for profile 'web' (egresslock init).\n\
-             # Fail-closed: empty allowlist.\n\
-             # Grow with: egresslock allow web HOST[:PORT]\n\
-             profile web 10.199.0.0/24\n    \
-             gateway 10.199.0.2 3128 web-allowlist\n"
+            "# egresslock profile configuration (schema v1).\n\
+             # Profile name comes from this profile's directory name: web\n\
+             schema = 1\n\
+             \n\
+             [network]\n\
+             # Profile subnet: IPv4 CIDR, prefix 8-29, canonical network address.\n\
+             subnet = 10.199.0.0/24\n\
+             # Gateway address: strictly between the bridge gateway (first usable)\n\
+             # address and the anchor address (last usable).\n\
+             gateway_ip = 10.199.0.2\n\
+             # Gateway TCP port: canonical decimal 1-65535.\n\
+             gateway_port = 3128\n\
+             \n\
+             [gateway]\n\
+             # Squid read timeout in seconds (positive integer, default 900).\n\
+             read_timeout = 900\n\
+             \n\
+             [policy]\n"
         );
         assert_eq!(fs::read(&allowlist).unwrap(), Vec::<u8>::new());
-        for path in [&conf, &allowlist] {
+        assert_eq!(fs::read(&direct).unwrap(), Vec::<u8>::new());
+        for path in [&conf, &allowlist, &direct] {
             let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "mode of {path:?}");
         }
-        assert_eq!(
-            fs::metadata(&confdir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        for dir in [&confdir, &confdir.join("profiles"), &profile_dir] {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "mode of {dir:?}"
+            );
+        }
         // Re-run: never overwrite, fail closed.
         let (code, stdout, stderr) = run(&["init", "web"], &env, &MockBackend::new());
         assert_eq!(code, ExitCode::FailClosed);
@@ -1195,11 +1322,10 @@ mod tests {
         assert_eq!(
             stderr,
             format!(
-                "Error: 'web' already exists ({} or {}); init never overwrites.\n  \
-                 to replace it, teardown + archive the pair first (see the policy \
+                "Error: profile 'web' already exists ({}); init never overwrites.\n  \
+                 to replace it, teardown + archive the profile directory first (see the policy \
                  reference's profile lifecycle).\n",
-                conf.display(),
-                allowlist.display()
+                profile_dir.display()
             )
         );
         let _ = fs::remove_dir_all(&home);
@@ -1219,12 +1345,12 @@ mod tests {
             stderr,
             format!(
                 "Error: no profile config: '{}' not found\n\
-                 Each profile lives in the account config directory as PROFILE.conf (this \
-                 account's config directory is '{}'). If you expected a config to be found, \
-                 make sure you are running as the dedicated account (not root) and that the \
-                 profile file is in place — 'egresslock init NAME' or 'egresslock-setup init \
-                 --init-conf' creates them.\n",
-                confdir.join("main.conf").display(),
+                 Each profile lives in the account config directory as \
+                 profiles/<name>/profile.conf (this account's config directory is '{}'). If \
+                 you expected a config to be found, make sure you are running as the dedicated \
+                 account (not root) and that the profile directory is in place — 'egresslock \
+                 init NAME' or 'egresslock-setup init --init-conf' creates them.\n",
+                confdir.join("profiles/main/profile.conf").display(),
                 confdir.display()
             )
         );
@@ -1232,10 +1358,18 @@ mod tests {
         let (code, stdout, stderr) = run(&["list"], &env, &MockBackend::new());
         assert_eq!(code, ExitCode::Usage);
         assert!(stdout.is_empty());
-        assert!(stderr.starts_with(&format!(
-            "Error: no profile config: no *.conf in '{}'\nChecked '",
-            confdir.display()
-        )));
+        assert_eq!(
+            stderr,
+            format!(
+                "Error: no profile config: no profiles in '{}'\n\
+                 Checked '{}' for profile directories (profiles/<name>/profile.conf). If you \
+                 expected a config to be found, make sure you are running as the dedicated \
+                 account (not root) and that the profile directory is in place — 'egresslock \
+                 init NAME' or 'egresslock-setup init --init-conf' creates them.\n",
+                confdir.join("profiles").display(),
+                confdir.join("profiles").display()
+            )
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1248,7 +1382,8 @@ mod tests {
         write_conf(
             &home,
             "b",
-            "profile b 10.101.0.0/24\ngateway 10.101.0.2 3128 b-allowlist\n",
+            "schema = 1\n[network]\nsubnet = 10.101.0.0/24\n\
+             gateway_ip = 10.101.0.2\ngateway_port = 3128\n",
         );
         let env = kit_env(&home);
         let confdir = confdir(&home);
@@ -1258,7 +1393,10 @@ mod tests {
         assert_eq!(stdout, "egresslock-main\n");
         assert_eq!(
             stderr,
-            format!("using config {}\n", confdir.join("main.conf").display())
+            format!(
+                "using config {}\n",
+                confdir.join("profiles/main/profile.conf").display()
+            )
         );
 
         let (code, stdout, stderr) = run(&["list"], &env, &MockBackend::new());
@@ -1277,7 +1415,10 @@ mod tests {
         );
         assert_eq!(
             stderr,
-            format!("using configs in {} (2 profiles)\n", confdir.display())
+            format!(
+                "using configs in {} (2 profiles)\n",
+                confdir.join("profiles").display()
+            )
         );
 
         let (code, stdout, stderr) = run(&["proxy-env", "main"], &env, &MockBackend::new());
@@ -1288,7 +1429,10 @@ mod tests {
         assert_eq!(stdout, assignments);
         assert_eq!(
             stderr,
-            format!("using config {}\n", confdir.join("main.conf").display())
+            format!(
+                "using config {}\n",
+                confdir.join("profiles/main/profile.conf").display()
+            )
         );
 
         // The machine tokens stay belt-validated single values.
@@ -1310,7 +1454,7 @@ mod tests {
         write_conf(&home, "main", MAIN_CONF);
         let env = kit_env(&home);
         let confdir = confdir(&home);
-        let src = confdir.join("main-allowlist");
+        let src = confdir.join("profiles/main/proxy.allowlist");
 
         // Missing: fail closed, nothing on stdout.
         let (code, stdout, stderr) = run(&["allowlist", "main"], &env, &MockBackend::new());
@@ -1319,9 +1463,9 @@ mod tests {
         assert_eq!(
             stderr,
             format!(
-                "using config {}\nError: allowlist file missing: {} (check the profile's \
-                 'gateway' directive)\n",
-                confdir.join("main.conf").display(),
+                "using config {}\nError: allowlist file missing: {} (expected \
+                 profiles/main/proxy.allowlist)\n",
+                confdir.join("profiles/main/profile.conf").display(),
                 src.display()
             )
         );
@@ -1336,10 +1480,13 @@ mod tests {
         );
         assert_eq!(
             stderr,
-            format!("using config {}\n", confdir.join("main.conf").display())
+            format!(
+                "using config {}\n",
+                confdir.join("profiles/main/profile.conf").display()
+            )
         );
 
-        // The direct lane reads the profile conf, never the file.
+        // The direct lane reads direct.allowlist, never profile.conf.
         let (code, stdout, _) = run(
             &["allowlist", "main", "--direct"],
             &env,
@@ -1348,8 +1495,8 @@ mod tests {
         assert_eq!(code, ExitCode::Ok);
         assert_eq!(
             stdout,
-            "profile 'main' — 0 direct entries from the profile conf (pinned to addresses \
-             at ensure; traffic is not proxied):\n"
+            "profile 'main' — 0 direct entries from the direct.allowlist (pinned to \
+             addresses at ensure; traffic is not proxied):\n"
         );
         let _ = fs::remove_dir_all(&home);
     }
@@ -1360,6 +1507,7 @@ mod tests {
     fn rules_print_the_golden_policy_with_the_mock_bridge() {
         let home = tempdir("rules-golden");
         write_conf(&home, "main", PINNED_CONF);
+        write_direct_allowlist(&home, "main", "10.0.0.5:8443\n");
         let env = kit_env(&home);
         let backend = MockBackend::new();
         // resolve_profile_bridge_if: network_inspect then ip -br link.
@@ -1377,7 +1525,7 @@ mod tests {
             stderr,
             format!(
                 "using config {}\n",
-                confdir(&home).join("main.conf").display()
+                confdir(&home).join("profiles/main/profile.conf").display()
             )
         );
         // The frozen compiled_rules golden for profile main
@@ -1405,6 +1553,7 @@ mod tests {
     fn rules_fail_closed_when_the_bridge_cannot_be_resolved() {
         let home = tempdir("rules-bridge");
         write_conf(&home, "main", PINNED_CONF);
+        write_direct_allowlist(&home, "main", "10.0.0.5:8443\n");
         let env = kit_env(&home);
         // Default mock: inspect yields "" (unresolvable), and even a
         // returned-but-unconfirmed name fails the netns check.
@@ -1419,7 +1568,7 @@ mod tests {
                  ensure owns network creation — run as testuser: egresslock ensure main\n\
                  Error: policy emit aborted for profile 'main' (bridge interface unresolved, fail \
                  closed) — next action: run as testuser: egresslock ensure main\n",
-                confdir(&home).join("main.conf").display()
+                confdir(&home).join("profiles/main/profile.conf").display()
             )
         );
 
@@ -1436,7 +1585,7 @@ mod tests {
                  netns (ip -br link); fail closed\n\
                  Error: policy emit aborted for profile 'main' (bridge interface unresolved, fail \
                  closed) — next action: run as testuser: egresslock ensure main\n",
-                confdir(&home).join("main.conf").display()
+                confdir(&home).join("profiles/main/profile.conf").display()
             )
         );
         let _ = fs::remove_dir_all(&home);
@@ -1445,12 +1594,8 @@ mod tests {
     #[test]
     fn rules_fail_closed_when_an_allow_host_cannot_resolve() {
         let home = tempdir("rules-dns");
-        write_conf(
-            &home,
-            "main",
-            "profile main 10.100.0.0/24\n    rule allow-host api.example.test:443\n\
-             gateway 10.100.0.2 3128 main-allowlist\n",
-        );
+        write_conf(&home, "main", MAIN_CONF);
+        write_direct_allowlist(&home, "main", "api.example.test:443\n");
         // Kit-test DNS lane with an unrelated entry: an unlisted host
         // is deterministically unresolvable — no live resolver.
         let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "other.example.test=192.0.2.1");
@@ -1479,7 +1624,7 @@ mod tests {
                  hint: do not delete the conf line and re-ensure — that can drop a live grant \
                  without ending its flows. Do not run disallow --direct unless verify shows a \
                  matching pin record.\n",
-                confdir(&home).join("main.conf").display()
+                confdir(&home).join("profiles/main/profile.conf").display()
             )
         );
         let _ = fs::remove_dir_all(&home);

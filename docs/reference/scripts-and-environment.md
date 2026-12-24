@@ -44,34 +44,36 @@ cannot move the config directory or bypass another command's lock). A
 
 Named commands (ensure, verify <name>, network, proxy-env, rules,
 allowlist, denied, allow, disallow (either path),
-drop-unauthorized) load exactly `<confdir>/<profile>.conf`. The file's
-basename must equal the single `profile` name it defines; a mismatch
-fails closed. There is no `main.conf` fallback for other profile
-names (`main.conf` is only the starter's own file, defining
-`profile main`). `list` and `verify --ensured` aggregate every
-`*.conf` in that directory (each file must still obey the basename
-rule); `ensure all` and `verify all` resolve the same set in names
-mode, so the resolution line lists the profiles instead of the count.
-Teardown is the exception: no form loads a conf —
-`teardown <name>` derives object names from the token, `teardown all
-[--yes]` selects every `*.conf` by file name and refuses (exit 2)
-while a legacy `all.conf` exists, and `teardown --orphans` uses
-conf-file presence only. `all` and `v6deny` are reserved as profile
-names — named commands, `init`, the loader, and `egresslock-setup
-doctor --profile` refuse them before probing (see the policy
-reference's
+drop-unauthorized) load exactly
+`<confdir>/profiles/<profile>/profile.conf`; the profile name is the
+directory name (file contents carry no profile-name field). There is no
+fallback for another profile name. `list` and `verify --ensured`
+aggregate every profile directory under `profiles/`; `ensure all` and
+`verify all` resolve the same set in names mode, so the resolution line
+lists the profiles instead of the count. Teardown is the exception: no
+form loads a conf — `teardown <name>` derives object names from the
+token, `teardown all [--yes]` selects every profile directory under
+`profiles/` (reading its directory names only) and refuses (exit 2)
+while a reserved `profiles/all` directory exists or a legacy top-level
+`*.conf` is present, and `teardown --orphans` uses profile-directory
+presence only. `all` and `v6deny` are reserved as profile names — named
+commands, `init`, the loader, and `egresslock-setup doctor --profile`
+refuse them before probing (see the policy reference's
 [Reserved profile name](policy-reference.md#reserved-profile-name)).
 
 Every conf-resolving invocation prints exactly one stderr line naming
 the winning source, every time, TTY-independent: `using config <path>`
-on a named load, or `using configs in <dir> (N profiles)` for an
-aggregate. The two `all` forms print the same line in names mode —
-`using configs in <dir> (3 profiles: a, b, main)`, or
-`(1 profile: main)` — and fall back to the count form when any `*.conf`
-basename is not a valid profile name (the load then fails closed).
-Missing files fail closed with `no profile config: '<path>'
-not found` (named) or `no profile config: no *.conf in '<dir>'`
-(aggregate). No teardown form prints a resolution line.
+on a named load (the `profiles/<profile>/profile.conf` path), or
+`using configs in <dir> (N profiles)` for an aggregate
+(`<confdir>/profiles`). The two `all` forms print the same line in
+names mode — `using configs in <dir> (3 profiles: a, b, main)`, or
+`(1 profile: main)` — and fall back to the count form when any profile
+directory basename is not a valid profile name (the load then fails
+closed). Missing files fail closed with `no profile config:
+'<candidate>' not found` (named) or `no profile config: no profiles in
+'<profiles>'` (aggregate); a stray non-directory entry under
+`profiles/` fails with `profile entry '<path>' in '<profiles>' is not a
+directory`. No teardown form prints a resolution line.
 
 `--config <file>` has been removed (v0.9.0); passing the flag exits 2.
 A set `EGRESSLOCK_CONF` (including an empty assignment) is retired since
@@ -79,8 +81,28 @@ v0.10.0: the engine prints
 `Warning: EGRESSLOCK_CONF is retired and is no longer read.` on stderr
 and continues as if the variable were unset; `EGRESSLOCK_LEGACY_PREFIX`
 (removed in 0.9.0) is the other retired name and gets the same line with
-its name substituted. A profile's config is at
-`<account-home>/.config/egresslock/<profile>.conf`.
+its name substituted. A profile lives at
+`<account-home>/.config/egresslock/profiles/<profile>/` with
+`profile.conf` and its allowlists.
+
+### Legacy v0.15 flat configs fail closed
+
+An unmigrated top-level `*.conf` entry in `<confdir>` (regular file,
+live symlink, or broken symlink; a directory ending `.conf` is ignored)
+makes every profile-reading command, `egresslock-setup init`/`import`,
+and `teardown all`/`--orphans` refuse with exit 2 before any probe or
+write. The four-line refusal names the offending basenames:
+
+    Error: unmigrated v0.15 profile config(s) in '<confdir>': <names...>
+      v0.16 stores profiles in '<confdir>/profiles/<name>/{profile.conf, proxy.allowlist, direct.allowlist}'.
+      Run the migration script: scripts/migrate-v015-to-v016.sh (see docs/setup/upgrade.md)
+      Nothing was changed (fail closed).
+
+`teardown <name>` bypasses the guard (it loads no conf); `egresslock
+doctor` prints the same refusal; `egresslock-setup doctor ACCOUNT`
+emits a `FAIL: legacy v0.15 layout detected` row instead of inspecting
+profiles. Migration and rollback:
+[Migrating from v0.15 to v0.16](../setup/migrate-v015-to-v016.md).
 
 Where each conf-side file lives and how it is managed (modes,
 lifecycle, temp leftovers): [File locations](file-locations.md).
@@ -88,16 +110,18 @@ lifecycle, temp leftovers): [File locations](file-locations.md).
 ## `egresslock-setup` — per-account bootstrap
 
 One-command per-account bootstrap; run as **root**, from the installed
-kit or a checkout. `import` copies one profile's conf+allowlist pair
-into the account's fixed confdir (staged and moved into place
-conf-last, committed atomically — a re-run refuses a destination half
-it did not observe, and existing pairs are untouched
-without `--force`; the crash case is in
+kit or a checkout. `import` copies one profile directory's
+`profile.conf`, `proxy.allowlist`, and optional `direct.allowlist` into
+`<confdir>/profiles/<name>/` (validated, then committed as one atomic
+directory rename on a fresh destination; a `--force` replacement moves
+the files proxy/direct then `profile.conf` last with backup/rollback —
+a re-run refuses a destination shape it did not observe, and an
+existing profile is untouched without `--force`; the crash case is in
 [torn-conf-pair](../troubleshooting/torn-conf-pair.md)); `init`
 resolves and validates what is already there, builds the gateway
 image (if not already present — one line on
 the terminal; the full stream goes to the account's
-`~/.config/egresslock/gateway-build.log`), and optionally enables
+`~/.local/state/egresslock/gateway-build.log`), and optionally enables
 linger + the verify timer. `init` needs no conf path. The install flow
 that invokes it: [Install the kit](../setup/install.md).
 
@@ -108,9 +132,9 @@ in its help: `egresslock-setup help VERB`).
 
 | Verb | What it does |
 |---|---|
-| `egresslock-setup import NAME --from PATH [--allowlist PATH] [--force] [--prefix PATH]` | copy one profile pair into `~/.config/egresslock/`: dest conf name from the source's `profile` line; the source gateway line must name exactly `<profile>-allowlist`, copied next to it (any other name or an absolute path is refused, rc 1). Both destination halves must be absent or regular non-symlink files: a directory, symbolic link, or special file is refused by name (rc 1, nothing moved or deleted). The pair is validated with the deployed engine before commit: an allowlist with an invalid entry is refused (rc 1, the error names the entry), including identical/in-place pairs. Writes no file beyond the pair, never runs linger/timer/ensure. Multi-host form: [fleet deploy recipe](../../examples/recipes/fleet-deploy.md) |
-| `egresslock-setup init NAME [--from PATH] [--init-conf] [--prefix PATH] [--enable]` | the account bundle: import with `--from` (or ship the starter with `--init-conf`), then validate every conf already in the fixed confdir (the same aggregate the verify timer checks), build the gateway image (one line on the terminal; the full stream goes to the account's `~/.config/egresslock/gateway-build.log`), optionally enable linger + the verify timer. No conf path required |
-| `egresslock-setup doctor [NAME] [--profile NAME] [--prefix PATH]` | read-only kit/account state check with the fix command for each missing item (distinct from the engine's `egresslock doctor`); `--profile` narrows the account slice to that one conf |
+| `egresslock-setup import NAME --from PROFILE_DIR [--profile NAME] [--allowlist PATH] [--force] [--prefix PATH]` | copy one profile directory into `<confdir>/profiles/<destination>/`: source must be a directory with required `profile.conf` and `proxy.allowlist` (or `--allowlist PATH` override) and optional `direct.allowlist` (absent materializes empty 0600). Destination name defaults to the source directory basename, overridable with `--profile NAME`; a regular-file `--from` is refused rc 2 expecting a directory. Destination entries must be absent or regular non-symlink files: a directory, symbolic link, or special file is refused by name (rc 1, nothing moved or deleted). The staged profile is validated with the deployed engine before commit: an invalid allowlist entry is refused (rc 1, the error names the entry), including identical/in-place profiles. Writes no file beyond the profile directory, never runs linger/timer/ensure. Multi-host form: [fleet deploy recipe](../../examples/recipes/fleet-deploy.md) |
+| `egresslock-setup init NAME [--from PROFILE_DIR] [--profile NAME] [--init-conf] [--prefix PATH] [--enable]` | the account bundle: import with `--from` (or ship the starter with `--init-conf`), then validate every `profiles/<name>/profile.conf` + required `proxy.allowlist` in the fixed confdir (the same aggregate the verify timer checks), build the gateway image (one line on the terminal; the full stream goes to the account's `~/.local/state/egresslock/gateway-build.log`), optionally enable linger + the verify timer. No conf path required |
+| `egresslock-setup doctor [NAME] [--profile NAME] [--prefix PATH]` | read-only kit/account state check with the fix command for each missing item (distinct from the engine's `egresslock doctor`); `--profile` narrows the account slice to that one profile directory |
 | `egresslock-setup build-gateway [--force] [--prefix PATH]` | build the gateway image in the invoking user's own shell (an `egresslock build-gateway` alias) |
 | `egresslock-setup apparmor add\|remove\|check` | apply/unapply the pasta AppArmor rule (`add` idempotent; may be combined with the init bundle or used alone); `check` reports AppArmor/pasta amendment health (read-only and safe to run unprivileged; run as root for the full verdict — where the AppArmor policy listing is root-only, an unprivileged run reports `CHECK UNKNOWN` (rc 1); prints a `Summary:` verdict line) |
 | `egresslock-setup help [VERB]` | the verb summary / one verb's topical page |
@@ -121,22 +145,22 @@ in its help: `egresslock-setup help VERB`).
 |---|---|
 | `NAME` | target account — the positional operand of `init`, `import`, and `doctor` (required unless the `apparmor` verb is used alone) |
 | `--account <name>` | legacy hidden alias of the positional `NAME`; still accepted on `init`, `import`, and `doctor`, and out of the synopses. Passing the same value in both forms is accepted; different values are rc 2 |
-| `--from <path>` | import this profile pair first (same semantics as `import`), then wire; the dest is `<profile>.conf` from the source's `profile` line. Mutually exclusive with `--init-conf` |
+| `--from PROFILE_DIR` | import this profile directory first (same semantics as `import`), then wire; destination name defaults to the directory basename (override with `--profile NAME`). Mutually exclusive with `--init-conf` |
 | `--conf <path>` | with `doctor`, only a display hint (it never selects a runtime conf); `init` no longer accepts it (rc 2 naming `--from`) |
-| `--init-conf` | ship the deny-all starter conf pair (`profile main` + empty allowlist) when `~/.config/egresslock/main.conf` is missing — never overwrites; refuses only a conf-present/allowlist-missing pair (an allowlist-present/conf-missing directory is completed without touching the allowlist) |
-| `--profile <name>` | with `doctor`: inspect exactly `<name>.conf` instead of every conf. It selects no setup/verify mode: the verify timer always checks every profile with a running anchor, and every other form (`init`, `import`, the legacy flag-only bundle) rejects the flag with rc 2 |
-| `--allowlist <path>` | with `import`: override the source allowlist; the destination is still `<profile>-allowlist` |
+| `--init-conf` | ship the deny-all starter profile (`profiles/main/{profile.conf, proxy.allowlist, direct.allowlist}`) when `profiles/main/profile.conf` is missing — never overwrites; refuses a profile directory that has `profile.conf` present and `proxy.allowlist` missing (a directory with `proxy.allowlist` present and `profile.conf` missing is completed without touching the allowlist) |
+| `--profile <name>` | with `doctor`: inspect exactly `profiles/<name>/profile.conf` instead of every profile; with `import` or `init --from`: override the destination profile name (otherwise the `--from` directory basename). Other `init`/`import` forms reject the flag with rc 2. It selects no setup/verify mode: the verify timer always checks every profile with a running anchor |
+| `--allowlist <path>` | with `import`: override the source proxy allowlist; the destination is still `profiles/<profile>/proxy.allowlist` |
 | `--prefix <path>` | deployed kit prefix (default: derived from the installed unit template, else `/opt/egresslock`) — usually unnecessary: setup retries the `.deb` unit dir when a stale prefix unit points at a missing engine |
 | `--enable` | enable+start `egresslock-verify@<account>.timer` AND enable linger for the account (fails closed if linger does not stick) |
-| `--force` | with `build-gateway`: rebuild even when the image already matches the deployed pin; with `import`: replace a differing or torn destination pair of regular files |
+| `--force` | with `build-gateway`: rebuild even when the image already matches the deployed pin; with `import`: replace a differing or torn destination profile directory of regular files |
 
 The legacy flat flag forms — the flag-only account bundle
 (`--account A [--init-conf] [flags]` with no verb), plus `--doctor`,
 `--build-gateway`, and `--apparmor-add/--apparmor-remove/--apparmor-check`
 — keep working as silent aliases of the verbs. The flat bundle no
 longer takes a source conf (`--conf` was retired in v0.12.0; use
-`init A --from PATH`), and it still cannot overwrite an existing
-differing pair (use `import --force` deliberately). The positional
+`init A --from PROFILE_DIR`), and it still cannot overwrite an
+existing differing profile (use `import --force` deliberately). The positional
 `NAME` is the canonical spelling on `init`, `import`, and `doctor`;
 `--account` is a hidden alias of it.
 
@@ -168,38 +192,52 @@ after it executed).
 
 ### What setup does
 
-- **`--init-conf`** ships the deny-all starter (`profile main` + empty
-  allowlist) from `examples/`, only if no conf exists yet (never
-  overwrites; never heals an existing conf's missing allowlist); a torn
-  pair (conf present, allowlist missing) is refused (rc 1) — create
-  the allowlist by hand (empty is the deny-all starter) or move the
-  conf aside and re-run.
-- **Validates** every `*.conf` in the fixed confdir (the aggregate the
-  verify timer checks): each exists AND is readable by the account and
-  parses cleanly under the deployed engine.
-- **Imports a pair** (`import`, or `init --from`):
-  copies the conf as `<home>/.config/egresslock/<profile>.conf` (0600)
-  and its `<profile>-allowlist` sibling next to it; a source gateway
-  line naming anything else (including an absolute path) is refused
-  before staging. Both destination halves must be absent or regular
-  non-symlink files: a directory, symbolic link (including dangling),
-  or special file is refused by name (rc 1, nothing moved or deleted),
-  and a forced replacement removes the regular files it replaces after
-  the staged pair validates. Both halves are staged, validated as the
-  account (including every allowlist entry — an invalid entry is
-  refused and named), then committed allowlist-first/conf-last; a
-  refusal or failed validation leaves the destination bytes unchanged.
-  Identical destination halves are still validated, so an
-  already-installed invalid pair is refused rather than reported
-  unchanged; differing or torn halves are refused unless `--force`
-  replaces the whole pair. Root-mode validation
+- **`--init-conf`** ships the deny-all starter profile
+  (`profiles/main/{profile.conf, proxy.allowlist, direct.allowlist}`)
+  from `examples/profiles/main/`, only if no `profile.conf` exists yet
+  (never overwrites; never heals an incomplete profile directory). A
+  directory with `profile.conf` present and `proxy.allowlist` missing
+  is refused (rc 1) with the exact torn-pair lines — create the
+  allowlist by hand (empty is the deny-all starter) or move the conf
+  aside and re-run. A directory with `proxy.allowlist` present and
+  `profile.conf` missing is completed with the missing starter files
+  without touching the existing allowlist.
+- **Validates** every profile directory in the fixed confdir (the
+  aggregate the verify timer checks): each `profiles/<name>/profile.conf`
+  exists and is readable by the account, each required
+  `proxy.allowlist` exists, and everything parses cleanly under the
+  deployed engine. An empty profile tree fails with `egresslock-setup:
+  no profile configs in <confdir>/profiles` plus `--init-conf`/`import
+  --from` hints.
+- **Imports a profile directory** (`import`, or `init --from`):
+  `--from` must be a directory containing required `profile.conf` and
+  `proxy.allowlist` (or `--allowlist PATH` as the source allowlist) and
+  optional `direct.allowlist` (absent materializes an empty 0600 file).
+  A regular-file `--from` is refused (rc 2) expecting a profile
+  directory. The destination is
+  `<home>/.config/egresslock/profiles/<profile>/` (0600 files); the
+  destination profile name defaults to the source directory basename
+  and is overridable with `--profile NAME`. A directory, symbolic link
+  (including dangling), or special file at a destination file path is
+  refused by name (rc 1, nothing moved or deleted), and a forced
+  replacement removes the regular files it replaces after the staged
+  profile validates. The profile is staged, validated as the account
+  (including every allowlist entry — an invalid entry is refused and
+  named), then committed as one atomic directory rename on a fresh
+  destination; only a `--force` replacement moves files (proxy/direct
+  allowlists, then `profile.conf` last, with backup/rollback); a refusal
+  or failed validation leaves the destination bytes unchanged.
+  Identical destination profiles are still validated, so an
+  already-installed invalid profile is refused rather than reported
+  unchanged; differing or torn destinations are refused unless
+  `--force` replaces the whole profile. Root-mode validation
   uses a private mount namespace (`unshare -m`); run setup on the
   target host as real root, not inside a restricted container. A host
   that denies `unshare -m` fails closed before touching the destination.
 - **Builds the gateway image** into the account's Podman store from
   the deployed prefix if the image is missing.
   The run prints one line, and the full build stream goes to
-  `~/.config/egresslock/gateway-build.log` (the last 20 lines are shown
+  `~/.local/state/egresslock/gateway-build.log` (the last 20 lines are shown
   on failure). Lifecycle and rebuilds: [The gateway image](gateway-image.md).
 - **`--enable`** enables+starts `egresslock-verify@<account>.timer`
   and enables linger for the account, so `/run/user/<uid>` persists
@@ -209,14 +247,17 @@ after it executed).
 
 - `doctor` without an account operand checks the host slice (engine at
   the derived prefix, unit templates installed); with `NAME` it adds
-  conf parse, policy file modes (`<profile>.conf` and
-  `<profile>-allowlist` must be `0600`; a confdir writable by other users
-  is reported), timer, linger, and (for gateway confs)
-  the user manager and gateway image. The mode check is read-only and
+  conf parse, policy file modes (`profiles/<name>/profile.conf`,
+  `proxy.allowlist`, and any present `direct.allowlist` must be `0600`;
+  `profiles/` and each profile directory must be `0700`; a confdir
+  writable by other users is reported), timer, linger, and (for
+  gateway profiles) the user manager and gateway image. `--profile
+  NAME` narrows the account slice to that one profile. The mode check is read-only and
   prints the `chmod` command to run as the account — `sudo -u`, no
   login shell needed, so it also works for `nologin` service accounts;
-  it follows symlinks and never reports the engine's own records or
-  `gateway-build.log`.
+  it follows symlinks; the engine's own records and `gateway-build.log`
+  live under `~/.local/state/egresslock/` and are outside this confdir
+  walk.
   AppArmor is pointed at
   `apparmor check`, not duplicated. This is distinct from the
   engine's `egresslock doctor` (the host environment probe: podman,
@@ -266,7 +307,7 @@ not run** — the kit works fine without it, but you lose automatic
 drift detection. Drift is when a domain's address set at `ensure` time
 changes (DNS re-resolution — a member address appears or disappears;
 a resolver reorder of the same addresses is not a change): the pinned
-`allow-host` rules point at stale addresses, and `verify` reports a
+direct hostname rules point at stale addresses, and `verify` reports a
 `drift:` line; re-run `ensure` to
 re-resolve and re-pin. The timer catches this every 15 minutes;
 without it you only see drift when you run `verify` by hand.
@@ -303,15 +344,19 @@ manager keeps the old account's state live across the rename. Re-check
 the result with `egresslock-setup doctor NEW` and
 `egresslock verify`.
 
-### The two files that matter
+### The profile directory that matters
 
-- **The profile conf** (engine input): profiles, subnets, rules,
-  allowlist references. Account-owned site data. Every profile needs
-  an allowlist file **next to the conf**, and the `gateway` directive
-  must name it exactly `<profile>-allowlist`; missing/invalid
-  allowlists and non-pair names fail `ensure` closed. Grammar: the
-  [policy reference](policy-reference.md). The `*.conf` set in the
-  fixed confdir is also the registry the verify timer checks.
+Each profile is one directory, `profiles/<name>/`, holding
+`profile.conf` (the v1 INI input: `schema = 1`, `[network]`,
+optional `[gateway]`, optional `[policy]`), required
+`proxy.allowlist` (gateway destinations, unified `key=value` lines),
+and optional `direct.allowlist` (direct `host:port` rules; absent
+means zero direct rules). Account-owned site data. Missing or invalid
+`profile.conf`/`proxy.allowlist` fails `ensure` closed; a present
+invalid or non-regular `direct.allowlist` fails closed too. The profile
+name is the directory name. Grammar: the
+[policy reference](policy-reference.md). The set of profile directories
+under `profiles/` is also the registry the verify timer checks.
 
 `egresslock-setup --help` (`-h`) is the applet's source of truth;
 `egresslock-setup help VERB` prints one verb's topical page.
@@ -345,7 +390,7 @@ Explicit-only — there are no site defaults:
 | `EGRESSLOCK_DIR` | no | directory holding the `egresslock` engine. Resolution order: this variable, then `/opt/egresslock`, then the wrapper's own directory. A set-but-wrong value wins and fails closed (`egresslock not found/executable`) |
 
 The profile conf is not passed to the engine: it always reads
-`<account-home>/.config/egresslock/<profile>.conf`.
+`<account-home>/.config/egresslock/profiles/<profile>/profile.conf`.
 
 The daemon's unit sets its own `Environment=` lines; nothing in the kit
 writes or reads a per-account environment file.

@@ -34,7 +34,7 @@ routine health check see
 | `pinger\| FATAL` noise in cache.log | benign (no ICMP in the gateway container) | [gateway-logs](troubleshooting/gateway-logs.md) |
 | `unable to find network ... network not found` (podman) | the profile's network is not in this user's podman store — never ensured, torn down, or wrong user | [network-not-found](troubleshooting/network-not-found.md) |
 | after a reboot, network looks fine but workloads are unprotected / verify says `network exists but policy does not` | the network object survives reboot without its volatile netns policy | [after-a-reboot](troubleshooting/after-a-reboot.md) |
-| `torn conf pair` / `allowlist file missing` when the allowlist half is missing | the starter pair lost its allowlist half and is never auto-healed | [torn-conf-pair](troubleshooting/torn-conf-pair.md) |
+| `torn conf pair` / `allowlist file missing` when a profile directory is incomplete | a `profiles/<name>/` directory is missing `proxy.allowlist` or `profile.conf`; it is never auto-healed | [torn-conf-pair](troubleshooting/torn-conf-pair.md) |
 | long request dies at exactly 15m00 | squid `read_timeout` — non-streaming origin idle, not a periodic breaker | [long-request-15m](troubleshooting/long-request-15m.md) |
 | a command says `another egresslock command is running` | a concurrent command holds the account lock | [concurrent-commands](troubleshooting/concurrent-commands.md) |
 | `No space left on device` / a lock, policy, pin-record, verify-temp, or conf write failure | the account home or `/tmp` is full — the named line says what changed and what did not | [disk-full](troubleshooting/disk-full.md) |

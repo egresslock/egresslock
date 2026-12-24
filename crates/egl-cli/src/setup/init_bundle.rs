@@ -7,30 +7,30 @@
 //! `3) user manager` (`systemctl start user@UID.service`, never
 //! `restart` — EGL-36), `4) gateway image` (`podman image exists`, else
 //! a quiet `podman build` whose stdout+stderr go to the account-owned
-//! `<confdir>/gateway-build.log` with a 20-line failure tail), and
+//! `<state_dir>/gateway-build.log` with a 20-line failure tail), and
 //! `5) timer` (`--enable` only), then the ready line and the next-step
 //! block. The first `FAIL` is the last numbered line printed.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use egl_model::diag::ExitCode;
 use egl_runtime::bins::is_executable_file;
 use egl_sys::fs::open_gateway_build_log_for_account;
-use egl_sys::process::{account_can_write, AccountExec};
+use egl_sys::lock::ensure_state_dir_for_account;
+use egl_sys::process::{account_can_write, gateway_build_log_path, AccountExec};
 
 use super::env::SetupEnv;
-use super::{bash_printf_q, ensure_account_confdir_0700, run_engine_capture, SetupContext};
+use super::{bash_printf_q, legacy_guard_confdir, run_engine_capture, SetupContext};
 use crate::preflight::EnvSource;
 
 /// Run the account bundle. `imported_profile` is the profile an
 /// `init --from` import just named (EGL-333-F5).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_init_bundle(
+pub fn run_init_bundle(
     ctx: &SetupContext,
     setup_env: &SetupEnv,
     imported_profile: Option<&str>,
@@ -40,6 +40,13 @@ pub(crate) fn run_init_bundle(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> io::Result<ExitCode> {
+    // D4: fail closed on an unmigrated v0.15 confdir before scanning
+    // profiles/ or touching any account state (plain `init` and the
+    // AppArmor account bundle share this bundle).
+    if let Some(code) = legacy_guard_confdir(ctx, stderr)? {
+        return Ok(code);
+    }
+
     let env_path = env.lookup("PATH");
     // `init` uses the plain PATH binaries (the EGRESSLOCK_SYSTEMCTL hook
     // is a doctor-only seam in the frozen script).
@@ -49,13 +56,13 @@ pub(crate) fn run_init_bundle(
     let account = ctx.account.name.clone();
 
     // --- 1. conf validation -----------------------------------------
-    let conf_files = sorted_conf_glob(&ctx.confdir);
-    if conf_files.is_empty() {
+    let profiles = sorted_profile_confs(&ctx.confdir);
+    if profiles.is_empty() {
         step(stdout, 1, "validate conf", "FAIL")?;
         writeln!(
             stderr,
             "egresslock-setup: no profile configs in {}",
-            ctx.confdir.display()
+            ctx.confdir.join("profiles").display()
         )?;
         writeln!(
             stderr,
@@ -63,7 +70,7 @@ pub(crate) fn run_init_bundle(
         )?;
         writeln!(
             stderr,
-            "  or import an existing pair: sudo egresslock-setup import {account} --from PATH"
+            "  or import an existing profile: sudo egresslock-setup import {account} --from PROFILE_DIR"
         )?;
         return Ok(ExitCode::FailClosed);
     }
@@ -77,9 +84,8 @@ pub(crate) fn run_init_bundle(
         stderr.write_all(&list_run.stderr)?;
         return Ok(ExitCode::FailClosed);
     }
-    for conf in &conf_files {
-        let profile = profile_from_conf_path(conf);
-        let allowlist_run = run_engine_capture(ctx, &["allowlist", &profile]);
+    for (profile, _conf) in &profiles {
+        let allowlist_run = run_engine_capture(ctx, &["allowlist", profile]);
         if !allowlist_run.success {
             step(stdout, 1, "validate conf", "FAIL")?;
             writeln!(
@@ -263,7 +269,8 @@ fn step(out: &mut dyn Write, number: u32, name: &str, status: &str) -> io::Resul
 
 /// The step-4 `build_gw` script in pure Rust: a present image is a
 /// one-line no-op; a missing one builds quietly into the account-owned
-/// `<confdir>/gateway-build.log` (EGL-200 P3-C / EGL-693 D2). The log is
+/// `<state_dir>/gateway-build.log` (EGL-200 P3-C / EGL-693 D2 /
+/// EGL-793 D4). The log is
 /// opened `O_NOFOLLOW` and truncated; a symlink is refused, never
 /// followed.
 fn build_gateway(
@@ -277,18 +284,20 @@ fn build_gateway(
         writeln!(stdout, "egresslock-setup: gateway image present")?;
         return Ok(true);
     }
-    let log_path = ctx.confdir.join("gateway-build.log");
-    // F1: the log is opened by the calling process (root under `sudo`)
-    // and handed to the account, so the confdir must be a real
-    // directory (no symlinked component) the account can reach and
-    // write. The frozen script opens the log as the account inside
-    // `run_as_account`, so it fails closed in these states; this guard
-    // makes the root side fail the same way instead of publishing a
-    // root-written file the account cannot use. (Port tightening: the
-    // frozen script follows a parent link; pinned by
-    // `init_refuses_a_symlinked_confdir_component`.)
+    let log_path = gateway_build_log_path(&ctx.account.home);
+    // F1 / EGL-793 D4: the log is opened by the calling process (root
+    // under `sudo`) and handed to the account, so the account state
+    // directory (no symlinked component under `.local`, `.local/state`,
+    // or `.local/state/egresslock`) must be a real directory the
+    // account can reach and write. The frozen script opens the log as
+    // the account inside `run_as_account`, so it fails closed in these
+    // states; this guard makes the root side fail the same way instead
+    // of publishing a root-written file the account cannot use.
+    // (Port tightening: the frozen script follows a parent link;
+    // pinned by `init_refuses_a_symlinked_state_dir_component`.)
     if let Err(err) = ensure_build_log_dir(ctx) {
-        let q_dir = bash_printf_q(&ctx.confdir.display().to_string());
+        let state_dir = egl_sys::process::engine_state_dir(&ctx.account.home);
+        let q_dir = bash_printf_q(&state_dir.display().to_string());
         let account = &ctx.account.name;
         writeln!(
             stderr,
@@ -390,22 +399,25 @@ fn build_gateway(
     }
 }
 
-/// F1 guard for step 4: the confdir components must be real
-/// directories the account can reach (no symlinked component), and the
-/// account must be able to write the log target. The caller (root under
-/// `sudo`) opens the log, so without this a symlinked confdir would
-/// publish a root-written file into a tree the account chose, or an
-/// unwritable confdir would report a build whose log the account can
-/// never read or reuse.
+/// F1 guard for step 4 (EGL-793 D4): the account state directory
+/// components must be real directories the account can reach (no
+/// symlinked component under `.local`, `.local/state`, or
+/// `.local/state/egresslock`), and the account must be able to write
+/// the log target. The caller (root under `sudo`) opens the log, so
+/// without this a symlinked state dir would publish a root-written
+/// file into a tree the account chose, or an unwritable state dir
+/// would report a build whose log the account can never read or reuse.
 fn ensure_build_log_dir(ctx: &SetupContext) -> io::Result<()> {
-    ensure_account_confdir_0700(ctx)?;
-    let log_path = ctx.confdir.join("gateway-build.log");
+    let state_dir = ensure_state_dir_for_account(&ctx.account).map_err(|err| {
+        io::Error::other(err.to_string().trim_start_matches("Error: ").to_owned())
+    })?;
+    let log_path = gateway_build_log_path(&ctx.account.home);
     // A leaf symlink is refused by the open's `O_NOFOLLOW` (the ELOOP
     // branch in `build_gateway`); do not duplicate that verdict here.
     let target = match fs::symlink_metadata(&log_path) {
         Ok(meta) if meta.file_type().is_symlink() => return Ok(()),
         Ok(_) => log_path.as_path(),
-        Err(_) => ctx.confdir.as_path(),
+        Err(_) => state_dir.as_path(),
     };
     if !account_can_write(target, &ctx.account) {
         return Err(io::Error::new(
@@ -566,35 +578,30 @@ fn resolve_program(name: &str, cwd: &Path, path: Option<&OsStr>) -> Option<PathB
     egl_runtime::bins::which_on_path(name, cwd, path)
 }
 
-/// `"$confdir"/*.conf` in Bash glob order (bytewise, no dotfiles).
-fn sorted_conf_glob(confdir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(confdir) else {
+/// `<confdir>/profiles/<name>/profile.conf` in LC_ALL=C byte order
+/// (non-dot directories with a `profile.conf` regular file).
+fn sorted_profile_confs(confdir: &Path) -> Vec<(String, PathBuf)> {
+    let profiles = confdir.join("profiles");
+    let Ok(entries) = fs::read_dir(&profiles) else {
         return Vec::new();
     };
-    let mut paths: Vec<PathBuf> = entries
+    let mut out: Vec<(String, PathBuf)> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .map(|name| name.as_bytes())
-                .is_some_and(|name| !name.starts_with(b".") && name.ends_with(b".conf"))
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.starts_with(b".") {
+                return None;
+            }
+            let conf = entry.path().join("profile.conf");
+            if !conf.is_file() {
+                return None;
+            }
+            Some((name.to_string_lossy().into_owned(), conf))
         })
         .collect();
-    paths.sort_by(|a, b| {
-        a.file_name()
-            .map(|name| name.as_bytes())
-            .cmp(&b.file_name().map(|name| name.as_bytes()))
-    });
-    paths
-}
-
-/// `basename "$cf" .conf`.
-fn profile_from_conf_path(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    name.strip_suffix(".conf").unwrap_or(&name).to_owned()
+    out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    out
 }
 
 /// `$(...)` capture parity: trailing newlines (and a directly preceding

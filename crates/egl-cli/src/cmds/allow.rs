@@ -42,10 +42,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::str::FromStr;
 
-use egl_model::allowlist::{plan_allowlist_add, plan_allowlist_remove, AllowAddItemStatus};
-use egl_model::conf::{
-    delete_direct_rule, has_direct_rule, insert_direct_rule, parse_conf_bytes, ConfDeleteOutcome,
-    ConfInsertOutcome, ParsedConf,
+use crate::preflight::ParsedConf;
+use egl_model::allowlist_v1::{
+    insert_direct_entry, insert_proxy_entries, parse_direct_allowlist, parse_proxy_allowlist,
+    remove_direct_entry, remove_proxy_entries, AllowlistAttrs, ProxyEntrySpec,
 };
 use egl_model::diag::ExitCode;
 use egl_model::net::Port;
@@ -64,6 +64,8 @@ use egl_sys::fs::{
     atomic_write, commit_staged_allowlist, commit_staged_allowlist_with_backup,
     AllowlistRewritePolicy, AtomicWriteSpec, FsError, StagedAllowlistError, StagedAllowlistFailure,
 };
+use egl_sys::lock::{ensure_profile_state_dir, validate_profile_state_dir};
+use egl_sys::process::{pin_record_path, revoke_pending_path};
 
 use super::common::{apply_scope_hints, resolve_tool, scan_revoke_pending_file, PendingScan};
 use super::ensure::{ensure_profile, record_io};
@@ -135,21 +137,22 @@ fn die_line(stderr: &mut dyn Write, line: String) -> io::Result<ExitCode> {
 }
 
 /// `conf_refuse_symlink` (`egresslock:10549-10553`, EGL-539-D1): a
-/// `--direct` conf rewrite replaces only a regular conf file. The
-/// refusal carries its `fix:` line as an embedded newline (only
-/// line 1 gets the `Error: ` prefix at the call site).
-fn conf_refuse_symlink(conf: &Path, profile: &str, scope: &ScopePrefix) -> Option<String> {
-    let is_link = conf
+/// `--direct` rewrite replaces only a regular `direct.allowlist`
+/// under a regular profile directory (EGL-795 D6). The refusal
+/// carries its `fix:` line as an embedded newline (only line 1 gets
+/// the `Error: ` prefix at the call site).
+fn direct_refuse_symlink(path: &Path, profile: &str, scope: &ScopePrefix) -> Option<String> {
+    let is_link = path
         .symlink_metadata()
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
     is_link.then(|| {
         format!(
-            "cannot rewrite {}: it is a symbolic link; the --direct conf writers replace a \
-             regular conf file only. The config was not changed.\n  fix: edit the file it points \
-             to by hand while no egresslock command is running, then run {}egresslock ensure \
-             {profile}",
-            conf.display(),
+            "cannot rewrite {}: it is a symbolic link; the --direct writers replace a regular \
+             direct.allowlist under a regular profile directory only. The config was not \
+             changed.\n  fix: edit the file it points to by hand while no egresslock command is \
+             running, then run {}egresslock ensure {profile}",
+            path.display(),
             scope.as_str()
         )
     })
@@ -167,18 +170,80 @@ fn direct_rule(dest: &DirectDest) -> Result<DirectRule, String> {
         .map_err(|err| format!("Error: internal: direct destination rejected: {err}"))
 }
 
-/// The silent post-mutation conf re-parse (`load_config "$conf"`
-/// parity, `egresslock:10618` / `:10708`): the direct lanes re-read
-/// the conf they just rewrote and re-parse it with no basename rule
-/// and no scope prefix — the candidate was validated by the editor
-/// before the write, so a failure here is the unreachable class; it
-/// fails closed named all the same.
-fn reparse_conf(conf_path: &Path, confdir: &Path) -> Result<ParsedConf, String> {
-    let conf_display = conf_path.display().to_string();
-    let confdir_display = confdir.display().to_string();
-    let bytes = fs::read(conf_path)
-        .map_err(|err| format!("Error: cannot read config {conf_display}: {err}"))?;
-    parse_conf_bytes(&bytes, &conf_display, &confdir_display, None, "").map_err(|err| err.render())
+/// One proxy `allow` item's post-decision output status.
+enum AllowAddItemStatus {
+    Added(String),
+    AlreadyPresent(String),
+}
+
+/// Compute the proxy insert plan and per-entry statuses for one
+/// snapshot (EGL-795 D1/D6; the v1 editor is the pure transform).
+fn proxy_insert_plan(
+    bytes: &[u8],
+    profile: &ProfileName,
+    path_display: &str,
+    dests: &[String],
+) -> Result<(Vec<u8>, Vec<AllowAddItemStatus>), egl_model::allowlist_v1::AllowlistV1Error> {
+    let parsed = parse_proxy_allowlist(bytes, profile, path_display)?;
+    let mut existing: Vec<egl_model::policy::AllowEntry> =
+        parsed.iter().map(|entry| entry.entry.clone()).collect();
+    let specs: Vec<ProxyEntrySpec> = dests
+        .iter()
+        .map(|target| ProxyEntrySpec {
+            target: target.clone(),
+            attrs: AllowlistAttrs::default(),
+        })
+        .collect();
+    let new_bytes = insert_proxy_entries(bytes, profile, path_display, &specs)?;
+    let mut statuses = Vec::with_capacity(dests.len());
+    for dest in dests {
+        let line = format!("{dest}\n");
+        let parsed_dest = parse_proxy_allowlist(line.as_bytes(), profile, path_display)?;
+        let entry = parsed_dest
+            .into_iter()
+            .next()
+            .expect("a one-line allowlist parses to one entry");
+        if existing.contains(&entry.entry) {
+            statuses.push(AllowAddItemStatus::AlreadyPresent(dest.clone()));
+        } else {
+            existing.push(entry.entry);
+            statuses.push(AllowAddItemStatus::Added(dest.clone()));
+        }
+    }
+    Ok((new_bytes, statuses))
+}
+
+/// The direct lane's rule-not-present die (D6 exact wording).
+fn direct_rule_not_present_line(name: &str, host: &str, port: Port) -> String {
+    format!("Error: rule not present in profile '{name}': {host}:{port} (direct path)")
+}
+
+/// The direct allowlist mode a write preserves (`600` when absent or
+/// unreadable, EGL-795 D6).
+fn direct_mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .unwrap_or(0o600)
+}
+
+/// Read `profiles/<name>/direct.allowlist` for a direct mutation:
+/// `NotFound` is the zero-rule empty file; symlinks and non-regular
+/// objects fail closed before any read (D2/D6). A non-`NotFound`
+/// metadata/read error is returned as its die line.
+fn read_direct_bytes_for_mutation(path: &Path, display: &str) -> Result<Vec<u8>, String> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("Error: cannot inspect {display}: {err}")),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "Error: cannot rewrite {display}: it is a symbolic link; the config was not changed."
+        )),
+        Ok(meta) if !meta.file_type().is_file() => Err(format!(
+            "Error: direct allowlist '{display}' is not a regular file; refusing (fail closed)"
+        )),
+        Ok(_) => {
+            fs::read(path).map_err(|err| format!("Error: cannot read config {display}: {err}"))
+        }
+    }
 }
 
 /// Validate one direct destination, rendering the frozen usage
@@ -289,20 +354,20 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
 ) -> io::Result<ExitCode> {
     let confdir = ctx.confdir;
     let profile = &conf.profile.name;
-    let src = confdir.join(&conf.profile.gateway.allowlist_filename);
+    let src = super::common::proxy_allowlist_path(confdir, profile.as_str());
     let src_display = src.display().to_string();
     // R-007-1 F5: never silently create the allowlist file.
     if !src.is_file() {
         return die_line(
             ctx.stderr,
             format!(
-                "Error: proxy path: allowlist file missing: {src_display} (check the profile's \
-                 'gateway' directive)"
+                "Error: proxy path: allowlist file missing: {src_display} (expected \
+                 profiles/{}/proxy.allowlist)",
+                profile.as_str()
             ),
         );
     }
     lane_disclose_proxy(&src_display, ctx.stdout)?;
-    let entries: Vec<&str> = dests.iter().map(String::as_str).collect();
     // EGL-392-D2: decide from the source whether a rewrite is needed
     // at all — the clean no-op never stages and never opens the
     // source-permission window.
@@ -315,15 +380,23 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
             );
         }
     };
-    let plan = plan_allowlist_add(&bytes, &entries);
+    let (new_bytes, statuses) = match proxy_insert_plan(&bytes, profile, &src_display, dests) {
+        Ok(plan) => plan,
+        Err(err) => return die_line(ctx.stderr, err.render()),
+    };
     // EGL-783: post-decision/post-mutation output writes must never
     // abort before the re-ensure converges — record the first error
     // and report it (rc 1) after convergence.
     let mut deferred_io: Option<io::Error> = None;
-    if plan.new_bytes.is_none() {
-        // The clean no-op: the full read proved every requested entry
-        // an exact line and the source needs no heal — no write.
-        for entry in dests {
+    if new_bytes == bytes {
+        // The clean no-op: every requested entry was already present
+        // and the source needs no heal — zero filesystem writes.
+        for status in &statuses {
+            let entry = match status {
+                AllowAddItemStatus::Added(entry) | AllowAddItemStatus::AlreadyPresent(entry) => {
+                    entry
+                }
+            };
             record_io(
                 &mut deferred_io,
                 writeln!(ctx.stdout, "entry already present: {entry}"),
@@ -339,9 +412,11 @@ fn proxy_allow_mutation<B: RuntimeBackend>(
             &src,
             AllowlistRewritePolicy::Strict0600,
             |snapshot: &[u8]| {
-                let plan = plan_allowlist_add(snapshot, &entries);
-                statuses = plan.statuses;
-                Ok::<_, String>(plan.new_bytes.unwrap_or_else(|| snapshot.to_vec()))
+                let (new_bytes, planned) =
+                    proxy_insert_plan(snapshot, profile, &src_display, dests)
+                        .map_err(|err| err.render())?;
+                statuses = planned;
+                Ok::<_, String>(new_bytes)
             },
         );
         match commit {
@@ -417,6 +492,24 @@ fn proxy_not_present_die(entry: &str) -> String {
     format!("Error: entry not present: {entry} (proxy path)")
 }
 
+/// Remove requested proxy entries through the v1 editor, preserving
+/// the frozen `entry not present` die line for a missing target and
+/// rendering every other parse error line-attributed (D3).
+fn proxy_remove_plan(
+    bytes: &[u8],
+    profile: &ProfileName,
+    path_display: &str,
+    entries: &[&str],
+) -> Result<Vec<u8>, String> {
+    remove_proxy_entries(bytes, profile, path_display, entries).map_err(|err| {
+        if err.reason.starts_with("entry not present: ") {
+            format!("Error: {}", err.reason)
+        } else {
+            err.render()
+        }
+    })
+}
+
 /// The S25/S4 `disallow` rename-failure disclosure
 /// (`egresslock:10413-10417`, `test-engine.sh:26607-26611`): the
 /// pre-image is kept and named, and the next action is conditional on
@@ -478,19 +571,20 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
     let confdir = ctx.confdir;
     let scope = ctx.scope;
     let profile = &conf.profile.name;
-    let src = confdir.join(&conf.profile.gateway.allowlist_filename);
+    let src = super::common::proxy_allowlist_path(confdir, profile.as_str());
     let src_display = src.display().to_string();
     if !src.is_file() {
         return die_line(
             ctx.stderr,
             format!(
-                "Error: proxy path: allowlist file missing: {src_display} (check the profile's \
-                 'gateway' directive)"
+                "Error: proxy path: allowlist file missing: {src_display} (expected \
+                 profiles/{}/proxy.allowlist)",
+                profile.as_str()
             ),
         );
     }
     // The read-only presence pre-check (`:10285-10290`): every
-    // entry must be an exact line before anything is staged.
+    // entry must be present before anything is staged.
     let entries: Vec<&str> = dests.iter().map(String::as_str).collect();
     let bytes = match fs::read(&src) {
         Ok(bytes) => bytes,
@@ -498,8 +592,8 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
         // first entry's not-present message.
         Err(_) => return die_line(ctx.stderr, proxy_not_present_die(&dests[0])),
     };
-    if let Err(missing) = plan_allowlist_remove(&bytes, &entries) {
-        return die_line(ctx.stderr, format!("Error: {missing}"));
+    if let Err(line) = proxy_remove_plan(&bytes, profile, &src_display, &entries) {
+        return die_line(ctx.stderr, line);
     }
     // EGL-715: the pre-image backup is frozen inside the staged-commit
     // window — after every pre-staging gate (including the
@@ -510,7 +604,7 @@ fn proxy_disallow_mutation<B: RuntimeBackend>(
     let commit = commit_staged_allowlist_with_backup(
         &src,
         AllowlistRewritePolicy::PreserveRegularMetadata,
-        |snapshot: &[u8]| plan_allowlist_remove(snapshot, &entries),
+        |snapshot: &[u8]| proxy_remove_plan(snapshot, profile, &src_display, &entries),
     );
     let (outcome, backup) = match commit {
         Ok(pair) => pair,
@@ -637,53 +731,59 @@ fn direct_allow_mutation<B: RuntimeBackend>(
     let scope = ctx.scope;
     let profile = &conf.profile.name;
     let name = profile.as_str();
-    let conf_path = confdir.join(format!("{name}.conf"));
-    let conf_display = conf_path.display().to_string();
+    let profile_dir = super::common::profile_dir(confdir, name);
+    let direct_path = super::common::direct_allowlist_path(confdir, name);
+    let direct_display = direct_path.display().to_string();
     let rule = match direct_rule(dest) {
         Ok(rule) => rule,
         Err(line) => return die_line(ctx.stderr, line),
     };
     let host = &dest.host;
     let port = dest.port;
-    if !conf_path.is_file() {
+    if !profile_dir.is_dir() {
         return die_line(
             ctx.stderr,
-            format!("Error: direct path: config file missing: {conf_display}"),
+            format!(
+                "Error: direct path: profile directory missing: {}",
+                profile_dir.display()
+            ),
         );
     }
+    // EGL-539-D1 (D6): refuse a symlinked profile directory or
+    // direct.allowlist before any read/write/temp.
+    for path in [&profile_dir, &direct_path] {
+        if let Some(refusal) = direct_refuse_symlink(path, name, scope) {
+            return die_line(ctx.stderr, format!("Error: {refusal}"));
+        }
+    }
+    // EGL-795 D2/F12: validate the required proxy allowlist before any
+    // mutation or disclosure (a torn profile must not change policy).
+    if let Err(line) = super::common::validate_proxy_allowlist(confdir, &conf.profile) {
+        return die_line(ctx.stderr, line);
+    }
     // The disclosure precedes the insert attempt (`:9865`).
-    lane_disclose_direct(&conf_display, ctx.stdout)?;
-    // The frozen editor scans `<"$conf"` — an unreadable conf scans
-    // empty and dies block-not-found inside.
-    let bytes = fs::read(&conf_path).unwrap_or_default();
+    lane_disclose_direct(&direct_display, ctx.stdout)?;
+    let bytes = match read_direct_bytes_for_mutation(&direct_path, &direct_display) {
+        Ok(bytes) => bytes,
+        Err(line) => return die_line(ctx.stderr, line),
+    };
     // EGL-783: every post-decision/post-mutation output write is
     // deferred; the re-ensure must run and converge even when
     // stdout/stderr closed.
     let mut deferred_io: Option<io::Error> = None;
-    match insert_direct_rule(
-        &bytes,
-        &conf_display,
-        &confdir.display().to_string(),
-        profile,
-        &rule,
-    ) {
-        Ok(ConfInsertOutcome::AlreadyPresent) => {
+    match insert_direct_entry(&bytes, &direct_display, &rule, &AllowlistAttrs::default()) {
+        Ok(new_bytes) if new_bytes == bytes => {
+            // D6 no-op: zero filesystem writes (no save).
             record_io(
                 &mut deferred_io,
                 writeln!(ctx.stdout, "entry already present: {host}:{port}"),
             );
         }
-        Ok(ConfInsertOutcome::Inserted(new_bytes)) => {
-            // EGL-539-D1: only a write that would actually happen
-            // classifies the destination — after the presence scan,
-            // before any temp exists.
-            if let Some(refusal) = conf_refuse_symlink(&conf_path, name, scope) {
-                return die_line(ctx.stderr, format!("Error: {refusal}"));
-            }
-            let mode = conf_mode(&conf_path);
+        Ok(new_bytes) => {
+            let mode = direct_mode(&direct_path);
             if let Err(err) = atomic_write(
                 &AtomicWriteSpec {
-                    path: conf_path.clone(),
+                    path: direct_path.clone(),
                     dir_sync: true,
                     mode,
                 },
@@ -693,13 +793,10 @@ fn direct_allow_mutation<B: RuntimeBackend>(
             }
             record_io(
                 &mut deferred_io,
-                writeln!(
-                    ctx.stdout,
-                    "added: rule allow-host {host}:{port} to {conf_display}"
-                ),
+                writeln!(ctx.stdout, "added: {host}:{port} to {direct_display}"),
             );
         }
-        Err(err) => return die_line(ctx.stderr, format!("Error: {err}")),
+        Err(err) => return die_line(ctx.stderr, err.render()),
     }
     // EGL-18-D2: the mutation-time hint, IPv4 only — a duplicate
     // still hints (the operator may have missed the recreate).
@@ -714,7 +811,7 @@ fn direct_allow_mutation<B: RuntimeBackend>(
         );
     }
     record_io(&mut deferred_io, re_ensuring(name, ctx.stderr));
-    let fresh_conf = match reparse_conf(&conf_path, confdir) {
+    let fresh_conf = match crate::preflight::reload_named_profile(confdir, profile) {
         Ok(conf) => conf,
         Err(rendered) => return die_line(ctx.stderr, rendered),
     };
@@ -728,23 +825,14 @@ fn direct_allow_mutation<B: RuntimeBackend>(
     }
 }
 
-/// The conf mode a `--direct` write preserves (`chmod "$(stat -c %a
-/// "$conf" ...)"`, `egresslock:10604`): the current access bits,
-/// `600` when the metadata cannot be read.
-fn conf_mode(conf_path: &Path) -> u32 {
-    fs::metadata(conf_path)
-        .map(|meta| meta.permissions().mode() & 0o777)
-        .unwrap_or(0o600)
-}
-
 /// The pending-record refusal die (`revoke_pending_write`'s mktemp/
 /// write/rename failures and the corrupt-record refusal,
 /// `egresslock:2970`): nothing was mutated.
 fn pending_record_refusal(pending: &Path, name: &str, host: &str, port: Port) -> String {
     format!(
         "Error: cannot record the pending revocation for profile '{name}' ({}): the rule \
-         {host}:{port} was not removed and the firewall was not changed — check the config \
-         directory, then retry: egresslock disallow {name} {host}:{port} --direct",
+         {host}:{port} was not removed and the firewall was not changed — check the account \
+         state directory, then retry: egresslock disallow {name} {host}:{port} --direct",
         pending.display()
     )
 }
@@ -761,44 +849,75 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
 ) -> io::Result<ExitCode> {
     let backend = ctx.backend;
     let env = ctx.env;
+    let account = ctx.account;
     let confdir = ctx.confdir;
     let scope = ctx.scope;
     let profile = &conf.profile.name;
     let name = profile.as_str();
-    let conf_path = confdir.join(format!("{name}.conf"));
-    let conf_display = conf_path.display().to_string();
-    let confdir_display = confdir.display().to_string();
-    let pin_path = confdir.join(format!("{name}.pins"));
-    let pending_path = confdir.join(format!("{name}.revoke-pending"));
+    let profile_dir = super::common::profile_dir(confdir, name);
+    let direct_path = super::common::direct_allowlist_path(confdir, name);
+    let direct_display = direct_path.display().to_string();
+    let pin_path = pin_record_path(&account.home, name);
+    let pending_path = revoke_pending_path(&account.home, name);
     let rule = match direct_rule(dest) {
         Ok(rule) => rule,
         Err(line) => return die_line(ctx.stderr, line),
     };
     let host = &dest.host;
     let port = dest.port;
-    if !conf_path.is_file() {
-        return die_line(
-            ctx.stderr,
-            format!("Error: direct path: config file missing: {conf_display}"),
-        );
-    }
-    // (1) The read-only absent-rule refusal (rc 1, no state, no
-    //     trap): an absent rule keeps the exact no-op semantics.
-    let bytes = fs::read(&conf_path).unwrap_or_default();
-    if !has_direct_rule(&bytes, profile, &rule) {
+    if !profile_dir.is_dir() {
         return die_line(
             ctx.stderr,
             format!(
-                "Error: rule not present in profile '{name}': rule allow-host {host}:{port} \
-                 (direct path)"
+                "Error: direct path: profile directory missing: {}",
+                profile_dir.display()
             ),
         );
     }
-    // (2) EGL-539-D1: classify the destination before the conntrack
-    //     probe or any pending-revocation record — a refusal writes
-    //     no state and leaves no temp.
-    if let Some(refusal) = conf_refuse_symlink(&conf_path, name, scope) {
-        return die_line(ctx.stderr, format!("Error: {refusal}"));
+    // EGL-793 F9/F12: validate the profile state path (no-create)
+    // before reading the pin record or writing state, and refuse an
+    // unmigrated legacy pending record with the migration hint before
+    // any mutation (never follow a symlink, never dual-read).
+    if let Err(err) = validate_profile_state_dir(account, name) {
+        return die_line(ctx.stderr, err.to_string());
+    }
+    if let Some(refusal) =
+        super::common::legacy_revoke_pending_refusal(confdir, name, &pending_path)
+    {
+        return die_line(
+            ctx.stderr,
+            format!(
+                "Error: {}",
+                super::common::apply_scope_hints(&refusal, scope)
+            ),
+        );
+    }
+    // (1) EGL-539-D1/EGL-795 D6: classify `profiles/<name>` and
+    //     `direct.allowlist` before any read, conntrack probe, or
+    //     pending-revocation write — a symlink refusal writes no
+    //     state and leaves no temp.
+    for path in [&profile_dir, &direct_path] {
+        if let Some(refusal) = direct_refuse_symlink(path, name, scope) {
+            return die_line(ctx.stderr, format!("Error: {refusal}"));
+        }
+    }
+    // EGL-795 D2/F12: validate the required proxy allowlist before any
+    // direct mutation, conntrack probe, or pending-revocation write.
+    if let Err(line) = super::common::validate_proxy_allowlist(confdir, &conf.profile) {
+        return die_line(ctx.stderr, line);
+    }
+    // (2) The read-only absent-rule refusal (rc 1, no state, no
+    //     trap): an absent rule keeps the exact no-op semantics.
+    let bytes = match read_direct_bytes_for_mutation(&direct_path, &direct_display) {
+        Ok(bytes) => bytes,
+        Err(line) => return die_line(ctx.stderr, line),
+    };
+    let direct_entries = match parse_direct_allowlist(&bytes, &direct_display) {
+        Ok(entries) => entries,
+        Err(err) => return die_line(ctx.stderr, err.render()),
+    };
+    if !direct_entries.iter().any(|entry| entry.rule == rule) {
+        return die_line(ctx.stderr, direct_rule_not_present_line(name, host, port));
     }
     // (3) EGL-139-D2/EGL-679 F1: the capability probe before any
     //     mutation — a resolution failure or a failed probe aborts
@@ -848,8 +967,12 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     // (5) Arm the lane, then EGL-480-D2: record the pending
     //     revocation BEFORE the conf delete so an interruption past
     //     this point is recoverable.
-    let mut state =
-        DisallowHostState::new(profile.clone(), conf_path.clone(), rule.host.clone(), port);
+    let mut state = DisallowHostState::new(
+        profile.clone(),
+        direct_path.clone(),
+        rule.host.clone(),
+        port,
+    );
     state.set_pin_ips(pin_ips.clone());
     if pin_ips.is_empty() {
         return direct_lane_fail(
@@ -862,6 +985,11 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
                  revoked rule's address set is empty"
             ),
         );
+    }
+    // EGL-793 D2: a writer creates its 0700 per-profile state directory
+    // (symlink-refusing) before scanning/writing the pending record.
+    if let Err(err) = ensure_profile_state_dir(account, name) {
+        return die_line(ctx.stderr, err.to_string());
     }
     let existing = match scan_revoke_pending_file(&pending_path) {
         PendingScan::Present(record) => Some(record),
@@ -934,9 +1062,10 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
             );
         }
     }
-    // (6) The byte-preserving conf delete (EGL-397/EGL-476) with the
-    //     complete preimage held for the S1 restore (EGL-305).
-    let pre_bytes = match fs::read(&conf_path) {
+    // (6) The byte-preserving direct.allowlist delete (EGL-397/
+    //     EGL-476) with the complete preimage held for the S1 restore
+    //     (EGL-305). `profile.conf` is never rewritten (D6).
+    let pre_bytes = match fs::read(&direct_path) {
         Ok(bytes) => bytes,
         Err(_) => {
             return direct_lane_fail(
@@ -944,55 +1073,41 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
                 &nft_bin,
                 profile,
                 &mut state,
-                format!("Error: cannot read config {conf_display} for the direct-rule removal"),
+                format!("Error: cannot read config {direct_display} for the direct-rule removal"),
             );
         }
     };
-    match delete_direct_rule(&pre_bytes, &conf_display, &confdir_display, profile, &rule) {
-        Ok(ConfDeleteOutcome::Deleted(new_bytes)) => {
-            let mode = conf_mode(&conf_path);
-            if let Err(err) = atomic_write(
-                &AtomicWriteSpec {
-                    path: conf_path.clone(),
-                    dir_sync: true,
-                    mode,
-                },
-                &new_bytes,
-            ) {
-                if matches!(&err, FsError::DirSync { .. }) {
-                    // EGL-781: the conf delete rename landed before the
-                    // directory-fsync failure. Record the committed delete
-                    // so direct_lane_fail runs the S1 restore (or the
-                    // durability-uncertain / S2 disclosure) instead of
-                    // silently rewinding `.revoke-pending`.
-                    state.mark_conf_deleted(pre_bytes);
-                }
-                return direct_lane_fail(
-                    ctx,
-                    &nft_bin,
-                    profile,
-                    &mut state,
-                    format!("Error: {err}"),
-                );
-            }
+    let new_bytes = match remove_direct_entry(&pre_bytes, &direct_display, &rule) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let line = if err.reason.starts_with("entry not present: ") {
+                direct_rule_not_present_line(name, host, port)
+            } else {
+                err.render()
+            };
+            return direct_lane_fail(ctx, &nft_bin, profile, &mut state, line);
+        }
+    };
+    let mode = direct_mode(&direct_path);
+    if let Err(err) = atomic_write(
+        &AtomicWriteSpec {
+            path: direct_path.clone(),
+            dir_sync: true,
+            mode,
+        },
+        &new_bytes,
+    ) {
+        if matches!(&err, FsError::DirSync { .. }) {
+            // EGL-781: the conf delete rename landed before the
+            // directory-fsync failure. Record the committed delete
+            // so direct_lane_fail runs the S1 restore (or the
+            // durability-uncertain / S2 disclosure) instead of
+            // silently rewinding `.revoke-pending`.
             state.mark_conf_deleted(pre_bytes);
         }
-        Ok(ConfDeleteOutcome::NotPresent) => {
-            return direct_lane_fail(
-                ctx,
-                &nft_bin,
-                profile,
-                &mut state,
-                format!(
-                    "Error: rule not present in profile '{name}': rule allow-host {host}:{port} \
-                     (direct path)"
-                ),
-            );
-        }
-        Err(err) => {
-            return direct_lane_fail(ctx, &nft_bin, profile, &mut state, format!("Error: {err}"));
-        }
+        return direct_lane_fail(ctx, &nft_bin, profile, &mut state, format!("Error: {err}"));
     }
+    state.mark_conf_deleted(pre_bytes);
     // (7) Disclose, then the re-ensure with the armed lane — its
     //     EGL-460 slots flush the revoked flows and confirm the kill.
     //     EGL-783: post-mutation output writes are deferred; the
@@ -1000,10 +1115,10 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
     let mut deferred_io: Option<io::Error> = None;
     record_io(
         &mut deferred_io,
-        lane_disclose_direct(&conf_display, ctx.stdout),
+        lane_disclose_direct(&direct_display, ctx.stdout),
     );
     record_io(&mut deferred_io, re_ensuring(name, ctx.stderr));
-    let fresh_conf = match reparse_conf(&conf_path, confdir) {
+    let fresh_conf = match crate::preflight::reload_named_profile(confdir, profile) {
         Ok(conf) => conf,
         Err(rendered) => {
             return direct_lane_fail(ctx, &nft_bin, profile, &mut state, rendered);
@@ -1034,10 +1149,7 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
             state.mark_completed();
             record_io(
                 &mut deferred_io,
-                writeln!(
-                    ctx.stdout,
-                    "removed: rule allow-host {host}:{port} from {conf_display}"
-                ),
+                writeln!(ctx.stdout, "removed: {host}:{port} from {direct_display}"),
             );
             match deferred_io {
                 Some(err) => Err(err),
@@ -1068,10 +1180,7 @@ fn direct_disallow_mutation<B: RuntimeBackend>(
             state.mark_completed();
             record_io(
                 &mut deferred_io,
-                writeln!(
-                    ctx.stdout,
-                    "removed: rule allow-host {host}:{port} from {conf_display}"
-                ),
+                writeln!(ctx.stdout, "removed: {host}:{port} from {direct_display}"),
             );
             Err(deferred_io.unwrap_or(ensure_io))
         }
@@ -1163,23 +1272,23 @@ mod tests {
     #[test]
     fn the_symlink_refusal_carries_its_fix_line() {
         let dir = tempdir("symlink");
-        let target = dir.join("target.conf");
-        fs::write(&target, b"profile main 10.100.0.0/24\n").unwrap();
-        let link = dir.join("link.conf");
+        let target = dir.join("direct.allowlist");
+        fs::write(&target, b"example.com:443\n").unwrap();
+        let link = dir.join("link.allowlist");
         symlink(&target, &link).unwrap();
         let scope = ScopePrefix::from_account(1000, Some("testuser"));
-        let refusal = conf_refuse_symlink(&link, "main", &scope).expect("the link is refused");
+        let refusal = direct_refuse_symlink(&link, "main", &scope).expect("the link is refused");
         assert_eq!(
             refusal,
             format!(
-                "cannot rewrite {link_display}: it is a symbolic link; the --direct conf writers \
-                 replace a regular conf file only. The config was not changed.\n  fix: edit the \
-                 file it points to by hand while no egresslock command is running, then run as \
-                 testuser: egresslock ensure main",
+                "cannot rewrite {link_display}: it is a symbolic link; the --direct writers \
+                 replace a regular direct.allowlist under a regular profile directory only. The \
+                 config was not changed.\n  fix: edit the file it points to by hand while no \
+                 egresslock command is running, then run as testuser: egresslock ensure main",
                 link_display = link.display()
             )
         );
-        assert_eq!(conf_refuse_symlink(&target, "main", &scope), None);
+        assert_eq!(direct_refuse_symlink(&target, "main", &scope), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1241,17 +1350,18 @@ mod tests {
     }
 
     #[test]
-    fn the_conf_reparse_rejects_a_broken_conf_named() {
+    fn the_profile_reload_rejects_a_broken_conf_named() {
         let dir = tempdir("reparse");
         let confdir = dir.join(".config/egresslock");
-        fs::create_dir_all(&confdir).unwrap();
-        let conf = confdir.join("main.conf");
+        std::fs::create_dir_all(super::super::common::profile_dir(&confdir, "main")).unwrap();
+        let conf = super::super::common::profile_conf_path(&confdir, "main");
         fs::write(
             &conf,
             b"profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 x\n",
         )
         .unwrap();
-        let err = reparse_conf(&conf, &confdir).unwrap_err();
+        let err =
+            crate::preflight::reload_named_profile(&confdir, &"main".parse().unwrap()).unwrap_err();
         assert!(
             err.starts_with(&format!("Error: {}:", conf.display())),
             "{err}"

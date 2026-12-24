@@ -75,8 +75,9 @@ members change over time, so this page teaches the method instead. The set
 to replace the name with is every address you observe **plus** the
 address(es) the current pin holds — the pin was an answer too, and your
 observations need not return it again. Both methods read the pin record
-(`~/.config/egresslock/<profile>.pins`; one `<host>|<port> <addresses>`
-line per direct-pin entry — [File locations](file-locations.md)), so pin
+(`~/.local/state/egresslock/profiles/<profile>/pins`; one
+`<host>|<port> <addresses>` line per direct-pin entry —
+[File locations](file-locations.md)), so pin
 the name first (`egresslock allow PROFILE NAME:PORT --direct`) and keep
 it pinned while you discover — a method that cannot read a pin (no record,
 or no entry for the name) stops with a message instead of printing a set
@@ -102,7 +103,7 @@ cannot be read:
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-rec="$(getent passwd ACCOUNT | cut -d: -f6)/.config/egresslock/PROFILE.pins"
+rec="$(getent passwd ACCOUNT | cut -d: -f6)/.local/state/egresslock/profiles/PROFILE/pins"
 pin="$(sudo sed -n 's/^github\.com|22 //p' "$rec" 2>/dev/null)"
 if [ -n "$pin" ]; then
     { sudo journalctl -u egresslock-verify@ACCOUNT.service --since "7 days ago" \
@@ -145,7 +146,7 @@ first time the resolver returns it — a repeat is silent:
 # account — run as the dedicated account: sudo -iu <account>
 # prompt: <account>@host:~$
 
-seen="$(sed -n 's/^github\.com|22 //p' ~/.config/egresslock/PROFILE.pins 2>/dev/null | tr ' ' '\n' | sort -u | tr '\n' ' ')"
+seen="$(sed -n 's/^github\.com|22 //p' ~/.local/state/egresslock/profiles/PROFILE/pins 2>/dev/null | tr ' ' '\n' | sort -u | tr '\n' ' ')"
 if [ -n "$seen" ]; then
   for addr in $seen; do echo "$addr"; done
   for i in $(seq 1 30); do getent ahostsv4 github.com; sleep 60; done \
@@ -234,7 +235,7 @@ list). Notes:
 
 - The CONNECT helper is `ncat` — included in the shared `egl-base` example
   image; on your own image, install the `ncat` package.
-- An idle tunnel can be cut at the profile's `read-timeout` (default 900 s) —
+- An idle tunnel can be cut at the profile's `[gateway] read_timeout` (default 900 s) —
   see [long request dies at exactly
   15m](../troubleshooting/long-request-15m.md).
 - Identity here is the name at connection time (see the

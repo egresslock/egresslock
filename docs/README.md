@@ -26,6 +26,7 @@ docs/
     first-run-checks.md      brief checks right after initial setup
   setup/
     install.md               kit install, account setup, host validation
+    migrate-v015-to-v016.md  v0.15 -> v0.16 profile migration + rollback
     upgrade.md               upgrade procedure + checks
     uninstall.md             teardown + kit removal
   RELEASE_CHECKLIST.md       maintainer publish gates + review depth
@@ -83,7 +84,7 @@ docs/
     after-a-reboot.md            network looks fine after a reboot but
                                  workloads are unprotected (no policy)
     revocation-name-gone.md      revoking a rule whose name no longer resolves (manual recovery)
-    torn-conf-pair.md            the starter pair lost its allowlist half (torn conf pair)
+    torn-conf-pair.md            a profile directory is missing proxy.allowlist or profile.conf (torn conf pair)
     long-request-15m.md          a long request dies at exactly 15m00 (squid read_timeout)
     concurrent-commands.md       another egresslock command is running (account lock)
     disk-full.md                 No space left on device / named write failures

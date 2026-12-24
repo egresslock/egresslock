@@ -1,14 +1,15 @@
-//! The per-command help topics (`cmd_help` / `help_topic` parity,
-//! `egresslock:143-941`).
+//! The per-command help topics (`cmd_help` / `help_topic`).
 //!
 //! Every page is the Rust source of truth and is asserted standalone
 //! (non-empty, well-formed, ticket-ID-free). When
 //! `EGRESSLOCK_BASH_ORACLE_DIR` points at an extracted
-//! `v0.13.0-bash-final`, the pages are additionally pinned byte-exact
-//! against the frozen Bash engine; the tag-less public snapshot runs the
-//! standalone assertions only. All text is operator UI: no
-//! ticket/process IDs (EGL-59) on any surface. Help never touches
-//! profile state: no root guard, no lock, no conf load (ARC-20-D1).
+//! `v0.13.0-bash-final`, the pages that still intentionally match the
+//! frozen engine are additionally pinned byte-exact against it; the
+//! pages that intentionally diverge for the per-profile directory
+//! layout (init, config, teardown, allowlist, allowlist-direct) are
+//! asserted standalone only — this is the EGL-795 D10 divergence. All
+//! text is operator UI: no ticket/process IDs on any surface. Help
+//! never touches profile state: no root guard, no lock, no conf load.
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -161,15 +162,16 @@ Exit codes:
 const TOPIC_ALLOWLIST: &str = r#"egresslock allowlist [--direct] PROFILE
 
 Print a profile's configured allowlist entries. With no flag, render
-the proxy lane's entries from the profile's allowlist file: comments
-and blank lines are stripped and each stored entry prints once, in
-file order, under a header naming the lane, the entry count, the
-source, and how the names are resolved. An empty file prints the
+the proxy lane's entries from the profile's `proxy.allowlist` file:
+comments and blank lines are stripped and each stored entry prints
+once, in file order, under a header naming the lane, the entry count,
+the source, and how the names are resolved. An empty file prints the
 header with `0 proxy entries` and no rows. An invalid entry fails
 closed and names the offending line. With --direct, list the
-direct-lane entries configured in the profile conf (one host:port per
-`rule allow-host` line, in conf order) under the same header shape —
-a read-only view that does not resolve names or change anything.
+direct-lane entries configured in the profile's `direct.allowlist`
+file (one host:port per line, in file order) under the same header
+shape — a read-only view that does not resolve names or change
+anything.
 
 Arguments and flags:
   PROFILE      profile (required)
@@ -192,9 +194,9 @@ Exit codes:
 const TOPIC_ALLOWLIST_DIRECT: &str = r#"egresslock allowlist-direct PROFILE
 
 Shortcut for `egresslock allowlist PROFILE --direct`: list the
-direct-lane entries configured in the profile conf (one host:port per
-`rule allow-host` line, in conf order). Read-only: it does not resolve
-names and changes nothing.
+direct-lane entries configured in the profile's `direct.allowlist`
+file (one host:port per line, in file order). Read-only: it does not
+resolve names and changes nothing.
 
 Arguments and flags:
   PROFILE    profile (required)
@@ -441,12 +443,15 @@ Exit codes:
 /// The frozen `help init` page, byte-exact.
 const TOPIC_INIT: &str = r#"egresslock init NAME [--subnet CIDR]
 
-Write NAME.conf and an empty NAME-allowlist in the account's
-config directory (ACCOUNT_HOME/.config/egresslock/). The starter
-routes application traffic through the gateway only, so it denies
-every destination until you add one with
+Write a new profile directory
+(ACCOUNT_HOME/.config/egresslock/profiles/NAME/) containing a
+starter profile.conf (schema = 1), an empty proxy.allowlist and an
+empty direct.allowlist (both 0600). The starter routes application
+traffic through the gateway only, so it denies every destination
+until you add one with
 `egresslock allow NAME HOST[:PORT]` (DNS to the bridge resolver
-is still allowed). Then run `egresslock ensure NAME`.
+is still allowed). Then run `egresslock ensure NAME`. The profile
+name comes from the directory name.
 
 Arguments and flags:
   NAME               profile name (required)
@@ -572,19 +577,22 @@ archived still works. A well-formed name with nothing left reports
 the objects as not present and exits 0. `v6deny` is reserved for the
 shared IPv6-deny chain, so `teardown v6deny` exits 2.
 
-`teardown all` tears down every profile named by a `PROFILE.conf`
-file in the account config directory (the file NAMES select; their
-contents are never read). It prints the profile names first and, when
+`teardown all` tears down every profile named by a directory in
+the account config directory's `profiles/` tree
+(profiles/NAME/; the directory names select; their contents are never
+read). It prints the profile names first and, when
 more than one profile resolves, requires `--yes` or an interactive
 confirmation; a non-interactive run without `--yes` refuses and
-removes nothing. Zero config files is a named error pointing at
+removes nothing. Zero profile directories is a named error pointing at
 `--orphans`. A legacy `all.conf` is refused.
 
 `teardown --orphans` needs no config: it removes the kit containers,
-networks, and profile chains that no remaining `PROFILE.conf`
-owns, then deletes the shared table when no config, kit network, kit
-container, or kit chain is left. A live profile is never touched; a
-legacy `all.conf` or an unreadable config is kept and named. Ownership
+networks, and profile chains that no remaining profile directory
+owns (profiles/NAME/), then deletes the shared table when no config,
+kit network, kit container, or kit chain is left. A live profile is
+never touched; an unmigrated legacy `*.conf` (run
+scripts/migrate-v015-to-v016.sh, see docs/setup/upgrade.md) or an
+unreadable or damaged profile directory is kept and named. Ownership
 is the `egresslock-` name prefix, not who created an object: an
 `egresslock-*` container or network you created by hand is treated
 as a kit object (an in-use network is kept and named; containers are
@@ -605,7 +613,7 @@ it.
 
 Arguments and flags:
   PROFILE       tear down one profile; its config may already be gone
-  all           every profile named by a `PROFILE.conf` file
+  all           every profile named by a `profiles/NAME/` directory
   --yes         after all only: skip the confirmation
                 for a multi-profile run
   --orphans     sweep kit objects no remaining profile config owns
@@ -632,34 +640,35 @@ Location and shape:
   - One unix account has ONE config directory, always
     ACCOUNT_HOME/.config/egresslock (the home comes from the passwd
     database, not $HOME, so a changed HOME cannot move it).
-  - Each profile lives in that directory as PROFILE.conf, and the
-    file's basename MUST equal the single `profile` it defines (one
-    profile per file).
-  - A profile's allowlist must be the conf's co-located
-    `PROFILE-allowlist`; its `gateway IP PORT FILE` line names
-    exactly that file. Any other basename, an absolute path, or a
-    path with a directory component is rejected at load (exit 2,
-    naming the line and the expected file), so the line can never
-    name another profile's file. A symlink or hardlink placed at
-    `PROFILE-allowlist` inside the account's own confdir is an
-    explicit operator act and is not detected.
+  - Each profile lives in `profiles/<name>/` inside that directory
+    (a 0700 directory), holding profile.conf (0600, the v1 INI
+    format: schema = 1, [network] subnet/gateway_ip/gateway_port,
+    optional [gateway] read_timeout guidance, [policy]),
+    proxy.allowlist (0600, required), and direct.allowlist (0600,
+    optional on read — absent means zero direct rules). The profile
+    name comes from the directory name, never from the file.
+  - An unmigrated legacy `*.conf` directly in the config directory
+    (flat v0.15 layout) fails every profile-reading command closed
+    with an exit 2 naming the legacy files and pointing at
+    scripts/migrate-v015-to-v016.sh and docs/setup/upgrade.md; run
+    the migration script before upgrading an existing account.
 
 Resolution:
-  - A profile subcommand without its file exits 2 with
+  - A profile subcommand without its profile directory exits 2 with
     `no profile config`.
-  - `list` and `verify --ensured` aggregate every *.conf there;
-    `teardown all` selects every *.conf by file name.
+  - `list` and `verify --ensured` aggregate every profile directory
+    there; `teardown all` selects every profile directory by name.
   - `teardown PROFILE` / `teardown --orphans` load NO conf at all
-    (they derive object names from the profile name or consult conf
-    presence only — the recovery paths when the conf is already
-    gone).
+    (they derive object names from the profile name or consult
+    profile-directory presence only — the recovery paths when the
+    config is already gone).
   - Every conf-resolving invocation prints exactly ONE stderr
     resolution line (every time, TTY-independent): `using config
     PATH` for a named profile, or `using configs in DIR (N
     profiles)` for a command that covers several profiles; teardown
     prints none.
 
-See examples/main.conf for a worked config grammar example.
+See examples/profiles/main/ for a worked config example.
 
 Which check answers which question — four commands, four layers:
   checks:
@@ -989,12 +998,63 @@ mod tests {
     /// EGL-704 D1: every help page is asserted standalone — present,
     /// non-empty, a newline-terminated `egresslock <topic>` synopsis
     /// block with no tabs and no process IDs — so `cargo test` is
-    /// meaningful in the tag-less public snapshot. When
-    /// `EGRESSLOCK_BASH_ORACLE_DIR` points at an extracted
-    /// `v0.13.0-bash-final`, the same pages are additionally pinned
-    /// byte-for-byte against the frozen `./egresslock` oracle (the
-    /// EGL-674 pattern, now opt-in), except the one recorded `env`
-    /// entry the alignment helper owns.
+    /// meaningful in the tag-less public snapshot.
+    const DIVERGED_TOPICS: &[&str] = &[
+        "init",
+        "config",
+        "teardown",
+        "allowlist",
+        "allowlist-direct",
+    ];
+
+    /// The full usage summary carries the v1 `init` index row while the
+    /// other rows stay byte-identical to the frozen engine.
+    const DIVERGED_FULL_USAGE_ANCHOR: &str =
+        "egresslock init NAME [--subnet CIDR]              write a starter profile directory";
+
+    /// Topics whose text intentionally diverges for the per-profile
+    /// directory layout (EGL-795 D10). Each has a standalone v1
+    /// assertion below; byte-parity against the frozen engine is
+    /// retired for them.
+    #[test]
+    fn diverged_pages_carry_the_v1_layout() {
+        for topic in DIVERGED_TOPICS {
+            let page = topic_page(topic).expect("page exists");
+            assert!(
+                page.contains("profiles/")
+                    || page.contains("proxy.allowlist")
+                    || page.contains("direct.allowlist"),
+                "{topic} page does not mention the v1 profile layout: {page}"
+            );
+        }
+        let init = topic_page("init").unwrap();
+        assert!(init.contains("profiles/NAME/"));
+        assert!(!init.contains("NAME.conf"));
+        let teardown = topic_page("teardown").unwrap();
+        assert!(teardown.contains("profiles/"));
+        let config = topic_page("config").unwrap();
+        assert!(config.contains("profiles/<name>/"));
+        assert!(config.contains("scripts/migrate-v015-to-v016.sh"));
+        assert!(config.contains("docs/setup/upgrade.md"));
+        assert!(config.contains("examples/profiles/main/"));
+        let allowlist = topic_page("allowlist").unwrap();
+        assert!(allowlist.contains("proxy.allowlist"));
+        assert!(allowlist.contains("direct.allowlist"));
+        let allowlist_direct = topic_page("allowlist-direct").unwrap();
+        assert!(allowlist_direct.contains("direct.allowlist"));
+        let mut full: Vec<u8> = Vec::new();
+        usage::full_usage(&mut full).unwrap();
+        let full = String::from_utf8(full).unwrap();
+        assert!(
+            full.contains(DIVERGED_FULL_USAGE_ANCHOR),
+            "full usage omits the v1 init row:\n{full}"
+        );
+    }
+
+    /// The frozen engine (opt-in) is pinned byte-for-byte for the
+    /// topics that still intend to match it, except the one recorded
+    /// `env` entry the alignment helper owns. Diverged topics are
+    /// asserted standalone above.
     #[test]
     fn help_pages_are_well_formed_and_optionally_match_the_frozen_engine() {
         let topics: Vec<&str> = usage::ENGINE_COMMANDS
@@ -1063,6 +1123,9 @@ mod tests {
                 .expect("frozen engine runs")
         };
         for topic in topics {
+            if DIVERGED_TOPICS.contains(&topic) {
+                continue;
+            }
             let out = frozen(topic);
             let frozen_page = String::from_utf8_lossy(&out.stdout).into_owned();
             let ours = topic_page(topic).expect("page exists");
@@ -1079,20 +1142,8 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned(),
             TOPIC_ENV_TEST
         );
-        // The usage summary.
-        for flag in ["-h", "--help"] {
-            let out = Command::new("bash")
-                .arg(&script)
-                .arg(flag)
-                .output()
-                .expect("frozen engine runs");
-            let mut ours: Vec<u8> = Vec::new();
-            usage::full_usage(&mut ours).unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8(ours).unwrap(),
-                "full usage bytes for {flag}"
-            );
-        }
+        // EGL-795 D10: the full usage summary's `init` row now names
+        // the v1 profile directory, so its byte comparison against the
+        // frozen summary is retired; the standalone pin above owns it.
     }
 }

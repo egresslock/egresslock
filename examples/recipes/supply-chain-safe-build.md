@@ -10,11 +10,16 @@ and DNS to the bridge resolver is allowed and unaudited — see the
 ## What you end up with
 
 ```
-# ~/.config/egresslock/build.conf            (created by `init build`)
-profile build 10.199.<auto>.0/24
-    gateway 10.199.<auto>.2 3128 build-allowlist
+# ~/.config/egresslock/profiles/build/profile.conf  (created by `init build`)
+schema = 1
 
-# ~/.config/egresslock/build-allowlist       (example below)
+[network]
+subnet = 10.199.<auto>.0/24
+gateway_ip = 10.199.<auto>.2
+gateway_port = 3128
+
+# ~/.config/egresslock/profiles/build/proxy.allowlist   (example below)
+# ~/.config/egresslock/profiles/build/direct.allowlist  (empty)
 
 # ~/work/build/                              persistent folder on the host;
 #                                            you deliver the code here

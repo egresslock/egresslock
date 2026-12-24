@@ -2,9 +2,9 @@
 //!
 //! Bash-parity sources:
 //! - Profile names — the conf loader's grammar check
-//!   (`egresslock:3924-3936`): `^[a-z0-9][a-z0-9-]*$`, with `all`
-//!   reserved by `teardown all` and `v6deny` reserved by the shared
-//!   IPv6-deny chain.
+//!   (`egresslock:3924-3936`): `^[a-z0-9][a-z0-9-]*$`, capped at 63
+//!   bytes (EGL-811), with `all` reserved by `teardown all` and
+//!   `v6deny` reserved by the shared IPv6-deny chain.
 //! - Host / allowlist grammar — `allow_entry_ok`
 //!   (`egresslock:9619-9639`), `denied_entry_ok`
 //!   (`egresslock:9650-9660`), and the conf `allow-host` arm
@@ -27,7 +27,17 @@ use std::str::FromStr;
 
 use crate::net::{Port, PortError, StrictIpv4};
 
-/// A profile name: `^[a-z0-9][a-z0-9-]*$`, never a reserved word.
+/// Maximum profile-name length in bytes (EGL-811): 63 characters.
+///
+/// Linux `NAME_MAX` is 255 bytes and derived names add fixed prefixes
+/// (`egresslock-proxy-<p>.env` adds 21 bytes — 84 at 63 chars;
+/// container/gateway names add up to 19), so a 63-byte cap keeps every
+/// derived path/component well under the OS limit while leaving the
+/// 1023-byte signal lines intact.
+pub const PROFILE_NAME_MAX_LEN: usize = 63;
+
+/// A profile name: `^[a-z0-9][a-z0-9-]*$` and 1..=63 bytes, never a
+/// reserved word.
 ///
 /// A leading `-` would read as a flag-like token in argv (ARC-59-D1);
 /// uppercase and underscores were never loadable.
@@ -39,6 +49,28 @@ impl ProfileName {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The canonical profile-name syntax contract: ASCII
+    /// `^[a-z0-9][a-z0-9-]{0,62}$` — 1..=63 bytes, first byte
+    /// `[a-z0-9]`, remaining bytes `[a-z0-9-]`.
+    ///
+    /// Reserved words (`all`, `v6deny`) satisfy this syntax and are a
+    /// separate check ([`Self::reserved_reason`]). This is the single
+    /// source of truth every CLI/setup boundary delegates to (EGL-811
+    /// D1); pre-cap cleanup paths that must name an existing >63-byte
+    /// profile use their own explicit escape hatch instead.
+    #[must_use]
+    pub fn is_valid_syntax(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() || bytes.len() > PROFILE_NAME_MAX_LEN {
+            return false;
+        }
+        let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+        first_ok
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
     }
 
     /// Which reservation a token hits, if any — kept public so call
@@ -64,7 +96,7 @@ impl fmt::Display for ProfileName {
 /// Parse failure for [`ProfileName`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProfileNameError {
-    /// Not `^[a-z0-9][a-z0-9-]*$`.
+    /// Not `^[a-z0-9][a-z0-9-]*$` within 1..=63 bytes.
     Syntax,
     /// `all` or `v6deny` — reserved words, never profile names
     /// (`egresslock:3924-3936`).
@@ -75,7 +107,7 @@ impl fmt::Display for ProfileNameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax => f.write_str(
-                "invalid profile name (expected [a-z0-9][a-z0-9-]*, must not start with '-')",
+                "invalid profile name (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')",
             ),
             Self::Reserved => f.write_str(
                 "profile name is reserved (it names a teardown selector or the shared IPv6-deny chain); rename this profile and its conf file",
@@ -93,16 +125,7 @@ impl FromStr for ProfileName {
         if Self::reserved_reason(s).is_some() {
             return Err(ProfileNameError::Reserved);
         }
-        let bytes = s.as_bytes();
-        let first_ok = bytes.first().is_some_and(u8::is_ascii_lowercase)
-            || bytes.first().is_some_and(u8::is_ascii_digit);
-        if !first_ok {
-            return Err(ProfileNameError::Syntax);
-        }
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        {
+        if !Self::is_valid_syntax(s) {
             return Err(ProfileNameError::Syntax);
         }
         Ok(Self(s.to_owned()))
@@ -481,12 +504,12 @@ impl FromStr for DeniedCandidate {
     }
 }
 
-/// The `gateway <ip> <port> <path>` conf rule (EGL-181-D1).
+/// The gateway endpoint of a profile (EGL-181-D1; v1 `profile.conf`
+/// `[network]` gateway fields).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GatewayConfig {
     pub ip: StrictIpv4,
     pub port: Port,
-    pub allowlist_filename: String,
 }
 
 /// One loaded profile (`profile NAME SUBNET` block + its rules).
@@ -584,12 +607,35 @@ mod tests {
     fn profile_name_grammar_and_reservations() {
         for ok in ["main", "ci-runner", "a", "0", "profile2", "x-0-y"] {
             assert!(ProfileName::from_str(ok).is_ok(), "should accept {ok}");
+            assert!(ProfileName::is_valid_syntax(ok));
         }
         for bad in [
             "Main", "-main", "_x", "main_x", "main x", "", "main.x", "Öffnen",
         ] {
-            assert!(ProfileName::from_str(bad).is_err(), "should reject {bad:?}");
+            assert_eq!(
+                ProfileName::from_str(bad).unwrap_err(),
+                ProfileNameError::Syntax,
+                "should reject {bad:?}"
+            );
+            assert!(!ProfileName::is_valid_syntax(bad), "syntax: {bad:?}");
         }
+        // EGL-811: 1..=63-byte cap; 64 and 256 fail syntax.
+        let max = "p".repeat(PROFILE_NAME_MAX_LEN);
+        assert_eq!(max.len(), 63);
+        assert!(ProfileName::from_str(&max).is_ok(), "63-byte name accepted");
+        assert!(ProfileName::is_valid_syntax(&max));
+        let over = "p".repeat(PROFILE_NAME_MAX_LEN + 1);
+        assert_eq!(
+            ProfileName::from_str(&over).unwrap_err(),
+            ProfileNameError::Syntax
+        );
+        assert!(!ProfileName::is_valid_syntax(&over));
+        let huge = "p".repeat(256);
+        assert_eq!(
+            ProfileName::from_str(&huge).unwrap_err(),
+            ProfileNameError::Syntax
+        );
+        assert!(!ProfileName::is_valid_syntax(&huge));
         // Reserved words (teardown selector / v6deny chain).
         for reserved in ["all", "v6deny"] {
             assert_eq!(
@@ -598,8 +644,13 @@ mod tests {
                 "should be Reserved: {reserved}"
             );
             assert!(ProfileName::reserved_reason(reserved).is_some());
+            assert!(ProfileName::is_valid_syntax(reserved));
         }
         assert!(ProfileName::reserved_reason("main").is_none());
+        assert_eq!(
+            ProfileNameError::Syntax.to_string(),
+            "invalid profile name (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
+        );
     }
 
     #[test]
@@ -819,7 +870,6 @@ mod tests {
             GatewayConfig {
                 ip: StrictIpv4::from_str("10.20.0.1").unwrap(),
                 port: Port::from_str("3128").unwrap(),
-                allowlist_filename: "allow.txt".to_owned(),
             },
         );
         assert_eq!(conf.read_timeout_secs, DEFAULT_READ_TIMEOUT_SECS);

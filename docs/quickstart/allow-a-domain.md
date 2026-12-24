@@ -19,7 +19,7 @@ domain → confirm.
 
 ## 1. Probe the deny-all policy — expect a denied CONNECT
 
-The starter allowlist is **EMPTY** (fail-closed): the gateway
+The starter proxy allowlist is **EMPTY** (fail-closed): the gateway
 denies application connections; DNS queries to the bridge
 resolver are still allowed and can carry data out
 ([threat model](../reference/threat-model.md)). Probe with
@@ -120,9 +120,9 @@ egresslock allow main example.com:443
 
 <pre>
 egl-runner@host:~$ egresslock allow main example.com:443
-using config /home/egl-runner/.config/egresslock/main.conf
-path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/main-allowlist
-added: example.com:443 to /home/egl-runner/.config/egresslock/main-allowlist
+using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
+path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist
+added: example.com:443 to /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist
 re-ensuring profile 'main' ...
 gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
@@ -157,9 +157,9 @@ egresslock allow main dev.example.com:8080
 
 <pre>
 egl-runner@host:~$ egresslock allow main dev.example.com:8080
-using config /home/egl-runner/.config/egresslock/main.conf
-path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/main-allowlist
-added: dev.example.com:8080 to /home/egl-runner/.config/egresslock/main-allowlist
+using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
+path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist
+added: dev.example.com:8080 to /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist
 note: port 8080 is not the usual HTTP(S) port. If dev.example.com:8080 is a non-HTTP service, add a direct rule as well (this does not remove the allowlist entry):
   egresslock allow main dev.example.com:8080 --direct
 re-ensuring profile 'main' ...
@@ -219,12 +219,12 @@ egresslock disallow main example.com:443
 
 <pre>
 egl-runner@host:~$ egresslock disallow main example.com:443
-using config /home/egl-runner/.config/egresslock/main.conf
-path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/main-allowlist
+using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
+path: proxy — gateway allowlist /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist
 re-ensuring profile 'main' ...
 gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
-removed: example.com:443 from /home/egl-runner/.config/egresslock/main-allowlist
+removed: example.com:443 from /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist
 </pre>
 
 Removes the exact line and applies the change — by a full gateway

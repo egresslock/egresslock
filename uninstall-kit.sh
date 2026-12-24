@@ -12,8 +12,9 @@
 #      --account.
 #   2. Removes the installed kit from --prefix (egresslock,
 #      egresslock-start, egresslock-verify, egresslock-setup, gateway/,
-#      apparmor/, examples/, docs/, README.md, SECURITY.md, LICENSE,
-#      VERSION) and this prefix's PATH wrappers, then daemon-reloads.
+#      apparmor/, examples/, scripts/, docs/, README.md, SECURITY.md,
+#      LICENSE, VERSION) and this prefix's PATH wrappers, then
+#      daemon-reloads.
 #      The host-wide instanced verify unit templates are removed only
 #      when --prefix is the kit being removed or is absent; a foreign
 #      non-kit --prefix keeps them and names them. If --prefix is not a
@@ -23,7 +24,9 @@
 #
 # What it deliberately does NOT touch (account-owned):
 #   - ~/.config/egresslock/ (conf, allowlist) — operator
-#     runtime state. Pass --purge-account-data to remove it.
+#     policy and ~/.local/state/egresslock/ (engine state: pins,
+#     revoke-pending, gateway-build.log, locks). Pass
+#     --purge-account-data to remove both.
 #   - Podman state: anchor/gateway containers, networks, images. The
 #     uninstaller never runs podman. Teardown is the
 #     account's job, run while the engine still exists:
@@ -41,7 +44,8 @@
 #                           repeatable; every enabled instance of the
 #                           timer is also swept regardless of --account
 #   --purge-account-data    also delete each account's
-#                           ~/.config/egresslock (policy configs);
+#                           ~/.config/egresslock (policy configs) and
+#                           ~/.local/state/egresslock (engine state);
 #                           Podman state is NEVER touched
 #   -h, --help              print this help
 #
@@ -93,8 +97,8 @@
 #     command for a .deb installation at /usr/lib/egresslock); an
 #     unreadable verify service template also refuses (exit 1) before
 #     Section 1, naming the path (chmod 644 and re-run)
-#   - account data (conf, allowlist) is preserved by default;
-#     only --purge-account-data removes it
+#   - account data (conf, allowlist) and account engine state are
+#     preserved by default; only --purge-account-data removes both
 #   - Podman state (anchors/gateways/networks/images) is never touched;
 #     run `egresslock teardown all --yes` and then `egresslock teardown
 #     --orphans` as the account, while the engine still exists
@@ -660,6 +664,7 @@ if (( templates_removed )); then
 fi
 
 # 3. Account data: preserved unless explicitly purged.
+purge_failed=0
 for acct in "${accounts[@]:-}"; do
     [[ -n "$acct" ]] || continue
     # EGRESSLOCK_ACCOUNT_HOME overrides the passwd lookup in test mode
@@ -675,14 +680,73 @@ for acct in "${accounts[@]:-}"; do
         continue
     fi
     if (( purge_account_data )); then
-        if [[ -L "$home/.config/egresslock" ]]; then
+        # EGL-793 F7: a symlinked parent component must be refused before
+        # any recursive removal — rm -rf follows parent links. Name the
+        # component and leave the external target untouched.
+        if [[ -L "$home/.config" ]]; then
+            echo "uninstall-kit: refusing to purge $home/.config/egresslock: $home/.config is a symbolic link (its target was not touched)" >&2
+            purge_failed=1
+        elif [[ -L "$home/.config/egresslock" ]]; then
             # EGL-433-D2: a symlink is only the link, never "account data";
             # removing it leaves the target (the real policy tree) intact.
-            rm -f -- "$home/.config/egresslock"
-            echo "uninstall-kit: removed $home/.config/egresslock (symbolic link; its target was not touched)"
+            if rm -f -- "$home/.config/egresslock"; then
+                echo "uninstall-kit: removed $home/.config/egresslock (symbolic link; its target was not touched)"
+            else
+                echo "uninstall-kit: FAIL - could not remove the symbolic link $home/.config/egresslock (its target was not touched)" >&2
+                purge_failed=1
+            fi
         elif [[ -e "$home/.config/egresslock" ]]; then
-            rm -rf "$home/.config/egresslock"
-            echo "uninstall-kit: purged $home/.config/egresslock (account data)"
+            # EGL-793 F16: guard the removal so set -e does not abort
+            # before the named result, summary, and remaining accounts.
+            if rm -rf -- "$home/.config/egresslock"; then
+                echo "uninstall-kit: purged $home/.config/egresslock (account data)"
+            else
+                echo "uninstall-kit: FAIL - could not purge $home/.config/egresslock (account data); remove it manually" >&2
+                purge_failed=1
+            fi
+        fi
+        _state_parent_link=""
+        if [[ -L "$home/.local" ]]; then
+            _state_parent_link="$home/.local"
+        elif [[ -L "$home/.local/state" ]]; then
+            _state_parent_link="$home/.local/state"
+        fi
+        if [[ -n "$_state_parent_link" ]]; then
+            echo "uninstall-kit: refusing to purge $home/.local/state/egresslock: $_state_parent_link is a symbolic link (its target was not touched)" >&2
+            purge_failed=1
+        elif [[ -L "$home/.local/state/egresslock" ]]; then
+            # EGL-793 D6: same symlink-safe rule as the confdir — remove
+            # only the link, never its target.
+            if rm -f -- "$home/.local/state/egresslock"; then
+                echo "uninstall-kit: removed $home/.local/state/egresslock (symbolic link; its target was not touched)"
+            else
+                echo "uninstall-kit: FAIL - could not remove the symbolic link $home/.local/state/egresslock (its target was not touched)" >&2
+                purge_failed=1
+            fi
+        elif [[ -e "$home/.local/state/egresslock" ]]; then
+            # EGL-825 D4: disclose every unfinished pending-revocation
+            # obligation this explicit purge is about to destroy. Scan
+            # only real (non-symlink) directories under a real profiles/
+            # directory so a planted link is never followed. Warn for
+            # any present entry that is not an empty regular file: -s
+            # alone misses zero-size non-regular entries (FIFO/socket).
+            _pend_profiles="$home/.local/state/egresslock/profiles"
+            if [[ ! -L "$_pend_profiles" && -d "$_pend_profiles" ]]; then
+                for _pend_pdir in "$_pend_profiles"/*; do
+                    [[ ! -L "$_pend_pdir" && -d "$_pend_pdir" ]] || continue
+                    _pend_path="$_pend_pdir/revoke-pending"
+                    if [[ -L "$_pend_path" || -s "$_pend_path" ]] \
+                        || [[ -e "$_pend_path" && ! -f "$_pend_path" ]]; then
+                        echo "uninstall-kit: warning: purging unfinished pending-revocation record $_pend_path — previously authorized connections may survive until torn down or rebooted" >&2
+                    fi
+                done
+            fi
+            if rm -rf -- "$home/.local/state/egresslock"; then
+                echo "uninstall-kit: purged $home/.local/state/egresslock (account state)"
+            else
+                echo "uninstall-kit: FAIL - could not purge $home/.local/state/egresslock (account state); remove it manually" >&2
+                purge_failed=1
+            fi
         fi
     else
         # EGL-102-D6-R4 honesty: by this point the engine is already
@@ -690,6 +754,8 @@ for acct in "${accounts[@]:-}"; do
         # unrunnable command.
         [[ -e "$home/.config/egresslock" ]] && \
             echo "uninstall-kit: kept $home/.config/egresslock (account-owned policy data; Podman state untouched — run 'egresslock teardown all --yes' then 'egresslock teardown --orphans' as the account to remove kit containers/networks; they need the engine, so reinstall the kit first if it is already gone)"
+        [[ -e "$home/.local/state/egresslock" ]] && \
+            echo "uninstall-kit: kept $home/.local/state/egresslock (account-owned engine state; pass --purge-account-data to remove it)"
     fi
 done
 
@@ -703,12 +769,19 @@ if (( templates_removed )); then
 else
     _templates_clause="instanced templates kept"
 fi
+_purge_clause=""
+if (( purge_failed )); then
+    _purge_clause="; account-data purge failed (see above)"
+fi
 if (( prefix_removed )); then
-    echo "uninstall-kit: kit removed from $prefix; $_templates_clause; $_timer_clause"
+    echo "uninstall-kit: kit removed from $prefix; $_templates_clause; $_timer_clause$_purge_clause"
 elif [[ "$prefix_kind" == foreign ]]; then
-    echo "uninstall-kit: done — $prefix left in place (see warning above); $_templates_clause; $_timer_clause"
+    echo "uninstall-kit: done — $prefix left in place (see warning above); $_templates_clause; $_timer_clause$_purge_clause"
 elif [[ -e "$prefix" ]]; then
-    echo "uninstall-kit: done — $prefix left in place (see warning above); $_templates_clause; $_timer_clause"
+    echo "uninstall-kit: done — $prefix left in place (see warning above); $_templates_clause; $_timer_clause$_purge_clause"
 else
-    echo "uninstall-kit: done — no kit at $prefix; $_templates_clause; $_timer_clause"
+    echo "uninstall-kit: done — no kit at $prefix; $_templates_clause; $_timer_clause$_purge_clause"
+fi
+if (( purge_failed )); then
+    exit 1
 fi

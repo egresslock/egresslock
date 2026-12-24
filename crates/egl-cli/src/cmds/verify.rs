@@ -25,7 +25,8 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use egl_model::conf::{has_direct_rule, ParsedConf};
+use crate::preflight::ParsedConf;
+use egl_model::allowlist_v1::parse_direct_allowlist;
 use egl_model::diag::ExitCode;
 use egl_model::pins::{PinKey, PinRecord};
 use egl_model::policy::ProfileConfig;
@@ -39,7 +40,8 @@ use egl_runtime::gateway::{cap_gateway_logs, verify_gateway};
 use egl_runtime::hardening::{format_caps_problem, read_live_caps_state, KitCapsState};
 use egl_runtime::kit::KitObjectNames;
 use egl_runtime::network::failure_detail;
-use egl_sys::lock::try_lock_log_cap;
+use egl_sys::lock::{try_lock_log_cap, validate_profile_state_dir};
+use egl_sys::process::{pin_record_path, revoke_pending_path};
 
 use super::common::{
     self, expected_table_chains, log_cap_line, run_preflight, validate_log_max_bytes,
@@ -75,6 +77,24 @@ fn probe_anchor_running<B: RuntimeBackend>(backend: &B, anchor: &str) -> AnchorL
     }
 }
 
+/// EGL-826 D1: validate the on-disk `proxy.allowlist` of every
+/// profile in order before preflight or any Podman call. On the first
+/// failure print the shared rendered `Error: ...` line(s) to `stderr`
+/// and return `Ok(false)` (caller fails closed rc 1).
+fn validate_proxy_allowlists_or_report<'a>(
+    confdir: &Path,
+    profiles: impl IntoIterator<Item = &'a ProfileConfig>,
+    stderr: &mut dyn Write,
+) -> io::Result<bool> {
+    for profile in profiles {
+        if let Err(err) = common::validate_proxy_allowlist(confdir, profile) {
+            writeln!(stderr, "{err}")?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `cmd_verify` (`egresslock:8530-8533`): probe, then the named
 /// check; a named failure is rc 1.
 pub fn cmd_verify<B: RuntimeBackend>(
@@ -82,6 +102,13 @@ pub fn cmd_verify<B: RuntimeBackend>(
     conf: &ParsedConf,
     lock: &AccountLock,
 ) -> io::Result<ExitCode> {
+    if !validate_proxy_allowlists_or_report(
+        ctx.confdir,
+        std::iter::once(&conf.profile),
+        ctx.stderr,
+    )? {
+        return Ok(ExitCode::FailClosed);
+    }
     let nft_bin = match run_preflight(ctx.backend, ctx.env, ctx.budgets, ctx.stderr) {
         Preflight::Ready(nft_bin) => nft_bin,
         Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
@@ -103,6 +130,13 @@ pub fn cmd_verify_all<B: RuntimeBackend>(
     confs: &[ParsedConf],
     lock: &AccountLock,
 ) -> io::Result<ExitCode> {
+    if !validate_proxy_allowlists_or_report(
+        ctx.confdir,
+        confs.iter().map(|conf| &conf.profile),
+        ctx.stderr,
+    )? {
+        return Ok(ExitCode::FailClosed);
+    }
     let nft_bin = match run_preflight(ctx.backend, ctx.env, ctx.budgets, ctx.stderr) {
         Preflight::Ready(nft_bin) => nft_bin,
         Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
@@ -165,6 +199,13 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
     let confdir = ctx.confdir;
     let budgets = ctx.budgets;
     let scope = ctx.scope;
+    if !validate_proxy_allowlists_or_report(
+        confdir,
+        confs.iter().map(|conf| &conf.profile),
+        ctx.stderr,
+    )? {
+        return Ok(ExitCode::FailClosed);
+    }
     let nft_bin = match run_preflight(backend, env, budgets, ctx.stderr) {
         Preflight::Ready(nft_bin) => nft_bin,
         Preflight::AlreadyReported => return Ok(ExitCode::FailClosed),
@@ -200,13 +241,38 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
         if anchor_running {
             // The sweep order (`:8617-8651`): policy, revocation
             // witness, gateway, anchor caps, then the bare log cap.
+            // EGL-793 F9: validate the state path (no-create) before
+            // any record read — never follow a profile symlink.
+            if let Err(err) = validate_profile_state_dir(ctx.account, name) {
+                writeln!(ctx.stderr, "{err}")?;
+                writeln!(
+                    ctx.stderr,
+                    "verify: profile '{name}' FAILED state validation"
+                )?;
+                failed = true;
+                continue;
+            }
+            let pin_path = pin_record_path(&ctx.account.home, name);
+            let pending_path = revoke_pending_path(&ctx.account.home, name);
+            let expected_chains = match expected_table_chains(confdir) {
+                Ok(chains) => chains,
+                Err(line) => {
+                    writeln!(ctx.stderr, "{line}")?;
+                    writeln!(
+                        ctx.stderr,
+                        "verify: profile '{name}' FAILED policy verification"
+                    )?;
+                    failed = true;
+                    continue;
+                }
+            };
             let verified = match verify_profile_policy(
                 backend,
                 &nft_bin,
                 profile,
                 None,
-                &confdir.join(format!("{name}.pins")),
-                &expected_table_chains(confdir),
+                &pin_path,
+                &expected_chains,
                 &confdir.display().to_string(),
             ) {
                 Ok(verified) => verified,
@@ -222,7 +288,7 @@ pub fn cmd_verify_ensured<B: RuntimeBackend>(
                     continue;
                 }
             };
-            if !verify_revoke_pending(confdir, profile, scope, ctx.stderr)? {
+            if !verify_revoke_pending(confdir, &pending_path, profile, scope, ctx.stderr)? {
                 writeln!(
                     ctx.stderr,
                     "verify: profile '{name}' FAILED revocation verification"
@@ -332,14 +398,30 @@ fn verify_profile_named<B: RuntimeBackend>(
         )?;
         return Ok(false);
     }
+    // EGL-793 F9: validate the account/profile state path (no-create)
+    // before reading the pin or pending records — a symlinked
+    // component is refused rather than followed into another profile.
+    if let Err(err) = validate_profile_state_dir(ctx.account, name) {
+        writeln!(ctx.stderr, "{err}")?;
+        return Ok(false);
+    }
     // (1) `verify_policy`.
+    let pin_path = pin_record_path(&ctx.account.home, name);
+    let pending_path = revoke_pending_path(&ctx.account.home, name);
+    let expected_chains = match expected_table_chains(confdir) {
+        Ok(chains) => chains,
+        Err(line) => {
+            writeln!(ctx.stderr, "{line}")?;
+            return Ok(false);
+        }
+    };
     let verified = match verify_profile_policy(
         backend,
         nft_bin,
         profile,
         None,
-        &confdir.join(format!("{name}.pins")),
-        &expected_table_chains(confdir),
+        &pin_path,
+        &expected_chains,
         &confdir.display().to_string(),
     ) {
         Ok(verified) => verified,
@@ -351,7 +433,7 @@ fn verify_profile_named<B: RuntimeBackend>(
         }
     };
     // (2) EGL-480-D4: the read-only revocation witness.
-    if !verify_revoke_pending(confdir, profile, ctx.scope, ctx.stderr)? {
+    if !verify_revoke_pending(confdir, &pending_path, profile, ctx.scope, ctx.stderr)? {
         return Ok(false);
     }
     // (3) EGL-206-D2b: anchor hardening, asserted only when the
@@ -402,7 +484,7 @@ fn verify_profile_named<B: RuntimeBackend>(
 }
 
 /// `verify_revoke_pending` (`egresslock:8496-8523`, EGL-480-D4): the
-/// read-only witness on `<confdir>/<p>.revoke-pending` — a
+/// read-only witness on `<state_dir>/profiles/<p>/revoke-pending` — a
 /// corrupt/non-regular record fails named `rc 1`; every recorded
 /// entry whose conf `rule allow-host` line is gone is unfinished
 /// revocation work (`rc 1`); a still-present line is the
@@ -410,13 +492,19 @@ fn verify_profile_named<B: RuntimeBackend>(
 /// clears, repairs, or takes a write lock.
 fn verify_revoke_pending(
     confdir: &Path,
+    pending_path: &Path,
     profile: &ProfileConfig,
     scope: &ScopePrefix,
     stderr: &mut dyn Write,
 ) -> io::Result<bool> {
     let name = profile.name.as_str();
-    let pending_path = confdir.join(format!("{name}.revoke-pending"));
-    match common::scan_revoke_pending_file(&pending_path) {
+    // EGL-793 F12: an unmigrated legacy pending record fails closed
+    // with the migration hint (never dual-read).
+    if let Some(refusal) = common::legacy_revoke_pending_refusal(confdir, name, pending_path) {
+        writeln!(stderr, "verify: {refusal}")?;
+        return Ok(false);
+    }
+    match common::scan_revoke_pending_file(pending_path) {
         PendingScan::Absent => Ok(true),
         PendingScan::Corrupt => {
             writeln!(
@@ -431,18 +519,39 @@ fn verify_revoke_pending(
             Ok(false)
         }
         PendingScan::Present(record) => {
-            // The conf bytes the presence scan reads
-            // (`conf_has_allow_host`): re-read under the held lock
-            // (the aggregate loader kept only the parsed view).
-            let conf_bytes =
-                std::fs::read(confdir.join(format!("{name}.conf"))).unwrap_or_default();
+            // EGL-795 D6: the presence scan reads
+            // `profiles/<name>/direct.allowlist` via the v1 parser
+            // under the held lock (the aggregate loader kept only the
+            // parsed view).
+            let direct_path = common::direct_allowlist_path(confdir, name);
+            let direct_display = direct_path.display().to_string();
+            let direct_bytes = match std::fs::read(&direct_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => {
+                    writeln!(
+                        stderr,
+                        "verify: cannot read the direct allowlist '{direct_display}' for profile \
+                         '{name}': {err} — refusing to continue (fail closed)"
+                    )?;
+                    return Ok(false);
+                }
+            };
+            let direct_rules: Vec<egl_model::policy::DirectRule> =
+                match parse_direct_allowlist(&direct_bytes, &direct_display) {
+                    Ok(entries) => entries.into_iter().map(|entry| entry.rule).collect(),
+                    Err(err) => {
+                        writeln!(stderr, "verify: {}", err.render())?;
+                        return Ok(false);
+                    }
+                };
             let mut ok = true;
             for entry in record.entries() {
                 let rule = egl_model::policy::DirectRule {
                     host: entry.key.host.clone(),
                     port: entry.key.port,
                 };
-                if has_direct_rule(&conf_bytes, &profile.name, &rule) {
+                if direct_rules.contains(&rule) {
                     continue;
                 }
                 let host = &entry.key.host;

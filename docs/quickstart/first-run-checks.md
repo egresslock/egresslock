@@ -57,7 +57,7 @@ egresslock ensure main
 
 <pre>
 egl-runner@host:~$ egresslock ensure main
-using config /home/egl-runner/.config/egresslock/main.conf
+using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
 gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
 note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: /usr/share/egresslock/docs/reference/operator-obligations.md
@@ -76,7 +76,7 @@ egresslock verify main
 
 <pre>
 egl-runner@host:~$ egresslock verify main
-using config /home/egl-runner/.config/egresslock/main.conf
+using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
 profile 'main' policy and gateway verified
 </pre>
 

@@ -13,11 +13,11 @@ Run every command **as the account** (`sudo -iu <account>`).
 
 ## What you end up with
 
-The only file this recipe changes is the allowlist (the starter
-`main.conf` already exists from `egresslock-setup --init-conf`):
+The only file this recipe changes is the proxy allowlist (the starter
+`profiles/main/` profile already exists from `egresslock-setup --init-conf`):
 
 > ```
-> # ~/.config/egresslock/main-allowlist
+> # ~/.config/egresslock/profiles/main/proxy.allowlist
 > deb.debian.org:80
 > deb.debian.org:443
 > registry.npmjs.org

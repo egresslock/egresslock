@@ -26,10 +26,10 @@ additional profile is optional — see
 |---|---|---|---|
 | domain, HTTP(S), standard port | Squid allowlist | `allow main example.com` (bare = 443 group) | Squid checks the name on every request and resolves through its DNS cache — no address pin or drift signal; a warm cache can keep the old answer until it expires or the gateway restarts. apt/wget/git/pip read only the LOWERCASE proxy vars |
 | domain, HTTP(S), non-standard port | Squid allowlist, explicit port | `allow main example.com:8443` | becomes its own per-port dstdomain group; a plain-HTTP GET denial needs an explicit `:80` entry (a bare 443 entry does NOT cover port 80) |
-| domain, non-HTTP protocol (ssh, git-over-SSH, rsync) | nft allow-host (direct) | `allow main git.example.test:2222 --direct` | bypasses the gateway; ssh ignores HTTP(S)_PROXY so no NO_PROXY entry is needed; pins the host's A set at `ensure` (up to the first 16 sorted distinct addresses; a larger answer truncates with a named stderr note) — drift only if a member address appears/disappears ([T13](threat-model.md#attacks-table)); a name that serves one rotating A per query (`github.com` SSH) can never be pinned stably — see [Direct rules in detail](#direct-rules-in-detail) |
-| IPv4 literal, any port/protocol | nft allow-host (direct) | `allow main 192.0.2.24:11434 --direct` | literals are REJECTED on the proxy path and accepted here (the proxy-path error names this retry); never drifts; `proxy-env` unions the pin into NO_PROXY — check `proxy-env main noproxy`, and **recreate** the workload; see [allow-non-http](../quickstart/allow-non-http.md) |
+| domain, non-HTTP protocol (ssh, git-over-SSH, rsync) | nft direct rule (`direct.allowlist`) | `allow main git.example.test:2222 --direct` | bypasses the gateway; ssh ignores HTTP(S)_PROXY so no NO_PROXY entry is needed; pins the host's A set at `ensure` (up to the first 16 sorted distinct addresses; a larger answer truncates with a named stderr note) — drift only if a member address appears/disappears ([T13](threat-model.md#attacks-table)); a name that serves one rotating A per query (`github.com` SSH) can never be pinned stably — see [Direct rules in detail](#direct-rules-in-detail) |
+| IPv4 literal, any port/protocol | nft direct rule (`direct.allowlist`) | `allow main 192.0.2.24:11434 --direct` | literals are REJECTED on the proxy path and accepted here (the proxy-path error names this retry); never drifts; `proxy-env` unions the pin into NO_PROXY — check `proxy-env main noproxy`, and **recreate** the workload; see [allow-non-http](../quickstart/allow-non-http.md) |
 | HTTP(S) service on the SAME host | Squid allowlist | `allow main host.containers.internal:8000` | proxied; the gateway resolves the podman-injected name; the host's LAN IP itself can never work (pasta hairpin — [paths-and-signatures](paths-and-signatures.md); fix: [cannot-reach-host-service](../troubleshooting/cannot-reach-host-service.md)) |
-| non-HTTP service on the SAME host | nft allow-host, IP literal | `allow main 169.254.1.2:8000 --direct` | `169.254.1.2` is pasta's host address (podman map-guest-addr); the NAME cannot be pinned — [paths-and-signatures](paths-and-signatures.md); the pin trusts the address, not the service — a process that binds later inherits the grant; fix: [cannot-reach-host-service](../troubleshooting/cannot-reach-host-service.md) |
+| non-HTTP service on the SAME host | nft direct rule, IP literal | `allow main 169.254.1.2:8000 --direct` | `169.254.1.2` is pasta's host address (podman map-guest-addr); the NAME cannot be pinned — [paths-and-signatures](paths-and-signatures.md); the pin trusts the address, not the service — a process that binds later inherits the grant; fix: [cannot-reach-host-service](../troubleshooting/cannot-reach-host-service.md) |
 | IP/CIDR range | not yet supported | — | (planned: conf rule, nft-only — dstdomain cannot express CIDRs) |
 
 **HTTP(S) by name is always proxied.** There is no name bypass: `NO_PROXY` is derived (`localhost,127.0.0.1` plus the profile's IPv4 direct pins), so a hostname cannot be added to it. Put the destination on the profile's Squid allowlist instead — it still uses the gateway. Only an IPv4 `--direct` pin also lands in the emitted `NO_PROXY`, which is what lets a proxy-honoring client take that literal down the direct path.
@@ -38,35 +38,85 @@ Which endpoint each lane authorizes at each event — and the accepted crossings
 
 ## Profile conf
 
-Each profile is a `<profile>.conf` + `<profile>-allowlist` pair under
-`~/.config/egresslock/` (see
-[Profile lifecycle](#profile-lifecycle)). `#`
-comments and blank lines are ignored; any unparseable or contradictory
-content fails closed with exit 2. A conf line's active text (the text
-before the first `#`) containing a NUL byte or invalid UTF-8 is refused
-with exit 2 as well (the byte is not silently truncated or skipped);
-this is a deliberate tightening over the 0.13.0 Bash engine, which
-truncated at a NUL and ignored the rest of the line. Rule identity follows that same view:
-everything from the first `#` is a comment, so
-`rule allow-host host:22 # ssh` is the same configured rule as
-`rule allow-host host:22`, while a fully commented-out `# rule ...`
-line is not a rule.
+Each profile is a directory under `~/.config/egresslock/profiles/<name>/`
+containing `profile.conf` (the v1 INI config), `proxy.allowlist`
+(required), and `direct.allowlist` (optional on read). The profile name
+comes from the directory name, never from file contents (see
+[File names](#file-names-the-convention)). `profile.conf` uses a closed
+INI grammar; `#` comments and blank lines are ignored. A config line's
+active text (before the first `#`) containing a NUL byte or invalid
+UTF-8 is refused with exit 2 (the byte is not silently truncated or
+skipped); unknown keys, duplicate keys, duplicate or unknown sections,
+missing `=`, empty values, a missing or non-`1` `schema`, `${...}`
+interpolation tokens, and contradictory values all fail closed with
+exit 2. Comments are stripped on raw bytes first, so a comment tail with
+stray bytes is ignored safely.
 
-| Directive | Meaning |
+| Directive / key | Meaning |
 |---|---|
-| `profile <name> <cidr>` | starts the profile block. `<cidr>` is the private subnet for the profile's own bridge network (`egresslock-<name>`) — the range its containers get addresses from; it is internal plumbing, not a LAN or an access grant (egress is controlled by the rules and allowlist). IPv4 CIDR, prefixlen 8-29, canonical network address. Exactly one `profile` block per conf file — a second is rejected at load (exit 2). The names `all` and `v6deny` are reserved — see [Reserved profile name](#reserved-profile-name) |
-| `rule allow-host <host>:<port>` | direct host:port allow (repeatable; resolved at ensure time) |
-| `rule gateway-only` | **retired**: ignored at load, silently (it does not warn; exit code unchanged; on the canonical shape `init` writes — the line first among the rules — adding or removing the line does not change `egresslock rules` output). Every profile already allows the gateway's proxy port from its required `gateway` line, so this line has no effect — delete it when convenient. `egresslock doctor` lists each leftover line with one rc-neutral `conf: <conf>:<line>:` row naming the file, the line, and the plain status: the line has no effect, so ignore it or delete it (no `ensure` is needed) |
-| `gateway <ip> <port> <file>` | **required in every profile**: static gateway IP inside the subnet + Squid port + the co-located allowlist, which the line must name exactly `<profile>-allowlist`. Any other basename, an absolute path, or a path with a directory component is rejected at load (exit 2, naming the line and the expected file), so the line can never name another profile's file. (The sibling rule and the symlink/hardlink rewrite behavior: [File names](#file-names-the-convention).) A profile without a `gateway` directive is rejected at load (exit 2) — there is no direct-only profile mode |
-| `read-timeout <seconds>` | Squid `read_timeout` override, positive integer seconds no greater than `4294967295` (`u32`; default 900 — Squid's stock 15 minutes). Raise it for long silent non-streaming calls (LLM completions); lower it for CI-style tight failure timing. The generated gateway config always carries the explicit `read_timeout <N> seconds` line. See [troubleshooting: long request dies at exactly 15m00](../troubleshooting/long-request-15m.md) |
+| `schema = 1` | **required exactly once**, at top level before any section; the only allowed top-level key. Any other top-level key or value fails closed (exit 2). |
+| `[network]` section | **required**. Holds `subnet`, `gateway_ip`, `gateway_port` (all three required; no other keys). `subnet` is the private IPv4 CIDR for the profile's own bridge network (`egresslock-<name>`) — the range its containers get addresses from; it is internal plumbing, not a LAN or an access grant. Prefixlen 8-29, canonical network address. `gateway_ip` is the static gateway IP inside the subnet, strictly between the bridge gateway (first usable address) and the anchor address (last usable); `.2` is valid for a `/24`. `gateway_port` is the Squid port, canonical decimal 1-65535. |
+| `[gateway]` section | optional. Accepts optional `read_timeout = <seconds>`: a positive canonical decimal (no leading zeros or suffixes) no greater than `4294967295` (`u32`), default 900 — Squid's stock 15 minutes. Raise it for long silent non-streaming calls (LLM completions); lower it for CI-style tight failure timing. The generated gateway config always carries the explicit `read_timeout <N> seconds` line. See [troubleshooting: long request dies at exactly 15m00](../troubleshooting/long-request-15m.md). An empty `[gateway]` section is valid (default 900). |
+| `[policy]` section | optional; reserved for future policy keys and currently accepts zero keys. Any key inside it fails closed today. |
+
+There is no `profile` line, no inline direct-rule directive, no
+`read-timeout` hyphen spelling, and no per-conf `gateway` directive: the
+gateway is part of every profile, and its address and port come from
+`[network] gateway_ip` / `gateway_port`. Legacy flat v0.15 confs are
+refused by the fail-closed migration guard (see
+[File names](#file-names-the-convention)).
+
+### Schema compatibility and downgrades
+
+`profile.conf`'s top-level `schema = <N>` governs all three profile
+policy files (`profile.conf`, `proxy.allowlist`, and `direct.allowlist`)
+collectively; allowlists do not carry an independent schema header.
+Application version (for example `0.16.0` or `0.17.0`) and policy schema
+version (`schema = 1`) are independent: multiple application releases
+may share `schema = 1`.
+
+| Rule | Contract |
+|---|---|
+| New engine + old supported schema | Preserves the schema's documented semantics, or requires an explicit migration for an incompatible change. |
+| Old engine + newer schema (`schema = 2`, etc.) | **Refuses** (fail closed). |
+| Unknown `[policy]` / `[network]` / `[gateway]` key or unknown section | **Refuses**. |
+| Unknown allowlist attribute (on either `proxy.allowlist` or `direct.allowlist`, including reserved/future enforcement keys such as `until`, `trust`, `methods`, `upload`) | **Refuses**. |
+| Duplicate section, duplicate policy key, or duplicate allowlist attribute | **Refuses**. |
+| Missing optional metadata (`added`, `review_by`, `project`, `why`) or absent optional sections (`[gateway]`, `[policy]`) | **Accepts**. |
+| Missing required keys (`schema`, `[network]`, `subnet`, `gateway_ip`, `gateway_port`) | **Refuses**. |
+
+Evolution follows two rules:
+
+- Additive syntax (new `[policy]` keys or new allowlist attributes) may
+  be introduced within an existing schema when older engines already
+  fail closed on the unknown key/attribute, so an old engine refuses the
+  new configuration rather than silently ignoring it.
+- Any change that alters the authorization semantics of an
+  already-accepted configuration incompatibly requires a `schema` bump
+  (and explicit migration).
+
+Two consequences of those rules:
+
+- An omitted `[policy]` key in `schema = 1` cannot be made fail-closed
+  on older `schema = 1` engines: an older engine only sees keys present
+  in `profile.conf`, so any future tightening of default authorization
+  semantics must either bump `schema` or write an explicit key into
+  `profile.conf`.
+- Extra sibling files inside `profiles/<name>/` or
+  `~/.config/egresslock/` are not enumerated by the engine (aside from
+  the top-level `*.conf` legacy guard). Security-bearing future
+  features must therefore not rely solely on a new sibling file; they
+  must require a `profile.conf` key or a `schema` bump so older engines
+  fail closed.
 
 ## Concepts
 
 | Concept | What it is | Per profile? |
 |---|---|---|
-| profile | a class in a config file: subnet + rules + gateway | one conf block |
-| conf file | the declarative config; exactly one profile per file | one file per profile: `~/.config/egresslock/<name>.conf` |
-| allowlist file | the gateway's allowed destinations (`dstdomain`) | one per profile |
+| profile | a profile directory holding the conf and its allowlists | one directory per profile: `profiles/<name>/` |
+| profile conf | the declarative v1 INI config (`schema = 1`, `[network]`, optional `[gateway]`, `[policy]`) | `~/.config/egresslock/profiles/<name>/profile.conf` |
+| proxy allowlist | the gateway's allowed destinations (`dstdomain`) | `~/.config/egresslock/profiles/<name>/proxy.allowlist` (required) |
+| direct allowlist | configured direct `host:port` rules, resolved/pinned at `ensure` | `~/.config/egresslock/profiles/<name>/direct.allowlist` (optional on read; absent = zero direct rules) |
 | Podman network | `egresslock-<profile>` | created by `ensure` |
 | anchor | `egresslock-anchor-<profile>` keeps the netns/policy alive | created by `ensure` |
 | gateway | `egresslock-gateway-<profile>` Squid container; explicit direct-access rules use a separate path | created by `ensure` |
@@ -130,12 +180,11 @@ crash-recovery command.
 
 `verify <profile>` compares the live nftables chain with the rules expected
 from the profile. Structural drift or a missing healthy runtime fails
-verification. For direct `allow-host` pins, `ensure` also writes a pin
-record (`<profile>.pins`, beside the conf) of the addresses it installed;
+verification. For direct rules, `ensure` also writes a pin
+record (`~/.local/state/egresslock/profiles/<profile>/pins`) of the addresses it installed;
 `verify` fails closed with a named error when a live pin's address diverges
 from that record (a post-ensure chain edit), when the record is missing
-(re-run `ensure`), or when it is unreadable. DNS drift for direct
-`allow-host` pins remains a signal only: `verify` warns when the fresh
+(re-run `ensure`), or when it is unreadable. DNS drift for direct hostname rules remains a signal only: `verify` warns when the fresh
 A set differs from the pinned set (a resolver reorder is not a change)
 and does not re-pin; re-run `ensure` to resolve and install fresh pins. A name
 that serves one rotating address per query re-pins only the one member it
@@ -159,75 +208,93 @@ assumptions and limits are in the
 
 ## File names (the convention)
 
-Each profile is a **`<profile>.conf` + `<profile>-allowlist`** pair next
-to each other under `~/.config/egresslock/` — e.g. `main.conf` +
-`main-allowlist`, `dev.conf` + `dev-allowlist`. The `gateway`
-directive's file argument must be exactly `<profile>-allowlist`: the
-parser refuses any other basename, an absolute path, or a path with a
-directory component (exit 2, naming the conf line and the expected
-file), so a gateway line can never name another profile's file. A
-symlink or hardlink placed at `<profile>-allowlist` inside the
-account's own confdir is an explicit operator act; the conf loader does
-not detect it. The proxy-path `allow`/`disallow` rewrites refuse a
-symlink (edit the referent by hand while no egresslock command is
-running, then `ensure <profile>`; a plain `ensure` reloads, while
-`ensure --replace-gateway` drops every proxied session on the profile —
-see [File locations](file-locations.md#how-proxy-disallow-writes-the-allowlist));
-a hard link is allowed and the rewrite leaves its other names unchanged.
-The `--direct` conf rewrites follow the same rule: a symbolic link at
-`<profile>.conf` is refused, and the file it points to is never written —
-edit the referent by hand while no egresslock command is running, then
-`ensure <profile>`.
-Do **not** invent `*-profile.conf` names — the `<profile>.conf` +
-`<profile>-allowlist` pairing is the convention. (The gateway container's runtime
-file `/etc/squid/egresslock/allowlist.conf` — still
-`/etc/squid/agent/allowlist.conf` on a gateway not yet replaced from
-an older image — is the image's empty bootstrap allowlist (the active
-allowlist is the content-addressed group files the generated
-`squid.conf` references), not one of these profile pairs — different
-directory, never user-edited.)
+Each profile is a directory under `~/.config/egresslock/profiles/<name>/`:
 
-A conf file holds exactly one `profile` block. A conf with a second
-`profile` block is rejected when it loads (exit 2, naming the file, the
-line, and the profile already defined); if you keep several profiles in
-one conf, split each `profile` block into its own `<profile>.conf` file
-in `~/.config/egresslock/`. The engine reads that fixed path directly.
+```
+~/.config/egresslock/
+  profiles/<name>/
+    profile.conf      # 0600, required: v1 INI schema = 1
+    proxy.allowlist   # 0600, required: unified key=value grammar
+    direct.allowlist  # 0600, optional on read (absent = zero direct rules)
+  lists/              # reserved for future shared fragments; not read today
+```
 
-**Migrating an older hand-written pair:** the refusal happens while the
-conf loads, so it leaves an already-running gateway and its current
-grants in place — and blocks `disallow <profile>` until the conf is
-migrated. To stop enforcement urgently without a loadable conf,
-`egresslock teardown all --yes` selects every `<profile>.conf` by file
-name (their contents are not read, so a malformed conf cannot block
-it), or `egresslock teardown PROFILE` removes one profile without
-its conf. Their keep/`incomplete teardown` semantics are in
-[Profile lifecycle](#profile-lifecycle); `egresslock teardown
---orphans` sweeps kit objects whose config is already gone. Confirm
-the account is clean afterwards (`podman ps -a`, `podman network ls`,
-and the nft-table check in [Checking everything](check-everything.md))
-— `no kit leftovers` alone is not proof when a note says otherwise.
-Stop automation and workloads first, because `all` also removes
-enforcement for every other profile.
+- `profiles/` and each `profiles/<name>/` directory are `0700`; the
+  policy files are `0600`. `egresslock-setup doctor ACCOUNT` reports any
+  file not `0600`, any profile directory or `profiles/` not `0700`, and
+  a confdir writable by other users (the fix runs as the account).
+- The **profile name is the directory name** — `profiles/main/profile.conf`
+  is profile `main`; file contents never carry a profile name. Valid
+  names are `[a-z0-9][a-z0-9-]*`, **1–63 characters**, must not start
+  with `-`, and the names `all` and `v6deny` are reserved (see
+  [Reserved profile name](#reserved-profile-name)). Names longer than
+  63 characters are refused with exit 2 at every creation/load boundary
+  and by the migration script (the 63-character cap keeps every derived
+  path and firewall object name well under OS limits); explicit
+  `egresslock teardown NAME` accepts up to 255 characters as
+  the pre-v0.16 cleanup escape hatch.
+- `profile.conf` is required and parse errors fail closed (exit 2). A
+  missing `profile.conf` reports `Error: no profile config: '<path>' not
+  found` (rc 2). The grammar is in [Profile conf](#profile-conf).
+- `proxy.allowlist` is **required on read**: a missing file fails closed
+  with `Error: allowlist file missing: <path> (expected
+  profiles/<name>/proxy.allowlist)`. `direct.allowlist` is **optional on
+  read**: absent means zero direct rules; if present it must be a
+  regular readable file with valid entries, or the load fails closed (a
+  directory, symlink, non-regular file, or parse error never silently
+  means zero rules). `egresslock init`, `--init-conf`, `import`, and the
+  migration script materialize an empty `0600` `direct.allowlist`.
+- The gateway is part of every profile from `profile.conf`'s
+  `[network] gateway_ip` / `gateway_port`; there is no `gateway`
+  directive and no sibling-file name to match.
+- **Symlinks and rewrites:** the proxy `allow`/`disallow` rewrites
+  require a regular `0600` (or mode-preserved, for `disallow`) file and
+  refuse a symlink at `profiles/<name>/proxy.allowlist` (edit the
+  referent by hand while no egresslock command is running, then
+  `ensure <profile>`; a plain `ensure` reloads, while
+  `ensure --replace-gateway` drops every proxied session on the profile
+  — see
+  [File locations](file-locations.md#how-proxy-disallow-writes-the-allowlist)).
+  A hard link is allowed and the rewrite leaves its other names
+  unchanged. The `--direct` writers replace a regular
+  `direct.allowlist` under a regular profile directory only; a symlink
+  is refused and the file it points to is never written. The `--direct`
+  writers never rewrite `profile.conf`; edit it by hand while no
+  egresslock command is running, then `ensure <profile>`.
 
-1. Compare the file the current `gateway` line names with
-   `~/.config/egresslock/<profile>-allowlist` (if it exists): read both
-   before changing either.
-2. Copy the entries you intend into
-   `~/.config/egresslock/<profile>-allowlist` (create it 0600). Leave
-   the named file where it is — never move or overwrite it. If it is
-   another profile's, outside the confdir, or still named by another
-   conf, moving it would break that other profile or the external
-   owner.
-3. If `<profile>-allowlist` already exists, merge the intended entries
-   into it instead of replacing it.
-4. Edit the `gateway` line to name `<profile>-allowlist`, then re-run
-   `egresslock list` and `egresslock ensure PROFILE`.
+### Legacy v0.15 flat layout (migration guard)
 
-There is no auto-rename and no silent fallback. Until it is migrated,
-every load of that conf fails closed (exit 2) — including `list` and
-`verify --ensured`, so one legacy conf breaks the account-wide
-aggregate, not only `ensure`/the timer. The different failure — a conf
-whose allowlist half is missing — is
+`v0.15` and earlier kept one flat `<profile>.conf` +
+`<profile>-allowlist` pair directly in `~/.config/egresslock/`. An
+unmigrated top-level `*.conf` entry is refused fail-closed (exit 2) by
+every profile-reading command, `egresslock-setup init`/`import`, and
+`teardown all`/`teardown --orphans` (an entry that is a regular file,
+live symlink, or broken symlink counts; a directory ending `.conf` is
+ignored). The refusal names the files and prints:
+
+    Error: unmigrated v0.15 profile config(s) in '<confdir>': <names...>
+      v0.16 stores profiles in '<confdir>/profiles/<name>/{profile.conf, proxy.allowlist, direct.allowlist}'.
+      Run the migration script: scripts/migrate-v015-to-v016.sh (see docs/setup/upgrade.md)
+      Nothing was changed (fail closed).
+
+The explicit single-profile escape hatch is `egresslock teardown
+PROFILE`: it loads no conf (object names derive from the token) and
+is not blocked by the legacy guard. For `teardown all` and `teardown
+--orphans` the guard runs before any listing and nothing is removed.
+`egresslock-setup doctor ACCOUNT` prints a `FAIL: legacy v0.15 layout
+detected (...) ...` row and does not inspect profiles.
+
+Migrate with `scripts/migrate-v015-to-v016.sh` as the account after
+installing the new build — the step-by-step and rollback are in
+[Migrating from v0.15 to v0.16](../setup/migrate-v015-to-v016.md).
+The script serializes on the account lock, validates and stages every
+profile, moves state records under
+`~/.local/state/egresslock/profiles/<name>/`, archives the old flat
+files under `~/.config/egresslock/.bak-v0.15/` (never deletes them),
+and validates the result. There is no auto-rename or silent fallback.
+
+The different failure — a profile directory whose `proxy.allowlist` or
+`profile.conf` is missing — is
 [torn conf pair](../troubleshooting/torn-conf-pair.md).
 
 ## Rules to keep straight
@@ -238,10 +305,10 @@ whose allowlist half is missing — is
 - **Gateway IP must be inside the subnet's usable range**: not the
   network address, not the bridge gateway (first usable = `.1`), not
   the anchor (last usable). `.2` is valid for a `/24`.
-- **Each profile needs its own allowlist file** — its `gateway`
-  directive must name exactly `<profile>-allowlist`, the sibling of the
-  conf. Another profile's file, an absolute path, or a path component
-  is refused at load.
+- **Each profile directory is self-contained** — `profile.conf`, required
+  `proxy.allowlist`, and optional `direct.allowlist`; there is no
+  sibling-filename directive to match. The engine reads only
+  `profiles/<name>/` for that profile.
 - **Run every command as the account** (`sudo -iu ACCOUNT`), never
   root.
 - **Commands that change a profile serialize.** `ensure`, the four
@@ -260,20 +327,19 @@ whose allowlist half is missing — is
 
 - `ensure <profile>` applies (or re-applies) one profile's policy; an
   already-converged profile is a no-op.
-- `ensure all [--yes]` ensures every profile named by a `<profile>.conf`
-  file in the default confdir, in conf-file order, and stops at the
-  first failure. There is no rollback: earlier profiles stay ensured
+- `ensure all [--yes]` ensures every profile directory under `profiles/`
+  in the default confdir, in name order, and stops at the first failure. There is no rollback: earlier profiles stay ensured
   and a retry converges the rest. When more than one profile resolves,
   it prints the list and requires `--yes` or a terminal `y`; a
   non-terminal run without `--yes` refuses with exit 1 and changes
   nothing. A single profile runs without a prompt.
   `--replace-gateway` applies to every profile.
 - `verify <profile>` checks one profile; `verify all` (no profile)
-  checks every profile named by a `<profile>.conf` file, continues
-  after each named failure, and ends with one tally. A never-ensured
+  checks every profile directory under `profiles/`, continues after
+  each named failure, and ends with one tally. A never-ensured
   profile is a named failure (the same lines as `verify <profile>`),
-  not a skip. `verify --ensured` (no profile) aggregates every `*.conf`
-  in the default confdir — a profile with a live anchor is verified, a
+  not a skip. `verify --ensured` (no profile) aggregates every profile directory
+  under `profiles/` in the default confdir — a profile with a live anchor is verified, a
   never-ensured one is skipped, and a post-reboot leftover (network up,
   policy gone) is a named failure.
 - `teardown <profile>` stops the anchor (and gateway), removes the
@@ -293,24 +359,27 @@ whose allowlist half is missing — is
   `teardown v6deny` exits 2: `v6deny` is reserved because it derives
   the shared `p_v6deny` chain (see
   [Reserved profile name](#reserved-profile-name)).
-- `teardown all [--yes]` tears down every profile named by a
-  `<profile>.conf` file in the confdir — not just `main`. It reads the
-  files' names only, prints one `teardown all: N profiles: …` line,
-  and when more than one profile resolves requires `--yes` or a
+- `teardown all [--yes]` tears down every profile directory under
+  `profiles/` — not just `main`. It reads the directory names only
+  (contents are never read), prints one `teardown all: N profile(s): …`
+  line, and when more than one profile resolves requires `--yes` or a
   terminal `y`; a non-terminal run without `--yes` refuses with exit 1
-  and removes nothing. Zero configs is exit 2 with a pointer at
-  `teardown --orphans`. While a legacy `all.conf` exists, `teardown
-  all` refuses (exit 2) — see
-  [Reserved profile name](#reserved-profile-name). A config directory
-  that exists but cannot be listed is a named exit-2 refusal with
-  nothing removed.
+  and removes nothing. A directory whose name is not a valid profile
+  name is named in a `note:` and skipped. Zero profile directories is
+  exit 2 with a pointer at `teardown --orphans`. A legacy top-level
+  `*.conf` triggers the fail-closed guard (exit 2). While a reserved
+  `profiles/all` directory exists, `teardown all` refuses (exit 2) —
+  see [Reserved profile name](#reserved-profile-name). A config
+  directory that exists but cannot be listed is a named exit-2 refusal
+  with nothing removed.
 - `teardown --orphans` is the config-aware recovery sweep: it
   name-scans this store for kit containers, networks, and
-  `p_<profile>` chains and removes those no remaining
-  `<profile>.conf` owns, then deletes `inet egresslock` only when no
-  config remains and no kit network, kit container, or chain is left.
-  Live-profile objects are kept silently; a legacy `all.conf` or an
-  unreadable config is kept and named, never swept. An object whose
+  `p_<profile>` chains and removes those no remaining profile directory
+  (`profiles/<name>/`) owns, then deletes `inet egresslock` only when no
+  profile directory remains and no kit network, kit container, or chain
+  is left. Live-profile objects are kept silently; a legacy top-level
+  `*.conf` triggers the fail-closed guard before any listing, and a
+  damaged/unreadable profile directory is kept and named, never swept. An object whose
   config ownership cannot be verified (a permission, metadata, or
   symlink-loop error) is kept and named, the shared table is kept,
   and the run exits 1. Every listing is bounded at 5s. When it cannot
@@ -331,62 +400,61 @@ whose allowlist half is missing — is
 named commands (`ensure`, `verify`, `network`, `rules`, `allow`,
 `disallow`, …), the config loader, and `egresslock-setup doctor --profile`
 exit 2 with a named `reserved` error before a conf is read or a file
-is written. `egresslock-setup import` refuses a source whose `profile`
-line names `all` with exit 1, before any destination write. `main` and
-every other `[a-z0-9][a-z0-9-]*` name are unchanged.
+is written. `egresslock-setup import` refuses a destination profile name `all`
+(from the `--from` directory basename or `--profile NAME`) with exit 2,
+before any destination write. `main` and every other valid
+1–63-character `[a-z0-9][a-z0-9-]*` name are unchanged.
 
 `v6deny` is reserved too: the name derives the shared IPv6-deny chain
 `p_v6deny` (`chain_of` replaces `-` with `_`), so a profile named
 `v6deny` would install into, verify against, or tear down the chain
 every profile shares. The same boundaries refuse it: `init`, the named
 commands, the config loader, and `egresslock-setup doctor --profile`
-exit 2; `egresslock-setup import` refuses the source with exit 1.
+exit 2; `egresslock-setup import` refuses the destination name with exit 2.
 `teardown v6deny` exits 2 as well: the token names the shared chain,
 not a profile.
 
-A profile named `all` written by an earlier release is not
-auto-healed: its `all.conf` fails to load (so `list`,
+A profile directory named `all` written by an earlier release is not
+auto-healed: the loader refuses the reserved name (so `list`,
 `verify --ensured`, `ensure all`, and `verify all` fail closed), and
-`teardown all` refuses while `all.conf` exists instead of guessing a
-target. To migrate:
+`teardown all` refuses while `profiles/all` exists instead of guessing
+a target. To migrate:
 
-1. Rename `~/.config/egresslock/all.conf` and its allowlist to a valid
-   name, and update the `profile` line inside the conf; rename
-   `all.pins` too if present. Update the `gateway` line's allowlist
-   basename to match.
+1. Rename `~/.config/egresslock/profiles/all` to a valid name and
+   update the profile's state directory too if present
+   (`~/.local/state/egresslock/profiles/all`). There is no name inside
+   `profile.conf` to edit.
 2. If the old profile was ever ensured, its runtime objects keep the
    reserved name: `egresslock-all` (network),
-   `egresslock-anchor-all`, and `egresslock-gateway-all`. With
-   `all.conf` renamed or removed, `egresslock teardown --orphans`
-   sweeps those now-unowned objects; while a workload still uses
-   `egresslock-all`, the sweep keeps the network and firewall table
-   too (remove the workload and re-run), and while `all.conf` still
-   exists it keeps and names them. You can also delete those Podman
-   objects by hand. The sweep prints `incomplete sweep` and exits 1
-   when it cannot list the runtime, so confirm nothing remains.
+   `egresslock-anchor-all`, and `egresslock-gateway-all`. With the
+   reserved profile directory renamed or removed,
+   `egresslock teardown --orphans` sweeps those now-unowned objects;
+   while a workload still uses `egresslock-all`, the sweep keeps the
+   network and firewall table too (remove the workload and re-run). You
+   can also delete those Podman objects by hand. The sweep prints
+   `incomplete sweep` and exits 1 when it cannot list the runtime, so
+   confirm nothing remains.
 3. `egresslock ensure NEW-NAME`.
 
-A profile named `v6deny` written or imported before `0.12.0` is not
-auto-healed either: its conf fails to load (so `list`,
-`verify --ensured`, `ensure all`, and `verify all` fail closed), the
-named commands refuse the token, and `teardown v6deny` refuses. To
-migrate:
+A profile directory named `v6deny` is not auto-healed either: the
+loader refuses the reserved name (so `list`, `verify --ensured`,
+`ensure all`, and `verify all` fail closed), the named commands refuse
+the token, and `teardown v6deny` refuses. To migrate:
 
-1. Rename `~/.config/egresslock/v6deny.conf` and `v6deny-allowlist` to
-   a valid name, update the `profile` line inside the conf and the
-   gateway line's allowlist basename, then `egresslock ensure NEW-NAME`.
-   (If the pair was never used, remove it instead.)
+1. Rename `~/.config/egresslock/profiles/v6deny` to a valid name (and
+   its state directory if present), then `egresslock ensure NEW-NAME`.
+   (If the profile was never used, remove it instead.)
 2. If it was ever ensured, its old runtime objects keep the reserved
    name: `egresslock-v6deny` (network), `egresslock-anchor-v6deny`, and
-   `egresslock-gateway-v6deny`. Once no `<profile>.conf` owns them,
-   `egresslock teardown --orphans` removes them; stop any workload
+   `egresslock-gateway-v6deny`. Once no valid profile directory owns
+   them, `egresslock teardown --orphans` removes them; stop any workload
    attached to `egresslock-v6deny` first (an in-use network is kept and
    named). The sweep never removes the shared `p_v6deny` chain.
 3. If it was the last profile, the sweep also deletes the shared table
-   once no config remains.
+   once no profile directory remains.
 
-With `all.conf` gone, `teardown all` selects every remaining
-`<profile>.conf` as above; `all` itself remains a reserved name.
+With `profiles/all` gone, `teardown all` selects every remaining
+profile directory as above; `all` itself remains a reserved name.
 
 ### Create a profile
 
@@ -403,9 +471,11 @@ examples use `egl-runner`; enter its shell with `sudo -iu egl-runner` —
 
 #### The steps
 
-1. **Write the starter pair** — `init` writes the profile's config
-   and an empty allowlist (denies application connections; DNS to the
-   bridge resolver is still allowed). It auto-picks a free /24 for
+1. **Write the starter profile directory** — `init` writes
+   `profiles/<name>/{profile.conf, proxy.allowlist, direct.allowlist}`
+   with an empty proxy and direct allowlist (denies application
+   connections; DNS to the bridge resolver is still allowed). It
+   auto-picks a free /24 for
    the profile's own bridge network; pass `--subnet` only to avoid a
    range the host already uses or to keep a stable per-profile range —
    it does not change what the profile can reach:
@@ -418,9 +488,10 @@ examples use `egl-runner`; enter its shell with `sudo -iu egl-runner` —
    ```
 
    If `init` exits non-zero, stop. Nothing was overwritten; the
-   existing conf/allowlist pair is preserved. Choose another name, or
-   archive the pair first ([Delete a profile](#delete-a-profile)).
-   Never delete or reset an existing policy to continue.
+   existing profile directory is preserved (`init` refuses an existing
+   `profiles/<name>`). Choose another name, or archive the directory
+   first ([Delete a profile](#delete-a-profile)). Never delete or reset
+   an existing policy to continue.
 
 2. **Build it** — `ensure` creates the network, starts the anchor and
    gateway, installs the policy, and verifies the result:
@@ -470,10 +541,10 @@ examples use `egl-runner`; enter its shell with `sudo -iu egl-runner` —
    `podman run` with `--env KEY=value`.
 
 4. **Grow it** — `egresslock list` shows the profile, and
-   `egresslock allow dev HOST[:PORT]` adds allowlist entries (see
+   `egresslock allow dev HOST[:PORT]` adds proxy allowlist entries (see
    [allow-a-domain](../quickstart/allow-a-domain.md)). On disk you
-   have one conf + allowlist pair per profile, and the profile is
-   targetable by name: `egresslock network dev` and
+   have one profile directory per profile (`profiles/<name>/`), and the
+   profile is targetable by name: `egresslock network dev` and
    `egresslock proxy-env dev` need no extra arguments.
 
 ### Delete a profile
@@ -494,12 +565,18 @@ runtime half; archiving the files is a filesystem step:
    shared `inet egresslock` table (`p_v6deny` included); a keep it reports
    names its cause (`kept egresslock-<name> (in use)`,
    `note: could not list …`, or `note: could not remove nft chain …`).
+   A clean teardown also removes the profile's pin record
+   (`~/.local/state/egresslock/profiles/<name>/pins`) and removes that
+   state directory when it is empty. A present
+   `revoke-pending` record is kept and named in a `note:` line — finish
+   that revocation (`egresslock ensure NAME`) before deleting the
+   profile's state.
 2. **Archive the files** (safer than rm — reversible):
    ```sh
    mkdir -p ~/.config/egresslock/.bak
-   mv ~/.config/egresslock/NAME.conf ~/.config/egresslock/NAME-allowlist ~/.config/egresslock/.bak/
-   mv ~/.config/egresslock/NAME.pins ~/.config/egresslock/.bak/ 2>/dev/null || true   # absent when the profile has no allow-host entries
-   mv ~/.config/egresslock/NAME.revoke-pending ~/.config/egresslock/.bak/ 2>/dev/null || true   # absent unless an interrupted disallow --direct left one
+   mv ~/.config/egresslock/profiles/NAME ~/.config/egresslock/.bak/
+   mv ~/.local/state/egresslock/profiles/NAME/revoke-pending ~/.config/egresslock/.bak/ 2>/dev/null || true   # absent unless an interrupted disallow --direct left one
+   rmdir ~/.local/state/egresslock/profiles/NAME 2>/dev/null || true
    ```
 3. **Confirm the firewall state is gone.** `teardown` already removed
    the profile's chain (and, as the last profile, the shared table).
@@ -527,29 +604,113 @@ runtime half; archiving the files is a filesystem step:
    is still there and the run's note carries the manual recipe. A
    failed container removal does not keep the table; a failed chain
    delete leaves that chain (its note carries the removal command).
-4. **Confirm nothing is left**: `list` on the remaining confs; no
+4. **Confirm nothing is left**: `list` on the remaining profiles; no
    `egresslock-<name>` in `podman network ls`; no `egresslock-anchor-<name>` /
    `egresslock-gateway-<name>` in `podman ps -a`.
 
+Recreating the same profile name while runtime state from the archived
+incarnation remains fails closed; see
+[Policy and runtime state ownership](#policy-and-runtime-state-ownership).
+
+### Policy and runtime state ownership
+
+The kit separates **authoritative policy** (what the operator wants)
+from **runtime state** (what the engine observed, installed, or still
+owes). They live in different trees and have different loss
+consequences; lifecycle operations preserve, refuse, or disclose them
+accordingly.
+
+| Category | Location | Loss consequence |
+|---|---|---|
+| **Authoritative policy** | `~/.config/egresslock/profiles/<name>/{profile.conf,proxy.allowlist,direct.allowlist}` | Operator intent; loss loses the desired policy. |
+| **Enforcement records** | `~/.local/state/egresslock/profiles/<name>/pins` | Evidence of previously resolved and applied direct addresses; loss weakens drift detection and `disallow --direct` conntrack-flush targeting. |
+| **Recovery obligations** | `~/.local/state/egresslock/profiles/<name>/revoke-pending` | Unfinished direct-revocation obligations from an interrupted `disallow --direct`; security-critical even though operators never edit it — loss means previously authorized connections could survive without `verify` flagging them. |
+| **Disposable diagnostics** | `~/.local/state/egresslock/gateway-build.log`, lock/staging artifacts | Troubleshooting history only; loss reduces diagnostic visibility without weakening enforcement. |
+
+**Lifecycle ownership matrix:**
+
+| Operation | Authoritative policy | Enforcement records (`pins`) | Recovery obligations (`revoke-pending`) | Disposable diagnostics |
+|---|---|---|---|---|
+| `init` / fresh `import` / fresh `--init-conf` | Creates the new policy files only after a fail-closed runtime-state check; never overwrites an existing profile directory. | Refuses exit 1 if any `pins` entry exists under `~/.local/state/egresslock/profiles/<name>/` and names the exact path. | Refuses exit 1 if any `revoke-pending` entry exists; names the exact path and requires confirming prior workloads/flows are gone before archiving/removing it. | Leaves state and diagnostics untouched (an empty `profiles/<name>/` state directory is allowed). An idempotent `egresslock-setup init ACCOUNT --init-conf` run with `profile.conf` and `proxy.allowlist` already present still exits 0 untouched even with existing `pins`. |
+| `ensure` | Reads the profile's policy files; never rewrites them. | Writes/refreshes the pin record for direct rules. | Drains a pending record (ends the recorded connections, then clears it) as part of the apply; `verify` reports unfinished revocation until then. | Uses transient locks; does not prune diagnostics. |
+| `verify` | Reads the policy files; read-only. | Reads the pin record; fails closed when it is missing, unreadable, or diverges from the live chain. | Reads the pending record and reports `unfinished revocation` (exit 1) until `ensure` drains it. | Read-only (shares the account lock and proceeds lock-free rather than blocking the timer). |
+| `import --force` | Replaces the three policy files in an existing profile directory via backup/rollback (allowlists first, `profile.conf` last). | Preserves `pins` byte-for-byte. | Preserves `revoke-pending` byte-for-byte; emits a `note:` naming a preserved non-empty or non-regular record and directing `egresslock ensure PROFILE` to apply the replaced policy and complete unfinished revocations. | Leaves state and diagnostics untouched. |
+| `teardown <profile>` | Does not delete policy files. | Removes stale `pins` after a clean teardown and removes the profile state directory when it is empty. | Keeps a present `revoke-pending` and names it in a `note:` line — finish it with `ensure` before removing the profile state. | Does not remove `gateway-build.log`; cleans transient runtime objects only. |
+| v0.15→v0.16 migration | Moves flat policy into `profiles/<name>/` after staging and validation; archives originals under `.bak-v0.15/` (never deletes). | Carries `*.pins` forward into `state/profiles/<name>/pins` via atomic synced copies recorded in the migration manifest. | Carries non-empty `*.revoke-pending` forward into `state/profiles/<name>/revoke-pending`; refuses conflicting or unresolvable pending records fail-closed. | Carries `gateway-build.log` forward into the state tree. |
+| `--rollback` | Restores manifest-listed v0.15 flat policy files; moves migrated v0.16 policy aside under `.rollback-v0.16-<stamp>/` (never deletes). A crash-resume `.rollback-in-progress` marker reuses the same preservation stamp and interrupted-forward mode on re-run. | Reconciles migrated state from the manifest; preserves unrelated v0.16 profiles and state. | Refuses when a newer or modified non-empty `revoke-pending` exists (unless `--allow-post-migration-changes`, which still preserves it aside), so unfinished revocations are never silently detached. Drift/revocation checks run under the account engine lock. | Preserves migrated v0.16 state aside; removes only stale temp files. |
+| `uninstall-kit.sh --purge-account-data` | Deletes `~/.config/egresslock` under the symlink-safe guard. | Deletes the state tree with `~/.local/state/egresslock`. | Before `rm -rf`, scans real non-symlink `profiles/*/revoke-pending` entries and warns on stderr for each present entry that is not an empty regular file (non-empty, symlink, directory, or zero-size non-regular entry such as a FIFO/Unix socket) that previously authorized connections may survive until torn down or rebooted. | Deletes the state tree including `gateway-build.log` and locks; a clean purge emits no revocation warning. |
+
+**Same-name profile recreation rule:** deleting or archiving
+`~/.config/egresslock/profiles/<name>/` leaves the runtime state tree
+under `~/.local/state/egresslock/profiles/<name>/` untouched. Creating
+a new profile with the same name — `egresslock init NAME`, a fresh
+`egresslock-setup import` (with or without `--force`), or a fresh
+`egresslock-setup init ACCOUNT --init-conf` when `profiles/main/` is
+being created — fails closed (exit 1) if `revoke-pending` or stale
+`pins` still exist for that name, or if the profile state path is a
+symlink, non-directory, or unreadable, naming the exact path(s) and
+changing nothing. Clean up leftover runtime objects and stale `pins`
+with `egresslock teardown NAME`; resolve or explicitly archive/clear
+any surviving `revoke-pending` only after confirming the previous
+incarnation's workloads/flows are gone. An idempotent re-run of
+`egresslock-setup init ACCOUNT --init-conf` with `profile.conf` and
+`proxy.allowlist` already present still returns exit 0 untouched.
+
 ## The allowlist file
 
-The `gateway` directive names the profile's allowlist file: exactly
-`<profile>-allowlist`, the conf's co-located sibling. One `host[:port]`
-per line, matched by
-Squid `dstdomain`; entries without a port form the 443 group, `host:port`
+Both allowlist files use the same unified same-line `key=value` grammar,
+one entry per line:
+
+    <target> [key=value ...] [# free-form human comment]
+
+- `#` outside double quotes starts a human comment to end of line; `#`
+  inside a quoted value (`why="see #123"`) is part of the value. Blank
+  lines are ignored.
+- Token 0 is the target; a bare target with zero attributes is valid.
+  Tokens are separated by ASCII space/tab.
+- Attributes are `key=value` with `key` in `[a-z][a-z0-9_-]*`.
+  Duplicate keys on one line and unknown keys fail closed. Values are
+  unquoted non-empty `[A-Za-z0-9._:/+-]+`, or double-quoted with only
+  `\"` and `\\` escapes (control bytes `< 0x20` and `0x7f` are refused
+  inside quotes). Invalid active text fails closed and names the line.
+- The closed metadata schema is:
+
+  | Key | Accepted value | Meaning |
+  |---|---|---|
+  | `added` | strict calendar date `YYYY-MM-DD` (real month/day/leap-year validation) | date the entry was added |
+  | `review_by` | strict calendar date `YYYY-MM-DD` (real month/day/leap-year validation) | advisory review date (metadata only; never auto-expires or affects enforcement) |
+  | `project` | `[a-z0-9][a-z0-9._-]*`, 1..=64 bytes | project tag |
+  | `why` | non-empty human string, 1..=256 bytes, trimmed non-empty | operator reason |
+
+  Metadata attributes (`added`, `review_by`, `project`, `why`) are
+  **accepted and validated today** but never affect enforcement and never
+  enter compiled policy: only the target does. CLI verbs for setting or
+  querying metadata are not shipped yet (planned). `until` is
+  intentionally not accepted in `v0.16` (fail-closed rejected as an
+  unknown attribute) until real expiration enforcement ships. Unknown or
+  malformed attributes fail closed.
+
+The `proxy.allowlist` target is `HOST` or `HOST:PORT`, matched by Squid
+`dstdomain`; entries without a port form the 443 group, `host:port`
 entries get their own port group. This file is the PROXY path: read it
 with `egresslock allowlist PROFILE`, which renders the configured
-entries one per line in file order (comments and blank lines are not
-shown; an explicit `:443` and the entered spelling are preserved). An
-empty file prints a header with `0 proxy entries`; an invalid entry
-fails the command closed and names the line. The direct path's
-configured `rule allow-host` entries are a separate view — see
-[Direct rules in detail](#direct-rules-in-detail).
+entries' target spelling one per line in file order (comments, blank
+lines, and same-line attributes are not shown; an explicit `:443` and
+the entered spelling are preserved). An empty file prints a header with
+`0 proxy entries`; an invalid entry fails the command closed and names
+the line. The direct lane's configured entries live in
+`direct.allowlist` under the same grammar with a `HOST:PORT` target —
+see [Direct rules in detail](#direct-rules-in-detail).
+
+`proxy.allowlist` is required; missing files fail `ensure` closed.
+`egresslock-setup import`/`init` also refuse a profile with an invalid
+allowlist entry before commit (rc 1, the engine error names the entry).
+`direct.allowlist` is optional on read; absent means zero direct rules.
 
 Entries are **hostnames only** — a literal IPv4 is rejected by
 `allow`/`disallow` and fails `ensure` closed (use `allow … --direct`
 for address pins). Missing or invalid allowlists fail `ensure` closed;
-`egresslock-setup import`/`init` also refuse a pair with an invalid
+`egresslock-setup import`/`init` also refuse a profile with an invalid
 entry before commit (rc 1, the engine error names the entry).
 
 Entries are **bare names** — a trailing dot (`name.`) is rejected by
@@ -610,19 +771,21 @@ compiles to a direct `ip daddr <ip> tcp dport <port> accept` rule
 enforced independently of the HTTP gateway.
 
 - **Inventory** — `egresslock allowlist PROFILE --direct` lists the
-  configured entries (one `host:port` per `rule allow-host` line, conf
-  order), without resolving names and without reading the pin record;
+  configured entries from `profiles/<name>/direct.allowlist` (one
+  canonical `host:port` per line, file order; absent file = zero direct
+  rules), without resolving names and without reading the pin record;
   `egresslock allowlist-direct PROFILE` is the shortcut. This is the
   configured-entry view, not a witness of what is installed. Both views
   share the header shape:
-  `profile '<name>' — <N> <lane> entries from the <source> (<resolution>)`;
-  a profile with no direct entries prints `0 direct entries` and no
-  rows. Inline comments are ignored for rule identity (the conf parser's
-  view): `rule allow-host host:22 # ssh` is one entry, and a fully
-  commented-out `# rule ...` line is not an entry. To see the
-  compiled accept rules, use `egresslock rules PROFILE` (it
-  re-resolves names fresh and fails closed if one no longer resolves);
-  the pin record remains the ensure-time witness.
+  `profile '<name>' — <N> <lane> entries from the <source> (<resolution>)`.
+  The direct header names its source as `direct.allowlist`; a profile
+  with no direct entries prints `0 direct entries` and no rows. Inline
+  comments and same-line metadata attributes are ignored for rule
+  identity (the v1 parser's view): `host:22 why="ssh" # ssh` is one
+  entry, and a fully commented-out line is not an entry. To see the
+  compiled accept rules, use `egresslock rules PROFILE` (it re-resolves
+  names fresh and fails closed if one no longer resolves); the pin
+  record remains the ensure-time witness.
 - **Hostname or IPv4 literal** — `allow … --direct` accepts a hostname
   or a literal IPv4 address (`host:port` always required; there is no
   default direct port). CIDR ranges are not accepted here (a
@@ -645,37 +808,44 @@ enforced independently of the HTTP gateway.
   another member reachable, because the live authorization is the union
   of the pins' accepts. Accepted risk
   [T13](threat-model.md#attacks-table). The replacements are the
-  literal pool (one `rule allow-host` line per observed member — never
-  drifts) or the gateway name path when the client can tunnel
+  literal pool (one `<ip>:<port>` line per observed member in
+  `direct.allowlist` — never drifts) or the gateway name path when the
+  client can tunnel
   ([Rotating names](rotating-names.md)).
 - **Tamper detection** — `ensure` records every installed pin address in
-  `<profile>.pins` beside the conf; `verify` compares the live chain's
-  pin addresses against that record and fails closed (named error, rc 1)
+  `~/.local/state/egresslock/profiles/<profile>/pins`; `verify` compares
+  the live chain's pin addresses against that record and fails closed
+  (named error, rc 1)
   on divergence — an in-place chain edit cannot adopt its own addresses
   as the expected values. A missing record fails closed with a re-ensure
   hint (upgrade path: run `ensure` once after upgrading).
 - **Revocation** — `disallow <profile> <host:port> --direct` is the
-  kill-switch: it removes the conf line, re-ensures (atomic ruleset
-  swap), then ends every revoked flow it can observe — first right after
+  kill-switch: it removes the `<host>:<port>` line from
+  `direct.allowlist`, re-ensures (atomic ruleset swap), then ends every
+  revoked flow it can observe — first right after
   the swap, then a confirmation pass after the policy is verified — and
   proves it — old
   DNS addresses, the peer-direction conntrack entry, and half-closed or
   still-starting flows — keeps connections another remaining rule still
   authorizes, and refuses with a named error instead of a bare `removed:`
-  when it cannot prove severance. An inline `#` comment does not hide
-  the rule: the whole configured line is removed (comment included, plus
-  every equivalent port spelling), and `allow --direct` reports such a
-  line as already present instead of adding a duplicate. One accepted
+  when it cannot prove severance. An inline `#` comment or same-line
+  metadata attribute does not hide the rule: the whole configured line
+  is removed (attributes and comment included, plus every equivalent
+  port spelling), and `allow --direct` reports such a line as already
+  present instead of adding a duplicate. The direct writers never
+  rewrite `profile.conf`. One accepted
   gap behind a green
   `removed:`: a packet accepted just before the swap but recorded
   in conntrack only after the check runs is invisible to the check — in
   that sub-second window one flow can still finish behind a green
   `removed:`.
   An interrupted `disallow <profile> <host:port> --direct` — a crash,
-  kill, or abrupt stop after the conf rule is removed and the ruleset
-  swapped but before the connections are proven ended — leaves a durable
-  pending-revocation record (`<profile>.revoke-pending`, beside the
-  conf). The flow may keep going until the next `egresslock ensure
+  kill, or abrupt stop after the `direct.allowlist` line is removed and
+  the ruleset swapped but before the connections are proven ended —
+  leaves a durable
+  pending-revocation record
+  (`~/.local/state/egresslock/profiles/<profile>/revoke-pending`). The
+  flow may keep going until the next `egresslock ensure
   PROFILE`, which finishes the revocation and clears the record; until
   then `verify <profile>` and the 15-minute timer fail with `verify:
   unfinished revocation …` (rc 1). A completed revocation, an ordinary
@@ -770,8 +940,7 @@ name through the gateway —
 - A direct rule coexists with the gateway (direct
   destinations use the separate nftables-enforced path).
 
-The same host:port may exist in both stores at once — the gateway
-allowlist and a `rule allow-host` line. `disallow` removes from one
-store only: without `--direct` it removes the allowlist entry; with
-`--direct` it removes the firewall rule. Removing one does not
-remove the other.
+The same host:port may exist in both stores at once — `proxy.allowlist`
+and `direct.allowlist`. `disallow` removes from one store only: without
+`--direct` it removes from `proxy.allowlist`; with `--direct` it removes
+from `direct.allowlist`. Removing one does not remove the other.

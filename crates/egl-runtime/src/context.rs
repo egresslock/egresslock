@@ -133,6 +133,40 @@ impl IgnoredHookTracker {
     }
 }
 
+/// The EGL-556 share-root candidate chain, in resolution order.
+///
+/// Pure on purpose (the EGL-487-D5 skew guard is decision logic, not
+/// filesystem state): the test-mode share override, the engine's own
+/// directory (checkout, tarball, prefix), and — only when the engine
+/// runs from the deb libdir — the deb share tree. Callers then check
+/// the candidate on disk (the docs base takes the first existing
+/// directory; EGL-795 D4 takes the first candidate carrying the
+/// regular file it names).
+#[must_use]
+pub fn share_candidates(
+    exe_dir: Option<&Path>,
+    kit_test_mode: bool,
+    share_override: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if kit_test_mode {
+        // The override only ever contributes a base in test mode;
+        // otherwise it is discarded with the EGL-491 warning.
+        if let Some(share) = share_override.filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(share));
+        }
+    }
+    if let Some(exe_dir) = exe_dir {
+        candidates.push(exe_dir.to_path_buf());
+        // The EGL-487-D5 skew guard: a prefix/checkout engine never
+        // reads another install's share tree.
+        if exe_dir == Path::new("/usr/lib/egresslock") {
+            candidates.push(PathBuf::from("/usr/share/egresslock"));
+        }
+    }
+    candidates
+}
+
 /// The EGL-556 docs-base candidate chain, in resolution order.
 ///
 /// Pure on purpose (the EGL-487-D5 skew guard is decision logic, not
@@ -145,23 +179,10 @@ fn docs_candidates(
     kit_test_mode: bool,
     share_override: Option<&OsStr>,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if kit_test_mode {
-        // The override only ever contributes a base in test mode;
-        // otherwise it is discarded with the EGL-491 warning.
-        if let Some(share) = share_override.filter(|value| !value.is_empty()) {
-            candidates.push(Path::new(share).join("docs"));
-        }
-    }
-    if let Some(exe_dir) = exe_dir {
-        candidates.push(exe_dir.join("docs"));
-        // The EGL-487-D5 skew guard: a prefix/checkout engine never
-        // reads another install's docs.
-        if exe_dir == Path::new("/usr/lib/egresslock") {
-            candidates.push(PathBuf::from("/usr/share/egresslock/docs"));
-        }
-    }
-    candidates
+    share_candidates(exe_dir, kit_test_mode, share_override)
+        .into_iter()
+        .map(|share| share.join("docs"))
+        .collect()
 }
 
 /// Resolve the installed docs base (EGL-556).

@@ -13,11 +13,11 @@ adapt the profile name if you run on a different one.
 ## What you end up with
 
 > ```
-> # ~/.config/egresslock/main-allowlist      (gateway: HTTPS)
+> # ~/.config/egresslock/profiles/main/proxy.allowlist   (gateway: HTTPS)
 > openrouter.ai:443
 > 
-> # ~/.config/egresslock/main.conf           (direct rule: SSH)
-> rule allow-host github.com:22
+> # ~/.config/egresslock/profiles/main/direct.allowlist  (direct rule: SSH)
+> github.com:22
 > 
 > # ~/work/agent/            persistent workspace, mounted at /workspace
 > # examples/recipes/agent-container-example/Containerfile   (ships with the kit and the .deb)

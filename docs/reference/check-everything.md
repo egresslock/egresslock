@@ -65,7 +65,7 @@ egresslock verify main
 egresslock rules main
 # What the proxy lane allows (configured entries; file comments are not shown)
 egresslock allowlist main
-# What the direct path is configured to allow (profile conf; read-only, no DNS)
+# What the direct path is configured to allow (direct.allowlist; read-only, no DNS)
 egresslock allowlist main --direct
 # Hosts the gateway blocked (feed for `allow`; last 14 days by default — --days 0 for the full log)
 egresslock denied main
@@ -96,7 +96,7 @@ sudo journalctl -u egresslock-verify@ACCOUNT.service --no-pager -n 10
 - `ensure` / `verify` exit 0 and print `profile 'main' policy and
   gateway verified`.
 - `list` shows your profiles; one anchor and one gateway per ensured
-  profile (every profile has a gateway — the directive is required).
+  profile (every profile has a gateway — configured by `[network]`).
 - The timer is `active (waiting)` with a recent `last run`; the service
   journal shows `verified (ensured)` lines. A `verify: ... FAILED` line
   means policy drift or a half-dead profile — heal with `ensure
@@ -124,8 +124,8 @@ Four single-cause failures sit outside the layer checks:
 
 - a full disk makes the atomic writes fail —
   [disk-full](../troubleshooting/disk-full.md);
-- a torn conf pair is the missing allowlist half —
-  [torn-conf-pair](../troubleshooting/torn-conf-pair.md);
+- a torn profile directory is missing `proxy.allowlist` or
+  `profile.conf` — [torn-conf-pair](../troubleshooting/torn-conf-pair.md);
 - a lock wait or timeout on a profile command —
   [concurrent-commands](../troubleshooting/concurrent-commands.md);
 - verify green but a request cut at 15m00 —

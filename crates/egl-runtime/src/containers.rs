@@ -859,7 +859,6 @@ mod tests {
             GatewayConfig {
                 ip: StrictIpv4::from_str("10.10.0.10").unwrap(),
                 port: Port::from_str("3128").unwrap(),
-                allowlist_filename: "main-allowlist".to_owned(),
             },
         )
     }

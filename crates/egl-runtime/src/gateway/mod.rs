@@ -75,7 +75,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use egl_model::allowlist::scan_allowlist_bytes;
+use egl_model::allowlist_v1::parse_proxy_allowlist;
 use egl_model::compiler::{
     compile_squid_bundle, verify_group_basename_and_bytes, CompileError, SquidBundle,
 };
@@ -2466,14 +2466,19 @@ fn compile_bundle(
     request: &GatewayApplyRequest<'_>,
     cfgdir: &str,
 ) -> Result<SquidBundle, Option<String>> {
-    let scanned = scan_allowlist_bytes(request.allowlist_bytes).map_err(|e| {
-        Some(e.render_for_ensure(&request.profile.name, request.allowlist_src_display))
-    })?;
+    let parsed = parse_proxy_allowlist(
+        request.allowlist_bytes,
+        &request.profile.name,
+        request.allowlist_src_display,
+    )
+    .map_err(|e| Some(e.render()))?;
+    let folded: Vec<egl_model::policy::AllowEntry> =
+        parsed.into_iter().map(|entry| entry.entry).collect();
     compile_squid_bundle(
         request.profile,
         request.allowlist_src_display,
         cfgdir,
-        &scanned.folded_entries,
+        &folded,
         request.gw_dns,
     )
     .map_err(|e: CompileError| Some(e.to_string()))

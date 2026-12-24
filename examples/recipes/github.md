@@ -165,8 +165,8 @@ fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and
 before typing `yes`. Then either `Permission denied (publickey).` (no keys) or
 `Hi <you>! You've successfully authenticated…` — both prove the path.
 
-Caveats: an idle tunnel can be cut at the profile's `read-timeout` (default
-900 s) — [long request dies at exactly
+Caveats: an idle tunnel can be cut at the profile's `[gateway] read_timeout`
+(default 900 s) — [long request dies at exactly
 15m](../../docs/troubleshooting/long-request-15m.md); the name-at-connect-time
 identity of a tunneled non-HTTP connection is a known, accepted tradeoff —
 see the [threat model](../../docs/reference/threat-model.md).

@@ -116,9 +116,17 @@ fi
 arc14_pass=0; arc14_fail=0
 egl140_pass=0; egl140_fail=0
 
-mkdir -p "$TESTROOT/validconf"
-printf 'profile v 10.50.9.0/24\n    gateway 10.50.9.2 3128 v-allowlist\n' > "$TESTROOT/validconf/v.conf"
-: > "$TESTROOT/validconf/v-allowlist"
+mkdir -p "$TESTROOT/validconf/profiles/v"
+cat > "$TESTROOT/validconf/profiles/v/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.9.0/24
+gateway_ip = 10.50.9.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$TESTROOT/validconf/profiles/v/proxy.allowlist"
+: > "$TESTROOT/validconf/profiles/v/direct.allowlist"
 
 # EGL-702: the Rust engine reads `geteuid(2)` directly, so the old
 # `id` PATH shim can no longer simulate root (the frozen Bash called
@@ -140,15 +148,16 @@ as_root() { unshare -r "$@"; }
 root_venue_skip() { skip "userns-root-venue" "$1 — unshare -r is unavailable here (Rust preflight::require_nonroot reads the kernel euid)"; }
 
 # Every config-validation failure must exit 2 with a useful message.
-bad_config() { # bad_config <name> <content> <expected-message-substring>
-    local dir="$TESTROOT/badconf"
-    mkdir -p "$dir"
-    printf '%s\n' "$2" > "$dir/$1.conf"
-    local out rc=0 chome cfname
-    chome="$(conf_home_ro "$dir/$1.conf")"
-    cfname="$(basename "$(ls "$chome/.config/egresslock/"*.conf | head -1)")"
+bad_config() { # bad_config <name> <v1 profile.conf content> <expected-message-substring>
+    local dir="$TESTROOT/badconf-$1"
+    rm -rf "$dir"; mkdir -p "$dir/profiles/a"
+    printf '%s\n' "$2" > "$dir/profiles/a/profile.conf"
+    : > "$dir/profiles/a/proxy.allowlist"
+    : > "$dir/profiles/a/direct.allowlist"
+    local out rc=0 chome
+    chome="$(conf_home_ro "$dir/profiles/a/profile.conf")"
     out="$(ARCMOCK_PASSWD_HOME="$chome" egresslock list 2>&1)" || rc=$?
-    if [[ "$rc" == 2 && "$out" == *"$cfname:"* && "$out" == *"$3"* ]]; then
+    if [[ "$rc" == 2 && "$out" == *"profile.conf:"* && "$out" == *"$3"* ]]; then
         _sect_bump pass; echo "PASS: bad config rejected: $1"
     else
         _sect_bump fail; echo "FAIL: bad config '$1' (rc=$rc, msg: $out)"
@@ -270,23 +279,35 @@ assert_emitted_source_clean() { # <file> <label>
 
 seed_npdir() { # seed_npdir — config-only profile fixture (extra/arc20/arc26/arc30/arc49)
     NPDIR="$TESTROOT/newprof"
-    mkdir -p "$NPDIR"
-    : > "$NPDIR/ci-allowlist"
-    cat > "$NPDIR/ci.conf" <<'EOF'
-profile ci 10.94.7.0/24
-    rule allow-host git.example.test:443
-    gateway 10.94.7.2 3128 ci-allowlist
+    rm -rf "$NPDIR"; mkdir -p "$NPDIR/profiles/ci"
+    : > "$NPDIR/profiles/ci/proxy.allowlist"
+    cat > "$NPDIR/profiles/ci/direct.allowlist" <<'EOF'
+git.example.test:443
 EOF
-    npc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock "$@"; }
+    cat > "$NPDIR/profiles/ci/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.94.7.0/24
+gateway_ip = 10.94.7.2
+gateway_port = 3128
+[policy]
+EOF
+    npc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock "$@"; }
 }
 
-seed_nogw_plain() { # seed_nogw_plain — gateway-less conf shared by arc43/arc44
+seed_nogw_plain() { # seed_nogw_plain — malformed v1 profile (missing gateway_ip), shared by arc43/arc44
     AD8="${AD8:-$TESTROOT/h43}"
-    mkdir -p "$AD8/nogw"
-    cat > "$AD8/nogw/plain.conf" <<'EOF'
-profile plain 10.199.51.0/24
-    rule allow-host plain.example.test:443
+    rm -rf "$AD8/nogw"; mkdir -p "$AD8/nogw/profiles/plain"
+    cat > "$AD8/nogw/profiles/plain/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.51.0/24
+gateway_port = 3128
 EOF
+    cat > "$AD8/nogw/profiles/plain/direct.allowlist" <<'EOF'
+plain.example.test:443
+EOF
+    : > "$AD8/nogw/profiles/plain/proxy.allowlist"
 }
 
 seed_s223() { # seed_s223 — EGL-223 fixture shared with egl203r (lazy: runs an ensure)
@@ -296,21 +317,30 @@ seed_s223() { # seed_s223 — EGL-223 fixture shared with egl203r (lazy: runs an
     # EGL-532-D6: the marker also keys on both fixture files, so a deleted
     # conf/allowlist re-seeds instead of leaving a half-fixture behind.
     if [[ "${_seed_s223_done:-0}" == 1 && -f "$STATE/nft/egresslock.p_s223" \
-          && -f "$S223/s223.conf" && -f "$S223/s223-allowlist" ]]; then
+          && -f "$S223/profiles/s223/profile.conf" && -f "$S223/profiles/s223/proxy.allowlist" ]]; then
         return 0
     fi
-    S223="$TESTROOT/s223"; rm -rf "$S223"; mkdir -p "$S223"
+    S223="$TESTROOT/s223"; rm -rf "$S223"; mkdir -p "$S223/profiles/s223" "$S223/nogw/profiles/s223ng"
     : > "$STATE/images/localhost_egresslock-gateway_latest"
-    cat > "$S223/s223.conf" <<'EOF'
-profile s223 10.199.97.0/24
-    gateway 10.199.97.2 3128 s223-allowlist
+    cat > "$S223/profiles/s223/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.97.0/24
+gateway_ip = 10.199.97.2
+gateway_port = 3128
+[policy]
 EOF
-    printf 'git.example.test\n' > "$S223/s223-allowlist"
-    mkdir -p "$S223/nogw"
-    cat > "$S223/nogw/s223ng.conf" <<'EOF'
-profile s223ng 10.199.97.16/28
+    printf 'git.example.test\n' > "$S223/profiles/s223/proxy.allowlist"
+    : > "$S223/profiles/s223/direct.allowlist"
+    cat > "$S223/nogw/profiles/s223ng/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.97.16/28
+gateway_port = 3128
 EOF
-    run223() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/s223.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+    : > "$S223/nogw/profiles/s223ng/proxy.allowlist"
+    : > "$S223/nogw/profiles/s223ng/direct.allowlist"
+    run223() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S223")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
     # EGL-451-F4: only a successful ensure marks the seed done. A failed
     # seed fails the owning window explicitly (both callers seed after
     # section_begin); a marker-only F1a check must never turn that into a
@@ -362,18 +392,25 @@ EOF
 }
 
 seed_deep_workstation() { # seed_deep_workstation — workstation conf reused by egl55 (ARC-74)
-    mkdir -p "$TESTROOT/deep"
-    cat > "$TESTROOT/deep/workstation.conf" <<'EOF'
-profile workstation 10.50.0.0/24
-    rule allow-host git.example.test:443
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:11434
-    gateway 10.50.0.2 3128 workstation-allowlist
+    rm -rf "$TESTROOT/deep/profiles/workstation"
+    mkdir -p "$TESTROOT/deep/profiles/workstation"
+    cat > "$TESTROOT/deep/profiles/workstation/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.0.0/24
+gateway_ip = 10.50.0.2
+gateway_port = 3128
+[policy]
 EOF
-    : > "$TESTROOT/deep/workstation-allowlist"
+    : > "$TESTROOT/deep/profiles/workstation/proxy.allowlist"
+    cat > "$TESTROOT/deep/profiles/workstation/direct.allowlist" <<'EOF'
+git.example.test:443
+git.example.test:2222
+cache.example.test:11434
+EOF
     # ARC-74 exports this home for its own section; egl55 is the only
     # consumer, and a shard that omits ARC-74 must reproduce the export.
-    export ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/deep/workstation.conf")"
+    export ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/deep")"
 }
 
 mk_a60_runtime() { # mk_a60_runtime — ARC-60 runtime fixture reused by arc66
@@ -390,6 +427,20 @@ mk_a60_runtime() { # mk_a60_runtime — ARC-60 runtime fixture reused by arc66
     : > "$STATE/running/user-container"; echo "podman-default" > "$STATE/containers/user-container.net"
 }
 
+# EGL-793: per-profile engine state for the `$EH` fixture lives under
+# the synthetic account home's `.local/state/egresslock/profiles`, not
+# in the confdir. Return it only when the active ARCMOCK_PASSWD_HOME
+# actually resolves to `$EH` (the egl362 snapshot self-tests reuse
+# snap139 with an isolated `$EH` and no engine state).
+eh_state_profiles_dir() {
+    [[ -n "${ARCMOCK_PASSWD_HOME:-}" && -d "${ARCMOCK_PASSWD_HOME}/.config/egresslock" && -d "$EH" ]] || return 1
+    local target eh_target
+    target="$(readlink -f -- "${ARCMOCK_PASSWD_HOME}/.config/egresslock" 2>/dev/null)" || return 1
+    eh_target="$(readlink -f -- "$EH" 2>/dev/null)" || return 1
+    [[ "$target" == "$eh_target" ]] || return 1
+    printf '%s\n' "$ARCMOCK_PASSWD_HOME/.local/state/egresslock/profiles"
+}
+
 # EGL-362 P1: snapshot/restore the asserted-green fixture tree. Hoisted
 # (EGL-451) so egl362 can run without egl139; every failure is named via
 # the current window's counter. The append-only cumulative logs
@@ -397,6 +448,7 @@ mk_a60_runtime() { # mk_a60_runtime — ARC-60 runtime fixture reused by arc66
 snap139() { # snap139 <name> — freeze the asserted-green fixture tree
     local name="$1"
     local dest="$SNAP139/$name"
+    local state_dir=""
     if ! rm -rf "$dest"; then
         assert fail "snap139 $name: cannot clear $dest"; return 1
     fi
@@ -412,13 +464,22 @@ snap139() { # snap139 <name> — freeze the asserted-green fixture tree
     if ! rm -f "$dest/state/callorder.log" "$dest/state/opslog"; then
         assert fail "snap139 $name: cannot exclude the cumulative logs"; return 1
     fi
+    if state_dir="$(eh_state_profiles_dir)"; then
+        if [[ -d "$state_dir" ]]; then
+            if ! mkdir -p "$dest/eh-state" || ! cp -a "$state_dir/." "$dest/eh-state/"; then
+                assert fail "snap139 $name: cannot copy $state_dir"; return 1
+            fi
+        fi
+    fi
     return 0
 }
 restore139() { # restore139 <name> — restore $EH+$STATE; keep cumulative logs
     local name="$1"
     local dest="$SNAP139/$name"
     local saved="$SNAP139/.saved.$$"
+    local state_dir=""
     local had_callorder=0 had_opslog=0 rc=0
+    state_dir="$(eh_state_profiles_dir)" || state_dir=""
     if [[ ! -d "$dest/eh" || ! -d "$dest/state" ]]; then
         assert fail "restore139 $name: snapshot $dest is missing"
         return 1
@@ -456,6 +517,17 @@ restore139() { # restore139 <name> — restore $EH+$STATE; keep cumulative logs
     fi
     if (( rc == 0 )) && ! cp -a "$dest/state/." "$STATE/"; then
         assert fail "restore139 $name: cannot restore $STATE"; rc=1
+    fi
+    if [[ -n "$state_dir" ]]; then
+        if (( rc == 0 )) && ! rm -rf "$state_dir"; then
+            assert fail "restore139 $name: cannot clear $state_dir"; rc=1
+        fi
+        if (( rc == 0 )) && [[ -d "$dest/eh-state" ]]; then
+            if ! mkdir -p "$(dirname "$state_dir")" \
+               || ! cp -a "$dest/eh-state/." "$state_dir/"; then
+                assert fail "restore139 $name: cannot restore $state_dir"; rc=1
+            fi
+        fi
     fi
     # Re-apply the logs even after a tree failure: losing evidence is a
     # second, independent defect.
@@ -523,18 +595,18 @@ section_begin extra "engine config validation"
 
 check_row "fixed confdir list works" 0 \
     '^v[[:space:]]+egresslock-v[[:space:]]+10\.50\.9\.0/24[[:space:]]*$' \
-    env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" egresslock list
+    env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock list
 
 # EGL-325 / EGL-385: --config is rejected; EGRESSLOCK_CONF is retired and
 # only warns, never used.
-sel_out="$(egresslock --config "$TESTROOT/validconf/v.conf" list 2>&1)"; sel_rc=$?
+sel_out="$(egresslock --config "$TESTROOT/validconf/profiles/v/profile.conf" list 2>&1)"; sel_rc=$?
 if [[ "$sel_rc" == 2 && "$sel_out" == *"--config has been removed"* \
-      && "$sel_out" == *"ACCOUNT_HOME/.config/egresslock/PROFILE.conf"* ]]; then
+      && "$sel_out" == *"ACCOUNT_HOME/.config/egresslock/profiles/PROFILE/profile.conf"* ]]; then
     _sect_bump pass; echo "PASS: --config is rejected (removed selector)"
 else
     _sect_bump fail; echo "FAIL: --config rejection (rc=$sel_rc, out: $sel_out)"
 fi
-sel_out="$(egresslock --config="$TESTROOT/validconf/v.conf" list 2>&1)"; sel_rc=$?
+sel_out="$(egresslock --config="$TESTROOT/validconf/profiles/v/profile.conf" list 2>&1)"; sel_rc=$?
 if [[ "$sel_rc" == 2 && "$sel_out" == *"--config has been removed"* ]]; then
     _sect_bump pass; echo "PASS: --config=<file> is rejected (removed selector)"
 else
@@ -544,13 +616,13 @@ fi
 # command/profile. Every position is a usage error, never a silent
 # ignored argument.
 for _sel_argv in \
-    "list --config $TESTROOT/validconf/v.conf" \
-    "list --config=$TESTROOT/validconf/v.conf" \
-    "verify v --config $TESTROOT/validconf/v.conf" \
-    "teardown all --config $TESTROOT/validconf/v.conf"
+    "list --config $TESTROOT/validconf/profiles/v/profile.conf" \
+    "list --config=$TESTROOT/validconf/profiles/v/profile.conf" \
+    "verify v --config $TESTROOT/validconf/profiles/v/profile.conf" \
+    "teardown all --config $TESTROOT/validconf/profiles/v/profile.conf"
 do
     # shellcheck disable=SC2086  # deliberate word split of the argv case
-    sel_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock $_sel_argv 2>&1)"; sel_rc=$?
+    sel_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock $_sel_argv 2>&1)"; sel_rc=$?
     if [[ "$sel_rc" == 2 && "$sel_out" == *"--config has been removed"* ]]; then
         _sect_bump pass; echo "PASS: trailing removed selector rejected ($_sel_argv)"
     else
@@ -559,7 +631,7 @@ do
 done
 # EGL-325 n4: a traversal-shaped profile token is rejected before the
 # confdir join, so it cannot disclose a readable conf outside the confdir.
-sel_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock network ../elsewhere/secret 2>&1)"; sel_rc=$?
+sel_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock network ../elsewhere/secret 2>&1)"; sel_rc=$?
 if [[ "$sel_rc" == 2 && "$sel_out" == *"invalid profile name '../elsewhere/secret'"* \
       && "$sel_out" != *"using config"* ]]; then
     _sect_bump pass; echo "PASS: traversal profile token refused before resolution"
@@ -569,8 +641,8 @@ fi
 # EGL-385: a set EGRESSLOCK_CONF is retired, not a usage error — it warns
 # on stderr, is never read, and the command continues with the same
 # outcome as the unset control (rc, stdout, resolution line).
-sel_home="$(conf_home_ro "$TESTROOT/validconf/v.conf")"
-sel_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/v.conf" ARCMOCK_PASSWD_HOME="$sel_home" egresslock list 2>$TESTROOT/agent385a.err)"; sel_rc=$?
+sel_home="$(conf_home_ro "$TESTROOT/validconf/profiles/v/profile.conf")"
+sel_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/profiles/v/profile.conf" ARCMOCK_PASSWD_HOME="$sel_home" egresslock list 2>$TESTROOT/agent385a.err)"; sel_rc=$?
 ctl_out="$(env ARCMOCK_PASSWD_HOME="$sel_home" egresslock list 2>$TESTROOT/agent385a-ctl.err)"; ctl_rc=$?
 if [[ "$sel_rc" == "$ctl_rc" && "$sel_out" == "$ctl_out" \
       && "$sel_out" == *"egresslock-v"* \
@@ -584,7 +656,7 @@ fi
 # rc 0 and the warning on stderr (the no-env --version leg in arc20 stays
 # silent).
 ctl_out="$(egresslock --version 2>$TESTROOT/agent385v-ctl.err)"; ctl_rc=$?
-sel_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/v.conf" egresslock --version 2>$TESTROOT/agent385v.err)"; sel_rc=$?
+sel_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/profiles/v/profile.conf" egresslock --version 2>$TESTROOT/agent385v.err)"; sel_rc=$?
 if [[ "$sel_rc" == "$ctl_rc" && "$sel_out" == "$ctl_out" \
       && "$(cat $TESTROOT/agent385v.err)" == *"Warning: EGRESSLOCK_CONF is retired and is no longer read."* \
       && "$(cat $TESTROOT/agent385v-ctl.err)" != *"Warning: EGRESSLOCK_CONF"* ]]; then
@@ -594,7 +666,7 @@ else
 fi
 # EGL-385: --config keeps precedence — its argv scan runs first, so the
 # env warning is not printed on that path.
-sel_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/v.conf" egresslock --config "$TESTROOT/validconf/v.conf" list 2>&1)"; sel_rc=$?
+sel_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/profiles/v/profile.conf" egresslock --config "$TESTROOT/validconf/profiles/v/profile.conf" list 2>&1)"; sel_rc=$?
 if [[ "$sel_rc" == 2 && "$sel_out" == *"--config has been removed"* \
       && "$sel_out" != *"Warning: EGRESSLOCK_CONF"* ]]; then
     _sect_bump pass; echo "PASS: --config wins when both removed selectors are present"
@@ -680,149 +752,211 @@ else
 fi
 
 # Every config-validation failure must exit 2 with a useful message
-# (bad_config is seeded in the preamble; EGL-451).
-
-# EGL-323: one profile block per conf file — all four former multi-block
-# shapes now fail at the second `profile` line (exit 2), citing the
-# already-defined profile and its opening line.
-bad_config dup-name \
-    $'profile a 10.50.0.0/24\nprofile a 10.50.1.0/24' \
-    "one profile per conf file: 'a' is already defined at line 1"
-bad_config subnet-overlap \
-    $'profile a 10.50.0.0/24\nprofile b 10.50.0.0/24' \
-    "one profile per conf file: 'a' is already defined at line 1"
-bad_config subnet-overlap-nested \
-    $'profile a 10.50.0.0/16\nprofile b 10.50.1.0/24' \
-    "one profile per conf file: 'a' is already defined at line 1"
-bad_config subnet-overlap-nested-rev \
-    $'profile a 10.50.0.0/24\nprofile b 10.50.0.0/16' \
-    "one profile per conf file: 'a' is already defined at line 1"
-
-# EGL-323: aggregate leg — a two-block file anywhere in the confdir
-# aborts the sweep fail-closed (no partial list rows).
-A323="$TESTROOT/one-profile"
-rm -rf "$A323"; mkdir -p "$A323/.config/egresslock"
-printf 'profile ok 10.51.0.0/24\n    gateway 10.51.0.2 3128 ok-allowlist\n' > "$A323/.config/egresslock/ok.conf"
-: > "$A323/.config/egresslock/ok-allowlist"
-printf 'profile main 10.51.1.0/24\nprofile dev 10.51.2.0/24\n' \
-    > "$A323/.config/egresslock/main.conf"
-agg323_out="$(env HOME="$A323" ARCMOCK_PASSWD_HOME="$A323" egresslock list 2>$TESTROOT/e323agg.err)"; agg323_rc=$?
-if [[ "$agg323_rc" == 2 && -z "$agg323_out" \
-      && "$(cat $TESTROOT/e323agg.err)" == *"using configs in"*"$A323/.config/egresslock"* \
-      && "$(cat $TESTROOT/e323agg.err)" == *"one profile per conf file: 'main' is already defined at line 1"* ]]; then
-    _sect_bump pass; echo "PASS: aggregate list fails closed on a two-block conf"
-else
-    _sect_bump fail; echo "FAIL: aggregate list two-block (rc=$agg323_rc, out: $agg323_out, err: $(cat $TESTROOT/e323agg.err))"
-fi
-# EGL-323: named-probe leg — `ensure <p>` fails closed on the same file,
-# resolution line first, exit 2 before any policy action.
-np323_out="$(env HOME="$A323" ARCMOCK_PASSWD_HOME="$A323" egresslock ensure main 2>&1)"; np323_rc=$?
-if [[ "$np323_rc" == 2 \
-      && "$np323_out" == *"using config"*"$A323/.config/egresslock/main.conf"* \
-      && "$np323_out" == *"one profile per conf file: 'main' is already defined at line 1"* \
-      && "$np323_out" == *"offending line: profile dev 10.51.2.0/24"* ]]; then
-    _sect_bump pass; echo "PASS: named-probe ensure fails closed on a two-block conf"
-else
-    _sect_bump fail; echo "FAIL: named-probe ensure two-block (rc=$np323_rc, out: $np323_out)"
-fi
+# (bad_config is seeded in the preamble; EGL-451). v1 INI surface
+# (EGL-795 D1): schema = 1, [network], optional [gateway]/[policy].
+bad_config missing-schema \
+    '# nothing here' "missing required schema declaration"
+bad_config wrong-schema \
+    $'schema = 2\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "unsupported profile.conf schema '2'"
+bad_config duplicate-schema \
+    $'schema = 1\nschema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "duplicate 'schema' declaration"
+bad_config legacy-profile-line \
+    'profile a 10.50.0.0/24' \
+    "invalid profile.conf line 'profile a 10.50.0.0/24' (expected 'key = value')"
+bad_config unknown-section \
+    $'schema = 1\n[bogus]\n' \
+    "unknown or invalid section header '[bogus]'"
+bad_config duplicate-section \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128\n[network]' \
+    "duplicate section header '[network]'"
+bad_config unknown-key-network \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128\nfrobnicate = yes' \
+    "unknown key 'frobnicate' in section [network]"
+bad_config unknown-key-gateway \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128\n[gateway]\nfrobnicate = yes' \
+    "unknown key 'frobnicate' in section [gateway]"
+bad_config unknown-key-policy \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128\n[policy]\nuses = x' \
+    "unknown key 'uses' in section [policy]"
+bad_config missing-network \
+    'schema = 1' "missing required [network] section"
+bad_config missing-subnet \
+    $'schema = 1\n[network]\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "missing required key 'subnet' in section [network]"
+bad_config missing-gateway-ip \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_port = 3128' \
+    "missing required key 'gateway_ip' in section [network]"
+bad_config missing-gateway-port \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2' \
+    "missing required key 'gateway_port' in section [network]"
+bad_config no-equals \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port 3128' \
+    "expected 'key = value'"
+bad_config empty-value \
+    $'schema = 1\n[network]\nsubnet = \ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "empty value for key 'subnet'"
+bad_config duplicate-subnet \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\nsubnet = 10.50.1.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "duplicate key 'subnet' in section [network]"
+bad_config key-before-section \
+    $'schema = 1\nsubnet = 10.50.0.0/24' \
+    "key 'subnet' is not allowed before a section"
 bad_config subnet-octet \
-    'profile a 256.50.0.0/24' "expected IPv4 CIDR"
+    $'schema = 1\n[network]\nsubnet = 256.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "invalid subnet '256.50.0.0/24'"
 bad_config subnet-prefixlen-30 \
-    'profile a 10.50.0.0/30' "prefix length must be between 8 and 29"
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/30\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "prefix length must be between 8 and 29"
 bad_config subnet-prefixlen-7 \
-    'profile a 10.0.0.0/7' "prefix length must be between 8 and 29"
+    $'schema = 1\n[network]\nsubnet = 10.0.0.0/7\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "prefix length must be between 8 and 29"
 bad_config subnet-prefixlen-32 \
-    'profile a 10.50.0.5/32' "prefix length must be between 8 and 29"
+    $'schema = 1\n[network]\nsubnet = 10.50.0.5/32\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "prefix length must be between 8 and 29"
 bad_config subnet-host-bits \
-    'profile a 10.50.0.1/24' "canonical network address"
+    $'schema = 1\n[network]\nsubnet = 10.50.0.1/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "canonical network address"
 bad_config subnet-ipv6 \
-    'profile a fd00::/24' "invalid subnet"
+    $'schema = 1\n[network]\nsubnet = fd00::/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "invalid subnet 'fd00::/24'"
 # R-011-1 finding 3: leading-zero octets (octal arithmetic hazard).
 bad_config subnet-leading-zero \
-    'profile a 10.010.0.0/24' "expected IPv4 CIDR"
+    $'schema = 1\n[network]\nsubnet = 10.010.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
+    "invalid subnet '10.010.0.0/24'"
 bad_config subnet-leading-zero-gw \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.010 3128 a' \
-    "invalid gateway IP '10.50.0.010'"
-bad_config creds-leftover \
-    $'profile a 10.50.0.0/24\n    creds no' \
-    "the 'creds' directive was removed"
-bad_config creds-leftover-outside \
-    'creds yes' "the 'creds' directive was removed"
-# missing creds must now be ACCEPTED (ARC-11-D4) — assert directly:
-mkdir -p "$TESTROOT/badconf"
-printf 'profile a 10.50.0.0/24\n    gateway 10.50.0.2 3128 a-allowlist\n' > "$TESTROOT/badconf/a.conf"
-: > "$TESTROOT/badconf/a-allowlist"
-check_row "missing creds directive is now OK" 0 \
-    '^a[[:space:]]+egresslock-a[[:space:]]+10\.50\.0\.0/24[[:space:]]*$' \
-    env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/badconf/a.conf")" egresslock list
-bad_config gw-only-no-gw \
-    $'profile a 10.50.0.0/24\n    rule gateway-only' \
-    "no 'gateway' directive"
-bad_config leftover-public-only \
-    $'profile a 10.50.0.0/24\n    rule public-only' \
-    "unknown rule kind 'public-only'"
-bad_config bad-host \
-    $'profile a 10.50.0.0/24\n    rule allow-host bad~host:443' \
-    "invalid host name"
-bad_config bad-port \
-    $'profile a 10.50.0.0/24\n    rule allow-host git.example.test:70000' \
-    "invalid port '70000'"
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.010\ngateway_port = 3128' \
+    "invalid gateway_ip '10.50.0.010'"
+bad_config gateway-port-leading-zero \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 03128' \
+    "invalid gateway_port '03128'"
+bad_config read-timeout-zero \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.2\ngateway_port = 3128\n[gateway]\nread_timeout = 0' \
+    "invalid read_timeout '0'"
 bad_config gw-outside-subnet \
-    $'profile a 10.50.0.0/24\n    gateway 10.60.0.2 3128 a' \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.60.0.2\ngateway_port = 3128' \
     "outside the usable range"
 bad_config gw-is-bridge-gateway \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.1 3128 a' \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.1\ngateway_port = 3128' \
     "outside the usable range"
 bad_config gw-is-anchor \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.254 3128 a' \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.254\ngateway_port = 3128' \
     "outside the usable range"
 bad_config gw-is-network \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.0 3128 a' \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = 10.50.0.0\ngateway_port = 3128' \
     "outside the usable range"
 bad_config gw-bad-ip \
-    $'profile a 10.50.0.0/24\n    gateway not-an-ip 3128 a' \
-    "invalid gateway IP"
-bad_config unknown-directive \
-    $'profile a 10.50.0.0/24\n    frobnicate yes' \
-    "unknown directive"
-bad_config unknown-rule-kind \
-    $'profile a 10.50.0.0/24\n    rule teleport' \
-    "unknown rule kind"
-bad_config no-profiles \
-    '# nothing here' "config defines no profiles"
-bad_config interpolated-host \
-    $'profile a 10.50.0.0/24\n    rule allow-host ${ARC8_UNSET_VAR}:443' \
+    $'schema = 1\n[network]\nsubnet = 10.50.0.0/24\ngateway_ip = not-an-ip\ngateway_port = 3128' \
+    "invalid gateway_ip 'not-an-ip'"
+bad_config interpolated-value \
+    $'schema = 1\n[network]\nsubnet = ${ARC8_UNSET_VAR}\ngateway_ip = 10.50.0.2\ngateway_port = 3128' \
     "env-var interpolation is not supported"
-# EGL-367-D3: the retired no-proxy directive is a hard refusal — valued,
-# bare, outside a block, and with a templated value (the directive is
-# named before its value is ever parsed).
-bad_config retired-no-proxy \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.2 3128 a-allowlist\n    no-proxy api.local' \
-    "the 'no-proxy' directive was removed"
-bad_config retired-no-proxy-bare \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.2 3128 a-allowlist\n    no-proxy' \
-    "the 'no-proxy' directive was removed"
-bad_config retired-no-proxy-outside \
-    $'no-proxy api.local\nprofile a 10.50.0.0/24\n    gateway 10.50.0.2 3128 a-allowlist' \
-    "the 'no-proxy' directive was removed"
-bad_config retired-no-proxy-templated \
-    $'profile a 10.50.0.0/24\n    gateway 10.50.0.2 3128 a-allowlist\n    no-proxy ${ARC8_UNSET_VAR}' \
-    "the 'no-proxy' directive was removed"
 
-# EGL-367-D3: the refusal carries file:line, the offending line, the
-# never-written statement, and both fixes — asserted byte-exactly.
-RN="$TESTROOT/retired-np"; rm -rf "$RN"; mkdir -p "$RN"
-printf 'profile rn 10.50.0.0/24\n    gateway 10.50.0.2 3128 rn-allowlist\n    no-proxy api.local\n' > "$RN/rn.conf"
-: > "$RN/rn-allowlist"
-rn_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$RN/rn.conf")" egresslock proxy-env rn noproxy 2>&1)"; rn_rc=$?
-if [[ "$rn_rc" == 2 && "$rn_out" == *"rn.conf:3:"* \
-      && "$rn_out" == *"offending line:     no-proxy api.local"* \
-      && "$rn_out" == *"the 'no-proxy' directive was removed"* \
-      && "$rn_out" == *"egresslock never wrote this line"* \
-      && "$rn_out" == *"proxy-env emits NO_PROXY automatically"* \
-      && "$rn_out" == *"egresslock allow PROFILE HOST[:PORT]"* \
-      && "$rn_out" == *"need no NO_PROXY entry"* ]]; then
-    _sect_bump pass; echo "PASS: retired no-proxy is a named refusal with fixes"
+# Valid minimal v1 profile loads (missing creds/old directives are simply
+# gone; the profile name comes from the directory name).
+mkdir -p "$TESTROOT/badconf/profiles/a"
+cat > "$TESTROOT/badconf/profiles/a/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.0.0/24
+gateway_ip = 10.50.0.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$TESTROOT/badconf/profiles/a/proxy.allowlist"
+: > "$TESTROOT/badconf/profiles/a/direct.allowlist"
+check_row "valid minimal v1 profile lists" 0 \
+    '^a[[:space:]]+egresslock-a[[:space:]]+10\.50\.0\.0/24[[:space:]]*$' \
+    env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/badconf/profiles/a/profile.conf")" egresslock list
+
+# direct.allowlist is optional on read (D2): absent means zero direct rules.
+rm -f "$TESTROOT/badconf/profiles/a/direct.allowlist"
+check_row "proxy-only profile without direct.allowlist lists" 0 \
+    '^a[[:space:]]+egresslock-a[[:space:]]+10\.50\.0\.0/24[[:space:]]*$' \
+    env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/badconf/profiles/a/profile.conf")" egresslock list
+
+# direct.allowlist parse failures are line-attributed and exit 2.
+extra_bad_direct() { # extra_bad_direct <name> <direct content> <expected-substring>
+    local dir="$TESTROOT/badconf-direct-$1"
+    rm -rf "$dir"; mkdir -p "$dir/profiles/a"
+    cat > "$dir/profiles/a/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.0.0/24
+gateway_ip = 10.50.0.2
+gateway_port = 3128
+[policy]
+EOF
+    printf '%s\n' "$2" > "$dir/profiles/a/direct.allowlist"
+    : > "$dir/profiles/a/proxy.allowlist"
+    local out rc=0 chome
+    chome="$(conf_home_ro "$dir/profiles/a/profile.conf")"
+    out="$(ARCMOCK_PASSWD_HOME="$chome" egresslock list 2>&1)" || rc=$?
+    if [[ "$rc" == 2 && "$out" == *"direct.allowlist:"* && "$out" == *"$3"* ]]; then
+        _sect_bump pass; echo "PASS: bad direct rejected: $1"
+    else
+        _sect_bump fail; echo "FAIL: bad direct '$1' (rc=$rc, msg: $out)"
+    fi
+}
+extra_bad_direct legacy-rule-line 'rule allow-host git.example.test:443' "invalid allowlist attribute 'allow-host'"
+extra_bad_direct bad-host 'bad~host:443' "invalid direct allowlist target 'bad~host:443'"
+extra_bad_direct bad-port 'git.example.test:70000' "invalid direct allowlist target 'git.example.test:70000'"
+extra_bad_direct missing-port 'git.example.test' "expected HOST:PORT"
+
+# EGL-323: aggregate leg — a malformed profile anywhere in profiles/
+# aborts the sweep fail-closed (no partial list rows).
+A323="$TESTROOT/one-profile"
+rm -rf "$A323"; mkdir -p "$A323/.config/egresslock/profiles/ok" "$A323/.config/egresslock/profiles/bad"
+cat > "$A323/.config/egresslock/profiles/ok/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.51.0.0/24
+gateway_ip = 10.51.0.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$A323/.config/egresslock/profiles/ok/proxy.allowlist"
+: > "$A323/.config/egresslock/profiles/ok/direct.allowlist"
+printf 'profile main 10.51.1.0/24\nprofile dev 10.51.2.0/24\n' \
+    > "$A323/.config/egresslock/profiles/bad/profile.conf"
+: > "$A323/.config/egresslock/profiles/bad/proxy.allowlist"
+: > "$A323/.config/egresslock/profiles/bad/direct.allowlist"
+agg323_out="$(env HOME="$A323" ARCMOCK_PASSWD_HOME="$A323" egresslock list 2>$TESTROOT/e323agg.err)"; agg323_rc=$?
+if [[ "$agg323_rc" == 2 && -z "$agg323_out" \
+      && "$(cat $TESTROOT/e323agg.err)" == *"using configs in"*"$A323/.config/egresslock/profiles"* \
+      && "$(cat $TESTROOT/e323agg.err)" == *"invalid profile.conf line 'profile main 10.51.1.0/24'"* ]]; then
+    _sect_bump pass; echo "PASS: aggregate list fails closed on a malformed profile"
+else
+    _sect_bump fail; echo "FAIL: aggregate list malformed profile (rc=$agg323_rc, out: $agg323_out, err: $(cat $TESTROOT/e323agg.err))"
+fi
+# named-probe leg — `ensure <p>` fails closed on a malformed profile.conf,
+# resolution line first, exit 2 before any policy action.
+np323_out="$(env HOME="$A323" ARCMOCK_PASSWD_HOME="$A323" egresslock ensure bad 2>&1)"; np323_rc=$?
+if [[ "$np323_rc" == 2 \
+      && "$np323_out" == *"using config"*"$A323/.config/egresslock/profiles/bad/profile.conf"* \
+      && "$np323_out" == *"invalid profile.conf line 'profile main 10.51.1.0/24'"* \
+      && "$np323_out" == *"offending line: profile main 10.51.1.0/24"* ]]; then
+    _sect_bump pass; echo "PASS: named-probe ensure fails closed on a malformed profile"
+else
+    _sect_bump fail; echo "FAIL: named-probe ensure malformed (rc=$np323_rc, out: $np323_out)"
+fi
+
+# EGL-367-D3 legacy no-proxy: the v1 parser refuses the old directive
+# line with file:line attribution and the offending line.
+RN="$TESTROOT/retired-np"; rm -rf "$RN"; mkdir -p "$RN/profiles/rn"
+cat > "$RN/profiles/rn/profile.conf" <<'EOF'
+schema = 1
+[network]
+no-proxy api.local
+EOF
+: > "$RN/profiles/rn/proxy.allowlist"
+: > "$RN/profiles/rn/direct.allowlist"
+rn_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$RN/profiles/rn/profile.conf")" egresslock proxy-env rn noproxy 2>&1)"; rn_rc=$?
+if [[ "$rn_rc" == 2 && "$rn_out" == *"profile.conf:3:"* \
+      && "$rn_out" == *"offending line: no-proxy api.local"* \
+      && "$rn_out" == *"expected 'key = value'"* ]]; then
+    _sect_bump pass; echo "PASS: retired no-proxy is a named refusal with line attribution"
 else
     _sect_bump fail; echo "FAIL: retired no-proxy refusal shape (rc=$rn_rc, out: $rn_out)"
 fi
@@ -925,16 +1059,22 @@ a11_verify_state_dump() { # EGL-774: read-only mock-state snapshot on failure
 
 # 1. Podman overlap pre-check: a colliding network (even a foreign one)
 #    fails ensure with remediation, not the raw create error.
-: > "$A11/allow"
-cat > "$A11/ov.conf" <<'EOF'
-profile ov 10.77.0.0/24
-    rule allow-host git.example.test:443
-    gateway 10.77.0.2 3128 ov-allowlist
+mkdir -p "$A11/overlap/profiles/ov"
+: > "$A11/overlap/profiles/ov/proxy.allowlist"
+cat > "$A11/overlap/profiles/ov/direct.allowlist" <<'EOF'
+git.example.test:443
 EOF
-: > "$A11/ov-allowlist"
+cat > "$A11/overlap/profiles/ov/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.77.0.0/24
+gateway_ip = 10.77.0.2
+gateway_port = 3128
+[policy]
+EOF
 mkdir -p "$STATE/networks"
 printf 'driver=bridge\nsubnet=10.77.0.0/24\ngateway=10.77.0.1\nipv6_enabled=false\n' > "$STATE/networks/someone-elses-net"
-ov_out="$(a11 overlap.conf ensure ov 2>&1)"; ov_rc=$?
+ov_out="$(a11 overlap ensure ov 2>&1)"; ov_rc=$?
 if [[ "$ov_rc" == 1 && "$ov_out" == *"overlaps existing Podman network 'someone-elses-net'"* \
       && "$ov_out" == *"podman network rm"* ]]; then
     _sect_bump pass; echo "PASS: ensure fails closed on overlapping foreign network (with remediation)"
@@ -945,7 +1085,7 @@ fi
 rm -f "$STATE/networks/someone-elses-net"
 check_out "ensure succeeds once foreign network removed" \
     "gateway 'egresslock-gateway-ov' ready (allowlist applied, health verified)" \
-    a11 overlap.conf ensure ov
+    a11 overlap ensure ov
 # EGL-774: capture rc/stdout/stderr directly; a bare check_out hid the
 # rc and every stderr byte, so the shard-load red in tier-0 run 1151
 # could not be classified. The PASS text and the single assert stay
@@ -953,7 +1093,7 @@ check_out "ensure succeeds once foreign network removed" \
 # bounded read-only mock-state snapshot above.
 _a11_verify_want="profile 'ov' policy and gateway verified"
 _a11_verify_t0="${EPOCHREALTIME:-}"
-a11_verify_out="$(a11 overlap.conf verify ov 2>"$A11/verify.err")"; a11_verify_rc=$?
+a11_verify_out="$(a11 overlap verify ov 2>"$A11/verify.err")"; a11_verify_rc=$?
 if [[ -n "${_a11_verify_t0:-}" && -n "${EPOCHREALTIME:-}" ]]; then
     a11_verify_elapsed="$(LC_ALL=C awk -v a="$_a11_verify_t0" -v b="$EPOCHREALTIME" \
         'BEGIN{printf "%.2f", b-a}')s"
@@ -988,13 +1128,13 @@ fi
 # Re-ensure with the profile network existing must NOT self-collide.
 check_out "re-ensure own network is not a collision" \
     "gateway 'egresslock-gateway-ov' ready (allowlist applied, health verified)" \
-    a11 overlap.conf ensure ov
+    a11 overlap ensure ov
 
 # 1b. R-011-1 finding 1: a foreign subnet outside prefixlen 8-29 nested
 #     inside the profile's range must still fail the scan (relaxed
 #     parse), not be silently skipped.
 printf 'driver=bridge\nsubnet=10.77.0.128/30\ngateway=10.77.0.129\nipv6_enabled=false\n' > "$STATE/networks/tiny-foreign"
-ov_out="$(a11 overlap.conf ensure ov 2>&1)"; ov_rc=$?
+ov_out="$(a11 overlap ensure ov 2>&1)"; ov_rc=$?
 if [[ "$ov_rc" == 1 && "$ov_out" == *"overlaps existing Podman network 'tiny-foreign'"* ]]; then
     _sect_bump pass; echo "PASS: foreign /30 nested in profile range fails ensure"
 else
@@ -1005,17 +1145,24 @@ rm -f "$STATE/networks/tiny-foreign"
 # 2. Nested in-file overlap already covered by bad_config (identical,
 #    /16 vs /24, /24 vs /16). Prefix validation cases: /30 /7 /32
 #    host-bits ipv6 (bad_config above). Here: a non-/24 profile end to end.
-: > "$A11/sub28-allowlist"
-cat > "$A11/sub28.conf" <<'EOF'
-profile sub28 10.78.0.16/28
-    rule allow-host git.example.test:443
-    gateway 10.78.0.18 3128 sub28-allowlist
+mkdir -p "$A11/sub28/profiles/sub28"
+: > "$A11/sub28/profiles/sub28/proxy.allowlist"
+cat > "$A11/sub28/profiles/sub28/direct.allowlist" <<'EOF'
+git.example.test:443
 EOF
-check "28-prefix profile: list" 0 a11 sub28.conf list
-check_out "28-prefix profile listed with canonical subnet" "10.78.0.16/28" a11 sub28.conf list
-check "28-prefix profile: ensure" 0 a11 sub28.conf ensure sub28
+cat > "$A11/sub28/profiles/sub28/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.78.0.16/28
+gateway_ip = 10.78.0.18
+gateway_port = 3128
+[policy]
+EOF
+check "28-prefix profile: list" 0 a11 sub28 list
+check_out "28-prefix profile listed with canonical subnet" "10.78.0.16/28" a11 sub28 list
+check "28-prefix profile: ensure" 0 a11 sub28 ensure sub28
 check_out "28-prefix profile: verify" "profile 'sub28' policy and gateway verified" \
-    a11 sub28.conf verify sub28
+    a11 sub28 verify sub28
 # Bridge gateway = first usable (10.78.0.17); anchor = last usable (10.78.0.30);
 # static squid gateway accepted at 10.78.0.18 (strictly between).
 check_out "28-prefix: gateway container at .18" "10.78.0.18" \
@@ -1027,11 +1174,11 @@ grep -q 'ip saddr 10.78.0.16/28 iifname "podman1" ip daddr 10.78.0.17' "$STATE/n
     || { _sect_bump fail; echo "FAIL: 28-prefix DNS allow gateway wrong"; }
 # Anchor/gateway address exclusion: 10.78.0.17 (bridge gw) as static gw.
 bad_config sub28-gw-eq-bridge \
-    $'profile a 10.78.0.16/28\n    gateway 10.78.0.17 3128 allow28' \
+    $'schema = 1\n[network]\nsubnet = 10.78.0.16/28\ngateway_ip = 10.78.0.17\ngateway_port = 3128' \
     "outside the usable range"
 # Teardown for cleanliness; the removed gateway is the effect.
 check_out "28-prefix profile: teardown" "removed gateway egresslock-gateway-sub28" \
-    a11 sub28.conf teardown sub28
+    a11 sub28 teardown sub28
 
 section_end arc11
 fi # EGL-451: shard gate for arc11
@@ -1041,17 +1188,23 @@ fi # EGL-451: shard gate for arc11
 if shard_section_run arc12; then
 section_begin arc12 "ARC-12 DNS drift"
 A12="$TESTROOT/arc12"
-mkdir -p "$A12"
-: > "$A12/allow"
-cat > "$A12/dr.conf" <<'EOF'
-profile dr 10.79.0.0/24
-    rule allow-host git.example.test:443
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:11434
-    gateway 10.79.0.2 3128 dr-allowlist
+mkdir -p "$A12/profiles/dr"
+A12STATE="$(conf_home "$A12")/.local/state/egresslock/profiles"
+: > "$A12/profiles/dr/proxy.allowlist"
+cat > "$A12/profiles/dr/direct.allowlist" <<'EOF'
+git.example.test:443
+git.example.test:2222
+cache.example.test:11434
 EOF
-: > "$A12/dr-allowlist"
-drc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A12/dr.conf")" egresslock "$@"; }
+cat > "$A12/profiles/dr/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.79.0.0/24
+gateway_ip = 10.79.0.2
+gateway_port = 3128
+[policy]
+EOF
+drc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A12")" egresslock "$@"; }
 
 # Baseline: ensure + verify with the base DNS mapping; verify silent.
 check "drift profile: ensure" 0 drc ensure dr
@@ -1120,14 +1273,20 @@ check_out "ensure recovers when DNS is back" \
 # No-allow-host profile: verify stays silent.
 export EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.99,cache.example.test=192.0.2.98"
 # no-allow-host profile: ensure first, then verify stays silent.
-cat > "$A12/plain12.conf" <<'EOF'
-profile plain12 10.79.1.0/24
-    gateway 10.79.1.2 3128 plain12-allowlist
+mkdir -p "$A12/profiles/plain12"
+: > "$A12/profiles/plain12/proxy.allowlist"
+: > "$A12/profiles/plain12/direct.allowlist"
+cat > "$A12/profiles/plain12/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.79.1.0/24
+gateway_ip = 10.79.1.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$A12/plain12-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$A12/plain12.conf")" egresslock ensure plain12 >/dev/null 2>&1
+env ARCMOCK_PASSWD_HOME="$(conf_home "$A12")" egresslock ensure plain12 >/dev/null 2>&1
 export EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.99,cache.example.test=192.0.2.98"
-p_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A12/plain12.conf")" egresslock verify plain12 2>&1)"; p_rc=$?
+p_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A12")" egresslock verify plain12 2>&1)"; p_rc=$?
 if [[ "$p_rc" == 0 && "$p_out" != *"drift:"* ]]; then
     _sect_bump pass; echo "PASS: no-allow-host profile verify silent"
 else
@@ -1149,13 +1308,20 @@ unset EGRESSLOCK_MOCK_DNS
 # EGL-219: multi-A allow-host — the pin is the whole ensure-time A set
 # (any-of), not the resolver's first line. Separate profile so the
 # single-A legs above stay byte-identical.
-cat > "$A12/ma.conf" <<'EOF'
-profile ma 10.79.2.0/24
-    rule allow-host multi.example.test:443
-    gateway 10.79.2.2 3128 ma-allowlist
+mkdir -p "$A12/profiles/ma"
+: > "$A12/profiles/ma/proxy.allowlist"
+cat > "$A12/profiles/ma/direct.allowlist" <<'EOF'
+multi.example.test:443
 EOF
-: > "$A12/ma-allowlist"
-mrc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A12/ma.conf")" egresslock "$@"; }
+cat > "$A12/profiles/ma/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.79.2.0/24
+gateway_ip = 10.79.2.2
+gateway_port = 3128
+[policy]
+EOF
+mrc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A12")" egresslock "$@"; }
 
 # The mock answer carries the addresses in NON-sorted order: the pin
 # must be the sorted set (one accept per member) and the record the
@@ -1168,9 +1334,9 @@ if [[ "$(grep -c 'ip daddr 192.0.2.44 tcp dport 443' "$STATE/nft/egresslock.p_ma
 else
     _sect_bump fail; echo "FAIL: multi-A host did not pin both members"
 fi
-[[ "$(cat "$A12/ma.pins")" == 'multi.example.test|443 192.0.2.44 192.0.2.50' ]] \
+[[ "$(cat "$A12STATE/ma/pins")" == 'multi.example.test|443 192.0.2.44 192.0.2.50' ]] \
     && { _sect_bump pass; echo "PASS: multi-A pin record carries the sorted set"; } \
-    || { _sect_bump fail; echo "FAIL: multi-A pin record content (got: $(cat "$A12/ma.pins"))"; }
+    || { _sect_bump fail; echo "FAIL: multi-A pin record content (got: $(cat "$A12STATE/ma/pins"))"; }
 
 # Resolver REORDER (same set, different mock order): no refreshed line,
 # no policy churn, verify silent — the old first-A bug flapped here.
@@ -1215,10 +1381,10 @@ else
 fi
 e_out="$(mrc ensure ma 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 && "$e_out" == *"refreshed: host multi.example.test 192.0.2.44,192.0.2.50,192.0.2.60 to 192.0.2.90 (policy re-installed with the new address)"* ]] \
-   && [[ "$(cat "$A12/ma.pins")" == 'multi.example.test|443 192.0.2.90' ]]; then
+   && [[ "$(cat "$A12STATE/ma/pins")" == 'multi.example.test|443 192.0.2.90' ]]; then
     _sect_bump pass; echo "PASS: disjoint set re-pins and announces"
 else
-    _sect_bump fail; echo "FAIL: disjoint re-pin (rc=$e_rc, pins: $(cat "$A12/ma.pins"), out: $e_out)"
+    _sect_bump fail; echo "FAIL: disjoint re-pin (rc=$e_rc, pins: $(cat "$A12STATE/ma/pins"), out: $e_out)"
 fi
 
 # EGL-219-D2/D8: a >cap answer truncates with the pinned stderr note
@@ -1229,10 +1395,10 @@ for _ci in $(seq 2 17); do _cap_addrs="$_cap_addrs+192.0.2.$_ci"; done
 export EGRESSLOCK_MOCK_DNS="multi.example.test=$_cap_addrs"
 e_out="$(mrc ensure ma 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 && "$e_out" == *"note: multi.example.test resolves to 17 addresses; pinning the first 16 (DNS_SET_MAX), sorted"* ]] \
-   && [[ "$(wc -w < "$A12/ma.pins")" == 17 ]]; then
+   && [[ "$(wc -w < "$A12STATE/ma/pins")" == 17 ]]; then
     _sect_bump pass; echo "PASS: cap note on ensure, first 16 pinned (host|port + 16 addrs)"
 else
-    _sect_bump fail; echo "FAIL: cap truncation (rc=$e_rc, record: $(cat "$A12/ma.pins"), out: $e_out)"
+    _sect_bump fail; echo "FAIL: cap truncation (rc=$e_rc, record: $(cat "$A12STATE/ma/pins"), out: $e_out)"
 fi
 v_out="$(mrc verify ma 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 && "$v_out" == *"note: multi.example.test resolves to 17 addresses; pinning the first 16 (DNS_SET_MAX), sorted"* \
@@ -1250,15 +1416,22 @@ unset _cap_addrs _ci
 # section: the old 10.199.65.0/24 collided with the egl139 `shr` fixture
 # when both windows shared one process), 443 + 8443 and a duplicate 443
 # (legal, ordered-repeatable).
-cat > "$A12/seq.conf" <<'EOF'
-profile seq 10.199.115.0/24
-    rule allow-host seq.example.test:443
-    rule allow-host seq.example.test:8443
-    rule allow-host seq.example.test:443
-    gateway 10.199.115.2 3128 seq-allowlist
+mkdir -p "$A12/profiles/seq"
+: > "$A12/profiles/seq/proxy.allowlist"
+cat > "$A12/profiles/seq/direct.allowlist" <<'EOF'
+seq.example.test:443
+seq.example.test:8443
+seq.example.test:443
 EOF
-: > "$A12/seq-allowlist"
-sqc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A12/seq.conf")" egresslock "$@"; }
+cat > "$A12/profiles/seq/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.115.0/24
+gateway_ip = 10.199.115.2
+gateway_port = 3128
+[policy]
+EOF
+sqc() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A12")" egresslock "$@"; }
 printf '192.0.2.50+192.0.2.44\n192.0.2.60+192.0.2.44\n' > "$ARCMOCK_STATE/dns-seq-seq.example.test"
 : > "$ARCMOCK_STATE/dns-queries.log"
 check "seq: ensure single-resolves a multi-address host" 0 sqc ensure seq
@@ -1274,10 +1447,10 @@ if [[ "$acc_n" == 6 ]]; then
 else
     _sect_bump fail; echo "FAIL: seq accept count=$acc_n (want 6)"
 fi
-if [[ "$(cat "$A12/seq.pins")" == $'seq.example.test|443 192.0.2.44 192.0.2.50\nseq.example.test|8443 192.0.2.44 192.0.2.50\nseq.example.test|443 192.0.2.44 192.0.2.50' ]]; then
+if [[ "$(cat "$A12STATE/seq/pins")" == $'seq.example.test|443 192.0.2.44 192.0.2.50\nseq.example.test|8443 192.0.2.44 192.0.2.50\nseq.example.test|443 192.0.2.44 192.0.2.50' ]]; then
     _sect_bump pass; echo "PASS: seq record: one line per conf entry, sorted set, duplicate identical"
 else
-    _sect_bump fail; echo "FAIL: seq record content (got: $(tr '\n' '|' < "$A12/seq.pins"))"
+    _sect_bump fail; echo "FAIL: seq record content (got: $(tr '\n' '|' < "$A12STATE/seq/pins"))"
 fi
 # verify: one fresh query (the second queued answer), exactly one drift
 # line for the host (host-deduped although three entries share it), and
@@ -1288,7 +1461,7 @@ if [[ "$v_rc" == 0 && "$q_n" == 2 ]] \
    && [[ "$(tail -1 "$ARCMOCK_STATE/dns-queries.log")" == 'seq.example.test=192.0.2.60+192.0.2.44' ]] \
    && [[ "$(grep -c 'drift:' <<<"$v_out")" == 1 ]] \
    && [[ "$v_out" == *"drift: host seq.example.test resolved to 192.0.2.44,192.0.2.60 but the policy pins 192.0.2.44,192.0.2.50 — re-run ensure to update"* ]] \
-   && [[ "$(cat "$A12/seq.pins")" == $'seq.example.test|443 192.0.2.44 192.0.2.50\nseq.example.test|8443 192.0.2.44 192.0.2.50\nseq.example.test|443 192.0.2.44 192.0.2.50' ]] \
+   && [[ "$(cat "$A12STATE/seq/pins")" == $'seq.example.test|443 192.0.2.44 192.0.2.50\nseq.example.test|8443 192.0.2.44 192.0.2.50\nseq.example.test|443 192.0.2.44 192.0.2.50' ]] \
    && [[ "$(grep -cE 'ip daddr 192\.0\.2\.(44|50) tcp dport (443|8443) counter accept' "$STATE/nft/egresslock.p_seq")" == 6 ]]; then
     _sect_bump pass; echo "PASS: seq verify: one fresh query, one drift line, no record/chain churn"
 else
@@ -1302,21 +1475,31 @@ section_end arc12
 
 A14="$(mktemp -d /tmp/agent-a14.XXXXXX)"
 a14() { if [[ "$1" == pass ]]; then arc14_pass=$((arc14_pass+1)); else arc14_fail=$((arc14_fail+1)); echo "FAIL: $2"; fi; }
-
-cat > "$A14/bare.conf" <<'EOF'
-profile bare 10.80.0.0/24
-    rule allow-host ${CODE_HOST}:443
-    gateway 10.80.0.2 3128 bare-allowlist
+mk_a14_profile() { # <name> <subnet> <gateway_ip> [direct-target...]
+    local name="$1" subnet="$2" gw="$3"; shift 3
+    local d="$A14/profiles/$name" line
+    mkdir -p "$d"
+    cat > "$d/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gw
+gateway_port = 3128
+[policy]
 EOF
-: > "$A14/bare-allowlist"
+    : > "$d/proxy.allowlist"
+    : > "$d/direct.allowlist"
+    for line in "$@"; do printf '%s\n' "$line" >> "$d/direct.allowlist"; done
+}
+mk_a14_profile bare 10.80.0.0/24 10.80.0.2 '${CODE_HOST}:443'
 
 # Engine mode with the site env vars UNSET: a leftover `${...}` host
-# fails closed at conf parse with the named interpolation refusal — the
+# fails closed at parse with the named interpolation refusal — the
 # binary must NOT supply a site default hostname (ARC-14), and the message
 # must say interpolation is gone rather than call it a bad hostname.
-b_out="$(env -u CODE_HOST -u OLLAMA_HOST ARCMOCK_PASSWD_HOME="$(conf_home "$A14/bare.conf")" egresslock rules bare 2>&1)"; b_rc=$?
+b_out="$(env -u CODE_HOST -u OLLAMA_HOST ARCMOCK_PASSWD_HOME="$(conf_home "$A14")" egresslock rules bare 2>&1)"; b_rc=$?
 if [[ "$b_rc" == 2 && "$b_out" == *"env-var interpolation is not supported"* \
-      && "$b_out" == *"offending line:     rule allow-host \${CODE_HOST}:443"* \
+      && "$b_out" == *"offending line: \${CODE_HOST}:443"* \
       && "$b_out" == *"write the host as a literal name"* \
       && "$b_out" != *"git.example.test"* ]]; then
     a14 pass
@@ -1326,13 +1509,8 @@ fi
 
 # `${VAR:-default}` is the same removed feature: it is refused even when
 # the name is unset, so no fallback can quietly select a destination.
-cat > "$A14/fb.conf" <<'EOF'
-profile fb 10.80.1.0/24
-    rule allow-host ${CODE_HOST:-fb.example.test}:443
-    gateway 10.80.1.2 3128 fb-allowlist
-EOF
-: > "$A14/fb-allowlist"
-b3_out="$(env -u CODE_HOST ARCMOCK_PASSWD_HOME="$(conf_home "$A14/fb.conf")" egresslock rules fb 2>&1)"; b3_rc=$?
+mk_a14_profile fb 10.80.1.0/24 10.80.1.2 '${CODE_HOST:-fb.example.test}:443'
+b3_out="$(env -u CODE_HOST ARCMOCK_PASSWD_HOME="$(conf_home "$A14")" egresslock rules fb 2>&1)"; b3_rc=$?
 if [[ "$b3_rc" == 2 && "$b3_out" == *"env-var interpolation is not supported"* \
       && "$b3_out" != *"ip daddr"* ]]; then
     a14 pass
@@ -1341,12 +1519,7 @@ else
 fi
 
 # A literal host loads and pins normally (site data stays in the conf).
-cat > "$A14/literal.conf" <<'EOF'
-profile literal 10.80.1.0/24
-    rule allow-host fb.example.test:443
-    gateway 10.80.1.2 3128 literal-allowlist
-EOF
-: > "$A14/literal-allowlist"
+mk_a14_profile literal 10.80.1.0/24 10.80.1.2 fb.example.test:443
 # EGL-141-D1: the compiler now resolves the profile's live bridge token
 # (single emit path — rules/verify/install all share it). These
 # `rules`-verb asserts therefore need the mock network present (the
@@ -1355,7 +1528,7 @@ EOF
 # is defined later in this harness.
 printf 'driver=bridge\nsubnet=10.80.1.0/24\ngateway=10.80.1.1\nipv6_enabled=false\ninterface=podman1\n' \
     > "$STATE/networks/egresslock-literal"
-b4_out="$(EGRESSLOCK_MOCK_DNS="fb.example.test=192.0.2.10" ARCMOCK_PASSWD_HOME="$(conf_home "$A14/literal.conf")" egresslock rules literal 2>&1)"; b4_rc=$?
+b4_out="$(EGRESSLOCK_MOCK_DNS="fb.example.test=192.0.2.10" ARCMOCK_PASSWD_HOME="$(conf_home "$A14")" egresslock rules literal 2>&1)"; b4_rc=$?
 if [[ "$b4_rc" == 0 && "$b4_out" == *"ip daddr 192.0.2.10 tcp dport 443"* ]]; then
     a14 pass
 else
@@ -1429,8 +1602,8 @@ fi
 # D3: verify --ensured with nothing ensured is silent success. The
 # no-config case is now the ARC-20 fail-closed check, so this runs on a
 # fixture confdir (a profile with no live anchor).
-env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock teardown all >/dev/null 2>&1 || true
-e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock verify --ensured 2>"$TESTROOT/e16.err")"; e_rc=$?
+env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock teardown all >/dev/null 2>&1 || true
+e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock verify --ensured 2>"$TESTROOT/e16.err")"; e_rc=$?
 if [[ "$e_rc" == 0 && -z "$e_out" ]] \
    && [[ "$(cat $TESTROOT/e16.err)" == *"using configs in"*"(1 profiles)"* ]]; then
     a16 pass
@@ -1440,7 +1613,7 @@ fi
 
 # D3: verify --ensured takes no profile argument (the named error, not
 # any usage error).
-x_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock verify --ensured workstation 2>&1)"; x_rc=$?
+x_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock verify --ensured workstation 2>&1)"; x_rc=$?
 [[ "$x_rc" == 2 && "$x_out" == *"Error: verify --ensured takes no profile argument."* ]] \
     && a16 pass || a16 fail "verify --ensured rejects profile arg named (rc=$x_rc, out: $x_out)"
 
@@ -1479,7 +1652,7 @@ fi
 check_err "bare ensure fails closed" 2 "no profile config" env egresslock ensure v
 check_err "bare verify fails closed" 2 "no profile config" env egresslock verify v
 check_err "bare verify --ensured fails closed" 2 "no profile config" env egresslock verify --ensured
-check_err "bare teardown all fails closed" 2 "no profile config" env egresslock teardown all
+check_err "bare teardown all fails closed" 2 "teardown all found no profiles" env egresslock teardown all
 check_err "bare network fails closed" 2 "no profile config" env egresslock network v
 check_err "bare proxy-env fails closed" 2 "no profile config" env egresslock proxy-env v
 check_err "bare rules fails closed" 2 "no profile config" env egresslock rules v
@@ -1525,21 +1698,21 @@ else
     a20 fail "unknown command short usage (rc=$u1_rc, out: $u1_out)"
 fi
 # Missing profile arg gives a command-specific usage line.
-u2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock proxy-env 2>&1)"; u2_rc=$?
+u2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock proxy-env 2>&1)"; u2_rc=$?
 if [[ "$u2_rc" == 2 && "$u2_out" == *"proxy-env requires a profile name"* && "$u2_out" == *"usage: egresslock proxy-env PROFILE"* ]]; then
     a20 pass
 else
     a20 fail "proxy-env missing profile message (rc=$u2_rc, out: $u2_out)"
 fi
 # Missing allow entry gives a command-specific usage line (gateway profile).
-u3_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock allow ci 2>&1)"; u3_rc=$?
+u3_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock allow ci 2>&1)"; u3_rc=$?
 if [[ "$u3_rc" == 2 && "$u3_out" == *"allow requires a destination"* && "$u3_out" == *"usage: egresslock allow [--direct] PROFILE HOST[:PORT]"* ]]; then
     a20 pass
 else
     a20 fail "allow missing entry message (rc=$u3_rc, out: $u3_out)"
 fi
 # list has column headers.
-u4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" egresslock list 2>/dev/null)"; u4_rc=$?
+u4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock list 2>/dev/null)"; u4_rc=$?
 if [[ "$u4_rc" == 0 && "$u4_out" == *"NAME"* && "$u4_out" == *"NETWORK"* && "$u4_out" == *"SUBNET"* ]]; then
     a20 pass
 else
@@ -1566,7 +1739,7 @@ if (( userns_root_ok )); then
                "network v" "proxy-env v" "rules v" "allowlist v" "allowlist --direct v" \
                "allowlist-direct v" "denied v" "allow v x" "list" "init x"; do
         # shellcheck disable=SC2086
-        r_out="$(unshare -r env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock $cmd 2>&1)"; r_rc=$?
+        r_out="$(unshare -r env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock $cmd 2>&1)"; r_rc=$?
         if [[ "$r_rc" != 0 && "$r_out" == *"must run as the account, not root"* ]]; then
             a25 pass
         else
@@ -1585,7 +1758,7 @@ if (( userns_root_ok )); then
     [[ "$v_rc" == 0 && "$v_out" == "$EGRESSLOCK_EXPECTED_VERSION" ]] && a25 pass || a25 fail "--version as root works (rc=$v_rc)"
 
     # Escape hatch: EGRESSLOCK_ALLOW_ROOT=1 lets the root path run.
-    e_out="$(unshare -r env EGRESSLOCK_ALLOW_ROOT=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/v.conf")" egresslock list 2>&1)"; e_rc=$?
+    e_out="$(unshare -r env EGRESSLOCK_ALLOW_ROOT=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock list 2>&1)"; e_rc=$?
     if [[ "$e_rc" == 0 && "$e_out" == *"egresslock-v"* ]]; then
         a25 pass
     else
@@ -1630,8 +1803,17 @@ chmod +x "$TESTROOT/bin-broken/podman"
 # EGL-519-D6: teardown never probes, so the broken-probe set below is
 # only ensure/verify. The teardown forms are asserted separately to run
 # on the same wedged netns.
-printf 'profile main 10.94.8.0/24\n    gateway 10.94.8.2 3128 main-allowlist\n' > "$NPDIR/main.conf"
-: > "$NPDIR/main-allowlist"
+mkdir -p "$NPDIR/profiles/main"
+: > "$NPDIR/profiles/main/proxy.allowlist"
+: > "$NPDIR/profiles/main/direct.allowlist"
+cat > "$NPDIR/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.94.8.0/24
+gateway_ip = 10.94.8.2
+gateway_port = 3128
+[policy]
+EOF
 for cmd in "ensure ci" "verify ci" "verify --ensured"; do
     # shellcheck disable=SC2086
     p_out="$(PATH="$TESTROOT/bin-broken:$PATH" npc $cmd 2>&1)"; p_rc=$?
@@ -1770,7 +1952,7 @@ l_out="$(PATH="$TESTROOT/bin-broken:$PATH" npc list 2>&1)"; l_rc=$?
 # Use the broken podman but skip the probe; other podman calls (network
 # create/inspect/run) still delegate to the healthy mock, so ensure
 # succeeds and the probe message is never emitted.
-s_out="$(PATH="$TESTROOT/bin-broken:$PATH" env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock ensure ci 2>&1)"; s_rc=$?
+s_out="$(PATH="$TESTROOT/bin-broken:$PATH" env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock ensure ci 2>&1)"; s_rc=$?
 if [[ "$s_rc" == 0 && "$s_out" != *"rootless-netns is broken"* ]]; then
     a26 pass
 else
@@ -1890,7 +2072,7 @@ chmod +x "$TESTROOT/bin-nftfail/mktemp"
 : > "$TESTROOT/nftfail-count"
 export A49_TMPLOG="$TESTROOT/a49-tmplog"
 : > "$A49_TMPLOG"
-nf_out="$(PATH="$TESTROOT/bin-nftfail:$PATH" env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock ensure ci 2>&1)"; nf_rc=$?
+nf_out="$(PATH="$TESTROOT/bin-nftfail:$PATH" env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock ensure ci 2>&1)"; nf_rc=$?
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     leaked="$(a49_leaks "$A49_TMPLOG")"
     if [[ "$nf_rc" != 0 && -z "$leaked" ]]; then
@@ -1943,13 +2125,13 @@ fi
 exec "$TESTROOT/bin/nft" "\$@"
 EOF
 chmod +x "$TESTROOT/bin-nftswallow/nft"
-cp "$NPDIR/ci.conf" "$TESTROOT/a49-ci.conf.golden"
+cp "$NPDIR/profiles/ci/direct.allowlist" "$TESTROOT/a49-ci.conf.golden"
 a49_chain="$STATE/nft/egresslock.p_ci"
 a49_hash() { sha256sum "$a49_chain" | cut -d' ' -f1; }
-# (b1) no pin delta: drop the allow-host line, so write_pin_record
+# (b1) no pin delta: drop the direct.allowlist target, so write_pin_record
 # passes (and commits the record removal) and verify_policy is the
 # fail-closed line the run must name.
-grep -v '^[[:space:]]*rule allow-host' "$TESTROOT/a49-ci.conf.golden" > "$NPDIR/ci.conf"
+grep -v '^git\.example\.test:443$' "$TESTROOT/a49-ci.conf.golden" > "$NPDIR/profiles/ci/direct.allowlist"
 a49_before="$(a49_hash)"
 sw_out="$(PATH="$TESTROOT/bin-nftswallow:$PATH" npc ensure ci 2>&1)"; sw_rc=$?
 a49_after="$(a49_hash)"
@@ -1960,14 +2142,14 @@ else
     a49 fail "swallowed stdin is caught by verify_policy (rc=$sw_rc hash=$a49_before/$a49_after out: $sw_out)"
 fi
 # Restore the golden conf and converge before the pin-delta variant.
-cp "$TESTROOT/a49-ci.conf.golden" "$NPDIR/ci.conf"
+cp "$TESTROOT/a49-ci.conf.golden" "$NPDIR/profiles/ci/direct.allowlist"
 npc ensure ci >/dev/null 2>&1; sw_restore_rc=$?
 [[ "$sw_restore_rc" == 0 ]] && a49 pass || a49 fail "ensure ci restores after no-pin-delta swallow probe (rc=$sw_restore_rc)"
-# (b2) pin delta: an added allow-host makes the old chain mismatch the
+# (b2) pin delta: an added direct target makes the old chain mismatch the
 # conf, so the run dies earlier in write_pin_record; the EXIT-trap state
 # clause reports the live chain present (only the "applied" wording is
 # imprecise — tracked as a Follow-up, never asserted here).
-printf '    rule allow-host cache.example.test:443\n' >> "$NPDIR/ci.conf"
+printf 'cache.example.test:443\n' >> "$NPDIR/profiles/ci/direct.allowlist"
 a49_before="$(a49_hash)"
 swd_out="$(PATH="$TESTROOT/bin-nftswallow:$PATH" npc ensure ci 2>&1)"; swd_rc=$?
 a49_after="$(a49_hash)"
@@ -1978,7 +2160,7 @@ if [[ "$swd_rc" == 1 && "$swd_out" == *"cannot record the installed pins for pro
 else
     a49 fail "swallowed stdin with a pin delta is caught by write_pin_record (rc=$swd_rc hash=$a49_before/$a49_after out: $swd_out)"
 fi
-cp "$TESTROOT/a49-ci.conf.golden" "$NPDIR/ci.conf"
+cp "$TESTROOT/a49-ci.conf.golden" "$NPDIR/profiles/ci/direct.allowlist"
 restore_out="$(npc ensure ci >/dev/null 2>&1)"; restore_rc=$?
 [[ "$restore_rc" == 0 ]] && a49 pass || a49 fail "ensure ci after EGL-652 probes self-heals (rc=$restore_rc)"
 section_end arc49
@@ -1989,14 +2171,22 @@ if shard_section_run arc24; then
 section_begin arc24 "ARC-24 default probe"
 a24() { assert "$@"; }
 
-# The account home's confdir: bare `list` AGGREGATES CONFDIR/*.conf
-# (ARC-37-D3), prints 'using configs in <dir>' on stderr, and stdout
-# stays pure payload.
-mkdir -p "$TESTROOT/h24/.config/egresslock"
-printf 'profile v 10.50.9.0/24\n    gateway 10.50.9.2 3128 v-allowlist\n' > "$TESTROOT/h24/.config/egresslock/v.conf"
-: > "$TESTROOT/h24/.config/egresslock/v-allowlist"
+# The account home's confdir: bare `list` AGGREGATES CONFDIR/profiles/
+# (ARC-37-D3), prints 'using configs in <dir>/profiles' on stderr, and
+# stdout stays pure payload.
+mkdir -p "$TESTROOT/h24/.config/egresslock/profiles/v"
+cat > "$TESTROOT/h24/.config/egresslock/profiles/v/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.9.0/24
+gateway_ip = 10.50.9.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$TESTROOT/h24/.config/egresslock/profiles/v/proxy.allowlist"
+: > "$TESTROOT/h24/.config/egresslock/profiles/v/direct.allowlist"
 d_out="$(pty "env HOME='$TESTROOT/h24' ARCMOCK_PASSWD_HOME='$TESTROOT/h24' egresslock list 2>$TESTROOT/agent24.err")"; d_rc=$?
-if [[ "$d_rc" == 0 && "$d_out" == *"egresslock-v"* && "$(cat $TESTROOT/agent24.err)" == *"using configs in"*"$TESTROOT/h24/.config/egresslock"* ]]; then
+if [[ "$d_rc" == 0 && "$d_out" == *"egresslock-v"* && "$(cat $TESTROOT/agent24.err)" == *"using configs in"*"$TESTROOT/h24/.config/egresslock/profiles"* ]]; then
     a24 pass
 else
     a24 fail "default probe resolves + prints using configs in (rc=$d_rc, out: $d_out, err: $(cat $TESTROOT/agent24.err))"
@@ -2005,11 +2195,19 @@ fi
 # ARC-49-D3: an account home containing a space must still resolve the
 # fixed conf dir and aggregate — confdir_default quotes the passwd-home
 # path, so a space in it must not break the probe (or any named path).
-mkdir -p "$TESTROOT/home with space/.config/egresslock"
-printf 'profile hsp 10.50.11.0/24\n    gateway 10.50.11.2 3128 hsp-allowlist\n' > "$TESTROOT/home with space/.config/egresslock/hsp.conf"
-: > "$TESTROOT/home with space/.config/egresslock/hsp-allowlist"
+mkdir -p "$TESTROOT/home with space/.config/egresslock/profiles/hsp"
+cat > "$TESTROOT/home with space/.config/egresslock/profiles/hsp/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.11.0/24
+gateway_ip = 10.50.11.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$TESTROOT/home with space/.config/egresslock/profiles/hsp/proxy.allowlist"
+: > "$TESTROOT/home with space/.config/egresslock/profiles/hsp/direct.allowlist"
 sp_out="$(pty "env HOME='$TESTROOT/home with space' ARCMOCK_PASSWD_HOME='$TESTROOT/home with space' egresslock list 2>$TESTROOT/agent24sp.err")"; sp_rc=$?
-if [[ "$sp_rc" == 0 && "$sp_out" == *"egresslock-hsp"* && "$(cat $TESTROOT/agent24sp.err)" == *"using configs in"*"$TESTROOT/home with space/.config/egresslock"* ]]; then
+if [[ "$sp_rc" == 0 && "$sp_out" == *"egresslock-hsp"* && "$(cat $TESTROOT/agent24sp.err)" == *"using configs in"*"$TESTROOT/home with space/.config/egresslock/profiles"* ]]; then
     a24 pass
 else
     a24 fail "HOME with a space resolves default conf (rc=$sp_rc, out: $sp_out, err: $(cat $TESTROOT/agent24sp.err))"
@@ -2022,7 +2220,7 @@ fi
 # piped bare command must not silently lose its scope disclosure.
 q_out="$(env HOME="$TESTROOT/h24" ARCMOCK_PASSWD_HOME="$TESTROOT/h24" egresslock list 2>$TESTROOT/agent24q.err)"; q_rc=$?
 if [[ "$q_rc" == 0 && "$q_out" == *"egresslock-v"* \
-      && "$(cat $TESTROOT/agent24q.err)" == *"using configs in"*"$TESTROOT/h24/.config/egresslock"*"(1 profiles)"* ]]; then
+      && "$(cat $TESTROOT/agent24q.err)" == *"using configs in"*"$TESTROOT/h24/.config/egresslock/profiles"*"(1 profiles)"* ]]; then
     a24 pass
 else
     a24 fail "EGL-117: resolution line survives capture (rc=$q_rc, out: $q_out, err: $(cat $TESTROOT/agent24q.err))"
@@ -2050,7 +2248,7 @@ fi
 # disclosure names the passwd-home confdir.
 x_out="$(env HOME="$TESTROOT/validconf" ARCMOCK_PASSWD_HOME="$TESTROOT/h24" egresslock list 2>$TESTROOT/agent24x.err)"; x_rc=$?
 if [[ "$x_rc" == 0 \
-      && "$(cat $TESTROOT/agent24x.err)" == *"using configs in $TESTROOT/h24/.config/egresslock"* \
+      && "$(cat $TESTROOT/agent24x.err)" == *"using configs in $TESTROOT/h24/.config/egresslock/profiles"* \
       && "$(cat $TESTROOT/agent24x.err)" != *"$TESTROOT/validconf"* ]]; then
     a24 pass
 else
@@ -2059,10 +2257,10 @@ fi
 
 # EGL-385: a set EGRESSLOCK_CONF warns and continues as if unset — the
 # normal aggregate resolution line and rows still print.
-y_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/v.conf" ARCMOCK_PASSWD_HOME="$TESTROOT/h24" egresslock list 2>$TESTROOT/agent24y.err)"; y_rc=$?
+y_out="$(env EGRESSLOCK_CONF="$TESTROOT/validconf/profiles/v/profile.conf" ARCMOCK_PASSWD_HOME="$TESTROOT/h24" egresslock list 2>$TESTROOT/agent24y.err)"; y_rc=$?
 if [[ "$y_rc" == 0 && "$y_out" == *"egresslock-v"* \
       && "$(cat $TESTROOT/agent24y.err)" == *"Warning: EGRESSLOCK_CONF is retired and is no longer read."* \
-      && "$(cat $TESTROOT/agent24y.err)" == *"using configs in $TESTROOT/h24/.config/egresslock"* ]]; then
+      && "$(cat $TESTROOT/agent24y.err)" == *"using configs in $TESTROOT/h24/.config/egresslock/profiles"* ]]; then
     a24 pass
 else
     a24 fail "EGRESSLOCK_CONF warns and continues (rc=$y_rc, out: $y_out, err: $(cat $TESTROOT/agent24y.err))"
@@ -2070,11 +2268,19 @@ fi
 
 # getent home is authoritative even with HOME unset: the default probe
 # still works from the passwd answer alone.
-mkdir -p "$TESTROOT/h24-nohome/.config/egresslock"
-printf 'profile w 10.50.10.0/24\n    gateway 10.50.10.2 3128 w-allowlist\n' > "$TESTROOT/h24-nohome/.config/egresslock/w.conf"
-: > "$TESTROOT/h24-nohome/.config/egresslock/w-allowlist"
+mkdir -p "$TESTROOT/h24-nohome/.config/egresslock/profiles/w"
+cat > "$TESTROOT/h24-nohome/.config/egresslock/profiles/w/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.10.0/24
+gateway_ip = 10.50.10.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$TESTROOT/h24-nohome/.config/egresslock/profiles/w/proxy.allowlist"
+: > "$TESTROOT/h24-nohome/.config/egresslock/profiles/w/direct.allowlist"
 g_out="$(pty "env -u HOME ARCMOCK_PASSWD_HOME='$TESTROOT/h24-nohome' egresslock list 2>$TESTROOT/agent24g.err")"; g_rc=$?
-if [[ "$g_rc" == 0 && "$g_out" == *"egresslock-w"* && "$(cat $TESTROOT/agent24g.err)" == *"using configs in"*"$TESTROOT/h24-nohome/.config/egresslock"* ]]; then
+if [[ "$g_rc" == 0 && "$g_out" == *"egresslock-w"* && "$(cat $TESTROOT/agent24g.err)" == *"using configs in"*"$TESTROOT/h24-nohome/.config/egresslock/profiles"* ]]; then
     a24 pass
 else
     a24 fail "HOME-unset getent fallback resolves default conf (rc=$g_rc, out: $g_out, err: $(cat $TESTROOT/agent24g.err))"
@@ -2082,7 +2288,7 @@ fi
 
 # HOME empty (''): the passwd answer alone resolves the confdir.
 g2_out="$(pty "env HOME= ARCMOCK_PASSWD_HOME='$TESTROOT/h24-nohome' egresslock list 2>$TESTROOT/agent24g2.err")"; g2_rc=$?
-if [[ "$g2_rc" == 0 && "$g2_out" == *"egresslock-w"* && "$(cat $TESTROOT/agent24g2.err)" == *"using configs in"*"$TESTROOT/h24-nohome/.config/egresslock"* ]]; then
+if [[ "$g2_rc" == 0 && "$g2_out" == *"egresslock-w"* && "$(cat $TESTROOT/agent24g2.err)" == *"using configs in"*"$TESTROOT/h24-nohome/.config/egresslock/profiles"* ]]; then
     a24 pass
 else
     a24 fail "HOME-empty getent fallback resolves default conf (rc=$g2_rc, out: $g2_out, err: $(cat $TESTROOT/agent24g2.err))"
@@ -2140,25 +2346,37 @@ i408_out="$( ( umask 022; env HOME="$i408s" ARCMOCK_PASSWD_HOME="$i408s" egressl
 
 # init is a writer, not a config-requiring subcommand: works with no
 # loadable conf, from $HOME/.config/egresslock.
-rm -rf "$TESTROOT/i35"; mkdir -p "$TESTROOT/i35/.config/egresslock"
-printf 'profile main 10.199.0.0/24\n    gateway 10.199.0.2 3128 main-allowlist\n' \
-    > "$TESTROOT/i35/.config/egresslock/main.conf"
+rm -rf "$TESTROOT/i35"; mkdir -p "$TESTROOT/i35/.config/egresslock/profiles/main"
+cat > "$TESTROOT/i35/.config/egresslock/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.0.0/24
+gateway_ip = 10.199.0.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$TESTROOT/i35/.config/egresslock/profiles/main/proxy.allowlist"
+: > "$TESTROOT/i35/.config/egresslock/profiles/main/direct.allowlist"
 
 # Auto-pick skips main's 10.199.0.0/24 -> 10.199.1.0/24.
 i_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egresslock init local 2>&1)"; i_rc=$?
-if [[ "$i_rc" == 0 && -f "$TESTROOT/i35/.config/egresslock/local.conf" \
-      && -f "$TESTROOT/i35/.config/egresslock/local-allowlist" ]]; then
-    i_conf="$(grep '^profile local' "$TESTROOT/i35/.config/egresslock/local.conf")"
-    if [[ "$i_conf" == "profile local 10.199.1.0/24" \
-          && "$(grep 'gateway 10.199.1.2 3128 local-allowlist' "$TESTROOT/i35/.config/egresslock/local.conf")" != "" \
-          && "$(grep -cvE '^[[:space:]]*(#|$)' "$TESTROOT/i35/.config/egresslock/local.conf")" == 2 \
-          && "$(grep -c 'gateway-only' "$TESTROOT/i35/.config/egresslock/local.conf")" == 0 ]]; then
-        a35 pass
-    else
-        a35 fail "init auto-pick content (conf: $i_conf)"
-    fi
+i_local="$TESTROOT/i35/.config/egresslock/profiles/local"
+if [[ "$i_rc" == 0 && -f "$i_local/profile.conf" \
+      && -f "$i_local/proxy.allowlist" && -f "$i_local/direct.allowlist" \
+      && "$(stat -c %a "$i_local")" == 700 \
+      && "$(stat -c %a "$i_local/profile.conf")" == 600 \
+      && "$(stat -c %a "$i_local/proxy.allowlist")" == 600 \
+      && "$(stat -c %a "$i_local/direct.allowlist")" == 600 \
+      && "$(grep -c '^schema = 1$' "$i_local/profile.conf")" == 1 \
+      && "$(grep -c '^subnet = 10\.199\.1\.0/24$' "$i_local/profile.conf")" == 1 \
+      && "$(grep -c '^gateway_ip = 10\.199\.1\.2$' "$i_local/profile.conf")" == 1 \
+      && "$(grep -c '^gateway_port = 3128$' "$i_local/profile.conf")" == 1 \
+      && ! -s "$i_local/proxy.allowlist" && ! -s "$i_local/direct.allowlist" \
+      && ! -e "$TESTROOT/i35/.config/egresslock/local.conf" \
+      && ! -e "$TESTROOT/i35/.config/egresslock/local-allowlist" ]]; then
+    a35 pass
 else
-    a35 fail "init auto-pick (rc=$i_rc, out: $i_out)"
+    a35 fail "init auto-pick v1 trio content/modes (rc=$i_rc, out: $i_out)"
 fi
 
 # Re-run never overwrites (exit 1, files unchanged).
@@ -2168,7 +2386,7 @@ i2_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egressloc
 
 # Explicit --subnet (free) writes it; overlapping fails closed.
 i3_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egresslock init dev --subnet 10.199.5.0/24 2>&1)"; i3_rc=$?
-[[ "$i3_rc" == 0 && "$(grep '^profile dev' "$TESTROOT/i35/.config/egresslock/dev.conf")" == "profile dev 10.199.5.0/24" ]] \
+[[ "$i3_rc" == 0 && "$(grep '^subnet = 10\.199\.5\.0/24$' "$TESTROOT/i35/.config/egresslock/profiles/dev/profile.conf")" == "subnet = 10.199.5.0/24" ]] \
     && a35 pass || a35 fail "init explicit subnet (rc=$i3_rc, out: $i3_out)"
 i4_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egresslock init ov --subnet 10.199.1.0/24 2>&1)"; i4_rc=$?
 [[ "$i4_rc" == 1 && "$i4_out" == *"overlaps"* ]] \
@@ -2182,8 +2400,8 @@ i5_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egressloc
 i5b_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egresslock init all 2>&1)"; i5b_rc=$?
 [[ "$i5b_rc" == 2 && "$i5b_out" == *"reserved"* \
    && "$i5b_out" == *"teardown all"* && "$i5b_out" == *"choose another name"* \
-   && ! -e "$TESTROOT/i35/.config/egresslock/all.conf" \
-   && ! -e "$TESTROOT/i35/.config/egresslock/all-allowlist" ]] \
+   && ! -e "$TESTROOT/i35/.config/egresslock/profiles/all" \
+   && ! -e "$TESTROOT/i35/.config/egresslock/all.conf" ]] \
     && a35 pass || a35 fail "init all reserved, no files (rc=$i5b_rc, out: $i5b_out)"
 i6_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egresslock init 2>&1)"; i6_rc=$?
 [[ "$i6_rc" == 2 && "$i6_out" == *"init requires a profile name"* ]] \
@@ -2193,7 +2411,7 @@ i7_out="$(env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egressloc
     && a35 pass || a35 fail "init bad --subnet (rc=$i7_rc, out: $i7_out)"
 
 # The written pair loads and lists.
-i8_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/i35/.config/egresslock/local.conf")" egresslock list 2>&1)"; i8_rc=$?
+i8_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/i35/.config/egresslock/profiles/local/profile.conf")" egresslock list 2>&1)"; i8_rc=$?
 [[ "$i8_rc" == 0 && "$i8_out" == *"local"* ]] \
     && a35 pass || a35 fail "init pair is loadable (rc=$i8_rc, out: $i8_out)"
 
@@ -2204,10 +2422,10 @@ i8_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/i35/.config/egressl
 # ARC-11 overlap pre-check of a later section (auto-pick's 10.199.1.0/24
 # collides with the ARC-37 fixture).
 env HOME="$TESTROOT/i35" ARCMOCK_PASSWD_HOME="$TESTROOT/i35" egresslock init e2e --subnet 10.199.40.0/24 >/dev/null 2>&1
-i9_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/i35/.config/egresslock/e2e.conf")" egresslock ensure e2e 2>&1)"; i9_rc=$?
+i9_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/i35/.config/egresslock/profiles/e2e/profile.conf")" egresslock ensure e2e 2>&1)"; i9_rc=$?
 [[ "$i9_rc" == 0 ]] \
     && a35 pass || a35 fail "init pair ensures (rc=$i9_rc, out: $i9_out)"
-i10_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/i35/.config/egresslock/e2e.conf")" egresslock verify e2e 2>&1)"; i10_rc=$?
+i10_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/i35/.config/egresslock/profiles/e2e/profile.conf")" egresslock verify e2e 2>&1)"; i10_rc=$?
 [[ "$i10_rc" == 0 ]] \
     && a35 pass || a35 fail "init pair verifies (rc=$i10_rc, out: $i10_out)"
 # EGL-554-D1/D4: the derived starter (profile + gateway only) ensures a
@@ -2225,11 +2443,11 @@ section_begin arc30 "ARC-30 disallow"
 a30() { assert "$@"; }
 seed_npdir
 
-# ci.conf gateway allowlist (NPDIR/ci-allowlist). Seed two entries, one
+# ci proxy.allowlist (profiles/ci/proxy.allowlist). Seed entries, one
 # to remove, one to keep, plus a comment and an order check.
-d_al="$NPDIR/ci-allowlist"
+d_al="$NPDIR/profiles/ci/proxy.allowlist"
 printf 'github.com\nexample.com:443\n# keep me\napi.local:8080\n' > "$d_al"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock disallow ci example.com:443 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock disallow ci example.com:443 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$d_out" == *"removed: example.com:443"* ]]; then
     if grep -q '^example.com:443$' "$d_al"; then
         a30 fail "disallow left the entry behind"
@@ -2248,23 +2466,28 @@ fi
 # unchanged and no re-ensuring.
 
 # Missing destination -> usage error (exit 2).
-d3_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock disallow ci 2>&1)"; d3_rc=$?
+d3_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock disallow ci 2>&1)"; d3_rc=$?
 [[ "$d3_rc" == 2 && "$d3_out" == *"disallow requires a destination"* ]] \
     && a30 pass || a30 fail "disallow missing entry (rc=$d3_rc, out: $d3_out)"
 
 # Invalid grammar -> exit 2.
-d4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR/ci.conf")" egresslock disallow ci 'bad entry!' 2>&1)"; d4_rc=$?
+d4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$NPDIR")" egresslock disallow ci 'bad entry!' 2>&1)"; d4_rc=$?
 [[ "$d4_rc" == 2 && "$d4_out" == *"invalid allowlist entry"* ]] \
     && a30 pass || a30 fail "disallow invalid grammar (rc=$d4_rc, out: $d4_out)"
 
-# Gateway-less profile (EGL-366-D3): the conf no longer loads at all, so
-# the old require_gateway_profile guard is now unreachable for it — the
-# named parse error is the (rc 2) refusal here.
-mkdir -p "$TESTROOT/nogw30"
-printf 'profile v 10.50.9.0/24\n' > "$TESTROOT/nogw30/v.conf"
-d5_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/nogw30/v.conf")" egresslock disallow v example.com:443 2>&1)"; d5_rc=$?
-if [[ "$d5_rc" == 2 && "$d5_out" == *"profile 'v' has no 'gateway' directive"* \
-      && "$d5_out" == *"fix: add a gateway line to this conf"* ]]; then
+# Gateway-less profile (EGL-366-D3): the v1 parser refuses a missing
+# gateway_ip at rc 2 before any disallow action.
+mkdir -p "$TESTROOT/nogw30/profiles/v"
+cat > "$TESTROOT/nogw30/profiles/v/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.9.0/24
+gateway_port = 3128
+EOF
+: > "$TESTROOT/nogw30/profiles/v/proxy.allowlist"
+: > "$TESTROOT/nogw30/profiles/v/direct.allowlist"
+d5_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$TESTROOT/nogw30/profiles/v/profile.conf")" egresslock disallow v example.com:443 2>&1)"; d5_rc=$?
+if [[ "$d5_rc" == 2 && "$d5_out" == *"missing required key 'gateway_ip' in section [network]"* ]]; then
     a30 pass
 else
     a30 fail "disallow on gateway-less profile is rejected named (rc=$d5_rc, out: $d5_out)"
@@ -2272,18 +2495,23 @@ fi
 
 # R-030-1 finding 1: mode preservation — a non-600 allowlist must keep
 # its mode after disallow (not be tightened to 600).
-AD30="$TESTROOT/h30"; rm -rf "$AD30"; mkdir -p "$AD30"
-cat > "$AD30/m.conf" <<'EOF'
-profile m 10.199.22.0/24
-    gateway 10.199.22.2 3128 m-allowlist
+AD30="$TESTROOT/h30"; rm -rf "$AD30"; mkdir -p "$AD30/profiles/m"
+cat > "$AD30/profiles/m/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.22.0/24
+gateway_ip = 10.199.22.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'github.com\nexample.com:443\n' > "$AD30/m-allowlist"
-chmod 644 "$AD30/m-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AD30/m.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow m example.com:443 >/dev/null 2>&1
-if [[ "$(stat -c %a "$AD30/m-allowlist")" == 644 ]] && ! grep -q 'example.com:443' "$AD30/m-allowlist"; then
+printf 'github.com\nexample.com:443\n' > "$AD30/profiles/m/proxy.allowlist"
+: > "$AD30/profiles/m/direct.allowlist"
+chmod 644 "$AD30/profiles/m/proxy.allowlist"
+env ARCMOCK_PASSWD_HOME="$(conf_home "$AD30")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow m example.com:443 >/dev/null 2>&1
+if [[ "$(stat -c %a "$AD30/profiles/m/proxy.allowlist")" == 644 ]] && ! grep -q 'example.com:443' "$AD30/profiles/m/proxy.allowlist"; then
     a30 pass
 else
-    a30 fail "R-030-1f1: disallow preserves allowlist mode (mode=$(stat -c %a "$AD30/m-allowlist" 2>/dev/null))"
+    a30 fail "R-030-1f1: disallow preserves allowlist mode (mode=$(stat -c %a "$AD30/profiles/m/proxy.allowlist" 2>/dev/null))"
 fi
 
 section_end arc30
@@ -2294,17 +2522,22 @@ if shard_section_run arc46; then
 section_begin arc46 "ARC-46 allow/disallow batch"
 a46() { assert "$@"; }
 
-AD46="$TESTROOT/h46"; rm -rf "$AD46"; mkdir -p "$AD46"
-cat > "$AD46/mm.conf" <<'EOF'
-profile mm 10.199.23.0/24
-    gateway 10.199.23.2 3128 mm-allowlist
+AD46="$TESTROOT/h46"; rm -rf "$AD46"; mkdir -p "$AD46/profiles/mm"
+cat > "$AD46/profiles/mm/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.23.0/24
+gateway_ip = 10.199.23.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$AD46/mm-allowlist"
+: > "$AD46/profiles/mm/proxy.allowlist"
+: > "$AD46/profiles/mm/direct.allowlist"
 mkdir -p "$STATE/ips" "$STATE/containers"
 : > "$STATE/running/egresslock-gateway-mm"
 echo "egresslock-mm" > "$STATE/containers/egresslock-gateway-mm.net"
 echo "10.199.23.2" > "$STATE/containers/egresslock-gateway-mm.ip"
-run46() { env ARCMOCK_PASSWD_HOME="$(conf_home "$AD46/mm.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+run46() { env ARCMOCK_PASSWD_HOME="$(conf_home "$AD46")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # 1. multi-arg allow: all three added, one ensure (stderr has ONE
 #    re-ensuring line), stdout has three result lines.
@@ -2312,9 +2545,9 @@ ml_out="$(run46 allow mm a.example:443 b.example c.example:8080 2>$TESTROOT/a46.
 ml_added="$(grep -c 'added:' <<<"$ml_out")"
 ml_re="$(grep -c 're-ensuring profile' $TESTROOT/a46.err)"
 if [[ "$ml_rc" == 0 && "$ml_added" == 3 && "$ml_re" == 1 ]] \
-   && grep -q '^a.example:443$' "$AD46/mm-allowlist" \
-   && grep -q '^b.example$' "$AD46/mm-allowlist" \
-   && grep -q '^c.example:8080$' "$AD46/mm-allowlist"; then
+   && grep -q '^a.example:443$' "$AD46/profiles/mm/proxy.allowlist" \
+   && grep -q '^b.example$' "$AD46/profiles/mm/proxy.allowlist" \
+   && grep -q '^c.example:8080$' "$AD46/profiles/mm/proxy.allowlist"; then
     a46 pass
 else
     a46 fail "multi-arg allow: 3 added, 1 re-ensure (rc=$ml_rc, added=$ml_added re=$ml_re, out: $ml_out, err: $(cat $TESTROOT/a46.err))"
@@ -2336,10 +2569,10 @@ else
 fi
 
 # 3. invalid arg -> exit 2, allowlist unchanged, no ensure, no re-ensuring.
-inv_before="$(cat "$AD46/mm-allowlist")"
+inv_before="$(cat "$AD46/profiles/mm/proxy.allowlist")"
 in_out="$(run46 allow mm new.example 'bad entry!' 2>&1)"; in_rc=$?
 if [[ "$in_rc" == 2 && "$in_out" == *"invalid allowlist entry"* \
-      && "$(cat "$AD46/mm-allowlist")" == "$inv_before" \
+      && "$(cat "$AD46/profiles/mm/proxy.allowlist")" == "$inv_before" \
       && "$in_out" != *"re-ensuring"* ]]; then
     a46 pass
 else
@@ -2354,31 +2587,35 @@ pr_re="$(grep -c 're-ensuring profile' $TESTROOT/a46c.err)"
     && a46 pass || a46 fail "single allow already-present re-ensures (rc=$pr_rc, out: $pr_out)"
 
 # 5. multi-arg disallow: all present -> removed, one ensure.
-printf 'x.example\ny.example:443\nz.example:8080\n' > "$AD46/mm-allowlist"
+printf 'x.example\ny.example:443\nz.example:8080\n' > "$AD46/profiles/mm/proxy.allowlist"
 dm_out="$(run46 disallow mm x.example z.example:8080 2>$TESTROOT/a46d.err)"; dm_rc=$?
 dm_removed="$(grep -c 'removed:' <<<"$dm_out")"
 dm_re="$(grep -c 're-ensuring profile' $TESTROOT/a46d.err)"
 if [[ "$dm_rc" == 0 && "$dm_removed" == 2 && "$dm_re" == 1 ]] \
-   && ! grep -q '^x.example$' "$AD46/mm-allowlist" \
-   && ! grep -q '^z.example:8080$' "$AD46/mm-allowlist" \
-   && grep -q '^y.example:443$' "$AD46/mm-allowlist"; then
+   && ! grep -q '^x.example$' "$AD46/profiles/mm/proxy.allowlist" \
+   && ! grep -q '^z.example:8080$' "$AD46/profiles/mm/proxy.allowlist" \
+   && grep -q '^y.example:443$' "$AD46/profiles/mm/proxy.allowlist"; then
     a46 pass
 else
     a46 fail "multi-arg disallow removes all present, one ensure (rc=$dm_rc, removed=$dm_removed re=$dm_re, out: $dm_out, err: $(cat $TESTROOT/a46d.err))"
 fi
 
 # 6. disallow with an absent entry -> exit 1, nothing changed.
-before_da="$(cat "$AD46/mm-allowlist")"
+before_da="$(cat "$AD46/profiles/mm/proxy.allowlist")"
 da_out="$(run46 disallow mm y.example:443 nope.example 2>&1)"; da_rc=$?
 [[ "$da_rc" == 1 && "$da_out" == *"entry not present"* \
-  && "$(cat "$AD46/mm-allowlist")" == "$before_da" \
+  && "$(cat "$AD46/profiles/mm/proxy.allowlist")" == "$before_da" \
   && "$da_out" != *"re-ensuring"* ]] \
     && a46 pass || a46 fail "disallow absent entry no-op (rc=$da_rc, out: $da_out)"
 
 # 7. allow-host: re-ensuring line present; extra arg -> exit 2.
-cat > "$AD46/mm.conf" <<'EOF'
-profile mm 10.199.23.0/24
-    gateway 10.199.23.2 3128 mm-allowlist
+cat > "$AD46/profiles/mm/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.23.0/24
+gateway_ip = 10.199.23.2
+gateway_port = 3128
+[policy]
 EOF
 ah_out="$(run46 allow-host mm git.example.test:2222 2>$TESTROOT/a46e.err)"; ah_rc=$?
 [[ "$ah_rc" == 0 && "$(grep -c 're-ensuring profile' $TESTROOT/a46e.err)" == 1 ]] \
@@ -2399,27 +2636,32 @@ b2() { assert "$@"; }
 # newline (the shipped examples/main-allowlist pre-fix shape). A plain
 # append would glue the first entry onto that comment and silently drop
 # it; the append guard must write a leading newline first.
-B2="$TESTROOT/hb2"; rm -rf "$B2"; mkdir -p "$B2"
-cat > "$B2/nn.conf" <<'EOF'
-profile nn 10.199.25.0/24
-    gateway 10.199.25.2 3128 nn-allowlist
+B2="$TESTROOT/hb2"; rm -rf "$B2"; mkdir -p "$B2/profiles/nn"
+cat > "$B2/profiles/nn/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.25.0/24
+gateway_ip = 10.199.25.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter comment\n# entries below\n# last line, no newline' > "$B2/nn-allowlist"
+printf '# starter comment\n# entries below\n# last line, no newline' > "$B2/profiles/nn/proxy.allowlist"
+: > "$B2/profiles/nn/direct.allowlist"
 # Fixture sanity: the last byte really is a non-newline.
-[[ -s "$B2/nn-allowlist" && -n "$(tail -c 1 "$B2/nn-allowlist")" ]] \
+[[ -s "$B2/profiles/nn/proxy.allowlist" && -n "$(tail -c 1 "$B2/profiles/nn/proxy.allowlist")" ]] \
     && b2 pass || b2 fail "fixture: allowlist lacks a trailing newline"
 mkdir -p "$STATE/ips" "$STATE/containers"
 : > "$STATE/running/egresslock-gateway-nn"
 echo "egresslock-nn" > "$STATE/containers/egresslock-gateway-nn.net"
 echo "10.199.25.2" > "$STATE/containers/egresslock-gateway-nn.ip"
-run_b2() { env ARCMOCK_PASSWD_HOME="$(conf_home "$B2/nn.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+run_b2() { env ARCMOCK_PASSWD_HOME="$(conf_home "$B2")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # 1. First allow clean-lands on its own standalone line (not glued
 #    to the last comment), and is findable by the exact-match parse.
 b2a_out="$(run_b2 allow nn demo.example.test 2>&1)"; b2a_rc=$?
 if [[ "$b2a_rc" == 0 && "$b2a_out" == *"added: demo.example.test"* ]] \
-   && grep -qxF 'demo.example.test' "$B2/nn-allowlist" \
-   && ! grep -q '^# last line, no newlinedemo.example.test$' "$B2/nn-allowlist"; then
+   && grep -qxF 'demo.example.test' "$B2/profiles/nn/proxy.allowlist" \
+   && ! grep -q '^# last line, no newlinedemo.example.test$' "$B2/profiles/nn/proxy.allowlist"; then
     b2 pass
 else
     b2 fail "first allow clean-lands on no-newline allowlist (rc=$b2a_rc, out: $b2a_out)"
@@ -2427,7 +2669,7 @@ fi
 
 # 2. A second allow still lands on its own line (newline present now).
 b2b_out="$(run_b2 allow nn cache.example.test:8080 2>&1)"; b2b_rc=$?
-if [[ "$b2b_rc" == 0 ]] && grep -qxF 'cache.example.test:8080' "$B2/nn-allowlist"; then
+if [[ "$b2b_rc" == 0 ]] && grep -qxF 'cache.example.test:8080' "$B2/profiles/nn/proxy.allowlist"; then
     b2 pass
 else
     b2 fail "second allow clean (rc=$b2b_rc, out: $b2b_out)"
@@ -2436,21 +2678,27 @@ fi
 # 3. D1: an entry ALREADY glued onto a comment line is NOT healed — the
 #    guard writes a newline but never splits the glued line, so the glued
 #    host stays inside the comment; a new allow still lands clean.
-printf '# keep old.example:443 glued here no newline' > "$B2/q3-allowlist"
-cat > "$B2/q3.conf" <<'EOF'
-profile q3 10.199.26.0/24
-    gateway 10.199.26.2 3128 q3-allowlist
+B2Q="$TESTROOT/hb2q"; rm -rf "$B2Q"; mkdir -p "$B2Q/profiles/q3"
+cat > "$B2Q/profiles/q3/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.26.0/24
+gateway_ip = 10.199.26.2
+gateway_port = 3128
+[policy]
 EOF
+printf '# keep old.example:443 glued here no newline' > "$B2Q/profiles/q3/proxy.allowlist"
+: > "$B2Q/profiles/q3/direct.allowlist"
 mkdir -p "$STATE/ips" "$STATE/containers"
 : > "$STATE/running/egresslock-gateway-q3"
 echo "egresslock-q3" > "$STATE/containers/egresslock-gateway-q3.net"
 echo "10.199.26.2" > "$STATE/containers/egresslock-gateway-q3.ip"
-run_b2g() { env ARCMOCK_PASSWD_HOME="$(conf_home "$B2/q3.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+run_b2g() { env ARCMOCK_PASSWD_HOME="$(conf_home "$B2Q")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 b2g_out="$(run_b2g allow q3 new.example 2>&1)"; b2g_rc=$?
 if [[ "$b2g_rc" == 0 ]] \
-   && grep -qxF 'new.example' "$B2/q3-allowlist" \
-   && ! grep -q '^old.example:443$' "$B2/q3-allowlist" \
-   && grep -q '^# keep old.example:443 glued here no newline$' "$B2/q3-allowlist"; then
+   && grep -qxF 'new.example' "$B2Q/profiles/q3/proxy.allowlist" \
+   && ! grep -q '^old.example:443$' "$B2Q/profiles/q3/proxy.allowlist" \
+   && grep -q '^# keep old.example:443 glued here no newline$' "$B2Q/profiles/q3/proxy.allowlist"; then
     b2 pass
 else
     b2 fail "glued entry not healed; new allow clean (rc=$b2g_rc, out: $b2g_out)"
@@ -2464,14 +2712,18 @@ if shard_section_run arc52; then
 section_begin arc52 "ARC-52 foreign hooks"
 a52() { assert "$@"; }
 
-A52="$TESTROOT/arc52"; rm -rf "$A52"; mkdir -p "$A52"
-cat > "$A52/a52.conf" <<'EOF'
-profile a52 10.199.31.0/24
-    rule allow-host git.example.test:443
-    gateway 10.199.31.2 3128 a52-allowlist
+A52="$TESTROOT/arc52"; rm -rf "$A52"; mkdir -p "$A52/profiles/a52"
+cat > "$A52/profiles/a52/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.31.0/24
+gateway_ip = 10.199.31.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$A52/a52-allowlist"
-run_a52() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A52/a52.conf")" egresslock "$@"; }
+: > "$A52/profiles/a52/proxy.allowlist"
+printf 'git.example.test:443\n' > "$A52/profiles/a52/direct.allowlist"
+run_a52() { env ARCMOCK_PASSWD_HOME="$(conf_home "$A52")" egresslock "$@"; }
 
 # Baseline: ensured profile verifies green with nothing foreign hooked.
 run_a52 ensure a52 >/dev/null 2>&1
@@ -2879,14 +3131,18 @@ if shard_section_run e98; then
 section_begin e98 "EGL-98 stale-unpolicied" excluded
 e98() { assert "$@"; }
 
-E98="$TESTROOT/e98"; rm -rf "$E98"; mkdir -p "$E98"
-cat > "$E98/e98.conf" <<'EOF'
-profile e98 10.199.32.0/24
-    rule allow-host git.example.test:443
-    gateway 10.199.32.2 3128 e98-allowlist
+E98="$TESTROOT/e98"; rm -rf "$E98"; mkdir -p "$E98/profiles/e98"
+cat > "$E98/profiles/e98/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.32.0/24
+gateway_ip = 10.199.32.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$E98/e98-allowlist"
-run_e98() { env ARCMOCK_PASSWD_HOME="$(conf_home "$E98/e98.conf")" egresslock "$@"; }
+: > "$E98/profiles/e98/proxy.allowlist"
+printf 'git.example.test:443\n' > "$E98/profiles/e98/direct.allowlist"
+run_e98() { env ARCMOCK_PASSWD_HOME="$(conf_home "$E98")" egresslock "$@"; }
 
 # Stale seed: the network OBJECT present (on-disk half), no chain state
 # (volatile half gone), no live anchor — the post-reboot window.
@@ -3004,19 +3260,29 @@ section_begin arc37 "ARC-37 conf discovery"
 a37() { assert "$@"; }
 
 H37="$TESTROOT/h37"
-rm -rf "$H37"; mkdir -p "$H37/.config/egresslock"
-printf 'profile main 10.199.0.0/24\n    gateway 10.199.0.2 3128 main-allowlist\n' \
-    > "$H37/.config/egresslock/main.conf"
-: > "$H37/.config/egresslock/main-allowlist"
-printf 'profile a 10.199.1.0/24\n    gateway 10.199.1.2 3128 a-allowlist\n' > "$H37/.config/egresslock/a.conf"
-: > "$H37/.config/egresslock/a-allowlist"
-printf 'profile b 10.199.2.0/24\n    gateway 10.199.2.2 3128 b-allowlist\n' > "$H37/.config/egresslock/b.conf"
-: > "$H37/.config/egresslock/b-allowlist"
+rm -rf "$H37"; mkdir -p "$H37/.config/egresslock/profiles"
+mk_a37_profile() { # <name> <subnet> <gateway>
+    local d="$H37/.config/egresslock/profiles/$1"
+    mkdir -p "$d"
+    cat > "$d/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $2
+gateway_ip = $3
+gateway_port = 3128
+[policy]
+EOF
+    : > "$d/proxy.allowlist"
+    : > "$d/direct.allowlist"
+}
+mk_a37_profile main 10.199.0.0/24 10.199.0.2
+mk_a37_profile a 10.199.1.0/24 10.199.1.2
+mk_a37_profile b 10.199.2.0/24 10.199.2.2
 
 # 1. bare list aggregates every *.conf (main + a + b).
 l_out="$(pty "env HOME='$H37' ARCMOCK_PASSWD_HOME='$H37' egresslock list 2>$TESTROOT/a37.err")"; l_rc=$?
 if [[ "$l_rc" == 0 \
-      && "$(cat $TESTROOT/a37.err)" == *"using configs in"*"$H37/.config/egresslock"* ]] \
+      && "$(cat $TESTROOT/a37.err)" == *"using configs in"*"$H37/.config/egresslock/profiles"* ]] \
    && grep -qE '^main[[:space:]]' <<<"$l_out" \
    && grep -qE '^a[[:space:]]' <<<"$l_out" \
    && grep -qE '^b[[:space:]]' <<<"$l_out"; then
@@ -3025,41 +3291,52 @@ else
     a37 fail "bare list aggregates main+a+b (rc=$l_rc, out: $l_out, err: $(cat $TESTROOT/a37.err))"
 fi
 
-# 2. named probe: <profile>.conf wins over main.conf.
+# 2. named probe: profiles/<profile>/profile.conf wins over siblings.
 n_out="$(pty "env HOME='$H37' ARCMOCK_PASSWD_HOME='$H37' egresslock network a 2>$TESTROOT/a37n.err")"; n_rc=$?
-[[ "$n_rc" == 0 && "$n_out" == *"egresslock-a"* && "$(cat $TESTROOT/a37n.err)" == *"using config"*"a.conf"* ]] \
-    && a37 pass || a37 fail "named probe uses <profile>.conf (rc=$n_rc, out: $n_out, err: $(cat $TESTROOT/a37n.err))"
+[[ "$n_rc" == 0 && "$n_out" == *"egresslock-a"* \
+   && "$(cat $TESTROOT/a37n.err)" == "using config $H37/.config/egresslock/profiles/a/profile.conf" ]] \
+    && a37 pass || a37 fail "named probe uses profiles/<name>/profile.conf (rc=$n_rc, out: $n_out, err: $(cat $TESTROOT/a37n.err))"
 
-# 3. EGL-325: no main.conf fallback — a missing <profile>.conf is a
-#    named miss, never a silent load of another file.
-rm -f "$H37/.config/egresslock/b.conf"
+# 3. EGL-325: no sibling fallback — a missing profiles/<name>/profile.conf
+#    is a named miss, never a silent load of another profile.
+rm -f "$H37/.config/egresslock/profiles/b/profile.conf"
 n2_out="$(env HOME="$H37" ARCMOCK_PASSWD_HOME="$H37" egresslock network b 2>&1)"; n2_rc=$?
-if [[ "$n2_rc" == 2 && "$n2_out" == *"no profile config: '$H37/.config/egresslock/b.conf' not found"* \
+if [[ "$n2_rc" == 2 && "$n2_out" == *"no profile config: '$H37/.config/egresslock/profiles/b/profile.conf' not found"* \
       && "$n2_out" != *"unknown profile 'b'"* ]]; then
     a37 pass
 else
-    a37 fail "named miss, no main.conf fallback (rc=$n2_rc, out: $n2_out)"
+    a37 fail "named miss, no sibling fallback (rc=$n2_rc, out: $n2_out)"
 fi
 
-# 4. EGL-325: a conf whose basename is not the profile it defines is
-#    rejected fail-closed by the aggregate (and never silently adopted).
+# 4. EGL-795 D3: a non-directory stray inside profiles/ fails the
+#    aggregate closed (never silently skipped); the profile name comes
+#    from the directory name, never from file contents.
 H37B="$TESTROOT/h37b"
-rm -rf "$H37B"; mkdir -p "$H37B/.config/egresslock"
-printf 'profile z 10.199.4.0/24\n    gateway 10.199.4.2 3128 z-allowlist\n' > "$H37B/.config/egresslock/notz.conf"
-: > "$H37B/.config/egresslock/z-allowlist"
+rm -rf "$H37B"; mkdir -p "$H37B/.config/egresslock/profiles/notz"
+cat > "$H37B/.config/egresslock/profiles/notz/profile.conf" <<'EOF'
+# comment mentions profile z but the directory name selects notz
+schema = 1
+[network]
+subnet = 10.199.4.0/24
+gateway_ip = 10.199.4.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H37B/.config/egresslock/profiles/notz/proxy.allowlist"
+: > "$H37B/.config/egresslock/profiles/notz/direct.allowlist"
+printf 'stray\n' > "$H37B/.config/egresslock/profiles/stray"
 d_out="$(env HOME="$H37B" ARCMOCK_PASSWD_HOME="$H37B" egresslock list 2>&1)"; d_rc=$?
-if [[ "$d_rc" == 2 && "$d_out" == *"config name/profile mismatch"* \
-      && "$d_out" == *"notz.conf"* && "$d_out" == *"profile 'z'"* \
-      && "$d_out" == *"must be named 'z.conf'"* ]]; then
+if [[ "$d_rc" == 2 && "$d_out" == *"profile entry"*"$H37B/.config/egresslock/profiles/stray"*\
+      && "$d_out" == *"is not a directory"* ]]; then
     a37 pass
 else
-    a37 fail "basename/profile mismatch rejected (rc=$d_rc, out: $d_out)"
+    a37 fail "stray entry inside profiles rejected fail-closed (rc=$d_rc, out: $d_out)"
 fi
 
 # 5. EGL-519: bare teardown all selects every *.conf by file name and
 #    gates a multi-profile run. Non-TTY without --yes refuses (rc 1) and
 #    removes nothing; --yes then tears every profile down.
-printf 'profile b 10.199.2.0/24\n    gateway 10.199.2.2 3128 b-allowlist\n' > "$H37/.config/egresslock/b.conf"
+mk_a37_profile b 10.199.2.0/24 10.199.2.2
 env HOME="$H37" ARCMOCK_PASSWD_HOME="$H37" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure a >/dev/null 2>&1
 env HOME="$H37" ARCMOCK_PASSWD_HOME="$H37" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure main >/dev/null 2>&1
 env HOME="$H37" ARCMOCK_PASSWD_HOME="$H37" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure b >/dev/null 2>&1
@@ -3091,15 +3368,13 @@ i37_out="$(env HOME="$H37" ARCMOCK_PASSWD_HOME="$H37" egresslock init x 2>&1)"; 
 [[ "$i37_rc" == 0 && "$i37_out" == *"egresslock ensure x"* && "$i37_out" != *"--config"* ]] \
     && a37 pass || a37 fail "init hint teaches bare ensure (rc=$i37_rc, out: $i37_out)"
 
-# 8. a named command never adopts a mismatched file: the lookup path is
-#    exactly <profile>.conf (the only file there defines z, so a is a
-#    clean named miss). Aggregate on that confdir fails with the named
-#    basename rule (covered by test 4).
+# 8. a named command only looks up profiles/<name>/profile.conf — the
+#    sibling directory notz is not adopted as z (clean named miss).
 x37_out="$(env HOME="$H37B" ARCMOCK_PASSWD_HOME="$H37B" egresslock network z 2>&1)"; x37_rc=$?
-if [[ "$x37_rc" == 2 && "$x37_out" == *"no profile config: '$H37B/.config/egresslock/z.conf' not found"* ]]; then
+if [[ "$x37_rc" == 2 && "$x37_out" == *"no profile config: '$H37B/.config/egresslock/profiles/z/profile.conf' not found"* ]]; then
     a37 pass
 else
-    a37 fail "named lookup ignores a mismatched filename (rc=$x37_rc, out: $x37_out)"
+    a37 fail "named lookup ignores a mismatched directory (rc=$x37_rc, out: $x37_out)"
 fi
 
 section_end arc37
@@ -3113,15 +3388,31 @@ section_begin egl117 "EGL-117 resolution disclosure"
 a117() { assert "$@"; }
 
 H117="$TESTROOT/h117"
-rm -rf "$H117"; mkdir -p "$H117/.config/egresslock"
-printf 'profile main 10.199.0.0/24\n    gateway 10.199.0.2 3128 main-allowlist\n' > "$H117/.config/egresslock/main.conf"
-: > "$H117/.config/egresslock/main-allowlist"
-printf 'profile p2 10.199.1.0/24\n    gateway 10.199.1.2 3128 p2-allowlist\n' > "$H117/.config/egresslock/p2.conf"
-: > "$H117/.config/egresslock/p2-allowlist"
+rm -rf "$H117"; mkdir -p "$H117/.config/egresslock/profiles/main" "$H117/.config/egresslock/profiles/p2"
+cat > "$H117/.config/egresslock/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.0.0/24
+gateway_ip = 10.199.0.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H117/.config/egresslock/profiles/main/proxy.allowlist"
+: > "$H117/.config/egresslock/profiles/main/direct.allowlist"
+cat > "$H117/.config/egresslock/profiles/p2/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.1.0/24
+gateway_ip = 10.199.1.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H117/.config/egresslock/profiles/p2/proxy.allowlist"
+: > "$H117/.config/egresslock/profiles/p2/direct.allowlist"
 
 # 1. Named probe hit: exact line (named command under capture).
 o="$(env HOME="$H117" ARCMOCK_PASSWD_HOME="$H117" egresslock network p2 2>$TESTROOT/e117a.err)"; rc=$?
-[[ "$rc" == 0 && "$(cat $TESTROOT/e117a.err)" == "using config $H117/.config/egresslock/p2.conf" ]] \
+[[ "$rc" == 0 && "$(cat $TESTROOT/e117a.err)" == "using config $H117/.config/egresslock/profiles/p2/profile.conf" ]] \
     && a117 pass || a117 fail "named probe line exact (rc=$rc, err: $(cat $TESTROOT/e117a.err))"
 
 # 2. EGL-325: no fallback line exists — a missing <profile>.conf is a
@@ -3129,7 +3420,7 @@ o="$(env HOME="$H117" ARCMOCK_PASSWD_HOME="$H117" egresslock network p2 2>$TESTR
 #    no disclosure line for a conf that was never loaded).
 o="$(env HOME="$H117" ARCMOCK_PASSWD_HOME="$H117" egresslock network p3 2>$TESTROOT/e117b.err)"; rc=$?
 if [[ "$rc" == 2 \
-      && "$(cat $TESTROOT/e117b.err)" == *"no profile config: '$H117/.config/egresslock/p3.conf' not found"* \
+      && "$(cat $TESTROOT/e117b.err)" == *"no profile config: '$H117/.config/egresslock/profiles/p3/profile.conf' not found"* \
       && "$(cat $TESTROOT/e117b.err)" != *"using config"* ]]; then
     a117 pass
 else
@@ -3139,12 +3430,12 @@ fi
 # 2b. profile 'main' hitting main.conf is a plain named hit (main.conf IS
 #     <main>.conf).
 o="$(env HOME="$H117" ARCMOCK_PASSWD_HOME="$H117" egresslock network main 2>$TESTROOT/e117b2.err)"; rc=$?
-[[ "$rc" == 0 && "$(cat $TESTROOT/e117b2.err)" == "using config $H117/.config/egresslock/main.conf" ]] \
+[[ "$rc" == 0 && "$(cat $TESTROOT/e117b2.err)" == "using config $H117/.config/egresslock/profiles/main/profile.conf" ]] \
     && a117 pass || a117 fail "main-on-main is a named hit (rc=$rc, err: $(cat $TESTROOT/e117b2.err))"
 
 # 3. Aggregate: exact line with the conf count (N = *.conf files loaded).
 o="$(env HOME="$H117" ARCMOCK_PASSWD_HOME="$H117" egresslock list 2>$TESTROOT/e117c.err)"; rc=$?
-[[ "$rc" == 0 && "$(cat $TESTROOT/e117c.err)" == "using configs in $H117/.config/egresslock (2 profiles)" ]] \
+[[ "$rc" == 0 && "$(cat $TESTROOT/e117c.err)" == "using configs in $H117/.config/egresslock/profiles (2 profiles)" ]] \
     && a117 pass || a117 fail "aggregate line with count (rc=$rc, err: $(cat $TESTROOT/e117c.err))"
 
 # 4. Under a pipe the aggregate line survives command substitution and
@@ -3152,7 +3443,7 @@ o="$(env HOME="$H117" ARCMOCK_PASSWD_HOME="$H117" egresslock list 2>$TESTROOT/e1
 #    EGL-385 rejects the variable, so it is not set here).
 o="$(env ARCMOCK_PASSWD_HOME="$H117" HOME="$H117" egresslock list 2>$TESTROOT/e117d.err | cat)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$(cat $TESTROOT/e117d.err)" == "using configs in $H117/.config/egresslock (2 profiles)" ]]; then
+      && "$(cat $TESTROOT/e117d.err)" == "using configs in $H117/.config/egresslock/profiles (2 profiles)" ]]; then
     a117 pass
 else
     a117 fail "aggregate line under pipe (rc=$rc, err: $(cat $TESTROOT/e117d.err))"
@@ -3166,130 +3457,146 @@ if shard_section_run arc38; then
 section_begin arc38 "ARC-38 allow-host"
 a38() { assert "$@"; }
 
-AH="$TESTROOT/h38"; rm -rf "$AH"; mkdir -p "$AH"
-cat > "$AH/one.conf" <<'EOF'
-profile one 10.199.10.0/24
-    rule allow-host first.example.test:443
-    gateway 10.199.10.2 3128 one-allowlist
+AH="$TESTROOT/h38"; rm -rf "$AH"; mkdir -p "$AH/profiles"
+H38="$(conf_home "$AH")"
+H38P="$H38/.config/egresslock/profiles"
+mk_h38_profile() { # <name> <subnet> <gateway_ip> [direct-target...]
+    local name="$1" subnet="$2" gw="$3"; shift 3
+    local d="$AH/profiles/$name" line
+    mkdir -p "$d"
+    cat > "$d/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gw
+gateway_port = 3128
+[policy]
 EOF
-cat > "$AH/two.conf" <<'EOF'
-profile two 10.199.11.0/24
-    gateway 10.199.11.2 3128 two-allowlist
-EOF
-: > "$AH/one-allowlist"; : > "$AH/two-allowlist"
+    : > "$d/proxy.allowlist"
+    : > "$d/direct.allowlist"
+    for line in "$@"; do printf '%s\n' "$line" >> "$d/direct.allowlist"; done
+}
+mk_h38_profile one 10.199.10.0/24 10.199.10.2 first.example.test:443
+mk_h38_profile two 10.199.11.0/24 10.199.11.2
 
-# 1. allow-host inserts into the NAMED profile's conf (one.conf untouched).
-cp "$AH/one.conf" "$AH/one.conf.before"
-a_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/two.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# 1. allow-host inserts into the NAMED profile's direct.allowlist
+#    (profile.conf and the sibling profile stay untouched, D6).
+cp "$AH/profiles/one/profile.conf" "$TESTROOT/h38-one-profile.before"
+cp "$AH/profiles/one/direct.allowlist" "$TESTROOT/h38-one-direct.before"
+cp "$AH/profiles/two/profile.conf" "$TESTROOT/h38-two-profile.before"
+a_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host two git.example.test:2222 2>&1)"; a_rc=$?
-if [[ "$a_rc" == 0 && "$a_out" == *"added: rule allow-host git.example.test:2222"* ]] \
-   && grep -q 'rule allow-host git.example.test:2222' "$AH/two.conf" \
-   && cmp -s "$AH/one.conf" "$AH/one.conf.before"; then
+if [[ "$a_rc" == 0 && "$a_out" == *"added: git.example.test:2222 to $H38P/two/direct.allowlist"* ]] \
+   && grep -qxF 'git.example.test:2222' "$AH/profiles/two/direct.allowlist" \
+   && cmp -s "$AH/profiles/one/profile.conf" "$TESTROOT/h38-one-profile.before" \
+   && cmp -s "$AH/profiles/one/direct.allowlist" "$TESTROOT/h38-one-direct.before" \
+   && cmp -s "$AH/profiles/two/profile.conf" "$TESTROOT/h38-two-profile.before"; then
     a38 pass
 else
-    a38 fail "allow-host inserts rule into the named profile's conf (rc=$a_rc, out: $a_out)"
+    a38 fail "allow-host inserts target into the named profile's direct.allowlist (rc=$a_rc, out: $a_out)"
 fi
 [[ "$a_rc" == 0 ]] && assert_result_lines_paste_safe "direct allow" "$a_out"
 
 # 2. duplicate -> 'entry already present' + still ensures; no double-add.
-a2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/two.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+a2_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host two git.example.test:2222 2>&1)"; a2_rc=$?
 [[ "$a2_rc" == 0 && "$a2_out" == *"entry already present"* ]] \
     && a38 pass || a38 fail "duplicate allow-host (rc=$a2_rc, out: $a2_out)"
-[[ "$(grep -c 'rule allow-host git.example.test:2222' "$AH/two.conf")" == 1 ]] \
+[[ "$(grep -cxF 'git.example.test:2222' "$AH/profiles/two/direct.allowlist")" == 1 ]] \
     && a38 pass || a38 fail "duplicate did not double-add"
 
-# 3. disallow-host removes the exact rule.
-r_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/two.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# 3. disallow-host removes the exact target.
+r_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock disallow-host two git.example.test:2222 2>&1)"; r_rc=$?
-if [[ "$r_rc" == 0 && "$r_out" == *"removed: rule allow-host git.example.test:2222"* ]] \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$AH/two.conf"; then
+if [[ "$r_rc" == 0 && "$r_out" == *"removed: git.example.test:2222 from $H38P/two/direct.allowlist"* ]] \
+   && ! grep -qxF 'git.example.test:2222' "$AH/profiles/two/direct.allowlist"; then
     a38 pass
 else
-    a38 fail "disallow-host removes the rule (rc=$r_rc, out: $r_out)"
+    a38 fail "disallow-host removes the target (rc=$r_rc, out: $r_out)"
 fi
 [[ "$r_rc" == 0 ]] && assert_result_lines_paste_safe "direct disallow" "$r_out"
 
-# 4. disallow-host of an absent rule -> exit 1, conf unchanged, no ensure.
-r2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/two.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# 4. disallow-host of an absent target -> exit 1, direct.allowlist unchanged, no ensure.
+r2_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock disallow-host two git.example.test:2222 2>&1)"; r2_rc=$?
 [[ "$r2_rc" == 1 && "$r2_out" == *"rule not present"* ]] \
     && a38 pass || a38 fail "disallow-host absent (rc=$r2_rc, out: $r2_out)"
 
-# 5. malformed host:port -> exit 2, conf unchanged.
-m_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/two.conf")" egresslock allow-host two 'bad entry' 2>&1)"; m_rc=$?
+# 5. malformed host:port -> exit 2, direct.allowlist unchanged.
+m_out="$(env ARCMOCK_PASSWD_HOME="$H38" egresslock allow-host two 'bad entry' 2>&1)"; m_rc=$?
 [[ "$m_rc" == 2 && "$m_out" == *"requires host:port — there is no default port"* ]] \
     && a38 pass || a38 fail "allow-host invalid grammar (rc=$m_rc, out: $m_out)"
 
-# 6. leftover `rule public-only` (removed kind, EGL-153): allow-host
-#    fails at PARSE — exit 2, unknown-kind error, conf unchanged.
-printf 'profile pub 10.199.12.0/24\n    rule public-only\n    gateway 10.199.12.2 3128 pub-allowlist\n' > "$AH/pub.conf"
-: > "$AH/pub-allowlist"
-p_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pub.conf")" egresslock allow-host pub git.example.test:2222 2>&1)"; p_rc=$?
-if [[ "$p_rc" == 2 && "$p_out" == *"unknown rule kind 'public-only'"* ]] && ! grep -q 'allow-host' "$AH/pub.conf"; then
+# 6. leftover legacy `rule public-only` line in profile.conf: allow-host
+#    fails at PARSE — exit 2, line-attributed error, direct.allowlist unchanged.
+PUB38="$TESTROOT/h38pub"; rm -rf "$PUB38"; mkdir -p "$PUB38/profiles/pub"
+cat > "$PUB38/profiles/pub/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.12.0/24
+gateway_ip = 10.199.12.2
+gateway_port = 3128
+rule public-only
+EOF
+: > "$PUB38/profiles/pub/proxy.allowlist"
+: > "$PUB38/profiles/pub/direct.allowlist"
+p_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$PUB38")" egresslock allow-host pub git.example.test:2222 2>&1)"; p_rc=$?
+if [[ "$p_rc" == 2 && "$p_out" == *"invalid profile.conf line 'rule public-only'"* ]] \
+   && [[ ! -s "$PUB38/profiles/pub/direct.allowlist" ]]; then
     a38 pass
 else
-    a38 fail "allow-host on leftover public-only fails closed at parse (rc=$p_rc, out: $p_out)"
+    a38 fail "allow-host on leftover rule line fails closed at parse (rc=$p_rc, out: $p_out)"
 fi
 
-# 7. EGL-366-D3: a gateway-less profile no longer loads, so the old
-#    "non-gateway profile can take allow-host" shape is a named refusal
-#    (rc 2, nothing written). The fixture lives in its own confdir so it
-#    cannot poison the shared $AH aggregate.
-mkdir -p "$AH/nogw"
-printf 'profile d 10.199.13.0/24\n    rule allow-host git.example.test:443\n' > "$AH/nogw/d.conf"
-dg_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/nogw/d.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# 7. EGL-366-D3: a gateway-less profile no longer loads, so allow-host
+#    is a named refusal (rc 2, nothing written). The fixture lives in its
+#    own confdir so it cannot poison the shared $AH aggregate.
+mkdir -p "$AH/nogw/profiles/d"
+cat > "$AH/nogw/profiles/d/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.13.0/24
+gateway_port = 3128
+EOF
+: > "$AH/nogw/profiles/d/proxy.allowlist"
+printf 'git.example.test:443\n' > "$AH/nogw/profiles/d/direct.allowlist"
+dg_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/nogw")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host d cache.example.test:443 2>&1)"; dg_rc=$?
-if [[ "$dg_rc" == 2 && "$dg_out" == *"profile 'd' has no 'gateway' directive"* ]] \
-   && ! grep -q 'allow-host cache.example.test:443' "$AH/nogw/d.conf"; then
+if [[ "$dg_rc" == 2 && "$dg_out" == *"missing required key 'gateway_ip' in section [network]"* ]] \
+   && ! grep -q 'cache.example.test:443' "$AH/nogw/profiles/d/direct.allowlist"; then
     a38 pass
 else
     a38 fail "allow-host on a gateway-less profile is rejected named (rc=$dg_rc, out: $dg_out)"
 fi
 
-# 8. disallow-host only touches the named profile's conf (a same-named
-#    rule in the sibling profile's conf is untouched).
-cat > "$AH/p1.conf" <<'EOF'
-profile p1 10.199.14.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.14.2 3128 p1-allowlist
-EOF
-: > "$AH/p1-allowlist"
-cat > "$AH/p2.conf" <<'EOF'
-profile p2 10.199.15.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.15.2 3128 p2-allowlist
-EOF
-: > "$AH/p2-allowlist"
-cp "$AH/p2.conf" "$AH/p2.conf.before"
+# 8. disallow-host only touches the named profile's direct.allowlist (a
+#    same-target rule in the sibling profile's direct.allowlist is untouched).
+mk_h38_profile p1 10.199.14.0/24 10.199.14.2 git.example.test:2222
+mk_h38_profile p2 10.199.15.0/24 10.199.15.2 git.example.test:2222
+cp "$AH/profiles/p2/direct.allowlist" "$TESTROOT/h38-p2-direct.before"
 # EGL-296 D1a: the never-ensured revoke refusal — ensure first so the
 # capture can prove chain/record agreement (the leg pins the file
 # scoping, which still holds).
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/p1.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure p1 >/dev/null 2>&1
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/p1.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock disallow-host p1 git.example.test:2222 >/dev/null 2>&1
-p1_count="$(grep -c 'rule allow-host git.example.test:2222' "$AH/p1.conf")"
-if [[ "$p1_count" == 0 ]] && cmp -s "$AH/p2.conf" "$AH/p2.conf.before"; then
+p1_count="$(grep -cxF 'git.example.test:2222' "$AH/profiles/p1/direct.allowlist")"
+if [[ "$p1_count" == 0 ]] && cmp -s "$AH/profiles/p2/direct.allowlist" "$TESTROOT/h38-p2-direct.before"; then
     a38 pass
 else
-    a38 fail "disallow-host scoped to named profile (p1=$p1_count, p2 untouched: $(cmp -s "$AH/p2.conf" "$AH/p2.conf.before" && echo yes || echo no))"
+    a38 fail "disallow-host scoped to named profile (p1=$p1_count, p2 untouched: $(cmp -s "$AH/profiles/p2/direct.allowlist" "$TESTROOT/h38-p2-direct.before" && echo yes || echo no))"
 fi
 
 # R-038-1 finding 1 regression: a profile with PRE-EXISTING engine rules
 # (not a clean slate) — allow-host of a second destination must not
 # duplicate the existing rule, and a FRESH-PROCESS verify must pass.
-cat > "$AH/pre.conf" <<'EOF'
-profile pre 10.199.16.0/24
-    rule allow-host git.example.test:443
-    gateway 10.199.16.2 3128 pre-allowlist
-EOF
-: > "$AH/pre-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure pre >/dev/null 2>&1
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+mk_h38_profile pre 10.199.16.0/24 10.199.16.2 git.example.test:443
+env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure pre >/dev/null 2>&1
+env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host pre cache.example.test:2222 >/dev/null 2>&1
-# the 443 rule must appear exactly ONCE in both the conf and the chain.
-pre_conf_443="$(grep -c 'rule allow-host git.example.test:443' "$AH/pre.conf")"
+# the 443 rule must appear exactly ONCE in both the direct.allowlist and the chain.
+pre_conf_443="$(grep -cxF 'git.example.test:443' "$AH/profiles/pre/direct.allowlist")"
 pre_chain_443="$(grep -c 'daddr 192.0.2.10 tcp dport 443' "$STATE/nft/egresslock.p_pre")"
 pre_chain_2222="$(grep -c 'daddr 192.0.2.11 tcp dport 2222' "$STATE/nft/egresslock.p_pre")"
 if [[ "$pre_conf_443" == 1 && "$pre_chain_443" == 1 && "$pre_chain_2222" == 1 ]]; then
@@ -3299,14 +3606,14 @@ else
 fi
 check_out "R-038-1f1: fresh verify passes after allow-host on pre-existing rules" \
     "profile 'pre' policy and gateway verified" \
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify pre
+    env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify pre
 
 # R-038-1 finding 1b regression: disallow-host (the revocation path) must
-# remove the rule from the enforced chain, not just the conf.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# remove the rule from the enforced chain, not just direct.allowlist.
+env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock disallow-host pre git.example.test:443 >/dev/null 2>&1
 pre_chain_443_after="$(grep -c 'daddr 192.0.2.10 tcp dport 443' "$STATE/nft/egresslock.p_pre")"
-pre_conf_443_after="$(grep -c 'rule allow-host git.example.test:443' "$AH/pre.conf")"
+pre_conf_443_after="$(grep -cxF 'git.example.test:443' "$AH/profiles/pre/direct.allowlist")"
 if [[ "$pre_chain_443_after" == 0 && "$pre_conf_443_after" == 0 ]]; then
     a38 pass
 else
@@ -3314,79 +3621,77 @@ else
 fi
 check_out "R-038-1f1b: fresh verify passes after disallow-host" \
     "profile 'pre' policy and gateway verified" \
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/pre.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify pre
+    env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify pre
 
 # R-038-1 finding 2 regression: regex near-collision host must NOT match.
-# Use resolvable mock-DNS hosts so ensure passes after the conf write.
-cat > "$AH/near.conf" <<'EOF'
-profile near 10.199.17.0/24
-    rule allow-host gitXexample.test:443
-    gateway 10.199.17.2 3128 near-allowlist
-EOF
-: > "$AH/near-allowlist"
-near_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/near.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# Use resolvable mock-DNS hosts so ensure passes after the direct write.
+mk_h38_profile near 10.199.17.0/24 10.199.17.2 gitXexample.test:443
+near_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host near git.example.test:443 2>&1)"; near_rc=$?
-if [[ "$near_rc" == 0 && "$near_out" == *"added: rule allow-host git.example.test:443"* ]] \
-   && grep -qF '    rule allow-host git.example.test:443' "$AH/near.conf" \
-   && grep -qF '    rule allow-host gitXexample.test:443' "$AH/near.conf"; then
+if [[ "$near_rc" == 0 && "$near_out" == *"added: git.example.test:443 to $H38P/near/direct.allowlist"* ]] \
+   && grep -qxF 'git.example.test:443' "$AH/profiles/near/direct.allowlist" \
+   && grep -qxF 'gitXexample.test:443' "$AH/profiles/near/direct.allowlist"; then
     a38 pass
 else
     a38 fail "R-038-1f2: near-collision host not falsely matched (rc=$near_rc, out: $near_out)"
 fi
 # disallow of the near host must leave the exact-conflicting host alone.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/near.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock disallow-host near git.example.test:443 >/dev/null 2>&1
-if ! grep -qF '    rule allow-host git.example.test:443' "$AH/near.conf" \
-    && grep -qF 'rule allow-host gitXexample.test:443' "$AH/near.conf"; then
+if ! grep -qxF 'git.example.test:443' "$AH/profiles/near/direct.allowlist" \
+    && grep -qxF 'gitXexample.test:443' "$AH/profiles/near/direct.allowlist"; then
     a38 pass
 else
     a38 fail "R-038-1f2: disallow-host near-collision deletes the right line"
 fi
 
-# 9. EGL-539 (EGL-559-D6): a symlinked conf is refused before any
-#    --direct rewrite. The link, its referent and the profile stay
-#    untouched; no temp or pending-revocation record is created. The
-#    duplicate-through-link case stays the read-only no-op (D1).
-cat > "$AH/link-target.conf" <<'EOF'
-profile link 10.199.18.0/24
-    rule allow-host git.example.test:443
-    gateway 10.199.18.2 3128 link-allowlist
-EOF
-: > "$AH/link-allowlist"
-ln -s "$AH/link-target.conf" "$AH/link.conf"
-cp "$AH/link-target.conf" "$AH/link-target.conf.before"
-l_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/link.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+# 9. EGL-539 (EGL-559-D6) / EGL-795 D6: a symlinked direct.allowlist is
+#    refused before any --direct rewrite. The link, its referent and the
+#    profile stay untouched; no temp or pending-revocation record is created.
+mk_h38_profile link 10.199.18.0/24 10.199.18.2
+LINK_TARGET="$TESTROOT/h38-link-target.allowlist"
+printf 'git.example.test:443\n' > "$LINK_TARGET"
+cp "$LINK_TARGET" "$TESTROOT/h38-link-target.before"
+rm -f "$AH/profiles/link/direct.allowlist"
+ln -s "$LINK_TARGET" "$AH/profiles/link/direct.allowlist"
+cp "$AH/profiles/link/profile.conf" "$TESTROOT/h38-link-profile.before"
+AH_LINK_STATE="$(conf_home "$AH")/.local/state/egresslock/profiles/link/revoke-pending"
+l_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow link cache.example.test:4443 --direct 2>&1)"; l_rc=$?
-if [[ "$l_rc" == 1 ]] \
-   && [[ "$l_out" == *"is a symbolic link; the --direct conf writers replace a regular conf file only"* ]] \
-   && [[ -L "$AH/link.conf" ]] \
-   && cmp -s "$AH/link-target.conf" "$AH/link-target.conf.before" \
-   && ! compgen -G "$AH/link.conf.*" >/dev/null; then
+if [[ "$l_rc" == 2 ]] \
+   && [[ "$l_out" == *"direct allowlist '$H38P/link/direct.allowlist' is a symbolic link, not a regular file; refusing (fail closed)"* ]] \
+   && [[ -L "$AH/profiles/link/direct.allowlist" ]] \
+   && cmp -s "$LINK_TARGET" "$TESTROOT/h38-link-target.before" \
+   && cmp -s "$AH/profiles/link/profile.conf" "$TESTROOT/h38-link-profile.before" \
+   && ! compgen -G "$AH/profiles/link/.egl-tmp.*" >/dev/null \
+   && ! compgen -G "$AH/profiles/link/direct.allowlist.*" >/dev/null; then
     a38 pass
 else
-    a38 fail "EGL-539: allow --direct through a symlinked conf is refused before the rewrite (rc=$l_rc, link=$([[ -L "$AH/link.conf" ]] && echo yes || echo no), temps=$(compgen -G "$AH/link.conf.*" | tr '\n' ' '), out: $l_out)"
+    a38 fail "EGL-539: allow --direct through a symlinked direct.allowlist is refused before the rewrite (rc=$l_rc, link=$([[ -L "$AH/profiles/link/direct.allowlist" ]] && echo yes || echo no), out: $l_out)"
 fi
 
-dup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/link.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+dup_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow link git.example.test:443 --direct 2>&1)"; dup_rc=$?
-if [[ "$dup_rc" == 0 && "$dup_out" == *"entry already present"* ]] \
-   && [[ -L "$AH/link.conf" ]] && cmp -s "$AH/link-target.conf" "$AH/link-target.conf.before"; then
+if [[ "$dup_rc" == 2 && "$dup_out" == *"direct allowlist '$H38P/link/direct.allowlist' is a symbolic link, not a regular file; refusing (fail closed)"* ]] \
+   && [[ -L "$AH/profiles/link/direct.allowlist" ]] \
+   && cmp -s "$LINK_TARGET" "$TESTROOT/h38-link-target.before"; then
     a38 pass
 else
-    a38 fail "EGL-539: duplicate through a symlinked conf keeps the no-op (rc=$dup_rc, out: $dup_out)"
+    a38 fail "EGL-539: duplicate through a symlinked direct.allowlist is refused before any read/no-op (rc=$dup_rc, out: $dup_out)"
 fi
 
-d539_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AH/link.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d539_out="$(env ARCMOCK_PASSWD_HOME="$H38" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock disallow link git.example.test:443 --direct 2>&1)"; d539_rc=$?
-if [[ "$d539_rc" == 1 ]] \
-   && [[ "$d539_out" == *"is a symbolic link; the --direct conf writers replace a regular conf file only"* ]] \
-   && [[ -L "$AH/link.conf" ]] \
-   && cmp -s "$AH/link-target.conf" "$AH/link-target.conf.before" \
-   && [[ ! -e "$AH/link.revoke-pending" ]] \
-   && ! compgen -G "$AH/link.conf.*" >/dev/null; then
+if [[ "$d539_rc" == 2 ]] \
+   && [[ "$d539_out" == *"direct allowlist '$H38P/link/direct.allowlist' is a symbolic link, not a regular file; refusing (fail closed)"* ]] \
+   && [[ -L "$AH/profiles/link/direct.allowlist" ]] \
+   && cmp -s "$LINK_TARGET" "$TESTROOT/h38-link-target.before" \
+   && cmp -s "$AH/profiles/link/profile.conf" "$TESTROOT/h38-link-profile.before" \
+   && [[ ! -e "$AH_LINK_STATE" ]] \
+   && ! compgen -G "$AH/profiles/link/.egl-tmp.*" >/dev/null; then
     a38 pass
 else
-    a38 fail "EGL-539: disallow --direct through a symlinked conf is refused before the probe/record (rc=$d539_rc, record=$([[ -e "$AH/link.revoke-pending" ]] && echo present || echo absent), out: $d539_out)"
+    a38 fail "EGL-539: disallow --direct through a symlinked direct.allowlist is refused before the probe/record (rc=$d539_rc, record=$([[ -e "$AH_LINK_STATE" ]] && echo present || echo absent), out: $d539_out)"
 fi
 
 section_end arc38
@@ -3397,12 +3702,17 @@ if shard_section_run arc31; then
 section_begin arc31 "ARC-31 denied filter"
 a31() { assert "$@"; }
 
-AD="$TESTROOT/h31"; rm -rf "$AD"; mkdir -p "$AD"
-cat > "$AD/gw.conf" <<'EOF'
-profile gw 10.199.20.0/24
-    gateway 10.199.20.2 3128 gw-allowlist
+AD="$TESTROOT/h31"; rm -rf "$AD"; mkdir -p "$AD/profiles/gw"
+cat > "$AD/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.20.0/24
+gateway_ip = 10.199.20.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'allowed.example.test\n' > "$AD/gw-allowlist"
+printf 'allowed.example.test\n' > "$AD/profiles/gw/proxy.allowlist"
+: > "$AD/profiles/gw/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.20.5 TCP_DENIED/403 0 CONNECT allowed.example.test:443 - HIER_NONE/- -
@@ -3411,7 +3721,7 @@ $(date +%s).000    120 10.199.20.5 TCP_DENIED/403 0 CONNECT blocked.example.test
 EOF
 
 # 1. default filters out the allowlisted host, de-dupes the rest.
-den_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD/gw.conf")" egresslock denied gw 2>&1)"; den_rc=$?
+den_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD")" egresslock denied gw 2>&1)"; den_rc=$?
 if [[ "$den_rc" == 0 && "$den_out" == *"blocked.example.test"* && "$den_out" != *"allowed.example.test"* \
       && "$(grep -c 'blocked.example.test' <<<"$den_out")" == 1 ]]; then
     a31 pass
@@ -3420,31 +3730,36 @@ else
 fi
 
 # 2. --all shows everything (pre-ARC-31 behavior).
-all_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD/gw.conf")" egresslock denied gw --all 2>&1)"; all_rc=$?
+all_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD")" egresslock denied gw --all 2>&1)"; all_rc=$?
 [[ "$all_rc" == 0 && "$all_out" == *"allowed.example.test"* && "$all_out" == *"blocked.example.test"* ]] \
     && a31 pass || a31 fail "denied --all shows all (rc=$all_rc, out: $all_out)"
 
 # 3. unknown flag -> exit 2.
-b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD/gw.conf")" egresslock denied gw --bogus 2>&1)"; b_rc=$?
+b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD")" egresslock denied gw --bogus 2>&1)"; b_rc=$?
 [[ "$b_rc" == 2 && "$b_out" == *"--all"* ]] \
     && a31 pass || a31 fail "denied bad flag (rc=$b_rc, out: $b_out)"
 
 # R-031-1 finding 1: a leading-dot allowlist entry ('.example.test')
 # covers the bare host AND every subdomain per Squid dstdomain — the
 # filter must omit a host that falls under it, not just exact matches.
-AD2="$TESTROOT/h31b"; rm -rf "$AD2"; mkdir -p "$AD2"
-cat > "$AD2/gw.conf" <<'EOF'
-profile gw 10.199.21.0/24
-    gateway 10.199.21.2 3128 gw-allowlist
+AD2="$TESTROOT/h31b"; rm -rf "$AD2"; mkdir -p "$AD2/profiles/gw"
+cat > "$AD2/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.21.0/24
+gateway_ip = 10.199.21.2
+gateway_port = 3128
+[policy]
 EOF
-printf '.example.test\n' > "$AD2/gw-allowlist"
+printf '.example.test\n' > "$AD2/profiles/gw/proxy.allowlist"
+: > "$AD2/profiles/gw/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.21.5 TCP_DENIED/403 0 CONNECT sub.example.test:443 - HIER_NONE/- -
 $(date +%s).000    120 10.199.21.5 TCP_DENIED/403 0 CONNECT example.test:443 - HIER_NONE/- -
 $(date +%s).000    120 10.199.21.5 TCP_DENIED/403 0 CONNECT other.example.net:443 - HIER_NONE/- -
 EOF
-ld_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD2/gw.conf")" egresslock denied gw 2>&1)"; ld_rc=$?
+ld_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD2")" egresslock denied gw 2>&1)"; ld_rc=$?
 if [[ "$ld_rc" == 0 && "$ld_out" != *"sub.example.test"* && "$ld_out" != *"example.test"* \
       && "$ld_out" == *"other.example.net"* ]]; then
     a31 pass
@@ -3462,48 +3777,60 @@ a41() { assert "$@"; }
 
 # 1. GET-only log (empty allowlist): denied and --all both emit host:80 (D1),
 #    and a non-denied TCP_MISS row is excluded.
-AD3="$TESTROOT/h41"; rm -rf "$AD3"; mkdir -p "$AD3"
-cat > "$AD3/gw.conf" <<'EOF'
-profile gw 10.199.30.0/24
-    gateway 10.199.30.2 3128 gw-allowlist
+AD3="$TESTROOT/h41"; rm -rf "$AD3"; mkdir -p "$AD3/profiles/gw"
+cat > "$AD3/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.30.0/24
+gateway_ip = 10.199.30.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$AD3/gw-allowlist"
+: > "$AD3/profiles/gw/proxy.allowlist"
+: > "$AD3/profiles/gw/direct.allowlist"
+
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.30.5 TCP_DENIED/403 3454 GET http://deb.debian.org/debian/dists/trixie/InRelease - HIER_NONE/- text/html
 $(date +%s).000    120 10.199.30.5 TCP_DENIED/403 3454 GET http://deb.debian.org/debian/dists/trixie-updates/InRelease - HIER_NONE/- text/html
 $(date +%s).000    120 10.199.30.5 TCP_MISS/200 3454 GET http://allowed.example.test/x - HIER_NONE/- text/html
 EOF
-g_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3/gw.conf")" egresslock denied gw 2>&1)"; g_rc=$?
+g_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3")" egresslock denied gw 2>&1)"; g_rc=$?
 if [[ "$g_rc" == 0 && "$g_out" == *"deb.debian.org:80"* \
       && "$(grep -c 'deb.debian.org:80' <<<"$g_out")" == 1 ]]; then
     a41 pass
 else
     a41 fail "GET denial emitted as host:80, de-duped (rc=$g_rc, out: $g_out)"
 fi
-all_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3/gw.conf")" egresslock denied gw --all 2>&1)"; all_rc=$?
+all_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3")" egresslock denied gw --all 2>&1)"; all_rc=$?
 [[ "$all_rc" == 0 && "$all_out" == *"deb.debian.org:80"* && "$all_out" != *"allowed.example.test"* ]] \
     && a41 pass || a41 fail "--all union excludes non-DENIED rows (rc=$all_rc, out: $all_out)"
 
 # 2. allow deb.debian.org:80 -> filtered denied no longer lists it (D3);
 #    --all still does (raw log, pre-ARC-31).
-printf 'deb.debian.org:80\n' >> "$AD3/gw-allowlist"
-f_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3/gw.conf")" egresslock denied gw 2>&1)"; f_rc=$?
+printf 'deb.debian.org:80\n' >> "$AD3/profiles/gw/proxy.allowlist"
+f_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3")" egresslock denied gw 2>&1)"; f_rc=$?
 [[ "$f_rc" == 0 && "$f_out" != *"deb.debian.org"* ]] \
     && a41 pass || a41 fail "D3: :80 allowlist hides :80 denial (rc=$f_rc, out: $f_out)"
-all_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3/gw.conf")" egresslock denied gw --all 2>&1)"
+all_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD3")" egresslock denied gw --all 2>&1)"
 [[ "$all_out" == *"deb.debian.org:80"* ]] \
     && a41 pass || a41 fail "--all still lists :80 after allow (out: $all_out)"
 
 # 3. Mixed CONNECT + GET with a bare (443-group) allowlist entry: the bare
 #    entry hides only the CONNECT row; the :80 row stays (D2/D3). HEAD and
 #    POST http(s) URLs are included; an explicit :8080 port is preserved.
-AD4="$TESTROOT/h41b"; rm -rf "$AD4"; mkdir -p "$AD4"
-cat > "$AD4/gw.conf" <<'EOF'
-profile gw 10.199.31.0/24
-    gateway 10.199.31.2 3128 gw-allowlist
+AD4="$TESTROOT/h41b"; rm -rf "$AD4"; mkdir -p "$AD4/profiles/gw"
+cat > "$AD4/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.31.0/24
+gateway_ip = 10.199.31.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'blocked.example.test\n' > "$AD4/gw-allowlist"
+printf 'blocked.example.test\n' > "$AD4/profiles/gw/proxy.allowlist"
+: > "$AD4/profiles/gw/direct.allowlist"
+
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.31.5 TCP_DENIED/403 0 CONNECT blocked.example.test:443 - HIER_NONE/- -
@@ -3511,7 +3838,7 @@ $(date +%s).000    120 10.199.31.5 TCP_DENIED/403 3454 GET http://blocked.exampl
 $(date +%s).000    120 10.199.31.5 TCP_DENIED/403 3454 HEAD http://blocked.example.test/head - HIER_NONE/- text/html
 $(date +%s).000    120 10.199.31.5 TCP_DENIED/403 3454 POST http://api.example.net:8080/submit - HIER_NONE/- text/html
 EOF
-m_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD4/gw.conf")" egresslock denied gw 2>&1)"; m_rc=$?
+m_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD4")" egresslock denied gw 2>&1)"; m_rc=$?
 if [[ "$m_rc" == 0 && "$(grep -c '^blocked.example.test$' <<<"$m_out")" == 0 \
       && "$(grep -c 'blocked.example.test:80' <<<"$m_out")" == 1 \
       && "$m_out" == *"api.example.net:8080"* ]]; then
@@ -3522,18 +3849,24 @@ fi
 
 # 4. Leading-dot 443 allowlist (R-031-1) hides the CONNECT subdomain but
 #    NOT its :80 denial (D3 port-awareness).
-AD5="$TESTROOT/h41c"; rm -rf "$AD5"; mkdir -p "$AD5"
-cat > "$AD5/gw.conf" <<'EOF'
-profile gw 10.199.32.0/24
-    gateway 10.199.32.2 3128 gw-allowlist
+AD5="$TESTROOT/h41c"; rm -rf "$AD5"; mkdir -p "$AD5/profiles/gw"
+cat > "$AD5/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.32.0/24
+gateway_ip = 10.199.32.2
+gateway_port = 3128
+[policy]
 EOF
-printf '.example.test\n' > "$AD5/gw-allowlist"
+printf '.example.test\n' > "$AD5/profiles/gw/proxy.allowlist"
+: > "$AD5/profiles/gw/direct.allowlist"
+
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.32.5 TCP_DENIED/403 0 CONNECT sub.example.test:443 - HIER_NONE/- -
 $(date +%s).000    120 10.199.32.5 TCP_DENIED/403 3454 GET http://sub.example.test/ - HIER_NONE/- text/html
 EOF
-ld_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD5/gw.conf")" egresslock denied gw 2>&1)"; ld_rc=$?
+ld_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD5")" egresslock denied gw 2>&1)"; ld_rc=$?
 if [[ "$ld_rc" == 0 && "$(grep -c '^sub.example.test$' <<<"$ld_out")" == 0 \
       && "$(grep -c 'sub.example.test:80' <<<"$ld_out")" == 1 ]]; then
     a41 pass
@@ -3543,12 +3876,18 @@ fi
 
 # 5. Non-HTTP schemes, userinfo, IPv6 literals, and unparseable URLs are
 #    skipped best-effort; the command stays rc 0 and CONNECT still lists.
-AD6="$TESTROOT/h41d"; rm -rf "$AD6"; mkdir -p "$AD6"
-cat > "$AD6/gw.conf" <<'EOF'
-profile gw 10.199.33.0/24
-    gateway 10.199.33.2 3128 gw-allowlist
+AD6="$TESTROOT/h41d"; rm -rf "$AD6"; mkdir -p "$AD6/profiles/gw"
+cat > "$AD6/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.33.0/24
+gateway_ip = 10.199.33.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$AD6/gw-allowlist"
+: > "$AD6/profiles/gw/proxy.allowlist"
+: > "$AD6/profiles/gw/direct.allowlist"
+
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.33.5 TCP_DENIED/403 0 CONNECT ok.example.test:443 - HIER_NONE/- -
@@ -3557,7 +3896,7 @@ $(date +%s).000    120 10.199.33.5 TCP_DENIED/403 3454 GET http://user:pass@bad.
 $(date +%s).000    120 10.199.33.5 TCP_DENIED/403 3454 GET http://[::1]:8080/x - HIER_NONE/- text/html
 $(date +%s).000    120 10.199.33.5 TCP_DENIED/403 3454 GET not-a-url - HIER_NONE/- text/html
 EOF
-u_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD6/gw.conf")" egresslock denied gw 2>&1)"; u_rc=$?
+u_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD6")" egresslock denied gw 2>&1)"; u_rc=$?
 if [[ "$u_rc" == 0 && "$(grep -c '^ok.example.test$' <<<"$u_out")" == 1 \
       && "$u_out" != *"bad.example.test"* && "$u_out" != *"::1"* ]]; then
     a41 pass
@@ -3573,12 +3912,17 @@ if shard_section_run arc42; then
 section_begin arc42 "ARC-42 denied window"
 a42() { assert "$@"; }
 
-AD7="$TESTROOT/h42"; rm -rf "$AD7"; mkdir -p "$AD7"
-cat > "$AD7/gw.conf" <<'EOF'
-profile gw 10.199.40.0/24
-    gateway 10.199.40.2 3128 gw-allowlist
+AD7="$TESTROOT/h42"; rm -rf "$AD7"; mkdir -p "$AD7/profiles/gw"
+cat > "$AD7/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.40.0/24
+gateway_ip = 10.199.40.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$AD7/gw-allowlist"
+: > "$AD7/profiles/gw/proxy.allowlist"
+: > "$AD7/profiles/gw/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-gw"
 now_sec="$(date +%s)"
 old_sec="$(( now_sec - 15 * 86400 ))"
@@ -3589,16 +3933,16 @@ cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $old_sec.000    120 10.199.40.5 TCP_DENIED/403 0 CONNECT old.example.test:443 - HIER_NONE/- -
 $now_sec.000    120 10.199.40.5 TCP_DENIED/403 0 CONNECT recent.example.test:443 - HIER_NONE/- -
 EOF
-w_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw 2>&1)"; w_rc=$?
+w_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw 2>&1)"; w_rc=$?
 if [[ "$w_rc" == 0 && "$w_out" == *"recent.example.test"* && "$w_out" != *"old.example.test"* ]]; then
     a42 pass
 else
     a42 fail "default 14-day window hides old denial (rc=$w_rc, out: $w_out)"
 fi
-z_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw --days 0 2>&1)"; z_rc=$?
+z_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw --days 0 2>&1)"; z_rc=$?
 [[ "$z_rc" == 0 && "$z_out" == *"old.example.test"* && "$z_out" == *"recent.example.test"* ]] \
     && a42 pass || a42 fail "--days 0 shows full log (rc=$z_rc, out: $z_out)"
-za_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw --all --days 0 2>&1)"; za_rc=$?
+za_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw --all --days 0 2>&1)"; za_rc=$?
 [[ "$za_rc" == 0 && "$za_out" == *"old.example.test"* && "$za_out" == *"recent.example.test"* ]] \
     && a42 pass || a42 fail "--all --days 0 raw union (rc=$za_rc, out: $za_out)"
 
@@ -3606,8 +3950,8 @@ za_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denie
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $old_sec.000    120 10.199.40.5 TCP_DENIED/403 0 CONNECT old.example.test:443 - HIER_NONE/- -
 EOF
-o_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw 2>/dev/null)"; o_rc=$?
-o_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw 2>&1 >/dev/null)"
+o_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw 2>/dev/null)"; o_rc=$?
+o_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw 2>&1 >/dev/null)"
 if [[ "$o_rc" == 0 && -z "$o_out" && "$o_err" == *"no denials in the last 14 days"* && "$o_err" == *"--days 0"* ]]; then
     a42 pass
 else
@@ -3616,7 +3960,7 @@ fi
 
 # 3. empty/missing log: the stdout message, NO note.
 : > "$STATE/containers-egresslock-gateway-gw.access.log"
-e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw 2>&1)"; e_rc=$?
+e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw 2>&1)"; e_rc=$?
 [[ "$e_rc" == 0 && "$e_out" == *"no gateway log"* && "$e_out" != *"no denials in the last"* ]] \
     && a42 pass || a42 fail "empty log: gateway message, no note (rc=$e_rc, out: $e_out)"
 
@@ -3626,13 +3970,13 @@ $now_sec.000    120 10.199.40.5 TCP_DENIED/403 0 CONNECT recent.example.test:443
 EOF
 for bad in "--days" "--days -1" "--days 014" "--bogus"; do
     # shellcheck disable=SC2086
-    b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw $bad 2>&1)"; b_rc=$?
+    b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw $bad 2>&1)"; b_rc=$?
     [[ "$b_rc" == 2 ]] && a42 pass || a42 fail "denied $bad -> exit 2 (rc=$b_rc, out: $b_out)"
 done
 
 # 5. flag order equivalence.
-f1="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw --all --days 1 2>&1)"
-f2="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7/gw.conf")" egresslock denied gw --days 1 --all 2>&1)"
+f1="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw --all --days 1 2>&1)"
+f2="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD7")" egresslock denied gw --days 1 --all 2>&1)"
 [[ "$f1" == "$f2" && "$f1" == *"recent.example.test"* ]] \
     && a42 pass || a42 fail "flag order equivalence (f1=[$f1] f2=[$f2])"
 
@@ -3644,11 +3988,17 @@ if shard_section_run arc43; then
 section_begin arc43 "ARC-43 allowlist"
 a43() { assert "$@"; }
 
-AD8="$TESTROOT/h43"; rm -rf "$AD8"; mkdir -p "$AD8"
-cat > "$AD8/gw.conf" <<'EOF'
-profile gw 10.199.50.0/24
-    gateway 10.199.50.2 3128 gw-allowlist
+AD8="$TESTROOT/h43"; rm -rf "$AD8"; mkdir -p "$AD8/profiles/gw"
+cat > "$AD8/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.50.0/24
+gateway_ip = 10.199.50.2
+gateway_port = 3128
+[policy]
 EOF
+: > "$AD8/profiles/gw/proxy.allowlist"
+: > "$AD8/profiles/gw/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-gw"
 h43="profile 'gw' — 6 proxy entries from the allowlist file (the proxy resolves each entry per request):"
 h43e="profile 'gw' — 0 proxy entries from the allowlist file (the proxy resolves each entry per request):"
@@ -3658,7 +4008,7 @@ h43e="profile 'gw' — 0 proxy entries from the allowlist file (the proxy resolv
 #    folded/normalized); exact header; path/basename only off stdout.
 #    Mutations: cat the file (comment/row set reds), fold :443 (row reds),
 #    print the path or basename (leg reds).
-cat > "$AD8/gw-allowlist" <<'EOF'
+cat > "$AD8/profiles/gw/proxy.allowlist" <<'EOF'
 # comment line
 example.test
 other.test:8443
@@ -3671,11 +4021,11 @@ EOF
 exp43="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s' "$h43" \
     'example.test' 'other.test:8443' 'Explicit.TEST:443' 'leading0.test:0443' \
     '.suffix.test' 'no-such-host.invalid')"
-al_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowlist gw 2>"$AD8/a1.err")"; al_rc=$?
+al_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowlist gw 2>"$AD8/a1.err")"; al_rc=$?
 al_err="$(cat "$AD8/a1.err")"
 if [[ "$al_rc" == 0 && "$al_out" == "$exp43" \
-      && "$al_err" == *"using config "*"gw.conf"* \
-      && "$al_out" != *"# comment"* && "$al_out" != *"gw-allowlist"* && "$al_out" != *"$AD8"* \
+      && "$al_err" == *"using config "*"profiles/gw/profile.conf"* \
+      && "$al_out" != *"# comment"* && "$al_out" != *"proxy.allowlist"* && "$al_out" != *"$AD8"* \
       && "$al_out" != *"using config"* ]]; then
     a43 pass
 else
@@ -3685,14 +4035,14 @@ fi
 # 2. EGL-375-D2: an empty allowlist is explicit — the one header line with
 #    `0 proxy entries`, rc 0, no extra blank line. Mutation: suppress the
 #    header when empty (out becomes empty) reds this leg.
-: > "$AD8/gw-allowlist"
-ae_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowlist gw 2>/dev/null)"; ae_rc=$?
+: > "$AD8/profiles/gw/proxy.allowlist"
+ae_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowlist gw 2>/dev/null)"; ae_rc=$?
 [[ "$ae_rc" == 0 && "$ae_out" == "$h43e" ]] \
     && a43 pass || a43 fail "allowlist empty allowlist (rc=$ae_rc, out: [$ae_out])"
 
 # 3. comments-only starter -> the same 0-entry header, no comment bytes.
-printf '# main-allowlist — starter\n# EMPTY by design\n' > "$AD8/gw-allowlist"
-ac_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowlist gw 2>/dev/null)"; ac_rc=$?
+printf '# main-allowlist — starter\n# EMPTY by design\n' > "$AD8/profiles/gw/proxy.allowlist"
+ac_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowlist gw 2>/dev/null)"; ac_rc=$?
 [[ "$ac_rc" == 0 && "$ac_out" == "$h43e" ]] \
     && a43 pass || a43 fail "allowlist comments-only (rc=$ac_rc, out: $ac_out)"
 
@@ -3701,8 +4051,8 @@ ac_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allow
 #    the apply path. Mutations: keep the old `cat` (rc 0 dump) or print
 #    the header before validating (stdout non-empty) red these legs.
 for bad in '192.0.2.10:443' 'bad.test.:443' 'bad.test:99999' '-bad.test'; do
-    printf '%s\n' "$bad" > "$AD8/gw-allowlist"
-    ai_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowlist gw 2>"$AD8/a4.err")"; ai_rc=$?
+    printf '%s\n' "$bad" > "$AD8/profiles/gw/proxy.allowlist"
+    ai_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowlist gw 2>"$AD8/a4.err")"; ai_rc=$?
     ai_err="$(cat "$AD8/a4.err")"
     if [[ "$ai_rc" == 1 && -z "$ai_out" && "$ai_err" == *"$bad"* \
           && "$ai_err" != *"proxy entries"* ]]; then
@@ -3713,12 +4063,12 @@ for bad in '192.0.2.10:443' 'bad.test.:443' 'bad.test:99999' '-bad.test'; do
 done
 
 # 5. extra arg -> exit 2.
-ax_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowlist gw extra 2>&1)"; ax_rc=$?
+ax_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowlist gw extra 2>&1)"; ax_rc=$?
 [[ "$ax_rc" == 2 && "$ax_out" == *"usage"* ]] \
     && a43 pass || a43 fail "allowlist extra arg (rc=$ax_rc, out: $ax_out)"
 
 # ARC-45: the old `allowed` name is now an unknown command (no alias).
-old_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowed gw 2>&1)"; old_rc=$?
+old_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowed gw 2>&1)"; old_rc=$?
 [[ "$old_rc" == 2 && "$old_out" == *"unknown command"* ]] \
     && a43 pass || a43 fail "ARC-45: old 'allowed' is unknown (rc=$old_rc, out: $old_out)"
 
@@ -3726,48 +4076,53 @@ old_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allo
 #    error replaces the old require_gateway_profile refusal. The fixture
 #    lives in its own confdir (arc44 reuses it) so it cannot poison $AD8.
 seed_nogw_plain
-an_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/nogw/plain.conf")" egresslock allowlist plain 2>&1)"; an_rc=$?
-[[ "$an_rc" == 2 && "$an_out" == *"has no 'gateway' directive"* && "$an_out" == *"'plain'"* ]] \
+an_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/nogw")" egresslock allowlist plain 2>&1)"; an_rc=$?
+[[ "$an_rc" == 2 && "$an_out" == *"missing required key 'gateway_ip' in section [network]"* && "$an_out" == *"profiles/plain/profile.conf"* ]] \
     && a43 pass || a43 fail "allowlist on a gateway-less profile is rejected named (rc=$an_rc, out: $an_out)"
 
-# 7. missing allowlist file -> fail closed naming the path, stdout empty.
-mkdir -p "$AD8/missdir"
-cat > "$AD8/missdir/gw.conf" <<'EOF'
-profile gw 10.199.52.0/24
-    gateway 10.199.52.2 3128 gw-allowlist
+# 7. missing proxy.allowlist -> fail closed naming the v1 path, stdout empty.
+H43MISS="$TESTROOT/h43miss"; rm -rf "$H43MISS"; mkdir -p "$H43MISS/profiles/gw"
+cat > "$H43MISS/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.52.0/24
+gateway_ip = 10.199.52.2
+gateway_port = 3128
+[policy]
 EOF
-am_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/missdir/gw.conf")" egresslock allowlist gw 2>"$AD8/a7.err")"; am_rc=$?
+: > "$H43MISS/profiles/gw/direct.allowlist"
+am_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H43MISS")" egresslock allowlist gw 2>"$AD8/a7.err")"; am_rc=$?
 am_err="$(cat "$AD8/a7.err")"
-[[ "$am_rc" == 1 && -z "$am_out" && "$am_err" == *"allowlist file missing:"* && "$am_err" == *"gw-allowlist"* ]] \
+[[ "$am_rc" == 1 && -z "$am_out" && "$am_err" == *"allowlist file missing:"* && "$am_err" == *"profiles/gw/proxy.allowlist"* ]] \
     && a43 pass || a43 fail "allowlist missing file names path (rc=$am_rc, out: $am_out, err: $am_err)"
 
 # 8. unreadable allowlist file -> the named EGL-395 error (not a raw
 #    `cat:` line), rc 1, nothing on stdout.
-printf 'example.test\n' > "$AD8/gw-allowlist"
-chmod 000 "$AD8/gw-allowlist"
-au_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/gw.conf")" egresslock allowlist gw 2>"$AD8/a8.err")"; au_rc=$?
-chmod 600 "$AD8/gw-allowlist"
+printf 'example.test\n' > "$AD8/profiles/gw/proxy.allowlist"
+chmod 000 "$AD8/profiles/gw/proxy.allowlist"
+au_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8")" egresslock allowlist gw 2>"$AD8/a8.err")"; au_rc=$?
+chmod 600 "$AD8/profiles/gw/proxy.allowlist"
 au_err="$(cat "$AD8/a8.err")"
 [[ "$au_rc" == 1 && -z "$au_out" && "$au_err" == *"allowlist file unreadable:"* \
-   && "$au_err" == *"gw-allowlist"* && "$au_err" != *"cat:"* ]] \
+   && "$au_err" == *"profiles/gw/proxy.allowlist"* && "$au_err" != *"cat:"* ]] \
     && a43 pass || a43 fail "allowlist unreadable file named (rc=$au_rc, out: $au_out, err: $au_err)"
 
 # 9. D6: read-only — an exclusively held account lock does not block the
 #    view; conf/allowlist bytes and modes are unchanged and no pin record
 #    appears. Mutations: take the lock or call ensure in the bare path.
-AD8H="$(conf_home "$AD8/gw.conf")"
-printf 'readonly.example.test:443\n' > "$AD8/gw-allowlist"
-ro_before="$(sha256sum "$AD8/gw.conf" "$AD8/gw-allowlist")"
-ro_modes="$(stat -c '%a %n' "$AD8/gw.conf" "$AD8/gw-allowlist")"
-ro_pins_before=0; [[ -e "$AD8/gw.pins" ]] && ro_pins_before=1
+AD8H="$(conf_home "$AD8")"
+printf 'readonly.example.test:443\n' > "$AD8/profiles/gw/proxy.allowlist"
+ro_before="$(sha256sum "$AD8/profiles/gw/profile.conf" "$AD8/profiles/gw/proxy.allowlist")"
+ro_modes="$(stat -c '%a %n' "$AD8/profiles/gw/profile.conf" "$AD8/profiles/gw/proxy.allowlist")"
+ro_pins_before=0; [[ -e "$AD8H/.local/state/egresslock/profiles/gw/pins" ]] && ro_pins_before=1
 mkdir -p "$AD8H/.local/state/egresslock"
 exec 8>>"$AD8H/.local/state/egresslock/engine.lock"
 flock -x 8
 ro_out="$(EGRESSLOCK_LOCK_WAIT=0 env ARCMOCK_PASSWD_HOME="$AD8H" egresslock allowlist gw 2>"$AD8/a9.err")"; ro_rc=$?
 flock -u 8; exec 8>&-
-ro_after="$(sha256sum "$AD8/gw.conf" "$AD8/gw-allowlist")"
-ro_modes_after="$(stat -c '%a %n' "$AD8/gw.conf" "$AD8/gw-allowlist")"
-ro_pins_after=0; [[ -e "$AD8/gw.pins" ]] && ro_pins_after=1
+ro_after="$(sha256sum "$AD8/profiles/gw/profile.conf" "$AD8/profiles/gw/proxy.allowlist")"
+ro_modes_after="$(stat -c '%a %n' "$AD8/profiles/gw/profile.conf" "$AD8/profiles/gw/proxy.allowlist")"
+ro_pins_after=0; [[ -e "$AD8H/.local/state/egresslock/profiles/gw/pins" ]] && ro_pins_after=1
 h43ro="profile 'gw' — 1 proxy entries from the allowlist file (the proxy resolves each entry per request):"
 if [[ "$ro_rc" == 0 && "$ro_out" == "$h43ro"$'\n'"readonly.example.test:443" \
       && "$ro_before" == "$ro_after" && "$ro_modes" == "$ro_modes_after" \
@@ -3783,7 +4138,7 @@ fi
 #     resolution. Mutation: change one header's punctuation/order (that
 #     leg reds while the other stays green).
 gd_out="$(env ARCMOCK_PASSWD_HOME="$AD8H" egresslock allowlist gw --direct 2>/dev/null)"; gd_rc=$?
-rx43="^profile 'gw' — [0-9]+ (proxy|direct) entries from the (allowlist file|profile conf) \(.+\):$"
+rx43="^profile 'gw' — [0-9]+ (proxy|direct) entries from the (allowlist file|direct\.allowlist) \(.+\):$"
 ro_h="${ro_out%%$'\n'*}"
 gd_h="${gd_out%%$'\n'*}"
 if [[ "$gd_rc" == 0 && "$ro_h" =~ $rx43 && "$gd_h" =~ $rx43 ]]; then
@@ -3803,27 +4158,32 @@ a44() { assert "$@"; }
 seed_nogw_plain
 
 # 1. proxyip / proxyport / noproxy exact tokens; no `using config` on stdout.
-AD9="$TESTROOT/h44"; rm -rf "$AD9"; mkdir -p "$AD9"
-cat > "$AD9/gw.conf" <<'EOF'
-profile gw 10.199.60.0/24
-    gateway 10.199.60.2 3128 gw-allowlist
+AD9="$TESTROOT/h44"; rm -rf "$AD9"; mkdir -p "$AD9/profiles/gw"
+cat > "$AD9/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.60.0/24
+gateway_ip = 10.199.60.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$AD9/gw-allowlist"
+: > "$AD9/profiles/gw/proxy.allowlist"
+: > "$AD9/profiles/gw/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-gw"
-ip_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock proxy-env gw proxyip 2>/dev/null)"; ip_rc=$?
-port_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock proxy-env gw proxyport 2>/dev/null)"; port_rc=$?
-np_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock proxy-env gw noproxy 2>/dev/null)"; np_rc=$?
+ip_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock proxy-env gw proxyip 2>/dev/null)"; ip_rc=$?
+port_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock proxy-env gw proxyport 2>/dev/null)"; port_rc=$?
+np_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock proxy-env gw noproxy 2>/dev/null)"; np_rc=$?
 [[ "$ip_rc" == 0 && "$ip_out" == "10.199.60.2" && "$port_rc" == 0 && "$port_out" == "3128" \
   && "$np_rc" == 0 && "$np_out" == "localhost,127.0.0.1" ]] \
     && a44 pass || a44 fail "proxy-env tokens exact (ip=[$ip_out] port=[$port_out] np=[$np_out])"
 
 # 2. bare proxy-env still prints the six assignment lines (back-compat);
 #    the EGL-117 resolution line is stderr-only (captured separately).
-full_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock proxy-env gw 2>"$TESTROOT/e44.err")"; full_rc=$?
+full_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock proxy-env gw 2>"$TESTROOT/e44.err")"; full_rc=$?
 if [[ "$full_rc" == 0 && "$full_out" == *"HTTP_PROXY=http://10.199.60.2:3128"* \
       && "$full_out" == *"NO_PROXY=localhost,127.0.0.1"* \
       && "$(grep -c '=' <<<"$full_out")" == 6 \
-      && "$(cat $TESTROOT/e44.err)" == *"using config "*"gw.conf"* ]]; then
+      && "$(cat $TESTROOT/e44.err)" == *"using config "*"profiles/gw/profile.conf"* ]]; then
     a44 pass
 else
     a44 fail "bare proxy-env six lines (rc=$full_rc, out: $full_out, err: $(cat $TESTROOT/e44.err))"
@@ -3832,7 +4192,7 @@ fi
 # 3. unknown token / extra arg -> exit 2, no assignment lines on stdout.
 for bad in "bogus" "proxyip extra"; do
     # shellcheck disable=SC2086
-    t_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock proxy-env gw $bad 2>/dev/null)"; t_rc=$?
+    t_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock proxy-env gw $bad 2>/dev/null)"; t_rc=$?
     [[ "$t_rc" == 2 && -z "$t_out" ]] \
         && a44 pass || a44 fail "proxy-env token '$bad' exit 2 empty stdout (rc=$t_rc, out: [$t_out])"
 done
@@ -3840,16 +4200,16 @@ done
 # 4. EGL-366-D3: a gateway-less profile no longer loads, so neither the
 #    token form nor the bare form runs; the named parse error is the
 #    refusal.
-ng_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/nogw/plain.conf")" egresslock proxy-env plain proxyip 2>&1)"; ng_rc=$?
-[[ "$ng_rc" == 2 && "$ng_out" == *"profile 'plain' has no 'gateway' directive"* ]] \
+ng_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/nogw")" egresslock proxy-env plain proxyip 2>&1)"; ng_rc=$?
+[[ "$ng_rc" == 2 && "$ng_out" == *"missing required key 'gateway_ip'"* && "$ng_out" == *"profiles/plain/profile.conf"* ]] \
     && a44 pass || a44 fail "proxy-env token on a gateway-less profile is rejected named (rc=$ng_rc, out: $ng_out)"
-ngb_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/nogw/plain.conf")" egresslock proxy-env plain 2>&1)"; ngb_rc=$?
-[[ "$ngb_rc" == 2 && "$ngb_out" == *"has no 'gateway' directive"* && "$ngb_out" == *"'plain'"* ]] \
+ngb_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD8/nogw")" egresslock proxy-env plain 2>&1)"; ngb_rc=$?
+[[ "$ngb_rc" == 2 && "$ngb_out" == *"missing required key 'gateway_ip'"* && "$ngb_out" == *"profiles/plain/profile.conf"* ]] \
     && a44 pass || a44 fail "proxy-env bare on a gateway-less profile is rejected named (rc=$ngb_rc, out: $ngb_out)"
 
 # 5. network is a single safe token; extra arg -> exit 2.
-net_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock network gw 2>/dev/null)"; net_rc=$?
-netx_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9/gw.conf")" egresslock network gw extra 2>&1)"; netx_rc=$?
+net_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock network gw 2>/dev/null)"; net_rc=$?
+netx_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$AD9")" egresslock network gw extra 2>&1)"; netx_rc=$?
 [[ "$net_rc" == 0 && "$net_out" == "egresslock-gw" && "$netx_rc" == 2 ]] \
     && a44 pass || a44 fail "network single token + extra-arg guard (net=[$net_out] rc=$net_rc xrc=$netx_rc)"
 
@@ -3882,29 +4242,44 @@ E246_PATH_SAVE="$PATH"
 PATH="$E246_LBIN:$PATH"
 assert_effective_engine "$PATH" "egl246 launcher"
 
-E246="$TESTROOT/e246"; rm -rf "$E246"; mkdir -p "$E246/run"
-cat > "$E246/gw.conf" <<'EOF'
-profile gw 10.199.70.0/24
-    gateway 10.199.70.2 3128 gw-allowlist
+E246="$TESTROOT/e246"; rm -rf "$E246"; mkdir -p "$E246/run" "$E246/bogus"
+mkdir -p "$E246/profiles/gw" "$E246/profiles/egl246fall"
+cat > "$E246/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.70.0/24
+gateway_ip = 10.199.70.2
+gateway_port = 3128
+[policy]
 EOF
-cat > "$E246/egl246fall.conf" <<'EOF'
-profile egl246fall 10.199.72.0/24
-    gateway 10.199.72.2 3128 egl246fall-allowlist
+cat > "$E246/profiles/egl246fall/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.72.0/24
+gateway_ip = 10.199.72.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$E246/gw-allowlist"
-: > "$E246/egl246fall-allowlist"
-mkdir -p "$E246/nogw"
-cat > "$E246/nogw/plain.conf" <<'EOF'
-profile plain 10.199.71.0/24
-    rule allow-host plain.example.test:443
+: > "$E246/profiles/gw/proxy.allowlist"
+: > "$E246/profiles/gw/direct.allowlist"
+: > "$E246/profiles/egl246fall/proxy.allowlist"
+: > "$E246/profiles/egl246fall/direct.allowlist"
+mkdir -p "$E246/nogw/profiles/plain"
+cat > "$E246/nogw/profiles/plain/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.71.0/24
+gateway_port = 3128
 EOF
+: > "$E246/nogw/profiles/plain/proxy.allowlist"
+: > "$E246/nogw/profiles/plain/direct.allowlist"
 
 # 1. default write with XDG_RUNTIME_DIR set: rc 0, one stdout line =
 #    $XDG_RUNTIME_DIR/egresslock-proxy-<p>.env, mode 600, content
 #    byte-identical to the bare form (D4/D5).
-d1_out="$(env XDG_RUNTIME_DIR="$E246/run" ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+d1_out="$(env XDG_RUNTIME_DIR="$E246/run" ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out 2>"$E246/d1.err")"; d1_rc=$?
-bare_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw 2>/dev/null)"
+bare_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw 2>/dev/null)"
 if [[ "$d1_rc" == 0 && "$d1_out" == "$E246/run/egresslock-proxy-gw.env" \
       && "$(stat -c %a "$E246/run/egresslock-proxy-gw.env")" == "600" \
       && "$bare_out" == "$(cat "$E246/run/egresslock-proxy-gw.env")" ]]; then
@@ -3914,7 +4289,7 @@ else
 fi
 
 # 2. explicit --out=<path>: rc 0, stdout = path, mode 600.
-d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/run/explicit.env" 2>/dev/null)"; d2_rc=$?
 [[ "$d2_rc" == 0 && "$d2_out" == "$E246/run/explicit.env" \
    && "$(stat -c %a "$E246/run/explicit.env")" == "600" ]] \
@@ -3924,10 +4299,11 @@ d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
 #    stale file). EGL-367: the derived NO_PROXY follows the pin, not a
 #    hand-edited directive.
 out_after="$(cat "$E246/run/egresslock-proxy-gw.env")"
-mkdir -p "$E246/regen"
-ln -sfn "$E246/gw-allowlist" "$E246/regen/gw-allowlist"
-{ cat "$E246/gw.conf"; printf '    rule allow-host 10.1.2.3:11434\n'; } > "$E246/regen/gw.conf"
-regen_out="$(env XDG_RUNTIME_DIR="$E246/run" ARCMOCK_PASSWD_HOME="$(conf_home "$E246/regen/gw.conf")" \
+mkdir -p "$E246/regen/profiles/gw"
+cp "$E246/profiles/gw/profile.conf" "$E246/regen/profiles/gw/profile.conf"
+: > "$E246/regen/profiles/gw/proxy.allowlist"
+printf '10.1.2.3:11434\n' > "$E246/regen/profiles/gw/direct.allowlist"
+regen_out="$(env XDG_RUNTIME_DIR="$E246/run" ARCMOCK_PASSWD_HOME="$(conf_home "$E246/regen")" \
     egresslock proxy-env gw --out 2>/dev/null)"; regen_rc=$?
 if [[ "$regen_rc" == 0 && "$regen_out" == "$E246/run/egresslock-proxy-gw.env" \
       && ! "$out_after" == *"10.1.2.3"* \
@@ -3939,15 +4315,15 @@ fi
 
 # 4. fail closed, named, nothing written: missing dir; a path component
 #    that is a file; read-only target dir.
-m_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/absent/f.env" 2>&1)"; m_rc=$?
+m_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/absent/f.env" 2>&1)"; m_rc=$?
 [[ "$m_rc" == 1 && "$m_out" == *"'$E246/absent'"*"missing or not a directory"* && "$m_out" == *"fail closed"* && -z "$(find "$E246/absent" 2>/dev/null)" ]] \
     && a246 pass || a246 fail "missing dir fail closed (rc=$m_rc, out: $m_out)"
 touch "$E246/afile"
-f_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/afile/f.env" 2>&1)"; f_rc=$?
+f_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/afile/f.env" 2>&1)"; f_rc=$?
 [[ "$f_rc" == 1 && "$f_out" == *"missing or not a directory"* && "$f_out" == *"fail closed"* ]] \
     && a246 pass || a246 fail "file-as-dir fail closed (rc=$f_rc, out: $f_out)"
 mkdir -p "$E246/rowdo"; chmod 500 "$E246/rowdo"
-r_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/rowdo/r.env" 2>&1)"; r_rc=$?
+r_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/rowdo/r.env" 2>&1)"; r_rc=$?
 [[ "$r_rc" == 1 && "$r_out" == *"'$E246/rowdo'"*"not owned or writable"* \
    && "$r_out" == *"pass --out=PATH in a directory this account owns and can write to; fail closed"* \
    && ! -e "$E246/rowdo/r.env" ]] \
@@ -3957,32 +4333,34 @@ chmod 700 "$E246/rowdo"
 # 5. EGL-366-D3: a gateway-less profile no longer loads, so neither the
 #    --out form nor the bare form reaches the proxy-env guard, and no
 #    file is written.
-ng_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/nogw/plain.conf")" egresslock proxy-env plain --out 2>&1)"; ng_rc=$?
-if [[ "$ng_rc" == 2 && "$ng_out" == *"has no 'gateway' directive"* && "$ng_out" == *"'plain'"* \
+ng_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/nogw")" egresslock proxy-env plain --out 2>&1)"; ng_rc=$?
+if [[ "$ng_rc" == 2 && "$ng_out" == *"missing required key 'gateway_ip'"* \
+      && "$ng_out" == *"profiles/plain/profile.conf"* \
       && ! -e "$E246/run/egresslock-proxy-plain.env" ]]; then
     a246 pass
 else
     a246 fail "gateway-less --out is rejected named, nothing written (rc=$ng_rc, out: $ng_out)"
 fi
-ngb_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/nogw/plain.conf")" egresslock proxy-env plain 2>&1)"; ngb_rc=$?
-[[ "$ngb_rc" == 2 && "$ngb_out" == *"has no 'gateway' directive"* && "$ngb_out" == *"'plain'"* ]] \
+ngb_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/nogw")" egresslock proxy-env plain 2>&1)"; ngb_rc=$?
+[[ "$ngb_rc" == 2 && "$ngb_out" == *"missing required key 'gateway_ip'"* \
+   && "$ngb_out" == *"profiles/plain/profile.conf"* ]] \
     && a246 pass || a246 fail "gateway-less bare is rejected named (rc=$ngb_rc, out: $ngb_out)"
 
 # 6. rc-2 shape errors, empty stdout (D14).
 for bad in "gw --out sp.out" "gw --out=" "gw proxyip --out" "gw --out --out" "gw --out=$E246/run/a.env extra" "gw nope --out"; do
     # shellcheck disable=SC2086
-    s_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env $bad 2>/dev/null)"; s_rc=$?
+    s_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env $bad 2>/dev/null)"; s_rc=$?
     [[ "$s_rc" == 2 && -z "$s_out" ]] \
         && a246 pass || a246 fail "rc-2 shape '$bad' (rc=$s_rc, out: [$s_out])"
 done
-sp_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out sp.out 2>&1)"
+sp_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out sp.out 2>&1)"
 # F3 rework: stderr now opens with the EGL-117 resolution disclosure —
 # match the D14 sentence after it.
 sp_err="$(printf %s "$sp_err" | grep -v "^using config")"
 # (the D14 message follows the resolution disclosure line)
 [[ "$sp_err" == *"--out takes no separate argument (use --out=PATH)."* ]] \
     && a246 pass || a246 fail "space form named error (out: $sp_err)"
-eq_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out= 2>&1)"
+eq_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out= 2>&1)"
 [[ "$eq_err" == *"--out= requires a path."* ]] \
     && a246 pass || a246 fail "--out= named error (out: $eq_err)"
 [[ ! -e "$E246/sp.out" ]] && a246 pass || a246 fail "space form must not write"
@@ -3991,8 +4369,8 @@ eq_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock prox
 #    (the EGL-228 property).
 for bad in "gw --out missing.out" "gw --out="; do
     # shellcheck disable=SC2086
-    b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/bogus-nonexistent.conf")" egresslock proxy-env $bad 2>&1)"; b_rc=$?
-    [[ "$b_rc" == 2 && "$b_out" != *"config file not found"* ]] \
+    b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/bogus")" egresslock proxy-env $bad 2>&1)"; b_rc=$?
+    [[ "$b_rc" == 2 && "$b_out" != *"no profile config"* && "$b_out" != *"using config"* ]] \
         && a246 pass || a246 fail "pre-conf rc-2 '$bad' (rc=$b_rc, out: $b_out)"
 done
 
@@ -4006,7 +4384,7 @@ if [[ -d "/run/user/$(id -u)" ]]; then
     if [[ -e "/run/user/$(id -u)/egresslock-proxy-gw.env" ]]; then
         skip "egl246-fallback-collision-gw" "F4: pre-existing /run/user/$(id -u)/egresslock-proxy-gw.env — overwrite sub-case refused here (case 15 pins the refusal contract on a unique synthetic profile)"
     else
-        u_out="$(env -u XDG_RUNTIME_DIR ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+        u_out="$(env -u XDG_RUNTIME_DIR ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
             egresslock proxy-env gw --out 2>/dev/null)"; u_rc=$?
         [[ "$u_rc" == 0 && "$u_out" == "/run/user/$(id -u)/egresslock-proxy-gw.env" \
            && "$(stat -c %a "/run/user/$(id -u)/egresslock-proxy-gw.env")" == "600" ]] \
@@ -4022,13 +4400,13 @@ fi
 #    never the typed spelling); an existing directory target (incl.
 #    trailing slash) fails closed.
 mkdir -p "$E246/cwd"
-rel_out="$(cd "$E246/cwd" && env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+rel_out="$(cd "$E246/cwd" && env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out=rel.env 2>/dev/null)"; rel_rc=$?
 [[ "$rel_rc" == 0 && "$rel_out" == "$E246/cwd/rel.env" \
    && "$(stat -c %a "$E246/cwd/rel.env")" == "600" ]] \
     && a246 pass || a246 fail "relative out path (rc=$rel_rc, out: $rel_out)"
-dr_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/run" 2>&1)"; dr_rc=$?
-ds_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/run/" 2>&1)"; ds_rc=$?
+dr_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/run" 2>&1)"; dr_rc=$?
+ds_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/run/" 2>&1)"; ds_rc=$?
 [[ "$dr_rc" == 1 && "$dr_out" == *"'$E246/run'"*"is a directory"* \
    && "$ds_rc" == 1 && "$ds_out" == *"is a directory"* ]] \
     && a246 pass || a246 fail "directory target fail closed (rc=$dr_rc/$ds_rc)"
@@ -4066,7 +4444,7 @@ SHIM
 chmod +x "$E246/shim/chmod"
 : > "$E246/run/preserve.env"
 f1_out="$(env PATH="$E246/shim:$PATH" E246_FAIL_TEMP="$E246/run/preserve.env" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw \
     --out="$E246/run/preserve.env" 2>"$E246/f1.err")"; f1_rc=$?
 [[ "$f1_rc" == 1 && -z "$f1_out" \
    && "$(tail -1 "$E246/f1.err" 2>/dev/null)" == *"cannot set 0600"* \
@@ -4087,7 +4465,7 @@ fi
 # conf_home is a harness function, not exported into `bash -c`; resolve
 # the fixture home in this shell and pass it as an argument so the probe
 # really reaches the engine (a broken lookup used to read as "no trip").
-e246_home="$(conf_home "$E246/gw.conf")"
+e246_home="$(conf_home "$E246")"
 f2_out="$(bash -c 'ulimit -f 1 2>/dev/null; exec env ARCMOCK_PASSWD_HOME="$1" egresslock proxy-env "$2" --out="$3"' _ "$e246_home" gw "$E246/run/preserve.env" 2>"$E246/f2.err")"; f2_rc=$?
 # note: `ulimit -f 1` = one 512-byte block — the six assignments are
 # smaller, so this probe is expected NOT to trip on most runners
@@ -4115,7 +4493,7 @@ rmdir "$E246/shim" 2>/dev/null || rm -rf "$E246/shim"
 #     the plain control the escalation ran (ordinary failure paths
 #     preserve old state; the late-arrival variant is case 12).
 mkdir -p "$E246/run/mvdir.env"
-c_full="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/run/mvdir.env" 2>&1)"; c_rc=$?
+c_full="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/run/mvdir.env" 2>&1)"; c_rc=$?
 c_out="$(printf %s "$c_full" | grep -v "^using config")"
 [[ "$c_rc" == 1 && "$c_out" == *"target '$E246/run/mvdir.env' is a directory"* ]] \
     && a246 pass || a246 fail "F1 control mv-target-is-dir (rc=$c_rc, out: $c_out)"
@@ -4143,7 +4521,7 @@ exec /usr/bin/mv "\$@"
 SHIM
 chmod +x "$E246/shim/mv"
 late_full="$(env PATH="$E246/shim:$PATH" E246_LATE_DIR="$E246/run/late.env" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env gw --out="$E246/run/late.env" 2>&1)"; late_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env gw --out="$E246/run/late.env" 2>&1)"; late_rc=$?
 late_out="$(printf %s "$late_full" | grep -v "^using config")"
 [[ "$late_rc" == 1 && "$late_out" == *"cannot write '$E246/run/late.env'"* ]] \
     && a246 pass || a246 fail "F2 late directory arrival (rc=$late_rc, out: $late_out)"
@@ -4175,7 +4553,7 @@ exec /usr/bin/mv "\$@"
 SHIM
 chmod +x "$E246/shim/mv"
 mkdir -p "$E246/run/late-symdir"
-sy_full="$(env PATH="$E246/shim:$PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+sy_full="$(env PATH="$E246/shim:$PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/run/symlink.env" 2>&1)"; sy_rc=$?
 sy_out="$(printf %s "$sy_full" | grep -v "^using config")"
 sy_ref_files="$(find "$E246/run/late-symdir" -type f 2>/dev/null)"
@@ -4202,7 +4580,7 @@ fi
 #     old non-empty-value checks let these through to a malformed
 #     write or a six-line print). Direct array invocation preserves
 #     the empty strings (no word-split loop).
-e246_empty() { env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" egresslock proxy-env "$@"; }
+e246_empty() { env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" egresslock proxy-env "$@"; }
 # empty as the last arg after --out=<path>
 arr=(gw "--out=$E246/run/e3a.env" "")
 em_out="$(e246_empty "${arr[@]}" 2>&1)"; em_rc=$?
@@ -4239,12 +4617,12 @@ em5_out="$(e246_empty "${arr5[@]}" 2>&1)"; em5_rc=$?
 # F3 pre-conf order: malformed empty-arg shapes with a BOGUS conf are
 # rc 2 (usage) and never the conf error (the EGL-228 property).
 arr6=(gw "--out=$E246/run/e3c.env" "")
-em6_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/bogus-nonexistent.conf")" egresslock proxy-env "${arr6[@]}" 2>&1)"; em6_rc=$?
-[[ "$em6_rc" == 2 && "$em6_out" != *"config file not found"* ]] \
+em6_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/bogus")" egresslock proxy-env "${arr6[@]}" 2>&1)"; em6_rc=$?
+[[ "$em6_rc" == 2 && "$em6_out" != *"no profile config"* && "$em6_out" != *"using config"* ]] \
     && a246 pass || a246 fail "F3 pre-conf order with empty arg (rc=$em6_rc, out: $em6_out)"
 
 # 15. R-EGL-246-3 F4 (D16): the unset-XDG_RUNTIME_DIR fallback writes to a
-#     unique synthetic profile defined in egl246fall.conf (an undefined
+#     unique synthetic profile defined in profiles/egl246fall (an undefined
 #     profile would be rc 2 wherever /run/user/$(id -u) exists). Overwrite
 #     stays deliberate (D4); the case touches only the engine's own
 #     synthetic pathname — a collision is a named skip, never an overwrite
@@ -4255,7 +4633,7 @@ if [[ -d "/run/user/$(id -u)" ]]; then
     if [[ -e "$e246_fall_file" ]]; then
         skip "egl246-fallback-profile-collision" "F4: pre-existing file at the synthetic fallback name ($e246_fall_file) — sub-case skipped, nothing touched (overwrite stays deliberate, D16)"
     else
-        fa_out="$(env -u XDG_RUNTIME_DIR ARCMOCK_PASSWD_HOME="$(conf_home "$E246/egl246fall.conf")" \
+        fa_out="$(env -u XDG_RUNTIME_DIR ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
             egresslock proxy-env "$e246_fall_profile" --out 2>/dev/null)"; fa_rc=$?
         [[ "$fa_rc" == 0 && "$fa_out" == "$e246_fall_file" \
            && "$(stat -c %a "$e246_fall_file")" == "600" ]] \
@@ -4273,7 +4651,7 @@ fi
 #     XDG_RUNTIME_DIR refuses the same way. Nothing written, stdout
 #     empty, no temp litter.
 mkdir -p "$E246/ww777"; chmod 777 "$E246/ww777"
-w1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/ww777/a.env" 2>"$E246/w1.err")"; w1_rc=$?
 [[ "$w1_rc" == 1 && -z "$w1_out" \
    && "$(cat "$E246/w1.err")" == *"is world-writable"* \
@@ -4281,14 +4659,14 @@ w1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
    && "$(cat "$E246/w1.err")" == *"fail closed"* && ! -e "$E246/ww777/a.env" ]] \
     && a246 pass || a246 fail "D19 0777 parent refused (rc=$w1_rc, out: [$w1_out], err: $(cat "$E246/w1.err" 2>/dev/null))"
 ln -sfn "$E246/ww777" "$E246/lnkww777"
-w1b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w1b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/lnkww777/b.env" 2>"$E246/w1b.err")"; w1b_rc=$?
 [[ "$w1b_rc" == 1 && "$w1b_out" == "" \
    && "$(cat "$E246/w1b.err")" == *"is world-writable"* \
    && "$(cat "$E246/w1b.err")" == *"'$E246/ww777'"* ]] \
     && a246 pass || a246 fail "D19 symlink-to-0777 parent canonical refuse (rc=$w1b_rc, out: [$w1b_out], err: $(cat "$E246/w1b.err" 2>/dev/null))"
 mkdir -p "$E246/xdg777"; chmod 777 "$E246/xdg777"
-w1c_out="$(env XDG_RUNTIME_DIR="$E246/xdg777" ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w1c_out="$(env XDG_RUNTIME_DIR="$E246/xdg777" ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out 2>"$E246/w1c.err")"; w1c_rc=$?
 [[ "$w1c_rc" == 1 && "$w1c_out" == "" \
    && "$(cat "$E246/w1c.err")" == *"is world-writable"* && ! -e "$E246/xdg777/egresslock-proxy-gw.env" ]] \
@@ -4318,7 +4696,7 @@ chmod +x "$E246/sentinel-bin/mktemp"
 mkdir -p "$E246/gw0770"; chmod 770 "$E246/gw0770"
 : > "$E246/mktemp-0770.log"
 w2_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-0770.log" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/gw0770/ok.env" 2>"$E246/w2.err")"; w2_rc=$?
 # The empty-log requirement is the frozen-Bash ordering evidence; the
 # static ELF never calls mktemp(1), so the log cannot speak there.
@@ -4344,7 +4722,7 @@ chmod 700 "$E246/gw0770"
 mkdir -p "$E246/wo703"; chmod 703 "$E246/wo703"
 : > "$E246/mktemp-0703.log"
 w2b_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-0703.log" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/wo703/a.env" 2>"$E246/w2b.err")"; w2b_rc=$?
 w2b_sentinel_ok=1
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" && -s "$E246/mktemp-0703.log" ]]; then
@@ -4369,7 +4747,7 @@ if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 mkdir -p "$E246/p700s"; chmod 700 "$E246/p700s"
 : > "$E246/mktemp-control.log"
 w2ctrl_out="$(env PATH="$E246/sentinel-bin:$PATH" E246_MKTEMP_LOG="$E246/mktemp-control.log" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/p700s/ctrl.env" 2>/dev/null)"; w2ctrl_rc=$?
 [[ "$w2ctrl_rc" == 0 && "$w2ctrl_out" == "$E246/p700s/ctrl.env" \
    && -s "$E246/mktemp-control.log" ]] \
@@ -4385,7 +4763,7 @@ rm -f "$E246/mktemp-0770.log" "$E246/mktemp-0703.log" "$E246/mktemp-control.log"
 #      XDG_RUNTIME_DIR is REFUSED rc 1 `is group-writable` — the
 #      accepted-downside leg; the default path is not written.
 mkdir -p "$E246/xdg770"; chmod 770 "$E246/xdg770"
-w2c_out="$(env XDG_RUNTIME_DIR="$E246/xdg770" ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w2c_out="$(env XDG_RUNTIME_DIR="$E246/xdg770" ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out 2>"$E246/w2c.err")"; w2c_rc=$?
 [[ "$w2c_rc" == 1 && -z "$w2c_out" \
    && "$(cat "$E246/w2c.err")" == *"is group-writable"* \
@@ -4398,12 +4776,12 @@ chmod 700 "$E246/xdg770"
 #     0700) write with NO warn (no `group-writable` substring on
 #     stderr) — the Q4 bar cases.
 mkdir -p "$E246/p755" "$E246/p700"; chmod 755 "$E246/p755"; chmod 700 "$E246/p700"
-w3_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w3_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/p755/ok.env" 2>"$E246/w3.err")"; w3_rc=$?
 [[ "$w3_rc" == 0 && "$(stat -c %a "$E246/p755/ok.env")" == "600" \
    && ! "$(cat "$E246/w3.err")" == *"group-writable"* ]] \
     && a246 pass || a246 fail "D19 0755 no warn (rc=$w3_rc, err: $(cat "$E246/w3.err" 2>/dev/null))"
-w3b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w3b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/p700/ok.env" 2>"$E246/w3b.err")"; w3b_rc=$?
 [[ "$w3b_rc" == 0 && "$(stat -c %a "$E246/p700/ok.env")" == "600" \
    && ! "$(cat "$E246/w3b.err")" == *"group-writable"* ]] \
@@ -4414,7 +4792,7 @@ rm -f "$E246/p755/ok.env" "$E246/p700/ok.env"
 #     outcome is the CANONICAL parent's, not the typed spelling's
 #     (raw `${target%/*}` would judge a different directory).
 mkdir -p "$E246/p700/sub"; chmod 700 "$E246/p700" "$E246/p700/sub"
-w4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/p700/sub/../dot.env" 2>"$E246/w4.err")"; w4_rc=$?
 [[ "$w4_rc" == 0 && ! "$(cat "$E246/w4.err")" == *"world-writable"* \
    && ! "$(cat "$E246/w4.err")" == *"group-writable"* \
@@ -4422,13 +4800,13 @@ w4_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
     && a246 pass || a246 fail "D19 .. route whose canonical parent is 0700 passes (rc=$w4_rc, err: $(cat "$E246/w4.err" 2>/dev/null))"
 rm -f "$E246/p700/dot.env"
 mkdir -p "$E246/ww777o/sub2"; chmod 777 "$E246/ww777o"
-w4b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w4b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/ww777o/sub2/../dot.env" 2>"$E246/w4b.err")"; w4b_rc=$?
 [[ "$w4b_rc" == 1 && "$(cat "$E246/w4b.err")" == *"is world-writable"* \
    && "$(cat "$E246/w4b.err")" == *"'$E246/ww777o'"* && ! -e "$E246/ww777o/dot.env" ]] \
     && a246 pass || a246 fail "D19 .. route refused on the canonical parent (rc=$w4b_rc, err: $(cat "$E246/w4b.err" 2>/dev/null))"
 chmod 700 "$E246/ww777o/sub2"; rm -rf "$E246/ww777o/sub2"
-w4c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w4c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/../dotdot.env" 2>"$E246/w4c.err")"; w4c_rc=$?
 [[ "$w4c_rc" == 0 && "$(stat -c %a "$TESTROOT/dotdot.env" 2>/dev/null)" == "600" \
    && ! "$(cat "$E246/w4c.err")" == *"group-writable"* ]] \
@@ -4443,7 +4821,7 @@ rm -f "$TESTROOT/dotdot.env"
 #      missing component is not created.
 mkdir -p "$E246/raw19"; chmod 700 "$E246/raw19"
 printf 'SENTINEL\n' > "$E246/raw19/victim"
-f1a_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+f1a_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/raw19/missing/../victim" 2>"$E246/f1a.err")"; f1a_rc=$?
 [[ "$f1a_rc" == 1 && -z "$f1a_out" \
    && "$(cat "$E246/raw19/victim")" == "SENTINEL" \
@@ -4458,7 +4836,7 @@ f1a_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
 #      so the sentinel at the normalized destination must survive.
 printf 'SENTINEL\n' > "$E246/raw19/victim"
 touch "$E246/raw19/afile"
-f1b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+f1b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/raw19/afile/../victim" 2>"$E246/f1b.err")"; f1b_rc=$?
 [[ "$f1b_rc" == 1 && -z "$f1b_out" \
    && "$(cat "$E246/raw19/victim")" == "SENTINEL" \
@@ -4478,7 +4856,7 @@ mkdir -p "$E246/nl19/project"; nl19_dir="$E246/nl19/project"$'\n'; mkdir -p "$nl
 chmod 700 "$E246/nl19" "$E246/nl19/project" "$nl19_dir"
 printf 'SIBLING\n' > "$E246/nl19/project/victim"
 printf 'INTENDED\n' > "$nl19_dir/victim"
-f2a_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+f2a_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$nl19_dir/victim" 2>"$E246/f2a.err")"; f2a_rc=$?
 [[ "$f2a_rc" == 1 && -z "$f2a_out" \
    && "$(cat "$E246/nl19/project/victim")" == "SIBLING" \
@@ -4499,7 +4877,7 @@ chmod 700 "$E246/nl19b" "$E246/nl19b/proj" "$nl19b_dir"
 printf 'SIBLING\n' > "$E246/nl19b/proj/victim"
 printf 'REFERENT\n' > "$nl19b_dir/victim"
 ln -sfn "$nl19b_dir" "$E246/nl19b/link"
-f2b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+f2b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/nl19b/link/victim" 2>"$E246/f2b.err")"; f2b_rc=$?
 [[ "$f2b_rc" == 1 && -z "$f2b_out" \
    && "$(cat "$E246/nl19b/proj/victim")" == "SIBLING" \
@@ -4520,7 +4898,7 @@ rm -rf "$E246/nl19b"
 mkdir -p "$E246/nl19c"; chmod 700 "$E246/nl19c"
 printf 'SIBLING\n' > "$E246/nl19c/victim"
 nl19c_target="$E246/nl19c/victim"$'\n'
-f2c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+f2c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$nl19c_target" 2>"$E246/f2c.err")"; f2c_rc=$?
 [[ "$f2c_rc" == 1 && -z "$f2c_out" \
    && "$(cat "$E246/nl19c/victim")" == "SIBLING" \
@@ -4563,7 +4941,7 @@ exec "$E246_RP_REAL" "\$@"
 SHIM
 chmod +x "$E246/raw19g/rpbin/realpath"
 f1g_out="$(env PATH="$E246/raw19g/rpbin:$PATH" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/raw19g/dir/afile/../victim" 2>"$E246/f1g.err")"; f1g_rc=$?
 [[ "$f1g_rc" == 1 && -z "$f1g_out" \
    && -e "$E246/raw19g/rpbin-fired" \
@@ -4609,7 +4987,7 @@ exec "$E246_RP_REAL" "\$@"
 SHIM
 chmod +x "$E246/id19h/rpbin/realpath"
 f1h_out="$(env PATH="$E246/id19h/rpbin:$PATH" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/id19h/dir/victim" 2>"$E246/f1h.err")"; f1h_rc=$?
 [[ "$f1h_rc" == 1 && -z "$f1h_out" \
    && -e "$E246/id19h/rpbin-fired" \
@@ -4630,7 +5008,7 @@ fi
 #     caller's typed link spelling).
 mkdir -p "$E246/privdir"; chmod 700 "$E246/privdir"
 ln -sfn "$E246/privdir" "$E246/privlnk"
-w5_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w5_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/privlnk/typed.env" 2>"$E246/w5.err")"; w5_rc=$?
 [[ "$w5_rc" == 0 && "$w5_out" == "$E246/privdir/typed.env" \
    && "$(stat -c %a "$E246/privdir/typed.env")" == "600" \
@@ -4648,7 +5026,7 @@ mkdir -p "$E246/sticky/private" "$E246/sticky/elsewhere"
 chmod 1777 "$E246/sticky"
 chmod 700 "$E246/sticky/private" "$E246/sticky/elsewhere"
 ln -sfn "$E246/sticky/private" "$E246/sticky/parent"
-f1p_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+f1p_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/sticky/parent/sticky.env" 2>/dev/null)"; f1p_rc=$?
 ln -sfn "$E246/sticky/elsewhere" "$E246/sticky/parent"
 printf 'HTTP_PROXY=http://192.0.2.99:8888\n' > "$E246/sticky/elsewhere/sticky.env"
@@ -4665,7 +5043,7 @@ rm -rf "$E246/sticky"
 #     `-O`/`-w` parent check refuses named for this account (parent
 #     `/`). No file created, nothing else touched (`[[ -n raw_dir ]] ||
 #     raw_dir="/"` pins the empty-parent rule).
-w6_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w6_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out=/egl246-do-not-create.env 2>"$E246/w6.err")"; w6_rc=$?
 [[ "$w6_rc" == 1 && "$(cat "$E246/w6.err")" == *"is not owned or writable by this account"* \
    && "$(cat "$E246/w6.err")" == *"pass --out=PATH in a directory this account owns and can write to; fail closed"* \
@@ -4698,7 +5076,7 @@ SHIM
 chmod +x "$E246/ssbin/stat"
 mkdir -p "$E246/wfail"; chmod 755 "$E246/wfail"
 w7_out="$(env PATH="$E246/ssbin:$PATH" E246_STAT_FAIL_DIR="$E246/wfail" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+    ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/wfail/s.env" 2>"$E246/w7.err")"; w7_rc=$?
 w7_litter="$(find "$E246/wfail" -name 's.env.*' 2>/dev/null)"
 [[ "$w7_rc" == 1 && "$w7_out" == "" \
@@ -4719,7 +5097,7 @@ fi
 #     (`is a directory`). Never writes through the link.
 : > "$E246/run/referent.env"; chmod 640 "$E246/run/referent.env"
 ln -sfn "$E246/run/referent.env" "$E246/run/targetlink.env"
-w8_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w8_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/run/targetlink.env" 2>"$E246/w8.err")"; w8_rc=$?
 [[ "$w8_rc" == 1 && -z "$w8_out" \
    && "$(cat "$E246/w8.err")" == *"target '$E246/run/targetlink.env' is a symlink (pass a plain file path — fail closed)"* \
@@ -4729,13 +5107,13 @@ w8_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
    && -z "$(find "$E246/run" -name 'targetlink.env.*' 2>/dev/null)" ]] \
     && a246 pass || a246 fail "D15 symlink-to-file refused (rc=$w8_rc, err: $(cat "$E246/w8.err" 2>/dev/null))"
 ln -sfn "$E246/run/really-absent.file" "$E246/run/dangling.env"
-w8b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w8b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/run/dangling.env" 2>"$E246/w8b.err")"; w8b_rc=$?
 [[ "$w8b_rc" == 1 && "$(cat "$E246/w8b.err")" == *"is a symlink"* \
    && -L "$E246/run/dangling.env" && ! -e "$E246/run/really-absent.file" ]] \
     && a246 pass || a246 fail "D15 dangling symlink refused (rc=$w8b_rc)"
 ln -sfn "$E246/run" "$E246/run/dirlink.env"
-w8c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246/gw.conf")" \
+w8c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E246")" \
     egresslock proxy-env gw --out="$E246/run/dirlink.env" 2>"$E246/w8c.err")"; w8c_rc=$?
 [[ "$w8c_rc" == 1 && "$(cat "$E246/w8c.err")" == *"is a directory"* ]] \
     && a246 pass || a246 fail "D15 symlink-to-dir refused (rc=$w8c_rc)"
@@ -4776,19 +5154,25 @@ if shard_section_run arc50; then
 section_begin arc50 "ARC-50 sinks"
 a50() { assert "$@"; }
 
-S50="$TESTROOT/s50"; rm -rf "$S50"; mkdir -p "$S50"
-cat > "$S50/s50.conf" <<'EOF'
-profile s50 10.199.70.0/24
-    gateway 10.199.70.2 3128 s50-allowlist
+S50="$TESTROOT/s50"; rm -rf "$S50"; mkdir -p "$S50/profiles/s50"
+: > "$STATE/runlog"
+cat > "$S50/profiles/s50/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.70.0/24
+gateway_ip = 10.199.70.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S50/s50-allowlist"
+: > "$S50/profiles/s50/proxy.allowlist"
+: > "$S50/profiles/s50/direct.allowlist"
 
 # D3.1 — allow argv cannot carry shell metachars / newlines.
 for bad in 'foo;rm' 'foo$(reboot)' $'foo\nbar'; do
-    pre_md5="$(md5sum "$S50/s50-allowlist" | cut -d' ' -f1)"
+    pre_md5="$(md5sum "$S50/profiles/s50/proxy.allowlist" | cut -d' ' -f1)"
     pre_runs="$(wc -l < "$STATE/runlog")"
-    a50_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S50/s50.conf")" egresslock allow s50 "$bad" 2>&1)"; a50_rc=$?
-    post_md5="$(md5sum "$S50/s50-allowlist" | cut -d' ' -f1)"
+    a50_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S50")" egresslock allow s50 "$bad" 2>&1)"; a50_rc=$?
+    post_md5="$(md5sum "$S50/profiles/s50/proxy.allowlist" | cut -d' ' -f1)"
     post_runs="$(wc -l < "$STATE/runlog")"
     if [[ "$a50_rc" == 2 && "$pre_md5" == "$post_md5" && "$post_runs" == "$pre_runs" ]]; then
         a50 pass
@@ -4800,18 +5184,22 @@ done
 # D3.2 — ${VAR} in conf cannot expand into a second directive (newline).
 # EGL-454: interpolation is gone, so the named refusal fires before the
 # host grammar; the newline must still not become a second directive.
-cat > "$S50/s50n.conf" <<'EOF'
-profile s50n 10.199.71.0/24
-    rule allow-host ${H}:443
-    gateway 10.199.71.2 3128 s50n-allowlist
+mkdir -p "$S50/n/profiles/s50n"
+cat > "$S50/n/profiles/s50n/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.71.0/24
+gateway_ip = ${H}
+gateway_port = 3128
 EOF
-: > "$S50/s50n-allowlist"
-a50_out="$(H=$'x.example\n    rule public-only' ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S50/s50n.conf")" egresslock list 2>&1)"; a50_rc=$?
+: > "$S50/n/profiles/s50n/proxy.allowlist"
+: > "$S50/n/profiles/s50n/direct.allowlist"
+a50_out="$(H=$'x.example\n    rule public-only' ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S50/n/profiles/s50n/profile.conf")" egresslock list 2>&1)"; a50_rc=$?
 [[ "$a50_rc" == 2 && "$a50_out" == *"env-var interpolation is not supported"* \
    && "$a50_out" != *"public-only"* ]] && a50 pass || a50 fail "D3.2 conf newline not a second directive (rc=$a50_rc, out: $a50_out)"
 
 # D3.5 — gateway podman run carries --cap-drop=all + no-new-privileges.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S50/s50.conf")" egresslock ensure s50 >/dev/null 2>&1; a50_rc=$?
+ARCMOCK_PASSWD_HOME="$(conf_home "$S50")" egresslock ensure s50 >/dev/null 2>&1; a50_rc=$?
 if [[ "$a50_rc" == 0 ]] \
    && grep -q -- '--cap-drop=all' "$STATE/runlog" \
    && grep -q -- 'no-new-privileges' "$STATE/runlog"; then
@@ -4821,8 +5209,8 @@ else
 fi
 
 # D3.3 — empty allowlist ⇒ terminal deny-all, no allow rule.
-: > "$S50/s50-allowlist"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S50/s50.conf")" egresslock ensure s50 >/dev/null 2>&1; a50_rc=$?
+: > "$S50/profiles/s50/proxy.allowlist"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S50")" egresslock ensure s50 >/dev/null 2>&1; a50_rc=$?
 sq="$(mock_cfg_file egresslock-gateway-s50 squid.conf)"
 if [[ "$a50_rc" == 0 && -n "$sq" ]] \
    && grep -q 'http_access deny all' "$sq" \
@@ -4833,9 +5221,9 @@ else
 fi
 
 # D3.4 — allowlist line that cannot be a host fails closed at generation.
-printf 'foo;bar\n' > "$S50/s50-allowlist"
-a50_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S50/s50.conf")" egresslock ensure s50 2>&1)"; a50_rc=$?
-[[ "$a50_rc" != 0 && "$a50_out" == *"invalid allowlist entry 'foo;bar'"* ]] && a50 pass || a50 fail "D3.4 poisoned allowlist line fails closed (rc=$a50_rc, out: $a50_out)"
+printf 'foo;bar\n' > "$S50/profiles/s50/proxy.allowlist"
+a50_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S50")" egresslock ensure s50 2>&1)"; a50_rc=$?
+[[ "$a50_rc" != 0 && "$a50_out" == *"invalid proxy allowlist target 'foo;bar'"* ]] && a50 pass || a50 fail "D3.4 poisoned allowlist line fails closed (rc=$a50_rc, out: $a50_out)"
 
 # D3.6 — no live `eval` on any shipped Bash file. Comments are stripped
 # with a quote-aware scan (a trailing `# no eval here` must not whitelist
@@ -4883,23 +5271,28 @@ if shard_section_run arc56; then
 section_begin arc56 "ARC-56 GW_DNS"
 a56() { assert "$@"; }
 
-S56="$TESTROOT/s56"; rm -rf "$S56"; mkdir -p "$S56"
-cat > "$S56/s56.conf" <<'EOF'
-profile s56 10.199.72.0/24
-    gateway 10.199.72.2 3128 s56-allowlist
+S56="$TESTROOT/s56"; rm -rf "$S56"; mkdir -p "$S56/profiles/s56"
+cat > "$S56/profiles/s56/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.72.0/24
+gateway_ip = 10.199.72.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S56/s56-allowlist"
+: > "$S56/profiles/s56/proxy.allowlist"
+: > "$S56/profiles/s56/direct.allowlist"
 
 # default unset still works and emits the default nameserver.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S56/s56.conf")" egresslock ensure s56 >/dev/null 2>&1; a56_rc=$?
+ARCMOCK_PASSWD_HOME="$(conf_home "$S56")" egresslock ensure s56 >/dev/null 2>&1; a56_rc=$?
 sq56="$(mock_cfg_file egresslock-gateway-s56 squid.conf)"
 [[ "$a56_rc" == 0 && -n "$sq56" && "$(grep -m1 'dns_nameservers' "$sq56")" == "dns_nameservers 169.254.1.1" ]] \
     && a56 pass || a56 fail "D default unset → 169.254.1.1 (rc=$a56_rc sq=[$sq56] $(grep -m1 dns_nameservers "$sq56" 2>/dev/null))"
 
 # single valid + two valid still work.
 for val in "8.8.8.8" "8.8.8.8 1.1.1.1"; do
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S56/s56.conf")" egresslock teardown s56 >/dev/null 2>&1 || true
-    a56_out="$(GW_DNS_NAMESERVERS="$val" ARCMOCK_PASSWD_HOME="$(conf_home "$S56/s56.conf")" egresslock ensure s56 2>&1)"; a56_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$S56")" egresslock teardown s56 >/dev/null 2>&1 || true
+    a56_out="$(GW_DNS_NAMESERVERS="$val" ARCMOCK_PASSWD_HOME="$(conf_home "$S56")" egresslock ensure s56 2>&1)"; a56_rc=$?
     sq56="$(mock_cfg_file egresslock-gateway-s56 squid.conf)"
     [[ "$a56_rc" == 0 && -n "$sq56" && "$(grep -m1 'dns_nameservers' "$sq56")" == "dns_nameservers $val" ]] \
         && a56 pass || a56 fail "D valid '$val' (rc=$a56_rc $(grep -m1 dns_nameservers "$sq56" 2>/dev/null))"
@@ -4907,8 +5300,8 @@ done
 
 # invalid: bad octet, newline, double space.
 for val in "999.999" $'8.8.8.8\n1.1.1.1' "8.8.8.8  1.1.1.1" "1.2.3"; do
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S56/s56.conf")" egresslock teardown s56 >/dev/null 2>&1 || true
-    a56_out="$(GW_DNS_NAMESERVERS="$val" ARCMOCK_PASSWD_HOME="$(conf_home "$S56/s56.conf")" egresslock ensure s56 2>&1)"; a56_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$S56")" egresslock teardown s56 >/dev/null 2>&1 || true
+    a56_out="$(GW_DNS_NAMESERVERS="$val" ARCMOCK_PASSWD_HOME="$(conf_home "$S56")" egresslock ensure s56 2>&1)"; a56_rc=$?
     [[ "$a56_rc" != 0 && "$a56_out" == *"GW_DNS_NAMESERVERS"* ]] \
         && a56 pass || a56 fail "D invalid [$(printf %q "$val")] not fail-closed (rc=$a56_rc, out: $a56_out)"
 done
@@ -4924,47 +5317,71 @@ section_begin arc58 "ARC-58 path"
 a58() { assert "$@"; }
 
 S58="$TESTROOT/s58"; rm -rf "$S58"; mkdir -p "$S58"
+# Legacy flat confs carrying an old gateway allowlist path are refused by
+# the fail-closed v0.15 guard (D4) before any profile load; no traversal,
+# other basename, or absolute path can select an allowlist in v1.
 for bad in '../other/secret' 'foo/bar' '..'; do
-    # EGL-78-D5: the old noisy `cat > "$S58/$bad.conf"` (which always
-    # failed with "No such file or directory" for the two bad paths) is
-    # gone — the test only reads the sanitized-basename conf written below.
-    # sanitize the filename for the .conf suffix
     safe="$(printf %s "$bad" | tr '/.' '__')"
-    printf 'profile g 10.199.73.0/24\n    gateway 10.199.73.2 3128 %s\n' "$bad" > "$S58/$safe.conf"
-    a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S58/$safe.conf")" egresslock list 2>&1)"; a58_rc=$?
-    [[ "$a58_rc" == 2 && "$a58_out" == *"expected 'g-allowlist'"* ]] \
-        && a58 pass || a58 fail "D bad relative '$bad' not rejected (rc=$a58_rc, out: $a58_out)"
+    d="$S58/legacy-$safe"; rm -rf "$d"; mkdir -p "$d"
+    printf 'profile g 10.199.73.0/24\n    gateway 10.199.73.2 3128 %s\n' "$bad" > "$d/g.conf"
+    a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$d")" egresslock list 2>&1)"; a58_rc=$?
+    [[ "$a58_rc" == 2 && "$a58_out" == *"unmigrated v0.15 profile config"* \
+       && "$a58_out" == *"g.conf"* && "$a58_out" == *"migrate-v015-to-v016.sh"* ]] \
+        && a58 pass || a58 fail "D legacy allowlist path '$bad' conf refused by legacy guard (rc=$a58_rc, out: $a58_out)"
 done
 
-# normal relative basename still loads.
-cat > "$S58/ok.conf" <<'EOF'
-profile g 10.199.74.0/24
-    gateway 10.199.74.2 3128 g-allowlist
+# The fixed v1 layout (profiles/g/{profile.conf,proxy.allowlist,direct.allowlist}) loads.
+mkdir -p "$S58/profiles/g"
+cat > "$S58/profiles/g/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.74.0/24
+gateway_ip = 10.199.74.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S58/g-allowlist"
-a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S58/ok.conf")" egresslock list 2>&1)"; a58_rc=$?
+: > "$S58/profiles/g/proxy.allowlist"
+: > "$S58/profiles/g/direct.allowlist"
+a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S58/profiles/g/profile.conf")" egresslock list 2>&1)"; a58_rc=$?
 if [[ "$a58_rc" == 0 ]] && grep -qE '^g[[:space:]]' <<<"$a58_out"; then
     a58 pass
 else
-    a58 fail "D normal relative basename loads (rc=$a58_rc, out: $a58_out)"
+    a58 fail "D normal v1 profile directory loads (rc=$a58_rc, out: $a58_out)"
 fi
 
-# EGL-80-L6/EGL-381-D1: absolute allowlist path — under TESTROOT, not a
-# fixed shared /tmp file (no real-environment write, no cross-run
-# collision) — is now refused, naming the pair half. The file exists, so
-# the refusal is the name rule, not a missing file.
+# An absolute legacy allowlist path conf is refused by the same flat-conf guard.
 abs58="$TESTROOT/s58-abs-allowlist"
-cat > "$S58/abs.conf" <<EOF
+: > "$abs58"
+mkdir -p "$S58/abs"
+cat > "$S58/abs/a2.conf" <<EOF
 profile a2 10.199.75.0/24
     gateway 10.199.75.2 3128 $abs58
 EOF
-: > "$abs58"
-a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S58/abs.conf")" egresslock list 2>&1)"; a58_rc=$?
-if [[ "$a58_rc" == 2 && "$a58_out" == *"expected 'a2-allowlist'"* \
-      && "$a58_out" != *"a2 " ]]; then
+a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S58/abs")" egresslock list 2>&1)"; a58_rc=$?
+if [[ "$a58_rc" == 2 && "$a58_out" == *"unmigrated v0.15 profile config"* \
+      && "$a58_out" == *"a2.conf"* && "$a58_out" != *"a2 " ]]; then
     a58 pass
 else
-    a58 fail "D absolute path refused naming the pair half (rc=$a58_rc, out: $a58_out)"
+    a58 fail "D absolute legacy path refused by legacy guard (rc=$a58_rc, out: $a58_out)"
+fi
+
+# proxy.allowlist is required on read verbs; a missing file fails closed
+# naming the fixed path (direct.allowlist absent remains optional).
+mkdir -p "$S58/missing/profiles/m"
+cat > "$S58/missing/profiles/m/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.75.0/24
+gateway_ip = 10.199.75.2
+gateway_port = 3128
+[policy]
+EOF
+a58_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S58/missing/profiles/m/profile.conf")" egresslock allowlist m 2>&1)"; a58_rc=$?
+if [[ "$a58_rc" == 1 && "$a58_out" == *"allowlist file missing"* \
+      && "$a58_out" == *"profiles/m/proxy.allowlist"* ]]; then
+    a58 pass
+else
+    a58 fail "D missing proxy.allowlist fails closed naming the fixed path (rc=$a58_rc, out: $a58_out)"
 fi
 
 section_end arc58
@@ -4979,95 +5396,125 @@ section_begin egl381 "EGL-381 allowlist pairing"
 a381() { assert "$@"; }
 
 S381="$TESTROOT/s381"; rm -rf "$S381"; mkdir -p "$S381"
-cat > "$S381/main.conf" <<'EOF'
-profile main 10.199.140.0/24
-    gateway 10.199.140.2 3128 main-allowlist
+mk381() { # mk381 <name> <subnet> <gateway_ip>
+    local name="$1" subnet="$2" gwip="$3"
+    mkdir -p "$S381/profiles/$name"
+    cat > "$S381/profiles/$name/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gwip
+gateway_port = 3128
+[policy]
 EOF
-printf 'main.example.test\n' > "$S381/main-allowlist"
-cat > "$S381/x.conf" <<'EOF'
-profile x 10.199.141.0/24
-    gateway 10.199.141.2 3128 main-allowlist
-EOF
-main381_sum="$(sha256sum "$S381/main-allowlist" | cut -d' ' -f1)"
+    : > "$S381/profiles/$name/proxy.allowlist"
+    : > "$S381/profiles/$name/direct.allowlist"
+}
+mk381 main 10.199.140.0/24 10.199.140.2
+mk381 x 10.199.141.0/24 10.199.141.2
+printf 'main.example.test\n' > "$S381/profiles/main/proxy.allowlist"
+printf 'x.example.test\n' > "$S381/profiles/x/proxy.allowlist"
+main381_sum="$(sha256sum "$S381/profiles/main/proxy.allowlist" | cut -d' ' -f1)"
 
-# 1. Aggregate load refuses the cross-wired conf: names the conf line and
-#    the expected pair half.
+# 1. Each profile directory has its own proxy.allowlist; aggregate list
+#    loads both and per-profile allowlist views see only their own lane.
 e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381")" egresslock list 2>&1)"; e381_rc=$?
-if [[ "$e381_rc" == 2 \
-      && "$e381_out" == *"x.conf:2:"* \
-      && "$e381_out" == *"expected 'x-allowlist'"* \
-      && "$e381_out" == *"offending line:"*"gateway 10.199.141.2 3128 main-allowlist"* \
-      && "$e381_out" == *"copy the entries you intend"* \
-      && "$e381_out" == *"do not move a shared or externally owned file"* ]]; then
+if [[ "$e381_rc" == 0 && "$e381_out" == *"using configs in "*"profiles"* \
+      && "$e381_out" == *"main"* && "$e381_out" == *"x"* ]]; then
     a381 pass
 else
-    a381 fail "cross-wired conf refused named with safe-copy guidance (rc=$e381_rc, out: $e381_out)"
+    a381 fail "aggregate list loads both isolated profile dirs (rc=$e381_rc, out: $e381_out)"
 fi
-
-# 1b. The same aggregate load failure hits the timer's `verify --ensured`
-#     (one legacy conf breaks the whole account, not only `ensure`).
-e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381")" egresslock verify --ensured 2>&1)"; e381_rc=$?
-if [[ "$e381_rc" == 2 && "$e381_out" == *"expected 'x-allowlist'"* ]]; then
+e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381")" egresslock allowlist x 2>&1)"; e381_rc=$?
+if [[ "$e381_rc" == 0 && "$e381_out" == *"x.example.test"* && "$e381_out" != *"main.example.test"* ]]; then
     a381 pass
 else
-    a381 fail "verify --ensured refuses the cross-wired conf (rc=$e381_rc, out: $e381_out)"
+    a381 fail "allowlist x reads only x/proxy.allowlist (rc=$e381_rc, out: $e381_out)"
 fi
 
-# 2. `allow x` refuses before the path line and writes nothing: the named
-#    profile's file is untouched (the EGL-368 live probe).
+# 1b. A malformed sibling profile.conf still breaks the whole-account
+#     verify --ensured aggregate load.
+mkdir -p "$S381/bad/profiles/y"
+printf 'not a v1 conf\n' > "$S381/bad/profiles/y/profile.conf"
+: > "$S381/bad/profiles/y/proxy.allowlist"
+: > "$S381/bad/profiles/y/direct.allowlist"
+e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381/bad")" egresslock verify --ensured 2>&1)"; e381_rc=$?
+if [[ "$e381_rc" == 2 && "$e381_out" == *"profiles/y/profile.conf"* ]]; then
+    a381 pass
+else
+    a381 fail "verify --ensured refuses malformed sibling profile.conf (rc=$e381_rc, out: $e381_out)"
+fi
+
+# 2. A symlink at x/proxy.allowlist targeting main's allowlist cannot
+#    cross-wire: proxy allow refuses the symlink and main's bytes stay
+#    untouched.
+ln -sfn "$S381/profiles/main/proxy.allowlist" "$S381/profiles/x/proxy.allowlist"
 e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381")" egresslock allow x shared.example 2>&1)"; e381_rc=$?
-if [[ "$e381_rc" == 2 && "$e381_out" == *"expected 'x-allowlist'"* \
-      && "$e381_out" != *"path:"* && "$e381_out" != *"added:"* \
-      && "$(sha256sum "$S381/main-allowlist" | cut -d' ' -f1)" == "$main381_sum" ]]; then
+if [[ "$e381_rc" == 1 && "$e381_out" == *"symbolic link"* \
+      && "$e381_out" != *"added:"* \
+      && "$(sha256sum "$S381/profiles/main/proxy.allowlist" | cut -d' ' -f1)" == "$main381_sum" ]]; then
     a381 pass
 else
-    a381 fail "cross-wire allow refused, no path/append, bytes unchanged (rc=$e381_rc, out: $e381_out)"
+    a381 fail "symlink cross-wire refused, main bytes unchanged (rc=$e381_rc, out: $e381_out)"
 fi
+rm -f "$S381/profiles/x/proxy.allowlist"
+printf 'x.example.test\n' > "$S381/profiles/x/proxy.allowlist"
 
-# 3. Safe migration (R-EGL-381-4 F1): COPY the source entries into
-#    x-allowlist (never move main's file), then name the pair half. The
-#    copied entry stays; `allow x` appends only to x-allowlist and
-#    main-allowlist's bytes stay untouched.
-cp -p "$S381/main-allowlist" "$S381/x-allowlist"
-cat > "$S381/x.conf" <<'EOF'
-profile x 10.199.141.0/24
-    gateway 10.199.141.2 3128 x-allowlist
-EOF
+# 3. `allow x` appends only to x/proxy.allowlist, discloses that path,
+#    and leaves main/proxy.allowlist byte-identical.
 mkdir -p "$STATE/ips" "$STATE/containers"
 : > "$STATE/running/egresslock-gateway-x"
 echo "egresslock-x" > "$STATE/containers/egresslock-gateway-x.net"
 echo "10.199.141.2" > "$STATE/containers/egresslock-gateway-x.ip"
 e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allow x shared.example 2>&1)"; e381_rc=$?
-if [[ "$e381_rc" == 0 && "$e381_out" == *"path: proxy — gateway allowlist "*"x-allowlist"* \
+if [[ "$e381_rc" == 0 \
+      && "$e381_out" == *"path: proxy — gateway allowlist "*"profiles/x/proxy.allowlist"* \
       && "$e381_out" == *"added: shared.example"* \
-      && -f "$S381/main-allowlist" \
-      && "$(grep -cxF 'main.example.test' "$S381/x-allowlist")" == 1 \
-      && "$(grep -cxF 'shared.example' "$S381/x-allowlist")" == 1 \
-      && "$(sha256sum "$S381/main-allowlist" | cut -d' ' -f1)" == "$main381_sum" ]]; then
+      && -f "$S381/profiles/main/proxy.allowlist" \
+      && "$(grep -cxF 'x.example.test' "$S381/profiles/x/proxy.allowlist")" == 1 \
+      && "$(grep -cxF 'shared.example' "$S381/profiles/x/proxy.allowlist")" == 1 \
+      && "$(sha256sum "$S381/profiles/main/proxy.allowlist" | cut -d' ' -f1)" == "$main381_sum" ]]; then
     a381 pass
 else
-    a381 fail "safe copy migrates; pair-named allow appends to x-allowlist only (rc=$e381_rc, out: $e381_out)"
+    a381 fail "allow x appends to x/proxy.allowlist only (rc=$e381_rc, out: $e381_out)"
 fi
 
-# 4. R-EGL-381-8 F1: load_config trims [[:space:]] before matching a
-#    directive, so a gateway line indented after a leading CR/VT is
-#    engine-accepted. The importer must recognize the same forms (kit
-#    egl328 8c) or it would import the conf without its pair.
+# 4. Reciprocal isolation: allow main mutates only main/proxy.allowlist;
+#    x's bytes stay untouched.
+x381_sum="$(sha256sum "$S381/profiles/x/proxy.allowlist" | cut -d' ' -f1)"
+mkdir -p "$STATE/ips" "$STATE/containers"
+: > "$STATE/running/egresslock-gateway-main"
+echo "egresslock-main" > "$STATE/containers/egresslock-gateway-main.net"
+echo "10.199.140.2" > "$STATE/containers/egresslock-gateway-main.ip"
+e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S381")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allow main other.example 2>&1)"; e381_rc=$?
+if [[ "$e381_rc" == 0 \
+      && "$e381_out" == *"path: proxy — gateway allowlist "*"profiles/main/proxy.allowlist"* \
+      && "$e381_out" == *"added: other.example"* \
+      && "$(grep -cxF 'main.example.test' "$S381/profiles/main/proxy.allowlist")" == 1 \
+      && "$(grep -cxF 'other.example' "$S381/profiles/main/proxy.allowlist")" == 1 \
+      && "$(sha256sum "$S381/profiles/x/proxy.allowlist" | cut -d' ' -f1)" == "$x381_sum" ]]; then
+    a381 pass
+else
+    a381 fail "allow main appends to main/proxy.allowlist only (rc=$e381_rc, out: $e381_out)"
+fi
+
+# 5. R-EGL-381-8 F1 carry: v1 profile.conf trims POSIX whitespace (CR/VT)
+#    around key/value lines, so a CR/VT-prefixed line still loads.
 for lead in cr vt; do
     case "$lead" in
         cr) lpre=$'\r' ;;
         vt) lpre=$'\v' ;;
     esac
     p="w$lead"
-    d="$S381/ws-$lead"; rm -rf "$d"; mkdir -p "$d"
-    printf 'profile %s 10.199.143.0/24\n%s    gateway 10.199.143.2 3128 %s-allowlist\n' \
-        "$p" "$lpre" "$p" > "$d/$p.conf"
-    printf 'ws.example.test\n' > "$d/$p-allowlist"
-    e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$d")" egresslock list 2>&1)"; e381_rc=$?
+    d="$S381/ws-$lead"; rm -rf "$d"; mkdir -p "$d/profiles/$p"
+    printf 'schema = 1\n[network]\nsubnet = 10.199.143.0/24\ngateway_ip = 10.199.143.2\n%sgateway_port = 3128\n[policy]\n' "$lpre" > "$d/profiles/$p/profile.conf"
+    : > "$d/profiles/$p/proxy.allowlist"
+    : > "$d/profiles/$p/direct.allowlist"
+    e381_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$d/profiles/$p/profile.conf")" egresslock list 2>&1)"; e381_rc=$?
     if [[ "$e381_rc" == 0 && "$e381_out" == *"$p"* ]]; then
         a381 pass
     else
-        a381 fail "$lead-prefixed gateway loads (rc=$e381_rc, out: $e381_out)"
+        a381 fail "$lead-prefixed v1 profile.conf key loads (rc=$e381_rc, out: $e381_out)"
     fi
 done
 
@@ -5083,22 +5530,28 @@ if shard_section_run arc51; then
 section_begin arc51 "ARC-51 allowlist literals"
 a51() { assert "$@"; }
 
-S51="$TESTROOT/s51"; rm -rf "$S51"; mkdir -p "$S51"
-cat > "$S51/s51.conf" <<'EOF'
-profile s51 10.199.76.0/24
-    gateway 10.199.76.2 3128 s51-allowlist
+S51="$TESTROOT/s51"; rm -rf "$S51"; mkdir -p "$S51/profiles/s51"
+: > "$STATE/runlog"
+cat > "$S51/profiles/s51/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.76.0/24
+gateway_ip = 10.199.76.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S51/s51-allowlist"
+: > "$S51/profiles/s51/proxy.allowlist"
+: > "$S51/profiles/s51/direct.allowlist"
 
 # D1.1 — allow of a literal and a literal:port -> rc 2, file unchanged, no
 # gateway run. Message points the operator at a runnable canonical direct
 # retry (EGL-365-D12: a bare literal names the required port and a real
 # :443 example, never a `:<port>` placeholder; a leading dot is stripped).
 for lit in '203.0.113.7:11434' '10.1.2.3' '.10.1.2.3'; do
-    pre_md5="$(md5sum "$S51/s51-allowlist" | cut -d' ' -f1)"
+    pre_md5="$(md5sum "$S51/profiles/s51/proxy.allowlist" | cut -d' ' -f1)"
     pre_runs="$(wc -l < "$STATE/runlog")"
-    a51_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S51/s51.conf")" egresslock allow s51 "$lit" 2>&1)"; a51_rc=$?
-    post_md5="$(md5sum "$S51/s51-allowlist" | cut -d' ' -f1)"
+    a51_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S51")" egresslock allow s51 "$lit" 2>&1)"; a51_rc=$?
+    post_md5="$(md5sum "$S51/profiles/s51/proxy.allowlist" | cut -d' ' -f1)"
     post_runs="$(wc -l < "$STATE/runlog")"
     if [[ "$lit" == *:* ]]; then
         a51_want="retry with --direct: egresslock allow s51 ${lit#.} --direct"
@@ -5117,9 +5570,9 @@ done
 # D1.2 — a literal line in the allowlist file fails `ensure` closed (fail
 # closed, not skipped), and the recovery names the file to edit first —
 # the direct pin cannot run while the bad line is still there.
-a51_home="$(conf_home "$S51/s51.conf")"
-a51_al="$a51_home/.config/egresslock/s51-allowlist"
-printf '10.1.2.3\n' > "$S51/s51-allowlist"
+a51_home="$(conf_home "$S51")"
+a51_al="$a51_home/.config/egresslock/profiles/s51/proxy.allowlist"
+printf '10.1.2.3\n' > "$S51/profiles/s51/proxy.allowlist"
 a51_out="$(ARCMOCK_PASSWD_HOME="$a51_home" egresslock ensure s51 2>&1)"; a51_rc=$?
 [[ "$a51_rc" != 0 \
    && "$a51_out" == *"remove that line from $a51_al, then add a direct pin with the service port (e.g. egresslock allow s51 10.1.2.3:443 --direct)"* ]] \
@@ -5138,9 +5591,9 @@ else
 fi
 a51_out="$(EGRESSLOCK_MOCK_DNS="10.1.2.3=10.1.2.3" ARCMOCK_PASSWD_HOME="$a51_home" bash -c "$a51_cmd" 2>&1)"; a51_rc=$?
 a51b_out="$(ARCMOCK_PASSWD_HOME="$a51_home" egresslock ensure s51 2>&1)"; a51b_rc=$?
-[[ "$a51_rc" == 0 && "$a51b_rc" == 0 && "$(grep -c 'rule allow-host 10.1.2.3:443' "$S51/s51.conf")" == 1 ]] \
+[[ "$a51_rc" == 0 && "$a51b_rc" == 0 && "$(grep -cxF '10.1.2.3:443' "$S51/profiles/s51/direct.allowlist")" == 1 ]] \
     && a51 pass || a51 fail "D1.2r printed bare-host recovery reaches green (allow rc=$a51_rc, ensure rc=$a51b_rc, out: $a51_out)"
-printf '203.0.113.7:11434\n' > "$S51/s51-allowlist"
+printf '203.0.113.7:11434\n' > "$S51/profiles/s51/proxy.allowlist"
 a51_out="$(ARCMOCK_PASSWD_HOME="$a51_home" egresslock ensure s51 2>&1)"; a51_rc=$?
 [[ "$a51_rc" != 0 \
    && "$a51_out" == *"remove that line from $a51_al, then add the direct pin: egresslock allow s51 203.0.113.7:11434 --direct"* ]] \
@@ -5157,12 +5610,12 @@ else
 fi
 a51_out="$(EGRESSLOCK_MOCK_DNS="203.0.113.7=203.0.113.7" ARCMOCK_PASSWD_HOME="$a51_home" bash -c "$a51_cmd" 2>&1)"; a51_rc=$?
 a51b_out="$(ARCMOCK_PASSWD_HOME="$a51_home" egresslock ensure s51 2>&1)"; a51b_rc=$?
-[[ "$a51_rc" == 0 && "$a51b_rc" == 0 && "$(grep -c 'rule allow-host 203.0.113.7:11434' "$S51/s51.conf")" == 1 ]] \
+[[ "$a51_rc" == 0 && "$a51b_rc" == 0 && "$(grep -cxF '203.0.113.7:11434' "$S51/profiles/s51/direct.allowlist")" == 1 ]] \
     && a51 pass || a51 fail "D1.2c printed literal:port recovery reaches green (allow rc=$a51_rc, ensure rc=$a51b_rc, out: $a51_out)"
 # D1.2d/D1.2e (EGL-365-D12(a)): a leading-dot IPv4 in the file recovers
 # with the STRIPPED pin-grammar token — the printed dotted token is not
 # runnable. Execute both printed recoveries to green.
-printf '.198.51.100.9\n' > "$S51/s51-allowlist"
+printf '.198.51.100.9\n' > "$S51/profiles/s51/proxy.allowlist"
 a51_out="$(ARCMOCK_PASSWD_HOME="$a51_home" egresslock ensure s51 2>&1)"; a51_rc=$?
 [[ "$a51_rc" != 0 \
    && "$a51_out" == *"remove that line from $a51_al, then add a direct pin with the service port (e.g. egresslock allow s51 198.51.100.9:443 --direct)"* \
@@ -5177,9 +5630,9 @@ else
     a51 fail "D1.2d bare-host recovery command parses (cmd=[$a51_cmd], out: $a51_out)"
 fi
 a51_out="$(EGRESSLOCK_MOCK_DNS="198.51.100.9=198.51.100.9" ARCMOCK_PASSWD_HOME="$a51_home" bash -c "$a51_cmd" 2>&1)"; a51_rc=$?
-[[ "$a51_rc" == 0 && "$(grep -c 'rule allow-host 198.51.100.9:443' "$S51/s51.conf")" == 1 ]] \
+[[ "$a51_rc" == 0 && "$(grep -cxF '198.51.100.9:443' "$S51/profiles/s51/direct.allowlist")" == 1 ]] \
     && a51 pass || a51 fail "D1.2d printed bare-host recovery reaches green (allow rc=$a51_rc, out: $a51_out)"
-printf '.198.51.100.10:11434\n' > "$S51/s51-allowlist"
+printf '.198.51.100.10:11434\n' > "$S51/profiles/s51/proxy.allowlist"
 a51_out="$(ARCMOCK_PASSWD_HOME="$a51_home" egresslock ensure s51 2>&1)"; a51_rc=$?
 [[ "$a51_rc" != 0 \
    && "$a51_out" == *"remove that line from $a51_al, then add the direct pin: egresslock allow s51 198.51.100.10:11434 --direct"* \
@@ -5194,38 +5647,49 @@ else
     a51 fail "D1.2e literal:port recovery command parses (cmd=[$a51_cmd], out: $a51_out)"
 fi
 a51_out="$(EGRESSLOCK_MOCK_DNS="198.51.100.10=198.51.100.10" ARCMOCK_PASSWD_HOME="$a51_home" bash -c "$a51_cmd" 2>&1)"; a51_rc=$?
-[[ "$a51_rc" == 0 && "$(grep -c 'rule allow-host 198.51.100.10:11434' "$S51/s51.conf")" == 1 ]] \
+[[ "$a51_rc" == 0 && "$(grep -cxF '198.51.100.10:11434' "$S51/profiles/s51/direct.allowlist")" == 1 ]] \
     && a51 pass || a51 fail "D1.2e printed literal:port recovery reaches green (allow rc=$a51_rc, out: $a51_out)"
 
-# D2.1 — a conf `rule allow-host <literal>:<port>` still loads (D2: the
-# allow-host path takes hostname or IPv4 literal).
-cat > "$S51/ah.conf" <<'EOF'
-profile ah 10.199.77.0/24
-    rule allow-host 10.1.2.3:443
-    gateway 10.199.77.2 3128 ah-allowlist
+# D2.1 — a direct.allowlist `<literal>:<port>` entry still loads (D2: the
+# direct path takes hostname or IPv4 literal).
+mkdir -p "$S51/ah/profiles/ah"
+cat > "$S51/ah/profiles/ah/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.77.0/24
+gateway_ip = 10.199.77.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S51/ah-allowlist"
-a51_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S51/ah.conf")" egresslock list 2>&1)"; a51_rc=$?
-[[ "$a51_rc" == 0 ]] && a51 pass || a51 fail "D2.1 conf rule allow-host literal loads (rc=$a51_rc, out: $a51_out)"
+: > "$S51/ah/profiles/ah/proxy.allowlist"
+printf '10.1.2.3:443\n' > "$S51/ah/profiles/ah/direct.allowlist"
+a51_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S51/ah/profiles/ah/profile.conf")" egresslock list 2>&1)"; a51_rc=$?
+[[ "$a51_rc" == 0 ]] && a51 pass || a51 fail "D2.1 direct.allowlist literal loads (rc=$a51_rc, out: $a51_out)"
 
-# D2.2 — CLI allow-host of a literal inserts the rule and re-ensures (mock
-# DNS echoes the literal like real getent ahostsv4, ARC-12 drift knob).
-cat > "$S51/s51b.conf" <<'EOF'
-profile s51b 10.199.78.0/24
-    gateway 10.199.78.2 3128 s51b-allowlist
+# D2.2 — CLI allow-host of a literal inserts the rule into direct.allowlist
+# and re-ensures (mock DNS echoes the literal like real getent ahostsv4).
+mkdir -p "$S51/s51b/profiles/s51b"
+cat > "$S51/s51b/profiles/s51b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.78.0/24
+gateway_ip = 10.199.78.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S51/s51b-allowlist"
-a51_out="$(EGRESSLOCK_MOCK_DNS="10.1.2.3=10.1.2.3" ARCMOCK_PASSWD_HOME="$(conf_home "$S51/s51b.conf")" egresslock allow-host s51b 10.1.2.3:443 2>&1)"; a51_rc=$?
-if [[ "$a51_rc" == 0 && "$a51_out" == *"added: rule allow-host 10.1.2.3:443"* ]] \
-   && grep -qF 'rule allow-host 10.1.2.3:443' "$S51/s51b.conf"; then
+: > "$S51/s51b/profiles/s51b/proxy.allowlist"
+: > "$S51/s51b/profiles/s51b/direct.allowlist"
+a51_out="$(EGRESSLOCK_MOCK_DNS="10.1.2.3=10.1.2.3" ARCMOCK_PASSWD_HOME="$(conf_home "$S51/s51b")" egresslock allow-host s51b 10.1.2.3:443 2>&1)"; a51_rc=$?
+if [[ "$a51_rc" == 0 && "$a51_out" == *"added: 10.1.2.3:443 to "*"profiles/s51b/direct.allowlist"* ]] \
+   && grep -qxF '10.1.2.3:443' "$S51/s51b/profiles/s51b/direct.allowlist"; then
     a51 pass
 else
     a51 fail "D2.2 CLI allow-host literal (rc=$a51_rc, out: $a51_out)"
 fi
 
 # D0 — normal hostname allow still works.
-: > "$S51/s51-allowlist"
-a51_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S51/s51.conf")" egresslock allow s51 example.com 2>&1)"; a51_rc=$?
+: > "$S51/profiles/s51/proxy.allowlist"
+a51_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S51")" egresslock allow s51 example.com 2>&1)"; a51_rc=$?
 [[ "$a51_rc" == 0 && "$a51_out" == *"added: example.com"* ]] \
     && a51 pass || a51 fail "D0 hostname allow unchanged (rc=$a51_rc, out: $a51_out)"
 
@@ -5266,16 +5730,34 @@ a59_prod() { # <env-assignments-and-command...> — production (kit flag off)
 }
 
 # D1.1 — `profile -foo` is a config error (rc 2), not a live profile.
-S59="$TESTROOT/s59"; rm -rf "$S59"; mkdir -p "$S59"
-printf 'profile -foo 10.199.79.0/24\n' > "$S59/bad.conf"
-a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S59/bad.conf")" egresslock list 2>&1)"; a59_rc=$?
+S59="$TESTROOT/s59"; rm -rf "$S59"; mkdir -p "$S59/bad/profiles/-foo"
+cat > "$S59/bad/profiles/-foo/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.79.0/24
+gateway_ip = 10.199.79.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$S59/bad/profiles/-foo/proxy.allowlist"
+: > "$S59/bad/profiles/-foo/direct.allowlist"
+a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S59/bad/profiles/-foo/profile.conf")" egresslock list 2>&1)"; a59_rc=$?
 [[ "$a59_rc" == 2 && "$a59_out" == *"invalid profile name"* ]] \
-    && a59 pass || a59 fail "D1.1 conf profile -foo rejected (rc=$a59_rc, out: $a59_out)"
+    && a59 pass || a59 fail "D1.1 profile dir -foo rejected (rc=$a59_rc, out: $a59_out)"
 
 # D1.2 — a valid leading-alnum name (with later hyphens) still loads.
-printf 'profile lab-host 10.199.81.0/24\n    gateway 10.199.81.2 3128 lab-host-allowlist\n' > "$S59/ok.conf"
-: > "$S59/lab-host-allowlist"
-a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S59/ok.conf")" egresslock list 2>&1)"; a59_rc=$?
+mkdir -p "$S59/ok/profiles/lab-host"
+cat > "$S59/ok/profiles/lab-host/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.81.0/24
+gateway_ip = 10.199.81.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$S59/ok/profiles/lab-host/proxy.allowlist"
+: > "$S59/ok/profiles/lab-host/direct.allowlist"
+a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S59/ok/profiles/lab-host/profile.conf")" egresslock list 2>&1)"; a59_rc=$?
 [[ "$a59_rc" == 0 ]] && a59 pass || a59 fail "D1.2 lab-host profile still loads (rc=$a59_rc, out: $a59_out)"
 
 # D1.3 — init rejects a leading-dash name ('-x' is not a flag token, so it
@@ -5287,21 +5769,30 @@ a59_out="$(egresslock init -x 2>&1)"; a59_rc=$?
 
 # D1.4 — init accepts a normal name (temp dest -> cleaned up).
 mkdir -p "$S59/init-dest"
-a59_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S59/init-dest/x.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+a59_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S59/init-dest")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock init dev-x --subnet 10.199.82.0/24 2>&1)"; a59_rc=$?
-[[ "$a59_rc" == 0 ]] && a59 pass || a59 fail "D1.4 init dev-x works (rc=$a59_rc, out: $a59_out)"
+[[ "$a59_rc" == 0 && -f "$S59/init-dest/profiles/dev-x/profile.conf" \
+   && -f "$S59/init-dest/profiles/dev-x/proxy.allowlist" \
+   && -f "$S59/init-dest/profiles/dev-x/direct.allowlist" ]] \
+    && a59 pass || a59 fail "D1.4 init dev-x works (rc=$a59_rc, out: $a59_out)"
 
 # D1.5 — CLI `allow` of a leading-dash host exits 2, allowlist unchanged.
-cat > "$S59/s59.conf" <<'EOF'
-profile s59 10.199.83.0/24
-    gateway 10.199.83.2 3128 s59-allowlist
+mkdir -p "$S59/profiles/s59"
+cat > "$S59/profiles/s59/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.83.0/24
+gateway_ip = 10.199.83.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S59/s59-allowlist"
+: > "$S59/profiles/s59/proxy.allowlist"
+: > "$S59/profiles/s59/direct.allowlist"
 for bad in '--help' '-x'; do
-    pre_md5="$(md5sum "$S59/s59-allowlist" | cut -d' ' -f1)"
+    pre_md5="$(md5sum "$S59/profiles/s59/proxy.allowlist" | cut -d' ' -f1)"
     pre_runs="$(wc -l < "$STATE/runlog")"
-    a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59.conf")" egresslock allow s59 "$bad" 2>&1)"; a59_rc=$?
-    post_md5="$(md5sum "$S59/s59-allowlist" | cut -d' ' -f1)"
+    a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock allow s59 "$bad" 2>&1)"; a59_rc=$?
+    post_md5="$(md5sum "$S59/profiles/s59/proxy.allowlist" | cut -d' ' -f1)"
     post_runs="$(wc -l < "$STATE/runlog")"
     if [[ "$a59_rc" == 2 && "$pre_md5" == "$post_md5" && "$post_runs" == "$pre_runs" ]]; then
         a59 pass
@@ -5311,13 +5802,13 @@ for bad in '--help' '-x'; do
 done
 
 # D1.6 — CLI allow-host of a leading-dash host:port → rc 2.
-a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59.conf")" egresslock allow-host s59 --help:443 2>&1)"; a59_rc=$?
+a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock allow-host s59 --help:443 2>&1)"; a59_rc=$?
 [[ "$a59_rc" == 2 && "$a59_out" == *"unknown allow option '--help:443'"* ]] \
     && a59 pass || a59 fail "D1.6 allow-host --help:443 rejected (rc=$a59_rc, out: $a59_out)"
 
 # D1.7 — a poisoned allowlist line with a leading dash fails `ensure` closed.
-printf -- '-bad\n' > "$S59/s59-allowlist"
-a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59.conf")" egresslock ensure s59 2>&1)"; a59_rc=$?
+printf -- '-bad\n' > "$S59/profiles/s59/proxy.allowlist"
+a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock ensure s59 2>&1)"; a59_rc=$?
 [[ "$a59_rc" != 0 ]] && a59 pass || a59 fail "D1.7 allowlist '-bad' fails closed (rc=$a59_rc)"
 
 # D1.8 — env overrides: `ensure` of a gateway profile with
@@ -5325,13 +5816,19 @@ a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59.conf")" egresslock ensure 
 # interpolate that token. The anchors already started (network first) is
 # fine; the assert is that the token never reaches the runlog and the
 # message names the variable.
-cat > "$S59/s59b.conf" <<'EOF'
-profile s59b 10.199.84.0/24
-    gateway 10.199.84.2 3128 s59b-allowlist
+mkdir -p "$S59/profiles/s59b"
+cat > "$S59/profiles/s59b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.84.0/24
+gateway_ip = 10.199.84.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S59/s59b-allowlist"
+: > "$S59/profiles/s59b/proxy.allowlist"
+: > "$S59/profiles/s59b/direct.allowlist"
 : > "$STATE/runlog"
-a59_out="$(EGRESSLOCK_GW_IMAGE='-privileged' ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock ensure s59b 2>&1)"; a59_rc=$?
+a59_out="$(EGRESSLOCK_GW_IMAGE='-privileged' ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock ensure s59b 2>&1)"; a59_rc=$?
 if [[ "$a59_rc" != 0 && "$a59_out" == *"EGRESSLOCK_GW_IMAGE"* ]] && ! grep -q -- '-privileged' "$STATE/runlog"; then
     a59 pass
 else
@@ -5340,20 +5837,26 @@ fi
 # NFT_BIN is only interpolated into `podman unshare` (not a run); the guard
 # still fires with rc non-zero and names the var — no runlog assert needed.
 : > "$STATE/runlog"
-a59_out="$(NFT_BIN='-privileged' ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock ensure s59b 2>&1)"; a59_rc=$?
+a59_out="$(NFT_BIN='-privileged' ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock ensure s59b 2>&1)"; a59_rc=$?
 [[ "$a59_rc" != 0 && "$a59_out" == *"NFT_BIN"* ]] \
     && a59 pass || a59 fail "D1.8b NFT_BIN '-privileged' rejected (rc=$a59_rc out=$a59_out)"
 
 # D1.8c — EGRESSLOCK_ANCHOR_IMAGE: the anchor's `podman run` is the first
 # consumer; the die fires at that interpolation, token never in runlog.
 # Own profile/network so the anchor container is actually created here.
-cat > "$S59/s59c.conf" <<'EOF'
-profile s59c 10.199.85.0/24
-    gateway 10.199.85.2 3128 s59c-allowlist
+mkdir -p "$S59/profiles/s59c"
+cat > "$S59/profiles/s59c/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.85.0/24
+gateway_ip = 10.199.85.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S59/s59c-allowlist"
+: > "$S59/profiles/s59c/proxy.allowlist"
+: > "$S59/profiles/s59c/direct.allowlist"
 : > "$STATE/runlog"
-a59_out="$(EGRESSLOCK_ANCHOR_IMAGE='-privileged' ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59c.conf")" egresslock ensure s59c 2>&1)"; a59_rc=$?
+a59_out="$(EGRESSLOCK_ANCHOR_IMAGE='-privileged' ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock ensure s59c 2>&1)"; a59_rc=$?
 if [[ "$a59_rc" != 0 && "$a59_out" == *"EGRESSLOCK_ANCHOR_IMAGE"* ]] && ! grep -q -- '-privileged' "$STATE/runlog"; then
     a59 pass
 else
@@ -5364,13 +5867,13 @@ fi
 # the default image-exists path (mock has it).
 : > "$STATE/runlog"
 a59_out="$(EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:latest \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock ensure s59b 2>&1)"; a59_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock ensure s59b 2>&1)"; a59_rc=$?
 [[ "$a59_rc" == 0 ]] && a59 pass || a59 fail "D1.9 GW_IMAGE happy path (rc=$a59_rc runs=$(wc -l < "$STATE/runlog") out=$a59_out)"
 
 # EGL-456-D6: the gateway image override is test-mode only. Flag off ->
 # an inherited value is ignored (production tag) and a '-' value does not
 # die (ignored == unset).
-ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock teardown s59b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock teardown s59b >/dev/null 2>&1 || true
 if (( a59_prod_ok )); then
 : > "$STATE/runlog"
 a59_out="$(a59_prod EGRESSLOCK_GW_IMAGE="localhost/custom-gw:v9" \
@@ -5379,7 +5882,7 @@ a59_gw="$(grep -m1 -- '--name egresslock-gateway-s59b' "$STATE/runlog" || true)"
 [[ "$a59_rc" == 0 && "$a59_gw" == *'localhost/egresslock-gateway:latest'* \
     && "$a59_gw" != *'localhost/custom-gw:v9'* ]] \
     && a59 pass || a59 fail "D1.11 flag-off GW_IMAGE is ignored (default tag; rc=$a59_rc, run line: $a59_gw)"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S59/s59b.conf")" egresslock teardown s59b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S59")" egresslock teardown s59b >/dev/null 2>&1 || true
 : > "$STATE/runlog"
 a59_out="$(a59_prod EGRESSLOCK_GW_IMAGE='-privileged' \
     egresslock ensure s59b 2>&1)"; a59_rc=$?
@@ -5397,20 +5900,25 @@ fi
 # the aggregate grammar (an empty confdir is the aggregate's no-conf
 # error, not a reserved-name probe), while a named command still refuses
 # the reserved token before the not-found probe.
-S59ALL="$TESTROOT/s59-all"; rm -rf "$S59ALL"; mkdir -p "$S59ALL"
-cat > "$S59ALL/all.conf" <<'EOF'
-profile all 10.199.85.0/24
-    gateway 10.199.85.2 3128 all-allowlist
+S59ALL="$TESTROOT/s59-all"; rm -rf "$S59ALL"; mkdir -p "$S59ALL/profiles/all"
+cat > "$S59ALL/profiles/all/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.85.0/24
+gateway_ip = 10.199.85.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S59ALL/all-allowlist"
-a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S59ALL/all.conf")" egresslock list 2>&1)"; a59_rc=$?
+: > "$S59ALL/profiles/all/proxy.allowlist"
+: > "$S59ALL/profiles/all/direct.allowlist"
+a59_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S59ALL/profiles/all/profile.conf")" egresslock list 2>&1)"; a59_rc=$?
 if [[ "$a59_rc" == 2 && "$a59_out" == *"reserved"* \
       && "$a59_out" == *"teardown all"* \
       && "$a59_out" == *"rename this profile and its conf file"* \
       && "$a59_out" != *"NAME"* ]]; then
     a59 pass
 else
-    a59 fail "D1.10 legacy all.conf fails list closed (rc=$a59_rc, out: $a59_out)"
+    a59 fail "D1.10 all profile directory fails list closed (rc=$a59_rc, out: $a59_out)"
 fi
 mkdir -p "$S59ALL/empty-home"
 a59_out="$(ARCMOCK_PASSWD_HOME="$S59ALL/empty-home" egresslock ensure all 2>&1)"; a59_rc=$?
@@ -5443,12 +5951,17 @@ if shard_section_run arc57; then
 section_begin arc57 "ARC-57 denied emit filter"
 a57() { assert "$@"; }
 
-S57="$TESTROOT/s57"; rm -rf "$S57"; mkdir -p "$S57"
-cat > "$S57/s57.conf" <<'EOF'
-profile s57 10.199.86.0/24
-    gateway 10.199.86.2 3128 s57-allowlist
+S57="$TESTROOT/s57"; rm -rf "$S57"; mkdir -p "$S57/profiles/s57"
+cat > "$S57/profiles/s57/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.86.0/24
+gateway_ip = 10.199.86.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S57/s57-allowlist"
+: > "$S57/profiles/s57/proxy.allowlist"
+: > "$S57/profiles/s57/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-s57"
 cat > "$STATE/containers-egresslock-gateway-s57.access.log" <<EOF
 $(date +%s).000    120 10.199.86.5 TCP_DENIED/403 0 CONNECT foo;rm:443 - HIER_NONE/- -
@@ -5460,7 +5973,7 @@ EOF
 
 # 1. payloads absent, normal host AND the IPv4 literal present (EGL-18-D1),
 # rc 0, no invalid-entry stderr.
-d57_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S57/s57.conf")" egresslock denied s57 --days 0 2>&1)"; d57_rc=$?
+d57_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S57")" egresslock denied s57 --days 0 2>&1)"; d57_rc=$?
 if [[ "$d57_rc" == 0 \
       && "$d57_out" != *"foo;rm"* && "$d57_out" != *"evil\`x"* \
       && "$d57_out" != *"-x.example"* && "$d57_out" == *"10.1.2.3"* \
@@ -5473,7 +5986,7 @@ fi
 
 # 2. --all also filters at emit (the allow grammar gate applies to the
 # whole feed, not just the ARC-31 filter path).
-all57_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S57/s57.conf")" egresslock denied s57 --days 0 --all 2>&1)"; all57_rc=$?
+all57_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S57")" egresslock denied s57 --days 0 --all 2>&1)"; all57_rc=$?
 if [[ "$all57_rc" == 0 \
       && "$all57_out" != *"foo;rm"* && "$all57_out" != *"evil\`x"* \
       && "$all57_out" == *"example.com"* && "$all57_out" == *"10.1.2.3"* ]]; then
@@ -5487,13 +6000,13 @@ fi
 : > "$STATE/containers-egresslock-gateway-s57.access.log"
 printf '%s.000    120 10.199.86.5 TCP_DENIED/403 0 GET http://cache.example.test:8080/ - HIER_NONE/- -\n' "$(date +%s)" \
     > "$STATE/containers-egresslock-gateway-s57.access.log"
-p57_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S57/s57.conf")" egresslock denied s57 --days 0 --all 2>&1)"; p57_rc=$?
+p57_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S57")" egresslock denied s57 --days 0 --all 2>&1)"; p57_rc=$?
 [[ "$p57_rc" == 0 && "$p57_out" == *"cache.example.test:8080"* ]] \
     && a57 pass || a57 fail "D1c host:port denial preserved (rc=$p57_rc, out: $p57_out)"
 
 # 4. allow still rejects the same payload string (defense-in-depth intact;
 # the shared predicate is the same one denied uses).
-a57_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S57/s57.conf")" egresslock allow s57 'foo;rm' 2>&1)"; a57_rc=$?
+a57_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S57")" egresslock allow s57 'foo;rm' 2>&1)"; a57_rc=$?
 [[ "$a57_rc" == 2 && "$a57_out" == *"invalid allowlist entry"* ]] \
     && a57 pass || a57 fail "D1d allow rejects the payload string (rc=$a57_rc, out: $a57_out)"
 
@@ -5507,14 +6020,19 @@ if shard_section_run egl18; then
 section_begin egl18 "EGL-18 IP destinations"
 a18() { assert "$@"; }
 
-S18="$TESTROOT/h18"; rm -rf "$S18"; mkdir -p "$S18"
-cat > "$S18/s18.conf" <<'EOF'
-profile s18 10.199.87.0/24
-    gateway 10.199.87.2 3128 s18-allowlist
+S18="$TESTROOT/h18"; rm -rf "$S18"; mkdir -p "$S18/profiles/s18"
+cat > "$S18/profiles/s18/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.87.0/24
+gateway_ip = 10.199.87.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S18/s18-allowlist"
+: > "$S18/profiles/s18/proxy.allowlist"
+: > "$S18/profiles/s18/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-s18"
-D18_USE="using config $(conf_home "$S18/s18.conf")/.config/egresslock/s18.conf"
+D18_USE="using config $(conf_home "$S18")/.config/egresslock/profiles/s18/profile.conf"
 D18_SHARED="note: this view covers one lane and may be incomplete — a short or empty list is not proof nothing was denied. See: egresslock help denied."
 D2_NOTE="note: IPv4 direct pins are included in proxy-env NO_PROXY; recreate running workloads to pick up the new env."
 
@@ -5528,7 +6046,7 @@ $(date +%s).000    120 10.199.87.5 TCP_DENIED/403 0 CONNECT evil\`x:443 - HIER_N
 $(date +%s).000    120 10.199.87.5 TCP_DENIED/403 0 CONNECT -x.example:443 - HIER_NONE/- -
 $(date +%s).000    120 10.199.87.5 TCP_DENIED/403 0 CONNECT example.com:443 - HIER_NONE/- -
 EOF
-d18_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18.conf")" egresslock denied s18 --days 0 2>"$S18/d1.err")"; d18_rc=$?
+d18_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" egresslock denied s18 --days 0 2>"$S18/d1.err")"; d18_rc=$?
 d18_err="$(cat "$S18/d1.err")"
 if [[ "$d18_rc" == 0 \
       && "$d18_out" == *"10.1.2.3"* && "$d18_out" == *"example.com"* \
@@ -5546,7 +6064,7 @@ fi
 #    port preserved), with the shared caveat and no IPv4 note.
 printf '%s.000    120 10.199.87.5 TCP_DENIED/403 0 GET http://10.1.2.3:11434/ - HIER_NONE/- -\n' "$(date +%s)" \
     > "$STATE/containers-egresslock-gateway-s18.access.log"
-d18b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18.conf")" egresslock denied s18 --days 0 2>"$S18/d1b.err")"; d18b_rc=$?
+d18b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" egresslock denied s18 --days 0 2>"$S18/d1b.err")"; d18b_rc=$?
 [[ "$d18b_rc" == 0 && "$d18b_out" == *"10.1.2.3:11434"* \
     && "$(cat "$S18/d1b.err")" == "$(printf '%s\n%s' "$D18_USE" "$D18_SHARED")" ]] \
     && a18 pass || a18 fail "D1 GET literal emitted host:port (rc=$d18b_rc, out: $d18b_out)"
@@ -5555,7 +6073,7 @@ d18b_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18.conf")" egresslock de
 #    lane/bounded), but never the retired IPv4 note.
 printf '%s.000    120 10.199.87.5 TCP_DENIED/403 0 GET http://cache.example.test:8080/ - HIER_NONE/- -\n' "$(date +%s)" \
     > "$STATE/containers-egresslock-gateway-s18.access.log"
-d18c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18.conf")" egresslock denied s18 --days 0 2>"$S18/d1c.err")"; d18c_rc=$?
+d18c_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" egresslock denied s18 --days 0 2>"$S18/d1c.err")"; d18c_rc=$?
 if [[ "$d18c_rc" == 0 && "$d18c_out" == *"cache.example.test:8080"* \
       && "$(cat "$S18/d1c.err")" == "$(printf '%s\n%s' "$D18_USE" "$D18_SHARED")" \
       && "$(grep -c '^note: IPv4' "$S18/d1c.err")" == 0 ]]; then
@@ -5566,23 +6084,29 @@ fi
 
 # 4. D2: allow-host of an IPv4 on a GATEWAY profile -> added: line on
 #    stdout + the D2 note verbatim on stderr; conf has the rule.
-cat > "$S18/s18h.conf" <<'EOF'
-profile s18h 10.199.89.0/24
-    gateway 10.199.89.2 3128 s18h-allowlist
+mkdir -p "$S18/profiles/s18h"
+cat > "$S18/profiles/s18h/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.89.0/24
+gateway_ip = 10.199.89.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S18/s18h-allowlist"
-h18_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18h.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+: > "$S18/profiles/s18h/proxy.allowlist"
+: > "$S18/profiles/s18h/direct.allowlist"
+h18_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host s18h 10.1.2.3:11434 2>"$S18/h1.err")"; h18_rc=$?
-if [[ "$h18_rc" == 0 && "$h18_out" == *"added: rule allow-host 10.1.2.3:11434"* \
+if [[ "$h18_rc" == 0 && "$h18_out" == *"added: 10.1.2.3:11434 to "*"profiles/s18h/direct.allowlist"* \
       && "$(cat "$S18/h1.err")" == *"$D2_NOTE"* \
-      && "$(grep -c 'rule allow-host 10.1.2.3:11434' "$S18/s18h.conf")" == 1 ]]; then
+      && "$(grep -cxF '10.1.2.3:11434' "$S18/profiles/s18h/direct.allowlist")" == 1 ]]; then
     a18 pass
 else
     a18 fail "D2 allow-host IPv4 hint (rc=$h18_rc, out: $h18_out, err: $(cat "$S18/h1.err"))"
 fi
 
 # 4b. D2: the duplicate (already present) still prints the hint.
-h18d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18h.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+h18d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host s18h 10.1.2.3:11434 2>"$S18/h1b.err")"; h18d_rc=$?
 [[ "$h18d_rc" == 0 && "$h18d_out" == *"entry already present"* \
     && "$(cat "$S18/h1b.err")" == *"$D2_NOTE"* ]] \
@@ -5591,52 +6115,68 @@ h18d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18h.conf")" EGRESSLOCK_S
 # 5. EGL-366-D3: the old "IPv4 allow-host on a NON-gateway profile ->
 #    no hint" shape no longer loads — it is a named refusal, nothing
 #    written. Its own confdir keeps the shared $S18 aggregate clean.
-mkdir -p "$S18/nogw"
-cat > "$S18/nogw/s18d.conf" <<'EOF'
-profile s18d 10.199.88.0/24
-    rule allow-host 10.1.2.3:11434
+mkdir -p "$S18/nogw/profiles/s18d"
+cat > "$S18/nogw/profiles/s18d/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.88.0/24
+gateway_port = 3128
 EOF
-h18n_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/nogw/s18d.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+: > "$S18/nogw/profiles/s18d/proxy.allowlist"
+: > "$S18/nogw/profiles/s18d/direct.allowlist"
+h18n_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/nogw")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host s18d 10.1.2.3:8080 2>&1)"; h18n_rc=$?
-if [[ "$h18n_rc" == 2 && "$h18n_out" == *"profile 's18d' has no 'gateway' directive"* \
-      && "$h18n_out" == *"fix: add a gateway line to this conf"* \
-      && "$(grep -c 'rule allow-host 10.1.2.3:8080' "$S18/nogw/s18d.conf")" == 0 ]]; then
+if [[ "$h18n_rc" == 2 && "$h18n_out" == *"missing required key 'gateway_ip'"* \
+      && "$h18n_out" == *"profiles/s18d/profile.conf"* \
+      && "$(grep -c '10.1.2.3:8080' "$S18/nogw/profiles/s18d/direct.allowlist")" == 0 ]]; then
     a18 pass
 else
-    a18 fail "gateway-less allow-host refused named (rc=$h18n_rc, out: $h18n_out)"
+    a18 fail "gateway-less profile allow-host refused named (rc=$h18n_rc, out: $h18n_out)"
 fi
 
 # 6. D2: hostname allow-host on a GATEWAY profile -> no hint (ARC-38-D4
 #    rationale: ssh ignores HTTP(S)_PROXY).
-h18g_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18h.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+h18g_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host s18h git.example.test:2222 2>"$S18/h3.err")"; h18g_rc=$?
-[[ "$h18g_rc" == 0 && "$(grep -c '^note: IPv4 allow-host' "$S18/h3.err")" == 0 \
-    && "$(grep -c 'rule allow-host git.example.test:2222' "$S18/s18h.conf")" == 1 ]] \
+[[ "$h18g_rc" == 0 && "$(grep -c '^note: IPv4' "$S18/h3.err")" == 0 \
+    && "$(grep -cxF 'git.example.test:2222' "$S18/profiles/s18h/direct.allowlist")" == 1 ]] \
     && a18 pass || a18 fail "D2 hostname pin no hint (rc=$h18g_rc, err: $(cat "$S18/h3.err"))"
 
 # 7. D3: proxy-env noproxy unions allow-host IPv4 literals — IP once,
 #    hostname pin absent.
-cat > "$S18/s18n.conf" <<'EOF'
-profile s18n 10.199.90.0/24
-    rule allow-host 10.1.2.3:11434
-    rule allow-host 10.1.2.3:443
-    rule allow-host git.example.test:2222
-    gateway 10.199.90.2 3128 s18n-allowlist
+mkdir -p "$S18/profiles/s18n"
+cat > "$S18/profiles/s18n/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.90.0/24
+gateway_ip = 10.199.90.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S18/s18n-allowlist"
-np18="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18n.conf")" egresslock proxy-env s18n noproxy 2>/dev/null)"
+: > "$S18/profiles/s18n/proxy.allowlist"
+cat > "$S18/profiles/s18n/direct.allowlist" <<'EOF'
+10.1.2.3:11434
+10.1.2.3:443
+git.example.test:2222
+EOF
+np18="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" egresslock proxy-env s18n noproxy 2>/dev/null)"
 [[ "$np18" == "localhost,127.0.0.1,10.1.2.3" ]] \
     && a18 pass || a18 fail "D3 noproxy union (got: $np18)"
 
 # 8. D3: hostname-only allow-host (no IPv4 pin) ->
 #    the ARC-44 default is byte-exact.
-cat > "$S18/s18n3.conf" <<'EOF'
-profile s18n3 10.199.92.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.92.2 3128 s18n3-allowlist
+mkdir -p "$S18/profiles/s18n3"
+cat > "$S18/profiles/s18n3/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.92.0/24
+gateway_ip = 10.199.92.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S18/s18n3-allowlist"
-np18c="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18/s18n3.conf")" egresslock proxy-env s18n3 noproxy 2>/dev/null)"
+: > "$S18/profiles/s18n3/proxy.allowlist"
+printf 'git.example.test:2222\n' > "$S18/profiles/s18n3/direct.allowlist"
+np18c="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S18")" egresslock proxy-env s18n3 noproxy 2>/dev/null)"
 [[ "$np18c" == "localhost,127.0.0.1" ]] \
     && a18 pass || a18 fail "D3 hostname-only stays default (got: $np18c)"
 
@@ -5662,7 +6202,7 @@ run_a60() { env HOME="$H60" ARCMOCK_PASSWD_HOME="$H60" EGRESSLOCK_SKIP_NETNS_PRO
 #    seeded foreign objects SURVIVE); a set EGRESSLOCK_CONF only warns
 #    (EGL-385) and is never loaded.
 mk_a60_runtime
-a60_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H60/nope.conf")" HOME="$H60" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+a60_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H60")" HOME="$H60" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock teardown --orphans 2>&1)"; a60_rc=$?
 if [[ "$a60_rc" == 0 \
       && "$a60_out" == *"removed container egresslock-anchor-main"* \
@@ -5760,12 +6300,18 @@ if shard_section_run arc32; then
 section_begin arc32 "ARC-32 pre-OSS hardening"
 a32() { assert "$@"; }
 
-A32="$TESTROOT/s32"; rm -rf "$A32"; mkdir -p "$A32"
-cat > "$A32/s32.conf" <<'EOF'
-profile s32 10.199.90.0/24
-    gateway 10.199.90.2 3128 s32-allowlist
+A32="$TESTROOT/s32"; rm -rf "$A32"; mkdir -p "$A32/profiles/s32"
+: > "$STATE/runlog"
+cat > "$A32/profiles/s32/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.90.0/24
+gateway_ip = 10.199.90.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$A32/s32-allowlist"
+: > "$A32/profiles/s32/proxy.allowlist"
+: > "$A32/profiles/s32/direct.allowlist"
 GW32=egresslock-gateway-s32
 : > "$STATE/running/$GW32"
 now32="$(date +%s)"
@@ -5784,7 +6330,7 @@ EOF
 # remedy. Cap = first line + 5 bytes -> line 3 full, line 2 partial.
 mklog32 "$now32"
 cap32="$(head -1 "$STATE/containers-$GW32.access.log" | wc -c)"; cap32=$(( cap32 + 5 ))
-d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
+d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
     egresslock denied s32 --days 0 2>$TESTROOT/agent32a.err)"; d32_rc=$?
 d32_err="$(cat $TESTROOT/agent32a.err)"
 if [[ "$d32_rc" == 0 && "$d32_out" == *"a32-three.example.test"* \
@@ -5803,7 +6349,7 @@ fi
 # streamed meta, not a slurp).
 mklog32 "$old32" "$old32"
 cap32="$(head -1 "$STATE/containers-$GW32.access.log" | wc -c)"; cap32=$(( cap32 + 5 ))
-d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
+d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
     egresslock denied s32 2>$TESTROOT/agent32b.err)"; d32_rc=$?
 d32_err="$(cat $TESTROOT/agent32b.err)"
 if [[ "$d32_rc" == 0 && -z "$d32_out" \
@@ -5816,7 +6362,7 @@ fi
 
 # D1.3 — cap 0 is uncapped: all three entries, no note.
 mklog32 "$now32"
-d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES=0 \
+d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES=0 \
     egresslock denied s32 --days 0 2>$TESTROOT/agent32c.err)"; d32_rc=$?
 d32_err="$(cat $TESTROOT/agent32c.err)"
 if [[ "$d32_rc" == 0 && "$d32_out" == *"a32-one.example.test"* && "$d32_out" == *"a32-three.example.test"* \
@@ -5828,7 +6374,7 @@ fi
 
 # D1.4 — invalid cap values die as usage errors (rc 2).
 for bad32 in abc -1 1.5; do
-    d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES="$bad32" \
+    d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES="$bad32" \
         egresslock denied s32 2>&1)"; d32_rc=$?
     [[ "$d32_rc" == 2 ]] && a32 pass || a32 fail "D1.4 DENIED_MAX='$bad32' -> exit 2 (rc=$d32_rc out=$d32_out)"
 done
@@ -5837,7 +6383,7 @@ done
 # so the whole file is catted — all three entries, NO truncation note.
 mklog32 "$now32"
 cap32="$(wc -c < "$STATE/containers-$GW32.access.log")"
-d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
+d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
     egresslock denied s32 --days 0 2>$TESTROOT/agent32g.err)"; d32_rc=$?
 d32_err="$(cat $TESTROOT/agent32g.err)"
 if [[ "$d32_rc" == 0 && "$d32_out" == *"a32-one.example.test"* \
@@ -5857,7 +6403,7 @@ mklog32 "$now32"
 size32="$(wc -c < "$STATE/containers-$GW32.access.log")"
 L1_32="$(head -1 "$STATE/containers-$GW32.access.log" | wc -c)"
 cap32=$(( size32 - L1_32 ))
-d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
+d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
     egresslock denied s32 --days 0 2>$TESTROOT/agent32h.err)"; d32_rc=$?
 d32_err="$(cat $TESTROOT/agent32h.err)"
 n32="$(grep -c . <<<"$d32_out")"
@@ -5874,7 +6420,7 @@ fi
 : > "$STATE/execlog"
 mklog32 "$now32"
 cap32="$(head -1 "$STATE/containers-$GW32.access.log" | wc -c)"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_DENIED_MAX_BYTES="$cap32" \
     egresslock denied s32 --days 0 >/dev/null 2>&1
 if ! grep -q 'access.log.1' "$STATE/execlog" && ! grep -q -- 'kill -USR1 1' "$STATE/execlog"; then
     a32 pass
@@ -5892,7 +6438,7 @@ fi
 # `.10`. The denied tests' fake running marker must go first so ensure really
 # creates the gateway.
 rm -f "$STATE/running/$GW32"
-d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock ensure s32 2>&1)"; d32_rc=$?
+d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" egresslock ensure s32 2>&1)"; d32_rc=$?
 [[ "$d32_rc" == 0 ]] && a32 pass || a32 fail "D1.6 setup ensure (rc=$d32_rc out=$d32_out)"
 : > "$STATE/execlog"
 printf '%s\n' "$(printf 'c%.0s' $(seq 1 90))" > "$STATE/containers-$GW32.cache.log"
@@ -5902,7 +6448,7 @@ mklog32 "$now32"
 printf 'old-access-1\n' > "$STATE/containers-$GW32.access.log.1"
 printf 'old-access-9\n' > "$STATE/containers-$GW32.access.log.9"
 printf 'old-cache-2\n' > "$STATE/containers-$GW32.cache.log.2"
-v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32d.err)"; v32_rc=$?
 v32_err="$(cat $TESTROOT/agent32d.err)"
 if [[ "$v32_rc" == 0 \
@@ -5933,7 +6479,7 @@ mklog32 "$now32"
 printf 'old-access-9\n' > "$STATE/containers-$GW32.access.log.9"
 printf 'old-cache-2\n' > "$STATE/containers-$GW32.cache.log.2"
 touch "$STATE/rotate-stagger"
-v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32d2.err)"; v32_rc=$?
 v32_err="$(cat $TESTROOT/agent32d2.err)"
 rm -f "$STATE/rotate-stagger"
@@ -5959,7 +6505,7 @@ fi
 : > "$STATE/execlog"
 mklog32 "$now32"
 touch "$STATE/rotate-fails"
-v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32e.err)"; v32_rc=$?
 v32_err="$(cat $TESTROOT/agent32e.err)"
 rm -f "$STATE/rotate-fails"
@@ -5991,7 +6537,7 @@ fi
 mklog32 "$now32"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-fails-after-reopen-$GW32"
-v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32f.err)"; v32_rc=$?
 v32_err="$(cat $TESTROOT/agent32f.err)"
 rm -f "$STATE/rotate-fails-after-reopen-$GW32"
@@ -6025,7 +6571,7 @@ mklog32 "$now32"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-fails"
 touch "$STATE/rotate-reopen-before-restore-access-$GW32"
-v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32g.err)"; v32_rc=$?
 v32_err="$(cat $TESTROOT/agent32g.err)"
 rm -f "$STATE/rotate-fails" "$STATE/rotate-reopen-before-restore-access-$GW32"
@@ -6062,7 +6608,7 @@ mklog32 "$now32"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-partial-reopen-$GW32"
 touch "$STATE/rotate-reopen-before-restore-cache-$GW32"
-v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+v32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32h.err)"; v32_rc=$?
 v32_err="$(cat $TESTROOT/agent32h.err)"
 rm -f "$STATE/rotate-partial-reopen-$GW32" "$STATE/rotate-reopen-before-restore-cache-$GW32"
@@ -6098,7 +6644,7 @@ mklog32 "$now32"
 mklog32 "$now32"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-fails" "$STATE/restore-rm-fails"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32i.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32i.err)"
 rm -f "$STATE/rotate-fails" "$STATE/restore-rm-fails"
@@ -6123,7 +6669,7 @@ fi
 # rm; the impossible move is never attempted.
 : > "$STATE/execlog"
 touch "$STATE/restore-rm-fails"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32j.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32j.err)"
 rm -f "$STATE/restore-rm-fails"
@@ -6144,7 +6690,7 @@ fi
 # rotates normally: one `repaired:` line per log, and the identity-checked
 # remove runs BEFORE the move it unblocks.
 : > "$STATE/execlog"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32k.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32k.err)"
 r32_rm_line="$(grep -nF "exec $GW32 rm -f /var/log/squid/access.log.1" "$STATE/execlog" | head -1 | cut -d: -f1)"
@@ -6175,7 +6721,7 @@ mklog32 "$now32"
 rm -f "$STATE/containers-$GW32.access.log.1" "$STATE/containers-$GW32.cache.log.1"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 printf 'old-access-1\n' > "$STATE/containers-$GW32.access.log.1"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32l.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32l.err)"
 if [[ "$r32_rc" == 0 \
@@ -6197,7 +6743,7 @@ fi
 mklog32 "$now32"
 rm -f "$STATE/containers-$GW32.access.log.1" "$STATE/containers-$GW32.cache.log.1"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32m.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32m.err)"
 if [[ "$r32_rc" == 0 \
@@ -6222,7 +6768,7 @@ mklog32 "$now32"
 rm -f "$STATE/containers-$GW32.access.log.1" "$STATE/containers-$GW32.cache.log.1"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-move-cache-fails-$GW32" "$STATE/rotate-reopen-before-restore-access-$GW32"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32n.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32n.err)"
 rm -f "$STATE/rotate-move-cache-fails-$GW32" "$STATE/rotate-reopen-before-restore-access-$GW32"
@@ -6250,7 +6796,7 @@ mklog32 "$now32"
 rm -f "$STATE/containers-$GW32.cache.log.1"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-move-cache-fails-$GW32" "$STATE/restore-rm-fails"
-r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+r32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify s32 2>$TESTROOT/agent32o.err)"; r32_rc=$?
 r32_err="$(cat $TESTROOT/agent32o.err)"
 rm -f "$STATE/rotate-move-cache-fails-$GW32" "$STATE/restore-rm-fails"
@@ -6282,7 +6828,7 @@ mklog32 "$now32"
 printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32.cache.log"
 mklog32 "$now32"
 printf 'old-access-9\n' > "$STATE/containers-$GW32.access.log.9"
-s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify --ensured 2>$TESTROOT/agent32s.err)"; s32_rc=$?
 s32_err="$(cat $TESTROOT/agent32s.err)"
 if [[ "$s32_rc" == 0 \
@@ -6305,7 +6851,7 @@ fi
 : > "$STATE/execlog"
 mklog32 "$now32"
 printf 'c%.0s' $(seq 1 10) > "$STATE/containers-$GW32.cache.log"
-s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=100000 \
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=100000 \
     egresslock verify --ensured 2>$TESTROOT/agent32t.err)"; s32_rc=$?
 s32_err="$(cat $TESTROOT/agent32t.err)"
 if [[ "$s32_rc" == 0 \
@@ -6328,7 +6874,7 @@ mklog32 "$now32"
 printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32.cache.log"
 s32_before="$(stat -c '%s' "$STATE/containers-$GW32.access.log")"
 rm -f "$STATE/running/$GW32"
-s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify --ensured 2>$TESTROOT/agent32u.err)"; s32_rc=$?
 s32_err="$(cat $TESTROOT/agent32u.err)"
 : > "$STATE/running/$GW32"   # restore for later cases
@@ -6349,7 +6895,7 @@ fi
 mklog32 "$now32"
 printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32.cache.log"
 touch "$STATE/rotate-fails"
-s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=50 \
     egresslock verify --ensured 2>$TESTROOT/agent32v.err)"; s32_rc=$?
 s32_err="$(cat $TESTROOT/agent32v.err)"
 rm -f "$STATE/rotate-fails"
@@ -6371,12 +6917,18 @@ fi
 # exec-log counts and the per-profile log states. The profiles are
 # separate one-profile-per-file confs (EGL-323), sorted s32 < s32z.
 GW32Z=egresslock-gateway-s32z
-cat > "$A32/s32z.conf" <<'EOF'
-profile s32z 10.199.94.0/24
-    gateway 10.199.94.2 3128 s32z-allowlist
+mkdir -p "$A32/profiles/s32z"
+cat > "$A32/profiles/s32z/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.94.0/24
+gateway_ip = 10.199.94.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$A32/s32z-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32z.conf")" \
+: > "$A32/profiles/s32z/proxy.allowlist"
+: > "$A32/profiles/s32z/direct.allowlist"
+env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" \
     egresslock ensure s32z >/dev/null 2>&1
 : > "$STATE/execlog"
 # s32 under cap: tiny live logs.
@@ -6389,7 +6941,7 @@ $now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-two.example.test:443
 $now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-three.example.test:443 - HIER_NONE/- -
 EOF
 printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32Z.cache.log"
-s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=200 \
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=200 \
     egresslock verify --ensured 2>$TESTROOT/agent32w.err)"; s32_rc=$?
 s32_err="$(cat $TESTROOT/agent32w.err)"
 s32_line="$(grep -nF "profile 's32' verified (ensured)" <<<"$s32_out" | cut -d: -f1)"
@@ -6428,7 +6980,7 @@ $now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-two.example.test:443
 $now32.000    120 10.199.94.5 TCP_DENIED/403 0 CONNECT a32z-three.example.test:443 - HIER_NONE/- -
 EOF
 printf 'c%.0s' $(seq 1 90) > "$STATE/containers-$GW32Z.cache.log"
-s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" EGRESSLOCK_GW_LOG_MAX_BYTES=banana \
+s32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" EGRESSLOCK_GW_LOG_MAX_BYTES=banana \
     egresslock verify --ensured 2>$TESTROOT/agent32x.err)"; s32_rc=$?
 s32_err="$(cat $TESTROOT/agent32x.err)"
 if [[ "$s32_rc" == 1 \
@@ -6442,9 +6994,11 @@ fi
 
 # Tear the second sweep profile down and remove its fixtures: later arc32
 # legs (and any aggregate `list`) must not inherit a live sibling.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32z.conf")" \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" \
     egresslock teardown s32z >/dev/null 2>&1 || true
-rm -f "$A32/s32z.conf" "$A32/s32z-allowlist" "$A32/s32z.pins"
+S32ZSTATE="$(conf_home "$A32")/.local/state/egresslock/profiles/s32z"
+rm -rf "$A32/profiles/s32z"
+rm -rf "$S32ZSTATE"
 rm -f "$STATE"/containers-$GW32Z.* "$STATE"/running/*s32z* "$STATE"/ips/*s32z*
 rm -f "$STATE/networks/egresslock-s32z"
 
@@ -6452,15 +7006,15 @@ rm -f "$STATE/networks/egresslock-s32z"
 # unchanged, DNS-length message); a 253-char multi-label host is valid.
 L63="$(printf 'l%.0s' $(seq 1 63))"
 h253="$L63.$L63.$L63.$(printf 'm%.0s' $(seq 1 61))"
-pre_md5="$(md5sum "$A32/s32-allowlist" | cut -d' ' -f1)"
+pre_md5="$(md5sum "$A32/profiles/s32/proxy.allowlist" | cut -d' ' -f1)"
 for bad32 in "$(printf 'a%.0s' $(seq 1 254))" "${L63}a.$L63" 'a..b'; do
-    d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock allow s32 "$bad32" 2>&1)"; d32_rc=$?
+    d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" egresslock allow s32 "$bad32" 2>&1)"; d32_rc=$?
     [[ "$d32_rc" == 2 && "$d32_out" == *"DNS length limits"* ]] \
         && a32 pass || a32 fail "D2.1 allow oversize host (${#bad32} bytes) (rc=$d32_rc out=$d32_out)"
 done
-[[ "$(md5sum "$A32/s32-allowlist" | cut -d' ' -f1)" == "$pre_md5" ]] \
+[[ "$(md5sum "$A32/profiles/s32/proxy.allowlist" | cut -d' ' -f1)" == "$pre_md5" ]] \
     && a32 pass || a32 fail "D2.1 allowlist unchanged after rejects"
-d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock allow s32 "$h253" 2>&1)"; d32_rc=$?
+d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" egresslock allow s32 "$h253" 2>&1)"; d32_rc=$?
 [[ "$d32_rc" == 0 && "$d32_out" == *"added: $h253"* ]] \
     && a32 pass || a32 fail "D2.1 253-char host accepted (rc=$d32_rc out=$d32_out)"
 
@@ -6476,7 +7030,7 @@ tmplog32="$STATE/containers-$GW32.access.log.new"
         "$now32" "$(printf 'b%.0s' $(seq 1 300))"
 } > "$tmplog32"
 mv "$tmplog32" "$STATE/containers-$GW32.access.log"
-d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock denied s32 --days 0 2>$TESTROOT/agent32f.err)"; d32_rc=$?
+d32_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" egresslock denied s32 --days 0 2>$TESTROOT/agent32f.err)"; d32_rc=$?
 if [[ "$d32_rc" == 0 && "$d32_out" == *"a32-one.example.test"* \
       && "$d32_out" != *"$(printf 'b%.0s' $(seq 1 300))"* ]] \
    && ! grep -q 'invalid allowlist entry' $TESTROOT/agent32f.err; then
@@ -6485,39 +7039,49 @@ else
     a32 fail "D2.2 denied skips oversize candidate (rc=$d32_rc out=[$d32_out])"
 fi
 
-# D2.3 — conf host fields take the same caps: an allow-host oversize
-# token is a config error (rc 2). EGL-367 removed the no-proxy directive,
-# so its oversize leg retired with it.
-printf 'profile c32 10.199.91.0/24\n    rule allow-host %s:443\n    gateway 10.199.91.2 3128 c32-allowlist\n' \
-    "$(printf 'a%.0s' $(seq 1 254))" > "$A32/ah-bad.conf"
-: > "$A32/c32-allowlist"
-d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$A32/ah-bad.conf")" egresslock list 2>&1)"; d32_rc=$?
+# D2.3 — direct.allowlist host fields take the same caps: an oversize
+# target is a config error (rc 2).
+mkdir -p "$A32/ah-bad/profiles/c32"
+cat > "$A32/ah-bad/profiles/c32/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.91.0/24
+gateway_ip = 10.199.91.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$A32/ah-bad/profiles/c32/proxy.allowlist"
+printf '%s:443\n' "$(printf 'a%.0s' $(seq 1 254))" > "$A32/ah-bad/profiles/c32/direct.allowlist"
+d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$A32/ah-bad/profiles/c32/profile.conf")" egresslock list 2>&1)"; d32_rc=$?
 [[ "$d32_rc" == 2 && "$d32_out" == *"exceeds DNS length limits"* ]] \
-    && a32 pass || a32 fail "D2.3 conf allow-host oversize (rc=$d32_rc out=$d32_out)"
-# Label > 63 in conf (host under 253) is rejected too.
-printf 'profile c32 10.199.91.0/24\n    rule allow-host %s.test:443\n    gateway 10.199.91.2 3128 c32-allowlist\n' "${L63}x" > "$A32/ah-label.conf"
-: > "$A32/c32-allowlist"
-d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$A32/ah-label.conf")" egresslock list 2>&1)"; d32_rc=$?
+    && a32 pass || a32 fail "D2.3 direct.allowlist oversize (rc=$d32_rc out=$d32_out)"
+# Label > 63 in direct.allowlist (host under 253) is rejected too.
+mkdir -p "$A32/ah-label/profiles/c32"
+cp "$A32/ah-bad/profiles/c32/profile.conf" "$A32/ah-label/profiles/c32/profile.conf"
+: > "$A32/ah-label/profiles/c32/proxy.allowlist"
+printf '%s.test:443\n' "${L63}x" > "$A32/ah-label/profiles/c32/direct.allowlist"
+d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$A32/ah-label/profiles/c32/profile.conf")" egresslock list 2>&1)"; d32_rc=$?
 [[ "$d32_rc" == 2 && "$d32_out" == *"exceeds DNS length limits"* ]] \
-    && a32 pass || a32 fail "D2.3 conf allow-host label 64 (rc=$d32_rc out=$d32_out)"
+    && a32 pass || a32 fail "D2.3 direct.allowlist label 64 (rc=$d32_rc out=$d32_out)"
 
-# D2.4 — CLI allow-host oversize dies as usage (rc 2), conf unchanged,
-# no ensure runs (no podman run between the checks).
-cp "$A32/s32.conf" "$A32/gw-keep.conf"
-pre_md5="$(md5sum "$A32/s32.conf" | cut -d' ' -f1)"
+# D2.4 — CLI allow-host oversize dies as usage (rc 2), direct.allowlist and
+# profile.conf unchanged, no ensure runs (no podman run between the checks).
+pre_md5="$(md5sum "$A32/profiles/s32/direct.allowlist" | cut -d' ' -f1)"
+pre_conf_md5="$(md5sum "$A32/profiles/s32/profile.conf" | cut -d' ' -f1)"
 pre_runs="$(wc -l < "$STATE/runlog")"
-d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock allow-host s32 "$(printf 'a%.0s' $(seq 1 254)):443" 2>&1)"; d32_rc=$?
-[[ "$d32_rc" == 2 && "$(md5sum "$A32/s32.conf" | cut -d' ' -f1)" == "$pre_md5" \
+d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" egresslock allow-host s32 "$(printf 'a%.0s' $(seq 1 254)):443" 2>&1)"; d32_rc=$?
+[[ "$d32_rc" == 2 && "$(md5sum "$A32/profiles/s32/direct.allowlist" | cut -d' ' -f1)" == "$pre_md5" \
+    && "$(md5sum "$A32/profiles/s32/profile.conf" | cut -d' ' -f1)" == "$pre_conf_md5" \
     && "$(wc -l < "$STATE/runlog")" == "$pre_runs" ]] \
     && a32 pass || a32 fail "D2.4 CLI allow-host oversize (rc=$d32_rc out=$d32_out)"
 
-# D2.5 — a hand-edited allowlist line that is oversize fails `ensure`
+# D2.5 — a hand-edited proxy.allowlist line that is oversize fails `ensure`
 # closed (the file path inherits the caps, ARC-59 D1.7 pattern).
-printf '%s\n' "$(printf 'a%.0s' $(seq 1 254))" > "$A32/s32-allowlist"
-d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32/s32.conf")" egresslock ensure s32 2>&1)"; d32_rc=$?
+printf '%s\n' "$(printf 'a%.0s' $(seq 1 254))" > "$A32/profiles/s32/proxy.allowlist"
+d32_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$A32")" egresslock ensure s32 2>&1)"; d32_rc=$?
 [[ "$d32_rc" != 0 && "$d32_out" == *"exceeds DNS length limits"* ]] \
     && a32 pass || a32 fail "D2.5 oversize allowlist line fails closed (rc=$d32_rc out=$d32_out)"
-: > "$A32/s32-allowlist"
+: > "$A32/profiles/s32/proxy.allowlist"
 
 # EGL-750 F38: the base ref is derived from gateway/Containerfile once —
 # never typed into the harness — so a correct release-day refresh (tag
@@ -6581,6 +7145,61 @@ if [[ -n "$c32_egl_from_dig" && -n "$c32_egl_lbl_dig" && "$c32_egl_lbl_dig" == "
     a32 pass
 else
     a32 fail "D3.2b egl-base base labels missing or drifted from FROM (from=$c32_egl_from_dig name=$c32_egl_name label=$c32_egl_lbl_dig)"
+fi
+
+# D3.2c (EGL-656) — public base-pin floor record
+# (tests/base-pin-floors.tsv, regenerated from check-base-pin.sh output at
+# each pin move): (1) the gateway FROM digest equals the record's digest,
+# so a pin move or revert without regeneration goes red; (2) every row's
+# layer_version is >= its fixed_version, so a record contradicting its
+# own floor goes red. Fail-closed: a missing or unparseable record is RED,
+# never a skip; the version legs follow the EGL-27 precedent (dpkg absent
+# -> named skip, the digest-match leg still runs unconditionally).
+c32_floors="$TREE_ROOT/tests/base-pin-floors.tsv"
+c32_floor_out=""
+c32_floor_bad=""
+if [[ ! -r "$c32_floors" ]]; then
+    c32_floor_bad="missing or unreadable record: $c32_floors"
+elif ! c32_floor_out="$(awk -F'\t' '
+    /^[[:space:]]*$/ || /^#/ { next }
+    $1 == "digest" {
+        if (seen || NF != 2 || $2 !~ /^sha256:[0-9a-f]{64}$/) { bad = 1; exit }
+        seen = 1; digest = $2; next
+    }
+    {
+        if (!seen || NF != 4 || $1 == "" || $2 == "" || $3 == "" || $4 == "") { bad = 1; exit }
+        rows++
+        print "ROW\t" $1 "\t" $2 "\t" $3 "\t" $4
+    }
+    END {
+        if (bad || !seen || rows == 0) exit 1
+        print "DIGEST\t" digest
+    }' "$c32_floors" 2>/dev/null)"; then
+    c32_floor_bad="unparseable record: $c32_floors"
+fi
+c32_floor_dig="$(printf '%s\n' "$c32_floor_out" | awk -F'\t' '$1 == "DIGEST" { print $2 }')"
+if [[ -z "$c32_floor_bad" && -n "$c32_from_dig" && "$c32_floor_dig" == "$c32_from_dig" ]]; then
+    a32 pass
+else
+    a32 fail "D3.2c base-pin floor record digest matches gateway FROM (record=${c32_floor_dig:-none} from=${c32_from_dig:-none} err=${c32_floor_bad:-mismatch})"
+fi
+if [[ -n "$c32_floor_bad" ]]; then
+    a32 fail "D3.2c base-pin floor version rows not checked — $c32_floor_bad"
+elif ! command -v dpkg >/dev/null 2>&1; then
+    skip "dpkg absent" "EGL-656 D3.2c base-pin floor version check — dpkg not available (the digest-match leg ran)"
+else
+    c32_floor_fail=""
+    while IFS=$'\t' read -r c32_row_tag c32_pkg c32_fixed c32_layer c32_dsa; do
+        [[ "$c32_row_tag" == "ROW" ]] || continue
+        if ! dpkg --compare-versions "$c32_layer" ge "$c32_fixed"; then
+            c32_floor_fail+="${c32_floor_fail:+; }$c32_pkg layer=$c32_layer < fixed=$c32_fixed ($c32_dsa)"
+        fi
+    done <<< "$c32_floor_out"
+    if [[ -z "$c32_floor_fail" ]]; then
+        a32 pass
+    else
+        a32 fail "D3.2c base-pin floor rows satisfy layer_version >= fixed_version ($c32_floor_fail)"
+    fi
 fi
 
 # D4.1 — no sudoers file is shipped (the doc prose is not a behaviour
@@ -6769,9 +7388,17 @@ section_begin arc67 "ARC-67 network ls"
 a67() { assert "$@"; }
 
 # Failing-list podman shim: delegates to the mock except network ls.
-S67="$TESTROOT/s67"; rm -rf "$S67"; mkdir -p "$S67/bin" "$S67/conf"
-printf 'profile s67 10.199.92.0/24\n    gateway 10.199.92.2 3128 s67-allowlist\n' > "$S67/conf/s67.conf"
-: > "$S67/conf/s67-allowlist"
+S67="$TESTROOT/s67"; rm -rf "$S67"; mkdir -p "$S67/bin" "$S67/conf/profiles/s67"
+cat > "$S67/conf/profiles/s67/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.92.0/24
+gateway_ip = 10.199.92.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$S67/conf/profiles/s67/proxy.allowlist"
+: > "$S67/conf/profiles/s67/direct.allowlist"
 real_podman="$(command -v podman)"
 cat > "$S67/bin/podman" <<EOF
 #!/usr/bin/env bash
@@ -6782,7 +7409,7 @@ fi
 exec "$real_podman" "\$@"
 EOF
 chmod +x "$S67/bin/podman"
-run67() { env PATH="$S67/bin:$PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S67/conf/s67.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+run67() { env PATH="$S67/bin:$PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S67/conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # 1. ensure with a failing network list dies closed BEFORE creating the
 #    network (the overlap pre-check must never be silently disabled). F2:
@@ -6843,7 +7470,7 @@ o="$(run67 init fresh67 --subnet 10.199.93.0/24 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"cannot list Podman networks; the subnet-overlap pre-check cannot run (fail closed): mock podman: network list failure; check that Podman works for this account: podman network ls; then re-run this command"* \
       && "$o" != *"overlaps an existing"* \
-      && ! -e "$S67/conf/fresh67.conf" && ! -e "$S67/conf/fresh67-allowlist" ]]; then
+      && ! -e "$S67/conf/profiles/fresh67" ]]; then
     a67 pass
 else
     a67 fail "D3 init --subnet names the list failure (rc=$rc, out: $o)"
@@ -6855,7 +7482,7 @@ o="$(run67 init fresh67-auto 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"cannot list Podman networks; the subnet-overlap pre-check cannot run (fail closed): mock podman: network list failure; check that Podman works for this account: podman network ls; then re-run this command"* \
       && "$o" != *"no free /24"* \
-      && ! -e "$S67/conf/fresh67-auto.conf" && ! -e "$S67/conf/fresh67-auto-allowlist" ]]; then
+      && ! -e "$S67/conf/profiles/fresh67-auto" ]]; then
     a67 pass
 else
     a67 fail "D3 init auto-pick names the list failure (rc=$rc, out: $o)"
@@ -6899,24 +7526,33 @@ o="$(env HOME="$H71" ARCMOCK_PASSWD_HOME="$H71" egresslock teardown --orphans 2>
 # 2. Named and `all` teardown also skip the probe (EGL-519-D6). Re-seed
 #    main objects and its conf; both forms act and never print the ARC-26
 #    guidance.
-printf 'profile main 10.199.0.0/24\n    gateway 10.199.0.2 3128 main-allowlist\n' > "$H71/main.conf"
-: > "$H71/main-allowlist"
+mkdir -p "$H71/profiles/main"
+cat > "$H71/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.0.0/24
+gateway_ip = 10.199.0.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H71/profiles/main/proxy.allowlist"
+: > "$H71/profiles/main/direct.allowlist"
 : > "$STATE/running/egresslock-anchor-main"
 printf 'driver=bridge\nsubnet=10.199.0.0/24\n' > "$STATE/networks/egresslock-main"
 printf 'chain p_main {\n}\n' > "$STATE/nft/egresslock.p_main"
-o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H71/main.conf")" HOME="$H71" egresslock teardown main 2>&1)"; rc=$?
+o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H71")" HOME="$H71" egresslock teardown main 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"removed anchor egresslock-anchor-main"* \
     && "$o" != *"rootless-netns is broken"* ]] \
     && a71 pass || a71 fail "D2 named teardown skips the probe (rc=$rc, out: $o)"
 : > "$STATE/running/egresslock-anchor-main"
 printf 'driver=bridge\nsubnet=10.199.0.0/24\n' > "$STATE/networks/egresslock-main"
-o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H71/main.conf")" HOME="$H71" egresslock teardown all --yes 2>&1)"; rc=$?
+o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H71")" HOME="$H71" egresslock teardown all --yes 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"removed anchor egresslock-anchor-main"* \
     && "$o" != *"rootless-netns is broken"* ]] \
     && a71 pass || a71 fail "D2 teardown all skips the probe (rc=$rc, out: $o)"
 
 # 3. ensure still fails loud on the wedge (ARC-26 guidance).
-o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H71/main.conf")" HOME="$H71" egresslock ensure main 2>&1)"; rc=$?
+o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H71")" HOME="$H71" egresslock ensure main 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"rootless-netns is broken"* ]] \
     && a71 pass || a71 fail "D3 ensure still probes with a wedged netns (rc=$rc, out: $o)"
 
@@ -6933,14 +7569,20 @@ if shard_section_run arc69; then
 section_begin arc69 "ARC-69 output honesty"
 a69() { assert "$@"; }
 
-H69="$TESTROOT/h69"; rm -rf "$H69"; mkdir -p "$H69"
-cat > "$H69/main.conf" <<'EOF'
-profile main 10.199.0.0/24
-    gateway 10.199.0.2 3128 main-allowlist
+H69="$TESTROOT/h69"; rm -rf "$H69"; mkdir -p "$H69/profiles/main"
+cat > "$H69/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.0.0/24
+gateway_ip = 10.199.0.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H69/main-allowlist"
-H69_CF="$(conf_home "$H69/main.conf")/.config/egresslock"
-run69() { env ARCMOCK_PASSWD_HOME="$(conf_home "$H69/main.conf")" HOME="$H69" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+: > "$H69/profiles/main/proxy.allowlist"
+: > "$H69/profiles/main/direct.allowlist"
+H69_HOME="$(conf_home "$H69")"
+H69_CF="$H69_HOME/.config/egresslock"
+run69() { env ARCMOCK_PASSWD_HOME="$H69_HOME" HOME="$H69" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # EGL-393/EGL-519: another section can share this shard and leave kit-named
 # runtime objects in $STATE; the live-profile legs below assume a clean
@@ -6999,39 +7641,55 @@ else
     a69 fail "EGL-518 repeat teardown not present + proved-clean nothing-left (rc=$rc, out: $o)"
 fi
 
-# 3b. EGL-519: `teardown all` selects every *.conf by file name and
+# 3b. EGL-519: `teardown all` selects every profile directory and
 #     gates a multi-profile run; non-TTY without --yes refuses (rc 1)
 #     before any action. A sibling profile exists and is untouched.
-printf 'profile z9 10.199.88.0/24\n    gateway 10.199.88.2 3128 z9-allowlist\n' > "$H69/z9.conf"
-: > "$H69/z9-allowlist"
+mkdir -p "$H69/profiles/z9"
+cat > "$H69/profiles/z9/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.88.0/24
+gateway_ip = 10.199.88.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H69/profiles/z9/proxy.allowlist"
+: > "$H69/profiles/z9/direct.allowlist"
 o="$(run69 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"teardown all: 2 profiles: main, z9"* \
       && "$o" == *"teardown all refused"* \
       && "$o" != *"using config"* \
-      && -f "$H69/z9.conf" ]]; then
+      && -d "$H69/profiles/z9" && -f "$H69/profiles/z9/profile.conf" ]]; then
     a69 pass
 else
-    a69 fail "EGL-519 teardown all names all confs and refuses without --yes (rc=$rc, out: $o)"
+    a69 fail "EGL-519 teardown all names all profiles and refuses without --yes (rc=$rc, out: $o)"
 fi
-rm -f "$H69/z9.conf" "$H69/z9-allowlist"
+rm -rf "$H69/profiles/z9"
 
-# 3c. EGL-380: a legacy all.conf makes `teardown all` refuse (rc 2) —
-#     it must never read main.conf and tear main down on the operator's
-#     behalf. Main's live objects and all's objects stay in place.
+# 3c. EGL-380: a reserved `profiles/all` directory makes `teardown all`
+#     refuse (rc 2) — it must never read main's profile.conf and tear
+#     main down on the operator's behalf. Main's live objects and all's
+#     objects stay in place.
 run69 ensure main >/dev/null 2>&1
-cat > "$H69/all.conf" <<'EOF'
-profile all 10.199.89.0/24
-    gateway 10.199.89.2 3128 all-allowlist
+mkdir -p "$H69/profiles/all"
+cat > "$H69/profiles/all/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.89.0/24
+gateway_ip = 10.199.89.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H69/all-allowlist"
+: > "$H69/profiles/all/proxy.allowlist"
+: > "$H69/profiles/all/direct.allowlist"
 : > "$STATE/running/egresslock-anchor-all"
 echo "egresslock-all" > "$STATE/containers/egresslock-anchor-all.net"
 printf 'driver=bridge\nsubnet=10.199.89.0/24\n' > "$STATE/networks/egresslock-all"
 o="$(run69 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 2 \
       && "$o" == *"refusing 'teardown all'"* \
-      && "$o" == *"$H69_CF/all.conf"* \
+      && "$o" == *"$H69_CF/profiles/all"* \
       && "$o" == *"reserved"* && "$o" != *"using config"* \
       && -f "$STATE/running/egresslock-anchor-main" \
       && -f "$STATE/running/egresslock-gateway-main" \
@@ -7040,11 +7698,11 @@ if [[ "$rc" == 2 \
       && -f "$STATE/networks/egresslock-all" ]]; then
     a69 pass
 else
-    a69 fail "EGL-380 teardown all refuses on all.conf, main untouched (rc=$rc, out: $o)"
+    a69 fail "EGL-380 teardown all refuses on reserved profiles/all, main untouched (rc=$rc, out: $o)"
 fi
-# Control: with all.conf moved aside, `teardown all` selects main.conf
+# Control: with profiles/all moved aside, `teardown all` selects main
 # only (one profile, no gate) and never prints a resolution line.
-mv "$H69/all.conf" "$H69/all.conf.legacy"
+mv "$H69/profiles/all" "$H69/all-profile.legacy"
 o="$(run69 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"teardown all: 1 profile: main"* \
       && "$o" != *"using config"* \
@@ -7052,10 +7710,10 @@ if [[ "$rc" == 0 && "$o" == *"teardown all: 1 profile: main"* \
       && ! -e "$STATE/running/egresslock-anchor-main" ]]; then
     a69 pass
 else
-    a69 fail "EGL-380 teardown all main-only once all.conf is gone (rc=$rc, out: $o)"
+    a69 fail "EGL-380 teardown all main-only once profiles/all is gone (rc=$rc, out: $o)"
 fi
-rm -f "$STATE/running/egresslock-anchor-all" "$STATE/containers/egresslock-anchor-all.net" \
-    "$STATE/networks/egresslock-all" "$H69/all.conf.legacy" "$H69/all-allowlist"
+rm -rf "$STATE/running/egresslock-anchor-all" "$STATE/containers/egresslock-anchor-all.net" \
+    "$STATE/networks/egresslock-all" "$H69/all-profile.legacy"
 
 # 4. D1: partial state (anchor + network back, gateway gone): mixed
 #    vocabulary and the note (something was removed).
@@ -7313,7 +7971,7 @@ chmod +x "$S69/podman"
 printf 'driver=bridge\nsubnet=10.199.0.0/24\n' > "$STATE/networks/egresslock-main"
 printf 'chain p_main {\n}\n' > "$STATE/nft/egresslock.p_main"
 printf 'chain p_v6deny {\n}\n' > "$STATE/nft/egresslock.p_v6deny"
-o="$(env PATH="$S69:$PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$H69/main.conf")" HOME="$H69" \
+o="$(env PATH="$S69:$PATH" ARCMOCK_PASSWD_HOME="$H69_HOME" HOME="$H69" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock teardown main 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$(grep -c '^note: could not list Podman networks; no network or firewall chain was removed (check them: podman network ls; podman unshare --rootless-netns nft list table inet egresslock)$' <<<"$o")" == 1 \
@@ -7402,7 +8060,7 @@ exec "$real_podman" "\$@"
 EOF
 chmod +x "$S69/podman"
 rm -f "$TESTROOT/nl69.cnt"
-o="$(env PATH="$S69:$PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$H69/main.conf")" HOME="$H69" \
+o="$(env PATH="$S69:$PATH" ARCMOCK_PASSWD_HOME="$H69_HOME" HOME="$H69" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock teardown main 2>&1)"; rc=$?
 rm -f "$TESTROOT/nl69.cnt"
 if [[ "$rc" == 1 \
@@ -7532,6 +8190,24 @@ seed519() { # seed519 <profile> — anchor, network, profile chain, shared chain
     # chain files, so the table survives deleting the last profile chain.
     printf 'chain p_v6deny {\n}\n' > "$S519/nft/egresslock.p_v6deny"
 }
+mk519profile() { # mk519profile <name> [profile.conf-body] — v1 profile dir fixture
+    local p="$1"
+    mkdir -p "$C519/profiles/$p"
+    if [[ $# -ge 2 ]]; then
+        printf '%s\n' "$2" > "$C519/profiles/$p/profile.conf"
+    else
+        cat > "$C519/profiles/$p/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.0.0/24
+gateway_ip = 10.199.0.2
+gateway_port = 3128
+[policy]
+EOF
+    fi
+    : > "$C519/profiles/$p/proxy.allowlist"
+    : > "$C519/profiles/$p/direct.allowlist"
+}
 reset519
 
 # 1. Grammar: the retired form is a rc-2 migration error before every
@@ -7567,41 +8243,41 @@ o="$(run519 teardown --bogus 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"invalid profile name"* ]] \
     && a519 pass || a519 fail "EGL-519 flag-looking profile rejected (rc=$rc, out: $o)"
 
-# 2. `all` with zero configs: named rc-2 error pointing at --orphans, no
+# 2. `all` with zero profiles: named rc-2 error pointing at --orphans, no
 #    names line, nothing removed.
 reset519
 seed519 main
 o="$(run519 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 2 \
-      && "$o" == *"Error: teardown all found no profile configs in '$C519'; nothing was torn down."* \
+      && "$o" == *"Error: teardown all found no profiles in '$C519/profiles'; nothing was torn down."* \
       && "$o" == *"run: egresslock teardown --orphans"* \
       && "$o" != *"teardown all:"* \
       && -f "$S519/running/egresslock-anchor-main" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 zero-conf all names --orphans and removes nothing (rc=$rc, out: $o)"
+    a519 fail "EGL-519 zero-profile all names --orphans and removes nothing (rc=$rc, out: $o)"
 fi
 
-# 3. `all` refuses a legacy all.conf before the names line.
+# 3. `all` refuses a reserved `profiles/all` directory before the names line.
 reset519
 seed519 all
-printf 'profile all 10.199.0.0/24\n    gateway 10.199.0.2 3128 all-allowlist\n' > "$C519/all.conf"
+mk519profile all
 o="$(run519 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 2 && "$o" == *"refusing 'teardown all'"* \
-      && "$o" == *"$C519/all.conf"* && "$o" == *"reserved"* \
+      && "$o" == *"$C519/profiles/all"* && "$o" == *"reserved"* \
       && "$o" != *"teardown all:"* \
       && -f "$S519/running/egresslock-anchor-all" && -f "$S519/networks/egresslock-all" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 all.conf refuses before the names line (rc=$rc, out: $o)"
+    a519 fail "EGL-519 profiles/all refuses before the names line (rc=$rc, out: $o)"
 fi
-rm -f "$C519/all.conf"
+rm -rf "$C519/profiles/all"
 
-# 4. One config: names line on stderr, no gate, and the profile is torn
+# 4. One profile: names line on stderr, no gate, and the profile is torn
 #    down. The body is malformed on purpose: `all` never reads it.
 reset519
 seed519 main
-printf 'profile main 10.199.0.0/24\n    frobnicate yes\n' > "$C519/main.conf"
+mk519profile main 'frobnicate yes'
 o="$(run519 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"teardown all: 1 profile: main"* \
       && "$o" != *"continue?"* && "$o" != *"unknown directive"* \
@@ -7616,7 +8292,7 @@ fi
 reset519
 for p in a b main; do
     seed519 "$p"
-    printf 'profile %s 10.199.0.0/24\n    gateway 10.199.0.2 3128 %s-allowlist\n' "$p" "$p" > "$C519/$p.conf"
+    mk519profile "$p"
 done
 o="$(run519 teardown all 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"teardown all: 3 profiles: a, b, main"* \
@@ -7636,23 +8312,21 @@ else
     a519 fail "EGL-519 teardown all --yes removes every profile (rc=$rc, out: $o)"
 fi
 
-# 6. Snapshot rules: an invalid basename is skipped with one note, a
-#    directory ending .conf is skipped silently, and the valid profiles
-#    proceed.
+# 6. Snapshot rules: an invalid profile name is skipped with one note, a
+#    dotfile entry is skipped silently, and the valid profiles proceed.
 reset519
 seed519 main
-printf 'profile main 10.199.0.0/24\n' > "$C519/main.conf"
-printf 'profile bad.name 10.199.0.0/24\n' > "$C519/bad.name.conf"
-mkdir -p "$C519/dir.conf"
+mk519profile main
+mkdir -p "$C519/profiles/bad.name" "$C519/profiles/.hidden"
 o="$(run519 teardown all --yes 2>&1)"; rc=$?
-if [[ "$rc" == 0 && "$o" == *"note: skipping '$C519/bad.name.conf'"* \
-      && "$o" == *"rename it to PROFILE.conf"* \
+if [[ "$rc" == 0 && "$o" == *"note: skipping '$C519/profiles/bad.name'"* \
+      && "$o" == *"rename it to a valid profile name"* \
       && "$o" == *"teardown all: 1 profile: main"* \
-      && "$o" != *"dir.conf"* \
+      && "$o" != *".hidden"* \
       && ! -e "$S519/running/egresslock-anchor-main" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 invalid basename skipped, directory ignored (rc=$rc, out: $o)"
+    a519 fail "EGL-519 invalid profile name skipped, dotfile ignored (rc=$rc, out: $o)"
 fi
 
 # 7. TTY gate: n/empty/EOF refuse rc 1; y proceeds. script(1) -e returns
@@ -7660,7 +8334,7 @@ fi
 reset519
 for p in main a; do
     seed519 "$p"
-    printf 'profile %s 10.199.0.0/24\n' "$p" > "$C519/$p.conf"
+    mk519profile "$p"
 done
 cmd519="env ARCMOCK_STATE=$S519 ARCMOCK_PASSWD_HOME=$H519 HOME=$H519 EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock teardown all"
 for ans in n ""; do
@@ -7702,7 +8376,7 @@ else
 fi
 reset519
 seed519 ghost
-printf 'frobnicate yes\n' > "$C519/ghost.conf"
+mk519profile ghost 'frobnicate yes'
 o="$(run519 teardown ghost 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"removed anchor egresslock-anchor-ghost"* \
     && "$o" != *"unknown directive"* ]] \
@@ -7726,10 +8400,10 @@ else
 fi
 
 # 10. --orphans keeps a live profile's objects silently; the table kept
-#     only because configs remain is silent too.
+#     only because profiles remain is silent too.
 reset519
 seed519 main
-printf 'profile main 10.199.0.0/24\n' > "$C519/main.conf"
+mk519profile main
 o="$(run519 teardown --orphans 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" != *"kept container"* && "$o" != *"kept network"* \
       && "$o" != *"kept nft"* && "$o" != *"no kit leftovers"* \
@@ -7740,53 +8414,97 @@ else
     a519 fail "EGL-519 orphan sweep leaves a live profile silent (rc=$rc, out: $o)"
 fi
 
-# 11. --orphans keeps and names a legacy all.conf's objects (unaddressable
-#     by name) with the reserved-name note; the table stays.
+# 11. --orphans keeps and names a reserved profiles/all's objects
+#     (unaddressable by name) with the reserved-name note; the table stays.
 reset519
 seed519 all
-printf 'profile all 10.199.0.0/24\n' > "$C519/all.conf"
+mk519profile all
 o="$(run519 teardown --orphans 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$o" == *"kept container egresslock-anchor-all (config '$C519/all.conf' exists)"* \
-      && "$o" == *"kept network egresslock-all (config '$C519/all.conf' exists)"* \
-      && "$o" == *"kept nft chain inet egresslock p_all (config '$C519/all.conf' exists)"* \
+      && "$o" == *"kept container egresslock-anchor-all (profile directory '$C519/profiles/all' exists)"* \
+      && "$o" == *"kept network egresslock-all (profile directory '$C519/profiles/all' exists)"* \
+      && "$o" == *"kept nft chain inet egresslock p_all (profile directory '$C519/profiles/all' exists)"* \
       && "$o" == *"'all' is a reserved profile name"* \
+      && "$o" == *"note: 'all' is a reserved profile name, so kit objects named 'all' cannot be torn down by name"* \
       && "$o" != *"removed nft table"* && "$o" != *"no kit leftovers"* \
       && -f "$S519/running/egresslock-anchor-all" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 orphan sweep keeps and names all.conf objects (rc=$rc, out: $o)"
+    a519 fail "EGL-519 orphan sweep keeps and names profiles/all objects (rc=$rc, out: $o)"
 fi
 
-# 12. --orphans keeps and names an unreadable conf's objects.
+# 12. --orphans keeps and names an unreadable profile.conf's objects.
 reset519
 seed519 ghost
-printf 'profile ghost 10.199.0.0/24\n' > "$C519/ghost.conf"
-chmod 000 "$C519/ghost.conf"
+mk519profile ghost
+chmod 000 "$C519/profiles/ghost/profile.conf"
 o="$(run519 teardown --orphans 2>&1)"; rc=$?
-chmod 644 "$C519/ghost.conf"
+chmod 644 "$C519/profiles/ghost/profile.conf"
 if [[ "$rc" == 0 \
-      && "$o" == *"kept container egresslock-anchor-ghost (config '$C519/ghost.conf' exists but is not readable)"* \
-      && "$o" == *"note: fix the permissions on '$C519/ghost.conf'"* \
+      && "$o" == *"kept container egresslock-anchor-ghost (profile directory '$C519/profiles/ghost' exists but its profile.conf is missing or not readable)"* \
+      && "$o" == *"note: fix the profile directory '$C519/profiles/ghost' (or remove it), then re-run: egresslock teardown --orphans"* \
       && -f "$S519/running/egresslock-anchor-ghost" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 orphan sweep keeps and names an unreadable conf (rc=$rc, out: $o)"
+    a519 fail "EGL-519 orphan sweep keeps and names an unreadable profile.conf (rc=$rc, out: $o)"
 fi
 
-# 13. A broken conf symlink is OWNED (the architect correction): keep and
-#     name it, never sweep the live profile's objects.
+# 13. A broken profile-directory symlink is OWNED (R2): keep and name it,
+#     never sweep the live profile's objects.
 reset519
 seed519 ghost
-ln -s "$H519/missing-target.conf" "$C519/ghost.conf"
+mkdir -p "$C519/profiles"
+ln -s "$H519/missing-target" "$C519/profiles/ghost"
 o="$(run519 teardown --orphans 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$o" == *"kept container egresslock-anchor-ghost (config '$C519/ghost.conf' exists but is not readable)"* \
+      && "$o" == *"kept container egresslock-anchor-ghost (profile directory '$C519/profiles/ghost' exists but its profile.conf is missing or not readable)"* \
       && "$o" != *"removed container egresslock-anchor-ghost"* \
       && -f "$S519/running/egresslock-anchor-ghost" && -f "$S519/networks/egresslock-ghost" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 broken conf symlink still owns its objects (rc=$rc, out: $o)"
+    a519 fail "EGL-519 broken profile-directory symlink still owns its objects (rc=$rc, out: $o)"
+fi
+
+# 13b. EGL-795 D4/R1: any top-level legacy *.conf (regular or dangling
+#      symlink) fails every verb closed at rc 2 before profiles/ is
+#      scanned; nothing is removed. Explicit `teardown <name>` is the
+#      emergency escape hatch and still succeeds.
+reset519
+seed519 main
+mkdir -p "$C519"
+printf 'profile main 10.199.0.0/24\n' > "$C519/main.conf"
+ln -s "$H519/missing-target.conf" "$C519/dangling.conf"
+legacy519="Error: unmigrated v0.15 profile config(s) in '$C519': dangling.conf, main.conf"
+for legacy_cmd in "teardown --orphans" "teardown all" "list" "ensure main" \
+                  "verify main" "init newp"; do
+    # shellcheck disable=SC2086
+    o="$(run519 $legacy_cmd 2>&1)"; rc=$?
+    if [[ "$rc" == 2 \
+          && "$o" == *"$legacy519"* \
+          && "$o" == *"scripts/migrate-v015-to-v016.sh"* \
+          && "$o" == *"docs/setup/upgrade.md"* \
+          && "$o" == *"Nothing was changed (fail closed)."* ]]; then
+        a519 pass
+    else
+        a519 fail "EGL-795 legacy *.conf guard refuses '$legacy_cmd' (rc=$rc, out: $o)"
+    fi
+done
+if [[ -f "$S519/running/egresslock-anchor-main" \
+      && -f "$S519/networks/egresslock-main" \
+      && -f "$S519/nft/egresslock.p_main" \
+      && ! -e "$C519/profiles" ]]; then
+    a519 pass
+else
+    a519 fail "EGL-795 legacy guard removed objects or wrote profiles/"
+fi
+o="$(run519 teardown main 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && "$o" == *"removed anchor egresslock-anchor-main"* \
+      && "$o" == *"removed nft chain inet egresslock p_main"* \
+      && ! -e "$S519/running/egresslock-anchor-main" ]]; then
+    a519 pass
+else
+    a519 fail "EGL-795 explicit teardown <name> bypasses the legacy guard (rc=$rc, out: $o)"
 fi
 
 # 14. A chain outside p_<profile> is not kit-owned: keep the table and
@@ -7919,10 +8637,11 @@ else
     a519 fail "EGL-519 blind named teardown is incomplete, no absent claims (rc=$rc, out: $o)"
 fi
 
-# 21. F1: a directory that merely ends .conf is not a conf. The sweep's
-#     ownership oracle and the table step must agree: every object is
-#     removed and named, and the table goes only after its objects
-#     actually are — never a silent keep with the table deleted under it.
+# 21. F1: a top-level directory that merely ends .conf is not a legacy
+#     config (D4 ignores directories). The sweep's ownership oracle and
+#     the table step must agree: every object is removed and named, and
+#     the table goes only after its objects actually are — never a silent
+#     keep with the table deleted under it.
 reset519
 seed519 beta
 mkdir -p "$C519/beta.conf"
@@ -7940,7 +8659,7 @@ if [[ "$rc" == 0 \
       && -d "$C519/beta.conf" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 F1 directory-named conf is not an owner (rc=$rc, out: $o)"
+    a519 fail "EGL-519 F1 directory-named conf is not a legacy config or owner (rc=$rc, out: $o)"
 fi
 
 # 22. F3 leg A: a blind network listing under a multi-profile
@@ -7951,7 +8670,7 @@ fi
 reset519
 for p in a b main; do
     seed519 "$p"
-    printf 'profile %s 10.199.0.0/24\n' "$p" > "$C519/$p.conf"
+    mk519profile "$p"
 done
 mkdir -p "$S519/bin-netfail"
 real_podman="$(command -v podman)"
@@ -7986,7 +8705,7 @@ fi
 reset519
 for p in a b main; do
     seed519 "$p"
-    printf 'profile %s 10.199.0.0/24\n' "$p" > "$C519/$p.conf"
+    mk519profile "$p"
 done
 touch "$S519/network-rm-fails"
 o="$(run519 teardown all --yes 2>&1)"; rc=$?
@@ -8007,33 +8726,33 @@ else
     a519 fail "EGL-519 F3 mid-loop kept network keeps chain/table, rc 0 (rc=$rc, out: $o)"
 fi
 
-# 24. F4: a present-but-unlistable confdir is a named refusal for both
-#     `all` and `--orphans`; nothing is removed. The per-name probe must
-#     not keep objects silently while the glob sees zero configs.
+# 24. F4: a present-but-unlistable profiles dir is a named refusal for
+#     both `all` and `--orphans`; nothing is removed. The per-name probe
+#     must not keep objects silently while the scan sees zero profiles.
 reset519
 seed519 main
-printf 'profile main 10.199.0.0/24\n' > "$C519/main.conf"
-chmod 311 "$C519"
+mk519profile main
+chmod 311 "$C519/profiles"
 o="$(run519 teardown --orphans 2>&1)"; rc=$?
 o2="$(run519 teardown all 2>&1)"; rc2=$?
-chmod 700 "$C519"
+chmod 700 "$C519/profiles"
 if [[ "$rc" == 1 && "$o" == *"Error: cannot list the config directory '$C519'"* \
       && "$o" == *"nothing was removed"* \
       && "$rc2" == 2 && "$o2" == *"Error: cannot list the config directory '$C519'"* \
-      && "$o2" != *"found no profile configs"* && "$o2" != *"teardown all:"* \
+      && "$o2" != *"found no profiles"* && "$o2" != *"teardown all:"* \
       && -f "$S519/running/egresslock-anchor-main" \
       && -f "$S519/networks/egresslock-main" \
       && -f "$S519/nft/egresslock.p_main" && -f "$S519/nft/egresslock.p_v6deny" ]]; then
     a519 pass
 else
-    a519 fail "EGL-519 F4 unlistable confdir refuses without removing (orphans rc=$rc, all rc=$rc2; out: $o | $o2)"
+    a519 fail "EGL-519 F4 unlistable profiles dir refuses without removing (orphans rc=$rc, all rc=$rc2; out: $o | $o2)"
 fi
 
 # 25. F5: `teardown v6deny` derives the shared p_v6deny chain, so the
 #     conf-free named form must refuse it while a sibling is live.
 reset519
 seed519 main
-printf 'profile main 10.199.0.0/24\n' > "$C519/main.conf"
+mk519profile main
 o="$(run519 teardown v6deny 2>&1)"; rc=$?
 if [[ "$rc" == 2 && "$o" == *"'v6deny' is reserved for the shared IPv6-deny chain"* \
       && "$o" == *"nothing was removed"* \
@@ -8050,7 +8769,7 @@ fi
 reset519
 for p in main v6deny; do
     seed519 "$p"
-    printf 'profile %s 10.199.0.0/24\n' "$p" > "$C519/$p.conf"
+    mk519profile "$p"
 done
 o="$(run519 teardown all --yes 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
@@ -8097,23 +8816,24 @@ else
 fi
 
 # 28. EGL-573/P6: `init v6deny` refuses before the dest-exists check and
-#     mints neither half; the message names the shared-chain derivation.
+#     mints no profile directory; the message names the shared-chain
+#     derivation.
 reset519
 o="$(run519 init v6deny 2>&1)"; rc=$?
 if [[ "$rc" == 2 && "$o" == *"profile name 'v6deny' is reserved"* \
       && "$o" == *"shared IPv6-deny chain 'p_v6deny'"* \
       && "$o" == *"choose another name"* \
-      && ! -e "$C519/v6deny.conf" && ! -e "$C519/v6deny-allowlist" ]]; then
+      && ! -e "$C519/profiles/v6deny" && ! -e "$C519/profiles" ]]; then
     a519 pass
 else
     a519 fail "EGL-573 init v6deny reserved, no files (rc=$rc, out: $o)"
 fi
 
-# 29. EGL-573/P6: a hand-written `profile v6deny` conf fails the loader
-#     closed, so list and the two all-forms reject it before any action.
+# 29. EGL-573/P6: a hand-written `profiles/v6deny/` directory fails the
+#     loader closed, so list and the two all-forms reject it before any
+#     action.
 reset519
-printf 'profile v6deny 10.199.0.0/24\n    gateway 10.199.0.2 3128 v6deny-allowlist\n' > "$C519/v6deny.conf"
-: > "$C519/v6deny-allowlist"
+mk519profile v6deny
 o="$(run519 list 2>&1)"; rc=$?
 o2="$(run519 ensure all 2>&1)"; rc2=$?
 o3="$(run519 verify all 2>&1)"; rc3=$?
@@ -8125,7 +8845,7 @@ if [[ "$rc" == 2 && "$rc2" == 2 && "$rc3" == 2 \
       && "$o" == *"rename this profile and its conf file"* ]]; then
     a519 pass
 else
-    a519 fail "EGL-573 legacy v6deny.conf fails list/ensure all/verify all closed (rc=$rc/$rc2/$rc3, out: $o | $o2 | $o3)"
+    a519 fail "EGL-573 profiles/v6deny fails list/ensure all/verify all closed (rc=$rc/$rc2/$rc3, out: $o | $o2 | $o3)"
 fi
 
 # 30. EGL-573/P6: named commands refuse the reserved token before the
@@ -8206,11 +8926,17 @@ w563="$( { env egresslock help ensure 2>&1 | awk 'length($0)>80'
 S563="$TESTROOT/e563"; rm -rf "$S563"
 mkdir -p "$S563/one" "$S563/three" "$S563/stale" "$S563/torn" "$S563/legacy"
 mk563conf() { # mk563conf <dir> <profile> <a.b.c>
-    cat > "$1/$2.conf" <<EOF
-profile $2 $3.0/24
-    gateway $3.2 3128 $2-allowlist
+    mkdir -p "$1/profiles/$2"
+    cat > "$1/profiles/$2/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $3.0/24
+gateway_ip = $3.2
+gateway_port = 3128
+[policy]
 EOF
-    : > "$1/$2-allowlist"
+    : > "$1/profiles/$2/proxy.allowlist"
+    : > "$1/profiles/$2/direct.allowlist"
 }
 mk563conf "$S563/one" s63main 10.198.65
 mk563conf "$S563/three" s63a 10.198.63
@@ -8219,11 +8945,7 @@ mk563conf "$S563/three" s63main 10.198.65
 mk563conf "$S563/stale" s63b 10.198.64
 mk563conf "$S563/torn" s63a 10.198.63
 mk563conf "$S563/legacy" s63a 10.198.66
-cat > "$S563/legacy/all.conf" <<'EOF'
-profile all 10.198.67.0/24
-    gateway 10.198.67.2 3128 all-allowlist
-EOF
-: > "$S563/legacy/all-allowlist"
+mk563conf "$S563/legacy" all 10.198.67
 run563() { # run563 <fixture-dir> <args...>
     env ARCMOCK_PASSWD_HOME="$(conf_home "$1")" HOME="$1" \
         EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "${@:2}"
@@ -8235,15 +8957,15 @@ run563empty() { # run563empty <args...>
     env HOME="$E563EMPTY" ARCMOCK_PASSWD_HOME="$E563EMPTY" \
         EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
 }
-cp "$S563/three/s63a.conf" "$S563/three/s63a.conf.before"
-cp "$S563/three/s63b.conf" "$S563/three/s63b.conf.before"
-cp "$S563/three/s63main.conf" "$S563/three/s63main.conf.before"
+cp "$S563/three/profiles/s63a/profile.conf" "$S563/three/profiles/s63a/profile.conf.before"
+cp "$S563/three/profiles/s63b/profile.conf" "$S563/three/profiles/s63b/profile.conf.before"
+cp "$S563/three/profiles/s63main/profile.conf" "$S563/three/profiles/s63main/profile.conf.before"
 
 # 2. ensure all with ONE conf: names line `(1 profile: ...)`, no prompt,
 #    and the singular bookend.
 o="$(run563 "$S563/one" ensure all 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$o" == *"using configs in $H563_ONE (1 profile: s63main)"* \
+      && "$o" == *"using configs in $H563_ONE/profiles (1 profile: s63main)"* \
       && "$o" == *"ensure all: 1 profile ensured"* \
       && "$o" != *"continue?"* ]]; then
     a563 pass
@@ -8257,13 +8979,13 @@ run563 "$S563/one" teardown all --yes >/dev/null 2>&1 || true
 : > "$STATE/opslog"; : > "$STATE/callorder.log"
 o="$(run563 "$S563/three" ensure all 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$o" == *"using configs in $H563_THREE (3 profiles: s63a, s63b, s63main)"* \
+      && "$o" == *"using configs in $H563_THREE/profiles (3 profiles: s63a, s63b, s63main)"* \
       && "$o" == *"Error: ensure all refused: nothing was changed; 3 profiles would be ensured and no confirmation was given. Re-run as $ENSURE_ACCT: egresslock ensure all --yes"* \
-      && "$o" != *"all.conf"* ]] \
+      && "$o" != *"profiles/all"* ]] \
    && [[ "$(wc -l < "$STATE/opslog")" == 0 ]] \
-   && cmp -s "$S563/three/s63a.conf" "$S563/three/s63a.conf.before" \
-   && cmp -s "$S563/three/s63b.conf" "$S563/three/s63b.conf.before" \
-   && cmp -s "$S563/three/s63main.conf" "$S563/three/s63main.conf.before"; then
+   && cmp -s "$S563/three/profiles/s63a/profile.conf" "$S563/three/profiles/s63a/profile.conf.before" \
+   && cmp -s "$S563/three/profiles/s63b/profile.conf" "$S563/three/profiles/s63b/profile.conf.before" \
+   && cmp -s "$S563/three/profiles/s63main/profile.conf" "$S563/three/profiles/s63main/profile.conf.before"; then
     a563 pass
 else
     a563 fail "three-profile refusal changes nothing (rc=$rc, out: $o, ops=$(wc -l < "$STATE/opslog"))"
@@ -8304,10 +9026,10 @@ o="$(run563empty ensure "" 2>&1)"; rc=$?
 
 # 5. Zero confs: the aggregate loader's rc-2 error on both new forms.
 o="$(run563empty ensure all --yes 2>&1)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"no profile config: no *.conf in '$E563EMPTY/.config/egresslock'"* ]] \
+[[ "$rc" == 2 && "$o" == *"no profile config: no profiles in '$E563EMPTY/.config/egresslock/profiles'"* ]] \
     && a563 pass || a563 fail "ensure all zero confs rc 2 (rc=$rc, out: $o)"
 o="$(run563empty verify all 2>&1)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"no profile config: no *.conf in '$E563EMPTY/.config/egresslock'"* ]] \
+[[ "$rc" == 2 && "$o" == *"no profile config: no profiles in '$E563EMPTY/.config/egresslock/profiles'"* ]] \
     && a563 pass || a563 fail "verify all zero confs rc 2 (rc=$rc, out: $o)"
 
 # 5b. verify all argv errors are rc 2 before any conf load; bare verify
@@ -8339,10 +9061,10 @@ o="$(run563 "$S563/three" ensure all --yes 2>&1)"; rc=$?
 e563_order="$(grep -oE -- '--name egresslock-anchor-s63[a-z]+' "$STATE/callorder.log" \
     | sed 's/.*anchor-//' | awk '!seen[$0]++' | tr '\n' ' ')"
 if [[ "$rc" == 0 \
-      && "$o" == *"using configs in $H563_THREE (3 profiles: s63a, s63b, s63main)"* \
+      && "$o" == *"using configs in $H563_THREE/profiles (3 profiles: s63a, s63b, s63main)"* \
       && "$o" == *"ensure all: 3 profiles ensured"* \
       && "$e563_order" == "s63a s63b s63main " \
-      && "$o" != *"all.conf"* ]]; then
+      && "$o" != *"profiles/all"* ]]; then
     a563 pass
 else
     a563 fail "ensure all --yes order/bookend (rc=$rc, order='$e563_order', out: $o)"
@@ -8354,7 +9076,7 @@ fi
 o="$(run563 "$S563/three" ensure --replace-gateway all --yes 2>&1)"; rc=$?
 r563="$(grep -c "replacing the running container" <<<"$o")"
 if [[ "$rc" == 0 \
-      && "$o" == *"using configs in $H563_THREE (3 profiles: s63a, s63b, s63main)"* \
+      && "$o" == *"using configs in $H563_THREE/profiles (3 profiles: s63a, s63b, s63main)"* \
       && "$o" == *"ensure all: 3 profiles ensured"* && "$r563" == 3 ]]; then
     a563 pass
 else
@@ -8400,7 +9122,7 @@ done
 # 7. verify all, all pass: one named success line per profile, plural tally.
 o="$(run563 "$S563/three" verify all 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$o" == *"using configs in $H563_THREE (3 profiles: s63a, s63b, s63main)"* \
+      && "$o" == *"using configs in $H563_THREE/profiles (3 profiles: s63a, s63b, s63main)"* \
       && "$o" == *"verify all: 3 profiles verified"* ]] \
    && [[ "$(grep -c "policy and gateway verified" <<<"$o")" == 3 ]]; then
     a563 pass
@@ -8466,7 +9188,7 @@ else
 fi
 o="$(run563 "$S563/three" verify --ensured 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$o" == *"using configs in $H563_THREE (3 profiles)"* \
+      && "$o" == *"using configs in $H563_THREE/profiles (3 profiles)"* \
       && "$o" == *"profile 's63a' verified (ensured)"* \
       && "$o" == *"profile 's63main' verified (ensured)"* \
       && "$o" != *"s63b"* ]]; then
@@ -8475,7 +9197,7 @@ else
     a563 fail "--ensured keeps its running-anchor skip (rc=$rc, out: $o)"
 fi
 o="$(run563 "$S563/three" list 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"using configs in $H563_THREE (3 profiles)"* \
+[[ "$rc" == 0 && "$o" == *"using configs in $H563_THREE/profiles (3 profiles)"* \
    && "$o" != *"(3 profiles: "* ]] \
     && a563 pass || a563 fail "list keeps the count-only line (rc=$rc, out: $o)"
 
@@ -8525,8 +9247,8 @@ else
 fi
 run563 "$S563/torn" teardown all --yes >/dev/null 2>&1 || true
 
-# 13. Legacy all.conf: the existing loader refusal rc 2 after the (count
-#     fallback) resolution line, before the gate or any mutation.
+# 13. Reserved profiles/all directory: the loader refusal rc 2 after the
+#     (count fallback) resolution line, before the gate or any mutation.
 : > "$STATE/opslog"
 o="$(run563 "$S563/legacy" ensure all --yes 2>&1)"; rc=$?
 if [[ "$rc" == 2 \
@@ -8535,7 +9257,7 @@ if [[ "$rc" == 2 \
       && "$o" != *"profiles ensured"* ]]; then
     a563 pass
 else
-    a563 fail "ensure all refuses a legacy all.conf (rc=$rc, out: $o)"
+    a563 fail "ensure all refuses a reserved profiles/all directory (rc=$rc, out: $o)"
 fi
 o="$(run563 "$S563/legacy" verify all 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"profile name 'all' is reserved"* && "$o" != *"profiles verified"* ]] \
@@ -8745,17 +9467,25 @@ d_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT
 # ignored silently, so the `userns:` row equals the no-hook control.
 # Both fixture values are tried, so the check is independent of the
 # host's own sysctl value.
-d_ctl="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_USERNS_SYSCTL \
-    PATH="$stub45:$PATH" egresslock doctor 2>&1 | sed -n 's/^userns: //p')"
-d_hook_bad=0
-for d_fix in "$TESTROOT/userns-on" "$TESTROOT/userns-off"; do
-    d_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$d_fix" \
-        PATH="$stub45:$PATH" egresslock doctor 2>&1)"
-    d_row="$(sed -n 's/^userns: //p' <<<"$d_out")"
-    [[ "$d_row" == "$d_ctl" ]] || d_hook_bad=1
-done
-[[ -n "$d_ctl" && "$d_hook_bad" == 0 ]] \
-    && a45 pass || a45 fail "userns hook ignored without the test flag (control='$d_ctl', fixture='$d_row')"
+d_ctl_raw="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_USERNS_SYSCTL \
+    PATH="$stub45:$PATH" egresslock doctor 2>&1)"
+if [[ "$d_ctl_raw" == *"unmigrated v0.15 profile config"* ]]; then
+    # EGL-795 D4/F8: production doctor resolves the real passwd home and
+    # guards before the tool rows; a host whose real home carries legacy
+    # *.conf legitimately refuses here and never reaches the userns row.
+    skip "host-legacy-conf" "userns-hook production leg skipped: real passwd home has an unmigrated legacy confdir"
+else
+    d_ctl="$(sed -n 's/^userns: //p' <<<"$d_ctl_raw")"
+    d_hook_bad=0
+    for d_fix in "$TESTROOT/userns-on" "$TESTROOT/userns-off"; do
+        d_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$d_fix" \
+            PATH="$stub45:$PATH" egresslock doctor 2>&1)"
+        d_row="$(sed -n 's/^userns: //p' <<<"$d_out")"
+        [[ "$d_row" == "$d_ctl" ]] || d_hook_bad=1
+    done
+    [[ -n "$d_ctl" && "$d_hook_bad" == 0 ]] \
+        && a45 pass || a45 fail "userns hook ignored without the test flag (control='$d_ctl', fixture='$d_row')"
+fi
 
 # 5. Extra argument -> rc 2 (usage class). EGL-594: --workloads is the
 #    only accepted token; an extra after it and any other flag stay rc 2.
@@ -8846,48 +9576,55 @@ d_elapsed=$(( SECONDS - d_start ))
 #     load, so doctor reports each leftover line — one rc-neutral
 #     `conf:` row per matching line, last in the advisory block, naming
 #     the file and line. The row is advisory only: it carries no ensure
-#     hint, no account, and no profile (2026-11-22 rework). The scan
-#     mirrors the loader's normalization (strip at the first '#', trim)
-#     and the profile-block gate; it reads the conf bytes and never
-#     loads, validates, or acts on them. Mutation: emit on every load
-#     (the old EGL-554 warning) -> egl366/egl141 red; skip the row ->
-#     here red; drop the profile gate -> line 2 reds; trim-less match ->
+#     hint, no account, and no profile (2026-11-22 rework). EGL-795: the
+#     scan walks profiles/<name>/profile.conf; the v1 INI has no
+#     `profile` header gate, so any active matching line is reported.
+#     The scan mirrors the loader's normalization (strip at the first
+#     '#', trim) and reads the conf bytes; it never loads, validates, or
+#     acts on them. Mutation: skip the row -> here red; trim-less match ->
 #     the comment/indent rows red; re-add an ensure hint -> here red.
 S585="$TESTROOT/s585"; rm -rf "$S585"
-mkdir -p "$S585/home/.config/egresslock" "$S585/nohome" \
-         "$S585/locked/.config/egresslock" "$S585/unlistable/.config/egresslock"
-C585="$S585/home/.config/egresslock/c585.conf"
+mkdir -p "$S585/home/.config/egresslock/profiles/c585" "$S585/nohome" \
+         "$S585/locked/.config/egresslock/profiles/lock585" \
+         "$S585/unlistable/.config/egresslock/profiles"
+C585="$S585/home/.config/egresslock/profiles/c585/profile.conf"
 {
     printf '%s\n' \
         '# rule gateway-only' \
+        'schema = 1' \
         'rule gateway-only' \
-        'profile c585 10.199.85.0/24' \
-        '    rule gateway-only' \
-        '    rule gateway-only # trailing comment' \
-        '    rule gateway-only' \
-        '    rule  gateway-only' \
-        '    rule gateway-only extra' \
-        '    gateway 10.199.85.2 3128 c585-allowlist'
+        '[network]' \
+        'subnet = 10.199.85.0/24' \
+        'gateway_ip = 10.199.85.2' \
+        'gateway_port = 3128' \
+        '[policy]' \
+        'rule gateway-only # trailing comment' \
+        'rule gateway-only' \
+        'rule  gateway-only' \
+        'rule gateway-only extra'
     printf '\trule\tgateway-only\n'
 } > "$C585"
-row585="conf: $C585:4: 'rule gateway-only' is retired and has no effect — ignore it or delete the line."
+: > "$S585/home/.config/egresslock/profiles/c585/proxy.allowlist"
+: > "$S585/home/.config/egresslock/profiles/c585/direct.allowlist"
+row585="conf: $C585:3: 'rule gateway-only' is retired and has no effect — ignore it or delete the line."
 d_out="$(env HOME="$S585/home" ARCMOCK_PASSWD_HOME="$S585/home" \
     EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
     PATH="$stub45:$PATH" egresslock doctor 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 \
       && "$(grep -cxF "$row585" <<<"$d_out")" == 1 \
       && "$(grep -c "^conf: $C585:" <<<"$d_out")" == 3 \
-      && "$(grep -c "^conf: $C585:5:" <<<"$d_out")" == 1 \
-      && "$(grep -c "^conf: $C585:6:" <<<"$d_out")" == 1 \
+      && "$(grep -c "^conf: $C585:9:" <<<"$d_out")" == 1 \
+      && "$(grep -c "^conf: $C585:10:" <<<"$d_out")" == 1 \
+      && "$(grep -c "^conf: $C585:1:" <<<"$d_out")" == 0 \
       && "$(grep -c "^conf: $C585:2:" <<<"$d_out")" == 0 \
-      && "$(grep -c "^conf: $C585:7:" <<<"$d_out")" == 0 \
-      && "$(grep -c "^conf: $C585:8:" <<<"$d_out")" == 0 \
-      && "$(grep -c "^conf: $C585:10:" <<<"$d_out")" == 0 \
+      && "$(grep -c "^conf: $C585:11:" <<<"$d_out")" == 0 \
+      && "$(grep -c "^conf: $C585:12:" <<<"$d_out")" == 0 \
+      && "$(grep -c "^conf: $C585:13:" <<<"$d_out")" == 0 \
       && "$d_out" != *"egresslock ensure"* \
       && "$(tail -n1 <<<"$d_out")" == "conf: "* ]]; then
     a45 pass
 else
-    a45 fail "doctor conf row: one per matching line, normalization + profile gate, rc-neutral and last (rc=$d_rc, out: $d_out)"
+    a45 fail "doctor conf row: one per matching line, normalization, rc-neutral and last (rc=$d_rc, out: $d_out)"
 fi
 
 # 10b. Best effort: a missing confdir prints no row and leaves rc alone;
@@ -8910,7 +9647,7 @@ d_out="$(env NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" HOME="$S585/home" 
     EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_MISSING=1 egresslock doctor 2>&1)"; d_rc=$?
 fi
 w585="$(grep -n '^workloads: skipped (not requested; run: egresslock doctor --workloads)$' <<<"$d_out" | cut -d: -f1)"
-c585ln="$(grep -n "^conf: $C585:4:" <<<"$d_out" | cut -d: -f1)"
+c585ln="$(grep -n "^conf: $C585:3:" <<<"$d_out" | cut -d: -f1)"
 if [[ "$d_rc" == 1 && -n "$w585" && -n "$c585ln" && "$c585ln" -gt "$w585" \
       && "$d_out" != *"command not found"* \
       && "$d_out" != *"refusing to guess"* \
@@ -8920,32 +9657,69 @@ else
     a45 fail "minimal-PATH doctor: \$HOME fallback row after workloads, no missing-command noise (rc=$d_rc, workloads=$w585 conf=$c585ln, out: $d_out)"
 fi
 
-# 10c. An unreadable conf and an unlistable confdir are skipped silently
-#      (no row, no leak, rc unchanged).
-printf 'profile lock585 10.199.86.0/24\n    rule gateway-only\n' \
-    > "$S585/locked/.config/egresslock/lock585.conf"
-chmod 000 "$S585/locked/.config/egresslock/lock585.conf"
+# 10c. An unreadable profile.conf and an unlistable profiles/ dir are
+#      skipped silently by the conf scan (no row, no leak, rc unchanged).
+LOCK585="$S585/locked/.config/egresslock/profiles/lock585"
+{
+    printf '%s\n' \
+        'schema = 1' \
+        '[network]' \
+        'subnet = 10.199.86.0/24' \
+        'gateway_ip = 10.199.86.2' \
+        'gateway_port = 3128' \
+        '[policy]' \
+        'rule gateway-only'
+} > "$LOCK585/profile.conf"
+: > "$LOCK585/proxy.allowlist"
+: > "$LOCK585/direct.allowlist"
+chmod 000 "$LOCK585/profile.conf"
 d_out="$(env HOME="$S585/locked" ARCMOCK_PASSWD_HOME="$S585/locked" \
     EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
     PATH="$stub45:$PATH" egresslock doctor 2>&1)"; d_rc=$?
 [[ "$d_rc" == 0 && "$(grep -c '^conf: ' <<<"$d_out")" == 0 \
    && "$d_out" != *"Permission denied"* ]] \
-    && a45 pass || a45 fail "unreadable conf is skipped silently (rc=$d_rc, out: $d_out)"
-chmod 600 "$S585/locked/.config/egresslock/lock585.conf"
-chmod 000 "$S585/unlistable/.config/egresslock"
+    && a45 pass || a45 fail "unreadable profile.conf is skipped silently (rc=$d_rc, out: $d_out)"
+chmod 600 "$LOCK585/profile.conf"
+chmod 000 "$S585/unlistable/.config/egresslock/profiles"
 d_out="$(env HOME="$S585/unlistable" ARCMOCK_PASSWD_HOME="$S585/unlistable" \
     EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
     PATH="$stub45:$PATH" egresslock doctor 2>&1)"; d_rc=$?
 [[ "$d_rc" == 0 && "$(grep -c '^conf: ' <<<"$d_out")" == 0 \
    && "$d_out" != *"Permission denied"* ]] \
-    && a45 pass || a45 fail "unlistable confdir is skipped silently (rc=$d_rc, out: $d_out)"
-chmod 700 "$S585/unlistable/.config/egresslock"
+    && a45 pass || a45 fail "unlistable profiles dir is skipped silently (rc=$d_rc, out: $d_out)"
+chmod 700 "$S585/unlistable/.config/egresslock/profiles"
 
 # 10d. No resolvable home and no $HOME: the scan is skipped, never a die.
 d_out="$(env -u HOME NFT_BIN=/nonexistent PATH="$none45:$KIT_BIN_DIR" egresslock doctor 2>&1)"; d_rc=$?
 [[ "$d_rc" == 1 && "$(grep -c '^conf: ' <<<"$d_out")" == 0 \
    && "$d_out" != *"command not found"* && "$d_out" != *"refusing to guess"* ]] \
     && a45 pass || a45 fail "doctor with no home skips the conf scan (rc=$d_rc, out: $d_out)"
+
+# 10e. EGL-795 D4: doctor fails closed on a top-level legacy *.conf
+#      (rc 2 naming both a regular file and a dangling symlink in sorted
+#      order) and on an unlistable top-level confdir (rc 1).
+mkdir -p "$S585/legacy/.config/egresslock" "$S585/legacy-unlistable/.config/egresslock"
+printf 'profile old585 10.199.87.0/24\n' > "$S585/legacy/.config/egresslock/old585.conf"
+ln -s "$S585/gone.conf" "$S585/legacy/.config/egresslock/dangling585.conf"
+d_out="$(env HOME="$S585/legacy" ARCMOCK_PASSWD_HOME="$S585/legacy" \
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
+    PATH="$stub45:$PATH" egresslock doctor 2>&1)"; d_rc=$?
+[[ "$d_rc" == 2 \
+   && "$d_out" == *"Error: unmigrated v0.15 profile config(s) in '$S585/legacy/.config/egresslock': dangling585.conf, old585.conf"* \
+   && "$d_out" == *"scripts/migrate-v015-to-v016.sh"* \
+   && "$d_out" == *"docs/setup/upgrade.md"* \
+   && "$d_out" == *"Nothing was changed (fail closed)."* \
+   && "$(grep -c '^conf: ' <<<"$d_out")" == 0 ]] \
+    && a45 pass || a45 fail "doctor legacy *.conf guard fails closed (rc=$d_rc, out: $d_out)"
+chmod 000 "$S585/legacy-unlistable/.config/egresslock"
+d_out="$(env HOME="$S585/legacy-unlistable" ARCMOCK_PASSWD_HOME="$S585/legacy-unlistable" \
+    EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
+    PATH="$stub45:$PATH" egresslock doctor 2>&1)"; d_rc=$?
+chmod 700 "$S585/legacy-unlistable/.config/egresslock"
+[[ "$d_rc" == 1 \
+   && "$d_out" == *"Error: cannot inspect the config directory '$S585/legacy-unlistable/.config/egresslock' for legacy v0.15 profile configs"* \
+   && "$d_out" == *"refusing to continue (fail closed)"* ]] \
+    && a45 pass || a45 fail "doctor unlistable legacy guard fails closed (rc=$d_rc, out: $d_out)"
 
 section_end egl45
 fi # EGL-451: shard gate for egl45
@@ -9213,18 +9987,33 @@ cp "$TREE_ROOT/examples/egl-base/Containerfile" \
 printf 'sha256:%064d %sT00:00:00.000000000Z\n' 0 "$e226_egl_recent" \
     > "$STATE/image-inspect-localhost_egl-base_latest"
 printf '%s %sT00:00:00.000000000Z\n' "$e226dig" "$e226_recent" > "$E226INS"
-o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
-    EGRESSLOCK_GW_IMAGE="$E226IMG" EGRESSLOCK_SHARE="$e226_sharefixture" \
-    PATH="$TESTROOT/bin-doctor-e226:$stub45:$PATH" "$ENG226" doctor 2>&1)"; rc=$?
+# EGL-795: production mode resolves the real passwd home, and the v1
+# legacy *.conf guard fails closed on any stale top-level conf there.
+# Run those legs in a private mount namespace with an empty /root home
+# (the userns root account) so the doctor probe stays hermetic.
+e226_prod_doctor() { # <share-value> — production-mode doctor, clean home
+    local share="$1"
+    if unshare -rm true 2>/dev/null; then
+        env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
+            EGRESSLOCK_GW_IMAGE="$E226IMG" EGRESSLOCK_SHARE="$share" \
+            PATH="$TESTROOT/bin-doctor-e226:$stub45:$PATH" \
+            unshare -rm bash -c \
+                'mount -t tmpfs tmpfs /root || exit 125; exec env EGRESSLOCK_ALLOW_ROOT=1 "$@"' \
+                e226-prod "$ENG226" doctor 2>&1
+    else
+        env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
+            EGRESSLOCK_GW_IMAGE="$E226IMG" EGRESSLOCK_SHARE="$share" \
+            PATH="$TESTROOT/bin-doctor-e226:$stub45:$PATH" "$ENG226" doctor 2>&1
+    fi
+}
+o="$(e226_prod_doctor "$e226_sharefixture")"; rc=$?
 [[ "$rc" == 0 \
     && "$o" == *"EGRESSLOCK_SHARE is set but ignored: it is a test-harness override and requires EGRESSLOCK_KIT_ALLOW_NON_ROOT=1; the production default applies."* \
     && "$(printf '%s\n' "$o" | grep -c 'EGRESSLOCK_SHARE is set but ignored' || true)" == 1 \
     && "$o" == *"$KIT_BIN_DIR/examples/egl-base/build-egl-base"* \
     && "$o" != *"$e226_sharefixture"* ]] \
     && a226 pass || a226 fail "EGRESSLOCK_SHARE ignored without the flag: one warning, production egl-base (rc=$rc, out: $o)"
-o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
-    EGRESSLOCK_GW_IMAGE="$E226IMG" EGRESSLOCK_SHARE= \
-    PATH="$TESTROOT/bin-doctor-e226:$stub45:$PATH" "$ENG226" doctor 2>&1)"; rc=$?
+o="$(e226_prod_doctor "")"; rc=$?
 [[ "$rc" == 0 && "$o" != *"EGRESSLOCK_SHARE is set but ignored"* ]] \
     && a226 pass || a226 fail "empty EGRESSLOCK_SHARE counts as unset (rc=$rc, out: $o)"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-on" \
@@ -9313,15 +10102,19 @@ S415HOME="$S415/home"
 S415CONF="$S415/conf"
 S415STATE="$S415/state"
 rm -rf "$S415"
-mkdir -p "$S415CONF" "$S415HOME"
-cat > "$S415CONF/e415.conf" <<'EOF'
-profile e415 10.199.41.0/24
-    rule allow-host git.example.test:443
-    gateway 10.199.41.2 3128 e415-allowlist
+mkdir -p "$S415CONF/profiles/e415" "$S415HOME"
+cat > "$S415CONF/profiles/e415/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.41.0/24
+gateway_ip = 10.199.41.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S415CONF/e415-allowlist"
+: > "$S415CONF/profiles/e415/proxy.allowlist"
+printf 'git.example.test:443\n' > "$S415CONF/profiles/e415/direct.allowlist"
 : > "$STATE/images/localhost_egresslock-gateway_latest"
-S415CH="$(conf_home "$S415CONF/e415.conf")"
+S415CH="$(conf_home "$S415CONF")"
 run415() { env ARCMOCK_PASSWD_HOME="$S415CH" HOME="$S415HOME" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 run415 ensure e415 >/dev/null 2>&1 \
@@ -9537,21 +10330,27 @@ e415_out="$(e415_doctor)"; e415_rc=$?
 #     pointer line only, but the flagged run is the one that scans — a
 #     `conf:` row printed above the header must fail here.
 e415_reset_state
-C602="$S415HOME/.config/egresslock/order602.conf"
+C602="$S415HOME/.config/egresslock/profiles/order602/profile.conf"
+mkdir -p "$(dirname "$C602")"
 {
     printf '%s\n' \
-        'profile order602 10.199.60.0/24' \
-        '    rule allow-host git.example.test:443' \
-        '    rule gateway-only' \
-        '    gateway 10.199.60.2 3128 order602-allowlist'
+        'schema = 1' \
+        '[policy]' \
+        'rule gateway-only' \
+        '[network]' \
+        'subnet = 10.199.60.0/24' \
+        'gateway_ip = 10.199.60.2' \
+        'gateway_port = 3128'
 } > "$C602"
+: > "$(dirname "$C602")/proxy.allowlist"
+printf 'git.example.test:443\n' > "$(dirname "$C602")/direct.allowlist"
 e415_container order602-workload egresslock-415
 e415_out="$(e415_doctor_wl)"; e415_rc=$?
 wl602="$(grep -n '^workloads: 1 running workload(s)' <<<"$e415_out" | cut -d: -f1)"
 c602ln="$(grep -n "^conf: $C602:3:" <<<"$e415_out" | cut -d: -f1)"
 [[ "$e415_rc" == 0 && -n "$wl602" && -n "$c602ln" && "$c602ln" -gt "$wl602" ]] \
     && a415 pass || a415 fail "flagged doctor prints the conf row after the workloads header (rc=$e415_rc, workloads=$wl602 conf=$c602ln, out: $e415_out)"
-rm -f "$C602"
+rm -rf "$(dirname "$C602")"
 
 # 7. Zero candidates (no containers; only unrelated/kit containers) -> no
 #    workloads section at all, on the flagged path.
@@ -9833,7 +10632,7 @@ exec "$TESTROOT/bin/podman" "\$@"
 EOF
 chmod +x "$TESTROOT/bin-egl556-pasta/podman"
 seed_npdir
-E556_CH="$(conf_home "$NPDIR/ci.conf")"
+E556_CH="$(conf_home "$NPDIR")"
 e556_run() { env ARCMOCK_PASSWD_HOME="$E556_CH" "$@"; }
 e556_page="troubleshooting/netns-inspection.md"
 e556_title="the shared-netns troubleshooting page"
@@ -10248,38 +11047,42 @@ mkdir -p "$STATE/nft" "$STATE/networks" "$STATE/running" "$STATE/containers" \
 # before the run; re-seed the harness anchor marker after the state
 # reset (the mock `podman run` never pulls).
 : > "$STATE/images/docker.io_library_alpine_latest"
-mkdir -p "$TESTROOT/deep"
-: > "$TESTROOT/deep/llm-cloud-allowlist"
-: > "$TESTROOT/deep/lab-host-allowlist"
-cat > "$TESTROOT/deep/workstation.conf" <<'EOF'
-profile workstation 10.50.0.0/24
-    rule allow-host git.example.test:443
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:11434
-    gateway 10.50.0.2 3128 workstation-allowlist
+rm -rf "$TESTROOT/deep"
+seed_deep_workstation
+for _deep_prof in internet-only:10.50.1.0/24:10.50.1.2 llm-cloud:10.50.2.0/24:10.50.2.2; do
+    IFS=: read -r _dn _dsub _dgw <<<"$_deep_prof"
+    mkdir -p "$TESTROOT/deep/profiles/$_dn"
+    cat > "$TESTROOT/deep/profiles/$_dn/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $_dsub
+gateway_ip = $_dgw
+gateway_port = 3128
+[policy]
 EOF
-: > "$TESTROOT/deep/workstation-allowlist"
-cat > "$TESTROOT/deep/internet-only.conf" <<'EOF'
-profile internet-only 10.50.1.0/24
-    gateway 10.50.1.2 3128 internet-only-allowlist
+    : > "$TESTROOT/deep/profiles/$_dn/proxy.allowlist"
+    : > "$TESTROOT/deep/profiles/$_dn/direct.allowlist"
+done
+mkdir -p "$TESTROOT/deep/profiles/lab-host"
+cat > "$TESTROOT/deep/profiles/lab-host/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.3.0/24
+gateway_ip = 10.50.3.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$TESTROOT/deep/internet-only-allowlist"
-cat > "$TESTROOT/deep/llm-cloud.conf" <<'EOF'
-profile llm-cloud 10.50.2.0/24
-    gateway 10.50.2.2 3128 llm-cloud-allowlist
+: > "$TESTROOT/deep/profiles/lab-host/proxy.allowlist"
+cat > "$TESTROOT/deep/profiles/lab-host/direct.allowlist" <<'EOF'
+git.example.test:443
+git.example.test:2222
+cache.example.test:11434
 EOF
-cat > "$TESTROOT/deep/lab-host.conf" <<'EOF'
-profile lab-host 10.50.3.0/24
-    rule allow-host git.example.test:443
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:11434
-    gateway 10.50.3.2 3128 lab-host-allowlist
-EOF
-# EGL-323: the fixture confs are one-profile-per-file; the section-local
-# wrapper loads the conf of the profile named last (every invocation here
-# names exactly one profile, last).
-de() { env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/deep/${@: -1}.conf")" egresslock "$@"; }
-export ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/deep/workstation.conf")"
+# EGL-323/EGL-795: v1 profile directories under profiles/<name>/; the
+# section-local wrapper loads the shared fixture confdir (every
+# invocation here names exactly one profile).
+de() { env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/deep")" egresslock "$@"; }
+export ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/deep")"
 # Setup ensures are uncounted harness setup (their asserts live in the
 # site smoke battery); the moved block below opens its own counter.
 de ensure workstation >/dev/null 2>&1
@@ -10578,11 +11381,17 @@ check_out "sibling profile chains do not fail a named verify" \
 # D5(h): deleting a conf leaves its chain; remaining verify fails;
 # ensure of a remaining profile removes the leftover (named) so the
 # other profiles keep working.
-cat > "$TESTROOT/deep/sibling.conf" <<'EOF'
-profile sibling 10.50.8.0/24
-    gateway 10.50.8.2 3128 sibling-allowlist
+mkdir -p "$TESTROOT/deep/profiles/sibling"
+cat > "$TESTROOT/deep/profiles/sibling/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.8.0/24
+gateway_ip = 10.50.8.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$TESTROOT/deep/sibling-allowlist"
+: > "$TESTROOT/deep/profiles/sibling/proxy.allowlist"
+: > "$TESTROOT/deep/profiles/sibling/direct.allowlist"
 cat > "$STATE/nft/egresslock.p_sibling" <<'EOF'
     chain p_sibling {
         type filter hook forward priority -150; policy accept;
@@ -10590,7 +11399,7 @@ cat > "$STATE/nft/egresslock.p_sibling" <<'EOF'
 EOF
 check_out "sibling conf's leftover chain is expected while the conf exists" \
     "profile 'workstation' policy and gateway verified" de verify workstation
-rm -f "$TESTROOT/deep/sibling.conf" "$TESTROOT/deep/sibling-allowlist"
+rm -rf "$TESTROOT/deep/profiles/sibling"
 v_out="$(de verify workstation 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 \
       && "$v_out" == *"verify: unexpected chain 'p_sibling'"* ]]; then
@@ -10608,7 +11417,7 @@ else
 fi
 check_out "verify green after ensure removed the deleted-conf leftover" \
     "profile 'workstation' policy and gateway verified" de verify workstation
-rm -f "$TESTROOT/deep/sibling.conf" "$TESTROOT/deep/sibling-allowlist" \
+rm -rf "$TESTROOT/deep/profiles/sibling" \
       "$STATE/nft/egresslock.p_sibling"
 
 # R-003-4 regression 1: canonicalize must handle INDENTED nft output
@@ -10903,12 +11712,17 @@ if shard_section_run egl66; then
 section_begin egl66 "EGL-66 anchor hardening + digest pin"
 e66() { assert "$@"; }
 
-S66="$TESTROOT/s66"; rm -rf "$S66"; mkdir -p "$S66"
-cat > "$S66/s66.conf" <<'EOF'
-profile s66 10.199.74.0/24
-    gateway 10.199.74.2 3128 s66-allowlist
+S66="$TESTROOT/s66"; rm -rf "$S66"; mkdir -p "$S66/profiles/s66"
+cat > "$S66/profiles/s66/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.74.0/24
+gateway_ip = 10.199.74.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S66/s66-allowlist"
+: > "$S66/profiles/s66/proxy.allowlist"
+: > "$S66/profiles/s66/direct.allowlist"
 # EGL-206-D2a: the anchor preflight inspects the RESOLVED image before
 # the run — the digest-pinned fallback must exist in the mock store
 # (the mock `podman run` never pulls).
@@ -10918,9 +11732,9 @@ EOF
 : > "$STATE/images/localhost_base_latest"
 # D2/EGL-384: with no env override and the legacy local tag present, the
 # anchor run still names the digest-pinned fallback.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S66/profiles/s66/profile.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
-e66_out="$(env -u EGRESSLOCK_ANCHOR_IMAGE ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock ensure s66 2>&1)"; e66_rc=$?
+e66_out="$(env -u EGRESSLOCK_ANCHOR_IMAGE ARCMOCK_PASSWD_HOME="$(conf_home "$S66/profiles/s66/profile.conf")" egresslock ensure s66 2>&1)"; e66_rc=$?
 e66_anchor="$(grep -m1 'egresslock-anchor-s66' "$STATE/runlog" || true)"
 [[ "$e66_rc" == 0 && -n "$e66_anchor" ]] \
     && e66 pass || e66 fail "ensure with default anchor image (rc=$e66_rc, anchor line: $e66_anchor)"
@@ -10960,10 +11774,10 @@ grep -q -- '--security-opt=no-new-privileges' <<<"$e66_anchor" \
 # hold the override image for the checkpoint-annotation preflight
 # (inspect-before-run).
 : > "$STATE/images/localhost_base_latest"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S66/profiles/s66/profile.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
 env EGRESSLOCK_ANCHOR_IMAGE="localhost/base:latest" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock ensure s66 >/dev/null 2>&1; e66_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$S66/profiles/s66/profile.conf")" egresslock ensure s66 >/dev/null 2>&1; e66_rc=$?
 e66_anchor="$(grep -m1 'egresslock-anchor-s66' "$STATE/runlog" || true)"
 [[ "$e66_rc" == 0 && "$e66_anchor" == *'localhost/base:latest'* \
     && "$e66_anchor" == *'--cap-drop=all'* \
@@ -10992,7 +11806,7 @@ e66_prod() { # <env-assignments-and-command...> — production (kit flag off)
             ln -sfn "$E66_CONFDIR" /root/.config/egresslock || exit 125
             exec env EGRESSLOCK_ALLOW_ROOT=1 "$@"' e66-prod "$@"
 }
-E66_HOME="$(conf_home "$S66/s66.conf")"
+E66_HOME="$(conf_home "$S66/profiles/s66/profile.conf")"
 if (( e66_prod_ok )); then
 ARCMOCK_PASSWD_HOME="$E66_HOME" egresslock teardown s66 >/dev/null 2>&1 || true
 : > "$STATE/runlog"
@@ -11019,7 +11833,7 @@ fi
 ARCMOCK_PASSWD_HOME="$E66_HOME" egresslock teardown s66 >/dev/null 2>&1 || true
 
 # Restore the harness default state for anything downstream.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S66/s66.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S66/profiles/s66/profile.conf")" egresslock teardown s66 >/dev/null 2>&1 || true
 section_end egl66
 fi # EGL-451: shard gate for egl66
 
@@ -11031,14 +11845,19 @@ if shard_section_run arc91; then
 section_begin arc91 "ARC-91 first-create atomicity"
 a91() { assert "$@"; }
 
-S91="$TESTROOT/s91"; rm -rf "$S91"; mkdir -p "$S91"
+S91="$TESTROOT/s91"; rm -rf "$S91"; mkdir -p "$S91/profiles/s91"
 : > "$STATE/images/localhost_egresslock-gateway_latest"
 seed_arc91_v6deny
-cat > "$S91/s91.conf" <<'EOF'
-profile s91 10.199.95.0/24
-    gateway 10.199.95.2 3128 s91-allowlist
+cat > "$S91/profiles/s91/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.95.0/24
+gateway_ip = 10.199.95.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test\n' > "$S91/s91-allowlist"
+printf 'git.example.test\n' > "$S91/profiles/s91/proxy.allowlist"
+: > "$S91/profiles/s91/direct.allowlist"
 
 # D3.1/D3.2 (amended by D4; EGL-106 retarget): on a FIRST ensure of a
 # gateway profile the call order is: podman run (ANCHOR — the netns
@@ -11048,7 +11867,7 @@ printf 'git.example.test\n' > "$S91/s91-allowlist"
 # unheld netns and be discarded with it (EGL-93). callorder.log carries
 # the mock's nft -f summary lines and podman run lines in call order.
 : > "$STATE/callorder.log"
-a91_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S91/s91.conf")" egresslock ensure s91 2>&1)"; a91_rc=$?
+a91_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S91/profiles/s91/profile.conf")" egresslock ensure s91 2>&1)"; a91_rc=$?
 p91_first="$(grep -n 'chains=.*p_s91' "$STATE/callorder.log" | head -1 | cut -d: -f1)"
 p91_entry="$(grep 'chains=.*p_s91' "$STATE/callorder.log" | head -1)"
 mapfile -t p91_runs < <(grep -n '^podman run' "$STATE/callorder.log" | cut -d: -f1)
@@ -11090,7 +11909,7 @@ grep -q 'counter drop' "$STATE/nft/egresslock.p_s91" \
 # the SAME file as the v6deny refresh; no create-style no-flush entry.
 # (The combined summary flush= count is 2 — both chains; not pinned.)
 : > "$STATE/callorder.log"
-a91_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S91/s91.conf")" egresslock ensure s91 2>&1)"; a91_rc=$?
+a91_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S91/profiles/s91/profile.conf")" egresslock ensure s91 2>&1)"; a91_rc=$?
 w91_entry="$(grep 'chains=.*p_s91' "$STATE/callorder.log" | head -1)"
 if [[ "$a91_rc" == 0 && -n "$w91_entry" ]] \
       && ! grep -q 'chains=.*p_s91.*flush=0' "$STATE/callorder.log" \
@@ -11116,14 +11935,19 @@ if shard_section_run egl114; then
 section_begin egl114 "EGL-114 converged-ensure gate"
 a114() { assert "$@"; }
 
-S114="$TESTROOT/s114"; rm -rf "$S114"; mkdir -p "$S114"
+S114="$TESTROOT/s114"; rm -rf "$S114"; mkdir -p "$S114/profiles/s114"
 : > "$STATE/images/localhost_egresslock-gateway_latest"
-cat > "$S114/s114.conf" <<'EOF'
-profile s114 10.199.94.0/24
-    gateway 10.199.94.2 3128 s114-allowlist
+cat > "$S114/profiles/s114/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.94.0/24
+gateway_ip = 10.199.94.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test\n' > "$S114/s114-allowlist"
-run114() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S114/s114.conf")" HOME="$S114" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+printf 'git.example.test\n' > "$S114/profiles/s114/proxy.allowlist"
+: > "$S114/profiles/s114/direct.allowlist"
+run114() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S114/profiles/s114/profile.conf")" HOME="$S114" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # Setup / D4 first-create: bootstrap gateway has no deployed files and
 # its argv is the bootstrap config, so the apply path restarts.
@@ -11156,7 +11980,7 @@ fi
 # D5 pin 2 (allowlist mutator): warm ensure after an allowlist change ->
 # the apply path DOES run, reloads in place, and the line is the apply
 # line. An allow is non-disruptive (EGL-394 D4); disallow still restarts.
-printf 'git.example.test\ncache.example.test\n' >> "$S114/s114-allowlist"
+printf 'git.example.test\ncache.example.test\n' >> "$S114/profiles/s114/proxy.allowlist"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run114 ensure s114 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied, health verified"* ]] \
@@ -11203,12 +12027,18 @@ a116() { assert "$@"; }
 S116="$TESTROOT/s116"; rm -rf "$S116"; mkdir -p "$S116"
 
 # 1. Default (directive absent): 900 in the generated conf.
-cat > "$S116/s116d.conf" <<'EOF'
-profile s116d 10.199.93.0/24
-    gateway 10.199.93.2 3128 s116d-allowlist
+mkdir -p "$S116/s116d/profiles/s116d"
+cat > "$S116/s116d/profiles/s116d/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.93.0/24
+gateway_ip = 10.199.93.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S116/s116d-allowlist"
-o="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S116/s116d.conf")" egresslock ensure s116d 2>&1)"; rc=$?
+: > "$S116/s116d/profiles/s116d/proxy.allowlist"
+: > "$S116/s116d/profiles/s116d/direct.allowlist"
+o="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S116/s116d/profiles/s116d/profile.conf")" egresslock ensure s116d 2>&1)"; rc=$?
 sq="$(mock_cfg_file egresslock-gateway-s116d squid.conf)"
 if [[ "$rc" == 0 && -n "$sq" && "$(grep -m1 '^read_timeout ' "$sq")" == "read_timeout 900 seconds" ]]; then
     a116 pass
@@ -11220,37 +12050,47 @@ fi
     && a116 pass || a116 fail "no other squid timeout lines added (sq=$sq)"
 
 # 2. Explicit value: interpolated verbatim.
-cat > "$S116/s116v.conf" <<'EOF'
-profile s116v 10.199.92.0/24
-    read-timeout 60
-    gateway 10.199.92.2 3128 s116v-allowlist
+mkdir -p "$S116/s116v/profiles/s116v"
+cat > "$S116/s116v/profiles/s116v/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.92.0/24
+gateway_ip = 10.199.92.2
+gateway_port = 3128
+[gateway]
+read_timeout = 60
+[policy]
 EOF
-: > "$S116/s116v-allowlist"
-o="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S116/s116v.conf")" egresslock ensure s116v 2>&1)"; rc=$?
+: > "$S116/s116v/profiles/s116v/proxy.allowlist"
+: > "$S116/s116v/profiles/s116v/direct.allowlist"
+o="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S116/s116v/profiles/s116v/profile.conf")" egresslock ensure s116v 2>&1)"; rc=$?
 sq="$(mock_cfg_file egresslock-gateway-s116v squid.conf)"
 [[ "$rc" == 0 && -n "$sq" && "$(grep -m1 '^read_timeout ' "$sq")" == "read_timeout 60 seconds" ]] \
     && a116 pass || a116 fail "read-timeout 60 -> read_timeout 60 seconds (rc=$rc sq=[$sq])"
 
 # 3. Grammar rejects: zero, suffix, negative, leading zero, non-integer,
-#    duplicate, trailing text, outside a block — all exit 2.
+#    duplicate, trailing text, outside a section — all exit 2.
 bad116() { # bad116 <name> <content> <message-substring>
-    printf '%s\n' "$2" > "$S116/$1.conf"
+    mkdir -p "$S116/$1/profiles/a"
+    printf '%s\n' "$2" > "$S116/$1/profiles/a/profile.conf"
+    : > "$S116/$1/profiles/a/proxy.allowlist"
+    : > "$S116/$1/profiles/a/direct.allowlist"
     local out rc=0
-    out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S116/$1.conf")" egresslock list 2>&1)" || rc=$?
-    if [[ "$rc" == 2 && "$out" == *"a.conf:"* && "$out" == *"$3"* ]]; then
+    out="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S116/$1/profiles/a/profile.conf")" egresslock list 2>&1)" || rc=$?
+    if [[ "$rc" == 2 && "$out" == *"profile.conf:"* && "$out" == *"$3"* ]]; then
         a116 pass
     else
         a116 fail "bad read-timeout '$1' (rc=$rc, msg: $out)"
     fi
 }
-bad116 rt-zero $'profile a 10.199.90.0/24\n    read-timeout 0' "invalid read-timeout '0'"
-bad116 rt-suffix $'profile a 10.199.90.0/24\n    read-timeout 15m' "invalid read-timeout '15m'"
-bad116 rt-negative $'profile a 10.199.90.0/24\n    read-timeout -5' "invalid read-timeout '-5'"
-bad116 rt-leading-zero $'profile a 10.199.90.0/24\n    read-timeout 010' "invalid read-timeout '010'"
-bad116 rt-text $'profile a 10.199.90.0/24\n    read-timeout soon' "invalid read-timeout 'soon'"
-bad116 rt-dup $'profile a 10.199.90.0/24\n    read-timeout 60\n    read-timeout 120' "duplicate 'read-timeout'"
-bad116 rt-trailing $'profile a 10.199.90.0/24\n    read-timeout 60 extra' "unexpected trailing text after read-timeout"
-bad116 rt-outside $'read-timeout 60\nprofile a 10.199.90.0/24' "'read-timeout' outside a profile block"
+bad116 rt-zero $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = 0' "invalid read_timeout '0'"
+bad116 rt-suffix $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = 15m' "invalid read_timeout '15m'"
+bad116 rt-negative $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = -5' "invalid read_timeout '-5'"
+bad116 rt-leading-zero $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = 010' "invalid read_timeout '010'"
+bad116 rt-text $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = soon' "invalid read_timeout 'soon'"
+bad116 rt-dup $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = 60\nread_timeout = 120' "duplicate key 'read_timeout'"
+bad116 rt-trailing $'schema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128\n[gateway]\nread_timeout = 60 extra' "invalid read_timeout '60 extra'"
+bad116 rt-outside $'read_timeout = 60\nschema = 1\n[network]\nsubnet = 10.199.90.0/24\ngateway_ip = 10.199.90.2\ngateway_port = 3128' "key 'read_timeout' is not allowed before a section"
 
 section_end egl116
 fi # EGL-451: shard gate for egl116
@@ -11262,25 +12102,26 @@ if shard_section_run egl120; then
 section_begin egl120 "EGL-120 resolve error-path shape"
 a120() { assert "$@"; }
 
-S120="$TESTROOT/s120"; rm -rf "$S120"; mkdir -p "$S120"
-cat > "$S120/s120.conf" <<'EOF'
-profile s120 10.199.91.0/24
-    gateway 10.199.91.2 3128 s120-allowlist
+S120="$TESTROOT/s120"; rm -rf "$S120"; mkdir -p "$S120/profiles/s120"
+cat > "$S120/profiles/s120/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.91.0/24
+gateway_ip = 10.199.91.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S120/s120-allowlist"
-S120HOME="$(conf_home "$S120/s120.conf")"
-S120CONF="$S120HOME/.config/egresslock/s120.conf"
+: > "$S120/profiles/s120/proxy.allowlist"
+: > "$S120/profiles/s120/direct.allowlist"
+S120HOME="$(conf_home "$S120/profiles/s120/profile.conf")"
+S120DIRECT="$S120HOME/.config/egresslock/profiles/s120/direct.allowlist"
 # EGL-365-D14: the proven-never-installed branch needs a READABLE live
 # chain, so seed the healthy gateway profile first; only then add
 # the unresolvable rule and run the failing ensure. A missing chain is
 # the unknown branch, not proof of absence.
 env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$S120HOME" egresslock ensure s120 >/dev/null 2>&1 \
     || a120 fail "healthy s120 chain seed"
-cat > "$S120/s120.conf" <<'EOF'
-profile s120 10.199.91.0/24
-    rule allow-host nonexistent.example.test:8080
-    gateway 10.199.91.2 3128 s120-allowlist
-EOF
+printf 'nonexistent.example.test:8080\n' > "$S120/profiles/s120/direct.allowlist"
 # EGL-106: snapshot the last consumed transaction — a rule-gen failure
 # emits NO -f at all, so the failed ensure must not change it (no
 # partial v6-deny file either).
@@ -11289,16 +12130,16 @@ o="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$S120HOME" egressloc
 # EGL-365-D14: the rule was NEVER installed (no pin-record key for this
 # host:port, readable chain with no pin-accept on 8080), so the hint must
 # NOT recommend `disallow --direct` (it would refuse on the missing pin
-# record); it names the manual conf-line deletion and says no live flows
-# were opened. Mutation: drop the proof or print the old disallow retry
-# -> reds here.
-s120_del_line="$(sed -n "s/^hint: this rule is in .*; delete the line '\\(rule allow-host [^']*\\)' from .*$/\\1/p" <<<"$o")"
+# record); it names the manual direct.allowlist-line deletion and says no
+# live flows were opened. Mutation: drop the proof or print the old
+# disallow retry -> reds here.
+s120_del_line="$(sed -n "s/^hint: this rule is in .*; delete the line '\\([^']*\\)' from .*$/\\1/p" <<<"$o")"
 if [[ "$rc" != 0 \
       && "$o" == *"cannot resolve nonexistent.example.test"* \
       && "$o" == *"egresslock allow s120 nonexistent.example.test:8080"* \
       && "$o" == *"egresslock allow s120 169.254.1.2:8080 --direct"* \
-      && "$o" == *"this rule is in $S120CONF but was not installed — no live flows were opened; delete the line 'rule allow-host nonexistent.example.test:8080' from $S120CONF"* \
-      && "$s120_del_line" == "rule allow-host nonexistent.example.test:8080" \
+      && "$o" == *"this rule is in $S120DIRECT but was not installed — no live flows were opened; delete the line 'nonexistent.example.test:8080' from $S120DIRECT"* \
+      && "$s120_del_line" == "nonexistent.example.test:8080" \
       && "$o" != *"disallow"* \
       && "$o" != *"datatype mismatch"* \
       && "$o" != *"nft policy refresh failed"* \
@@ -11321,46 +12162,53 @@ else
     a120 fail "failed rule-gen must not consume any nft transaction ($(cat "$STATE/nft/last-transaction.nft" 2>/dev/null | tr '\n' '|' | head -c 200))"
 fi
 
-# ARC-38-D3 write-then-ensure unchanged: the conf still carries the rule
-# after the failed ensure.
-grep -q 'rule allow-host nonexistent.example.test:8080' "$S120/s120.conf" \
-    && a120 pass || a120 fail "failed ensure keeps the rule in the conf"
+# ARC-38-D3 write-then-ensure unchanged: direct.allowlist still carries
+# the rule after the failed ensure.
+grep -q 'nonexistent.example.test:8080' "$S120/profiles/s120/direct.allowlist" \
+    && a120 pass || a120 fail "failed ensure keeps the rule in the direct allowlist"
 
-# Execute the extracted never-installed recovery: delete the named conf
-# line, re-ensure green. The entry was never installed, so no pin record
-# and no dport-8080 accept may exist afterwards (the mutation leg drops
-# the proof and prints an unrunnable disallow earlier).
-grep -vxF "    $s120_del_line" "$S120/s120.conf" > "$S120/s120.fix"
-mv "$S120/s120.fix" "$S120/s120.conf"
+# Execute the extracted never-installed recovery: delete the named
+# direct.allowlist line, re-ensure green. The entry was never installed,
+# so no pin record and no dport-8080 accept may exist afterwards (the
+# mutation leg drops the proof and prints an unrunnable disallow earlier).
+grep -vxF "$s120_del_line" "$S120/profiles/s120/direct.allowlist" > "$S120/direct.fix"
+mv "$S120/direct.fix" "$S120/profiles/s120/direct.allowlist"
 o="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$S120HOME" egresslock ensure s120 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"profile 's120' ready (network egresslock-s120, policy verified)"* \
       && -f "$STATE/nft/egresslock.p_s120" \
-      && ! -e "$S120/s120.pins" ]] \
+      && ! -e "$S120HOME/.local/state/egresslock/profiles/s120/pins" ]] \
       && ! grep -q 'tcp dport 8080' "$STATE/nft/egresslock.p_s120"; then
     a120 pass
 else
-    a120 fail "manual conf-line deletion recovers green, no pin/flow (rc=$rc, out: $o, pins: $(cat "$S120/s120.pins" 2>/dev/null))"
+    a120 fail "manual direct.allowlist-line deletion recovers green, no pin/flow (rc=$rc, out: $o, pins: $(cat "$S120HOME/.local/state/egresslock/profiles/s120/pins" 2>/dev/null))"
 fi
 
 # EGL-365-D14 state-sensitive other half: when the pin record HAS the
 # host:port and matches the live chain, the failed ensure left the old
 # ruleset installed — the firewall still allows it — so the hint
 # recommends the direct revocation, which runs to green and clears
-# conf + record + chain. Extract that command and execute it (D12(e)).
-cat > "$S120/s120i.conf" <<'EOF'
-profile s120i 10.199.110.0/24
-    rule allow-host git.example.test:8080
-    gateway 10.199.110.2 3128 s120i-allowlist
+# direct.allowlist + record + chain. Extract that command and execute it
+# (D12(e)).
+mkdir -p "$S120/profiles/s120i"
+cat > "$S120/profiles/s120i/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.110.0/24
+gateway_ip = 10.199.110.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S120/s120i-allowlist"
-S120IHOME="$(conf_home "$S120/s120i.conf")"
+: > "$S120/profiles/s120i/proxy.allowlist"
+printf 'git.example.test:8080\n' > "$S120/profiles/s120i/direct.allowlist"
+S120IHOME="$(conf_home "$S120/profiles/s120i/profile.conf")"
+S120IDIRECT="$S120IHOME/.config/egresslock/profiles/s120i/direct.allowlist"
 o="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$S120IHOME" egresslock ensure s120i 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied, health verified"* ]] \
-   && grep -qx 'git.example.test|8080 192.0.2.10' "$S120/s120i.pins" \
+   && grep -qx 'git.example.test|8080 192.0.2.10' "$S120IHOME/.local/state/egresslock/profiles/s120i/pins" \
    && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_s120i"; then
     a120 pass
 else
-    a120 fail "installed-pin seed for the state-sensitive hint (rc=$rc, out: $o, pins: $(cat "$S120/s120i.pins" 2>/dev/null))"
+    a120 fail "installed-pin seed for the state-sensitive hint (rc=$rc, out: $o, pins: $(cat "$S120IHOME/.local/state/egresslock/profiles/s120i/pins" 2>/dev/null))"
 fi
 o="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$S120IHOME" \
     EGRESSLOCK_MOCK_DNS="git.example.test=" egresslock ensure s120i 2>&1)"; rc=$?
@@ -11374,11 +12222,11 @@ else
 fi
 # The failed ensure is fail-closed BEFORE the swap: the already-installed
 # pin accept is still live, which is exactly why the hint is state-aware.
-if grep -qx 'git.example.test|8080 192.0.2.10' "$S120/s120i.pins" \
+if grep -qx 'git.example.test|8080 192.0.2.10' "$S120IHOME/.local/state/egresslock/profiles/s120i/pins" \
    && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_s120i"; then
     a120 pass
 else
-    a120 fail "failed resolve ensure leaves the installed pin live (pins: $(cat "$S120/s120i.pins" 2>/dev/null))"
+    a120 fail "failed resolve ensure leaves the installed pin live (pins: $(cat "$S120IHOME/.local/state/egresslock/profiles/s120i/pins" 2>/dev/null))"
 fi
 s120_revoke="$(sed -n 's/.*with: \(egresslock .*\)$/\1/p' <<<"$o")"
 if [[ "$s120_revoke" == "egresslock disallow s120i git.example.test:8080 --direct" ]]; then
@@ -11387,13 +12235,13 @@ else
     a120 fail "installed-pin revocation command parses (cmd=[$s120_revoke], out: $o)"
 fi
 o="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$S120IHOME" bash -c "$s120_revoke" 2>&1)"; rc=$?
-if [[ "$rc" == 0 && "$o" == *"removed: rule allow-host git.example.test:8080"* ]] \
-   && ! grep -q 'rule allow-host git.example.test:8080' "$S120/s120i.conf" \
-   && ! grep -q '^git\.example\.test|8080 ' "$S120/s120i.pins" 2>/dev/null \
+if [[ "$rc" == 0 && "$o" == *"removed: git.example.test:8080 from $S120IDIRECT"* ]] \
+   && ! grep -q '^git\.example\.test:8080' "$S120/profiles/s120i/direct.allowlist" \
+   && ! grep -q '^git\.example\.test|8080 ' "$S120IHOME/.local/state/egresslock/profiles/s120i/pins" 2>/dev/null \
    && ! grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_s120i"; then
     a120 pass
 else
-    a120 fail "printed direct revocation recovers green (rc=$rc, out: $o, pins: $(cat "$S120/s120i.pins" 2>/dev/null))"
+    a120 fail "printed direct revocation recovers green (rc=$rc, out: $o, pins: $(cat "$S120IHOME/.local/state/egresslock/profiles/s120i/pins" 2>/dev/null))"
 fi
 
 section_end egl120
@@ -11410,27 +12258,37 @@ if shard_section_run egl141; then
 section_begin egl141 "EGL-141 bridge-scoped accepts"
 a141() { assert "$@"; }
 
-S141="$TESTROOT/s141"; rm -rf "$S141"; mkdir -p "$S141"
-cat > "$S141/s141a.conf" <<'EOF'
-profile s141a 10.199.81.0/24
-    rule allow-host git.example.test:2222
-    rule gateway-only
-    gateway 10.199.81.2 3128 s141a-allowlist
+S141="$TESTROOT/s141"; rm -rf "$S141"; mkdir -p "$S141/profiles/s141a" "$S141/profiles/s141b"
+cat > "$S141/profiles/s141a/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.81.0/24
+gateway_ip = 10.199.81.2
+gateway_port = 3128
+[policy]
 EOF
-cat > "$S141/s141b.conf" <<'EOF'
-profile s141b 10.199.82.0/24
-    gateway 10.199.82.2 3128 s141b-allowlist
+: > "$S141/profiles/s141a/proxy.allowlist"
+printf 'git.example.test:2222\n' > "$S141/profiles/s141a/direct.allowlist"
+cat > "$S141/profiles/s141b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.82.0/24
+gateway_ip = 10.199.82.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S141/s141a-allowlist"
-: > "$S141/s141b-allowlist"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a >/dev/null 2>&1; a141_rc=$?
-# EGL-554-D7 superseded by EGL-585-D1: s141a keeps the retired line (and
-# puts it after an allow-host rule: the legacy interleave); the load is
-# silent now — no warning and no other stderr beyond the resolution line.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a >"$S141/e554a.out" 2>"$S141/e554a.err"; a141w_rc=$?
+: > "$S141/profiles/s141b/proxy.allowlist"
+: > "$S141/profiles/s141b/direct.allowlist"
+S141A_CONF="$S141/profiles/s141a/profile.conf"
+S141B_CONF="$S141/profiles/s141b/profile.conf"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a >/dev/null 2>&1; a141_rc=$?
+# EGL-554-D7 superseded by EGL-585-D1: v1 profile.conf has no legacy rule
+# lines; a warm ensure loads silently — no warning and no other stderr
+# beyond the resolution line.
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a >"$S141/e554a.out" 2>"$S141/e554a.err"; a141w_rc=$?
 [[ "$a141w_rc" == 0 && "$(grep -c 'retired and ignored' "$S141/e554a.err")" == 0 \
    && "$(grep -c '^Warning:' "$S141/e554a.err")" == 0 ]] \
-    && a141 pass || a141 fail "legacy interleave ensure is silent (rc=$a141w_rc, err: $(cat "$S141/e554a.err"))"
+    && a141 pass || a141 fail "warm v1 ensure is silent (rc=$a141w_rc, err: $(cat "$S141/e554a.err"))"
 GW_CHAIN="$STATE/nft/egresslock.p_s141a"
 mac141="$(printf '%s' 's141a|10.199.81.2' | sha256sum | cut -d' ' -f1)"
 mac141="02:${mac141:0:2}:${mac141:2:2}:${mac141:4:2}:${mac141:6:2}:${mac141:8:2}"
@@ -11470,9 +12328,9 @@ x141b="$(grep -n '^ip saddr 10.199.81.0/24 counter drop' "$GW_CHAIN" | cut -d: -
 #    diff; ensure repairs to the new name; R6 warm-ensure (no flip) stays
 #    byte-identical and non-disruptive (EGL-114 converged skip intact).
 cp "$GW_CHAIN" "$TESTROOT/s141-chain-podman1"      # baseline snapshot (podman1)
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock verify s141a >/dev/null 2>&1; a141 pass || a141 fail "baseline verify s141a"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock verify s141a >/dev/null 2>&1; a141 pass || a141 fail "baseline verify s141a"
 sed -i 's/^interface=.*/interface=podman3/' "$STATE/networks/egresslock-s141a"
-v141_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock verify s141a 2>&1)"; v141_rc=$?
+v141_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock verify s141a 2>&1)"; v141_rc=$?
 if [[ "$v141_rc" != 0 \
       && "$v141_out" == *"verify: policy chain p_s141a does not match the expected ruleset (the live chain is not what this engine would install now — often after an upgrade or a conf change) — run as $ENSURE_ACCT: egresslock ensure s141a"* \
       && "$v141_out" == *'details: ruleset diff — "<" is the expected ruleset, ">" is the live one'* ]] \
@@ -11481,16 +12339,16 @@ if [[ "$v141_rc" != 0 \
 else
     a141 fail "stale bridge name -> verify fail-closed named iifname diff with cause/run/details (rc=$v141_rc out: $(printf '%s' "$v141_out" | head -3 | tr '\n' '|'))"
 fi
-check141_rc=0; ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a >/dev/null 2>&1 || check141_rc=$?
+check141_rc=0; ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a >/dev/null 2>&1 || check141_rc=$?
 [[ "$check141_rc" == 0 ]] && a141 pass || a141 fail "ensure repairs the stale bridge name (rc=$check141_rc)"
 grep -q 'iifname "podman3"' "$GW_CHAIN" && a141 pass || a141 fail "repaired chain carries the re-resolved name podman3"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock verify s141a >/dev/null 2>&1; a141 pass || a141 fail "verify passes after repair"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock verify s141a >/dev/null 2>&1; a141 pass || a141 fail "verify passes after repair"
 sed -i 's/^interface=.*/interface=podman1/' "$STATE/networks/egresslock-s141a"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a >/dev/null 2>&1; a141 pass || a141 fail "ensure after device restore"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a >/dev/null 2>&1; a141 pass || a141 fail "ensure after device restore"
 cp "$GW_CHAIN" "$TESTROOT/s141-chain-before-r6"    # post-restore snapshot (podman1)
 # R6: warm ensure without a name flip is byte-identical (converged skip
 # pin lives in the EGL-114 section; here: re-ensure rc 0, same chain).
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a >/dev/null 2>&1; a141 pass || a141 fail "warm ensure after name restore"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a >/dev/null 2>&1; a141 pass || a141 fail "warm ensure after name restore"
 cmp -s "$GW_CHAIN" "$TESTROOT/s141-chain-before-r6" \
     && a141 pass || a141 fail "R6 warm ensure byte-identical chain (same name re-resolved)"
 
@@ -11499,7 +12357,7 @@ cmp -s "$GW_CHAIN" "$TESTROOT/s141-chain-before-r6" \
 #    empty iifname (EGL-120-D1 pattern; EGL-141-D1 consequence 2).
 sed -i 's/^interface=.*/interface=podman42/' "$STATE/networks/egresslock-s141a"
 cp "$STATE/nft/last-transaction.nft" "$TESTROOT/s141-tx-before"
-f141_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a 2>&1)"; f141_rc=$?
+f141_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a 2>&1)"; f141_rc=$?
 if [[ "$f141_rc" != 0 && "$f141_out" == *"not confirmed in the rootless netns"* ]]; then
     a141 pass
 else
@@ -11512,7 +12370,7 @@ cmp -s "$GW_CHAIN" "$TESTROOT/s141-chain-before-r6" \
 grep -q 'iifname ""' "$GW_CHAIN" 2>/dev/null \
     && a141 fail "empty iifname rendered (never allowed)" || a141 pass
 sed -i 's/^interface=.*/interface=podman1/' "$STATE/networks/egresslock-s141a"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141a.conf")" egresslock ensure s141a >/dev/null 2>&1 || a141 fail "ensure heals after device restore"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141A_CONF")" egresslock ensure s141a >/dev/null 2>&1 || a141 fail "ensure heals after device restore"
 
 # 5. Last-transaction pin: the refresh file carries the anti-spoof line
 #    (D2 first-position contract at the transaction level).
@@ -11527,7 +12385,7 @@ grep -qE '^[[:space:]]*iifname != "podman1" ip saddr 10.199.81.0/24 counter drop
 #    Last-transaction pin above already fired on the gateway
 #    chain — this ensure overwrites last-transaction.nft after
 #    that pin.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141b.conf")" egresslock ensure s141b >/dev/null 2>&1
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141B_CONF")" egresslock ensure s141b >/dev/null 2>&1
 BARE_CHAIN="$STATE/nft/egresslock.p_s141b"
 
 [[ "$(grep -m1 'counter' "$BARE_CHAIN" 2>/dev/null)" == 'iifname != "podman1" ip saddr 10.199.82.0/24 counter drop' ]] \
@@ -11547,11 +12405,11 @@ grep -q 'ip saddr 10.199.82.0/24 iifname "podman1" ip daddr 10.199.82.1 meta l4p
 # `ensure` heals it back to the expected bytes. Normalize to the mock's
 # warm-ensure shape first (the additive mock only appends rule lines to an
 # existing chain), then snapshot.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141b.conf")" egresslock ensure s141b >/dev/null 2>&1
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141B_CONF")" egresslock ensure s141b >/dev/null 2>&1
 cp "$BARE_CHAIN" "$TESTROOT/s141b-chain-pre554"
 grep -vF 'ip saddr 10.199.82.0/24 iifname "podman1" ip daddr 10.199.82.2 tcp dport 3128 counter accept' \
     "$TESTROOT/s141b-chain-pre554" > "$BARE_CHAIN"
-u141_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141b.conf")" egresslock verify s141b 2>&1)"; u141_rc=$?
+u141_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S141B_CONF")" egresslock verify s141b 2>&1)"; u141_rc=$?
 if [[ "$u141_rc" != 0 \
       && "$u141_out" == *"verify: policy chain p_s141b does not match the expected ruleset"* \
       && "$u141_out" == *"run as $ENSURE_ACCT: egresslock ensure s141b"* ]]; then
@@ -11559,34 +12417,44 @@ if [[ "$u141_rc" != 0 \
 else
     a141 fail "pre-EGL-554 line-free chain verifies as documented drift (rc=$u141_rc, out: $(printf '%s' "$u141_out" | head -2 | tr '\n' '|'))"
 fi
-ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141b.conf")" egresslock ensure s141b >/dev/null 2>&1; u141_rc=$?
+ARCMOCK_PASSWD_HOME="$(conf_home "$S141B_CONF")" egresslock ensure s141b >/dev/null 2>&1; u141_rc=$?
 if [[ "$u141_rc" == 0 ]] && cmp -s "$BARE_CHAIN" "$TESTROOT/s141b-chain-pre554" \
-      && ARCMOCK_PASSWD_HOME="$(conf_home "$S141/s141b.conf")" egresslock verify s141b >/dev/null 2>&1; then
+      && ARCMOCK_PASSWD_HOME="$(conf_home "$S141B_CONF")" egresslock verify s141b >/dev/null 2>&1; then
     a141 pass
 else
     a141 fail "one ensure heals the pre-EGL-554 line-free chain to the expected bytes (rc=$u141_rc, diff: $(diff -u "$TESTROOT/s141b-chain-pre554" "$BARE_CHAIN" 2>&1 | head -10 | tr '\n' '|'))"
 fi
 
-# 7. EGL-554-D1/D5, EGL-585-D1: twin confs identical except for the
-#    retired line compile to byte-identical chains, and both load
-#    silently (the line is a silent no-op; doctor reports leftovers, not
-#    the loader). Mutation: keep the parser push without the derived
-#    emit -> the line-free twin loses the accept (cmp reds); emit twice
-#    -> the accept count/cmp reds; re-add the per-load warning -> the
-#    warn counts red.
-S141T="$TESTROOT/s141twin"; rm -rf "$S141T"; mkdir -p "$S141T/with" "$S141T/without"
-cat > "$S141T/with/twin.conf" <<'EOF'
-profile twin 10.199.83.0/24
-    rule gateway-only
-    gateway 10.199.83.2 3128 twin-allowlist
+# 7. EGL-554-D1/D5, EGL-585-D1: twin v1 profiles identical except for an
+#    explicit default `[gateway] read_timeout = 900` compile to
+#    byte-identical chains, and both load silently. Mutation: emit twice
+#    -> the accept count/cmp reds; re-add a per-load warning -> the warn
+#    counts red.
+S141T="$TESTROOT/s141twin"; rm -rf "$S141T"; mkdir -p "$S141T/with/profiles/twin" "$S141T/without/profiles/twin"
+cat > "$S141T/with/profiles/twin/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.83.0/24
+gateway_ip = 10.199.83.2
+gateway_port = 3128
+[gateway]
+read_timeout = 900
+[policy]
 EOF
-cat > "$S141T/without/twin.conf" <<'EOF'
-profile twin 10.199.83.0/24
-    gateway 10.199.83.2 3128 twin-allowlist
+cat > "$S141T/without/profiles/twin/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.83.0/24
+gateway_ip = 10.199.83.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S141T/with/twin-allowlist"; : > "$S141T/without/twin-allowlist"
-HT141W="$(conf_home_ro "$S141T/with/twin.conf")"
-HT141N="$(conf_home_ro "$S141T/without/twin.conf")"
+for side in with without; do
+    : > "$S141T/$side/profiles/twin/proxy.allowlist"
+    : > "$S141T/$side/profiles/twin/direct.allowlist"
+done
+HT141W="$(conf_home_ro "$S141T/with/profiles/twin/profile.conf")"
+HT141N="$(conf_home_ro "$S141T/without/profiles/twin/profile.conf")"
 # Isolated mock states: each twin runs one cold ensure, so its chain file
 # is a fresh create (a warm re-ensure rewrites the mock's chain file in
 # place). Seed the gateway-image marker so neither run builds.
@@ -11611,13 +12479,13 @@ if [[ "$w141_rc" == 0 && "$n141_rc" == 0 ]] \
    && [[ "$(grep -c 'ip daddr 10.199.83.2 tcp dport 3128 counter accept' "$S141T/chain-with")" == 1 ]]; then
     a141 pass
 else
-    a141 fail "twin confs compile byte-identically and both load silently (rc=$w141_rc/$n141_rc, cmp=$([[ -f "$S141T/chain-with" && -f "$S141T/chain-without" ]] && cmp -s "$S141T/chain-with" "$S141T/chain-without" && echo equal || echo differ), warns=$(grep -c 'retired and ignored' "$S141T/w.err")/$(grep -c 'retired and ignored' "$S141T/n.err"), hop=$(grep -c 'ip daddr 10.199.83.2 tcp dport 3128 counter accept' "$S141T/chain-with" 2>/dev/null || true), diff: $(diff -u "$S141T/chain-with" "$S141T/chain-without" 2>&1 | head -20 | tr '\n' '|'))"
+    a141 fail "twin v1 profiles compile byte-identically and both load silently (rc=$w141_rc/$n141_rc, cmp=$([[ -f "$S141T/chain-with" && -f "$S141T/chain-without" ]] && cmp -s "$S141T/chain-with" "$S141T/chain-without" && echo equal || echo differ), warns=$(grep -c 'retired and ignored' "$S141T/w.err")/$(grep -c 'retired and ignored' "$S141T/n.err"), hop=$(grep -c 'ip daddr 10.199.83.2 tcp dport 3128 counter accept' "$S141T/chain-with" 2>/dev/null || true), diff: $(diff -u "$S141T/chain-with" "$S141T/chain-without" 2>&1 | head -20 | tr '\n' '|'))"
 fi
 
 # 7b. EGL-585-D1: named `verify` is the fourth load surface. Both twins
-#     are ensured above, so both verifies are green; the retired line
-#     adds no warning bytes, and stdout/stderr is identical apart from
-#     the resolution line (the two conf paths differ).
+#     are ensured above, so both verifies are green; no warning bytes, and
+#     stdout/stderr is identical apart from the resolution line (the two
+#     conf paths differ).
 env ARCMOCK_STATE="$S141T/state-w" ARCMOCK_PASSWD_HOME="$HT141W" \
     egresslock verify twin >"$S141T/wv.out" 2>"$S141T/wv.err"; wv141_rc=$?
 env ARCMOCK_STATE="$S141T/state-n" ARCMOCK_PASSWD_HOME="$HT141N" \
@@ -11629,7 +12497,7 @@ if [[ "$wv141_rc" == 0 && "$nv141_rc" == 0 \
       && "$(grep -c '^Warning:' "$S141T/wv.err")" == 0 ]]; then
     a141 pass
 else
-    a141 fail "twin confs verify identically and silently (rc=$wv141_rc/$nv141_rc, out: $(cat "$S141T/wv.out" 2>/dev/null | tr '\n' '|')/$(cat "$S141T/nv.out" 2>/dev/null | tr '\n' '|'), err: $(cat "$S141T/wv.err" 2>/dev/null | tr '\n' '|'))"
+    a141 fail "twin v1 profiles verify identically and silently (rc=$wv141_rc/$nv141_rc, out: $(cat "$S141T/wv.out" 2>/dev/null | tr '\n' '|')/$(cat "$S141T/nv.out" 2>/dev/null | tr '\n' '|'), err: $(cat "$S141T/wv.err" 2>/dev/null | tr '\n' '|'))"
 fi
 
 section_end egl141
@@ -11643,21 +12511,28 @@ if shard_section_run egl146; then
 section_begin egl146 "EGL-146 dstdomain -n"
 a146() { assert "$@"; }
 
-S146="$TESTROOT/s146"; rm -rf "$S146"; mkdir -p "$S146"
-cat > "$S146/s146.conf" <<'EOF'
-profile s146 10.199.84.0/24
-    gateway 10.199.84.2 3128 s146-allowlist
+S146="$TESTROOT/s146"; rm -rf "$S146"; mkdir -p "$S146/profiles/s146"
+cat > "$S146/profiles/s146/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.84.0/24
+gateway_ip = 10.199.84.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'example.test\n' > "$S146/s146-allowlist"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S146/s146.conf")" egresslock ensure s146 >/dev/null 2>&1; a146_rc=$?
+printf 'example.test\n' > "$S146/profiles/s146/proxy.allowlist"
+: > "$S146/profiles/s146/direct.allowlist"
+S146_CONF="$S146/profiles/s146/profile.conf"
+S146_PROXY="$S146/profiles/s146/proxy.allowlist"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S146_CONF")" egresslock ensure s146 >/dev/null 2>&1; a146_rc=$?
 sq146="$(mock_cfg_file egresslock-gateway-s146 squid.conf)"
 # 1. No-port group carries -n (exact line).
 [[ "$a146_rc" == 0 && -n "$sq146" && -f "$sq146" ]] \
     && grep -qE '^acl allowlist dstdomain -n "/etc/squid/egresslock/allowlist\.domains\.[0-9a-f]{64}"$' "$sq146" \
     && a146 pass || a146 fail "no-port group: exact dstdomain -n line (rc=$a146_rc $(grep -m1 'acl allowlist dstdomain' "$sq146" 2>/dev/null))"
 # 2. Per-port group carries -n (exact line).
-printf 'example.test:8443\n' >> "$S146/s146-allowlist"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S146/s146.conf")" egresslock ensure s146 >/dev/null 2>&1 || a146 fail "re-ensure with per-port entry"
+printf 'example.test:8443\n' >> "$S146_PROXY"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S146_CONF")" egresslock ensure s146 >/dev/null 2>&1 || a146 fail "re-ensure with per-port entry"
 sq146="$(mock_cfg_file egresslock-gateway-s146 squid.conf)"
 [[ -n "$sq146" && -f "$sq146" ]] \
     && grep -qE '^acl allowlist_p8443 dstdomain -n "/etc/squid/egresslock/allowlist\.p8443\.[0-9a-f]{64}"$' "$sq146" \
@@ -11682,23 +12557,31 @@ if shard_section_run egl147; then
 section_begin egl147 "EGL-147 trailing-dot reject"
 a147() { assert "$@"; }
 
-S147="$TESTROOT/s147"; rm -rf "$S147"; mkdir -p "$S147"
-cat > "$S147/s147.conf" <<'EOF'
-profile s147 10.199.86.0/24
-    gateway 10.199.86.2 3128 s147-allowlist
+S147="$TESTROOT/s147"; rm -rf "$S147"; mkdir -p "$S147/profiles/s147"
+cat > "$S147/profiles/s147/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.86.0/24
+gateway_ip = 10.199.86.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'starter.example.test\n' > "$S147/s147-allowlist"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock ensure s147 >/dev/null 2>&1; a147_rc=$?
+printf 'starter.example.test\n' > "$S147/profiles/s147/proxy.allowlist"
+: > "$S147/profiles/s147/direct.allowlist"
+S147_CONF="$S147/profiles/s147/profile.conf"
+S147_PROXY="$S147/profiles/s147/proxy.allowlist"
+S147_DIRECT="$S147/profiles/s147/direct.allowlist"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock ensure s147 >/dev/null 2>&1; a147_rc=$?
 [[ "$a147_rc" == 0 ]] && a147 pass || a147 fail "s147 baseline ensure (rc=$a147_rc)"
 
 # 1. CLI rejects: bare, host:port, leading+trailing, IPv4-shaped-with-dot.
 #    rc 2, allowlist unchanged, no ensure/gateway churn, stderr names the
 #    shape (`trailing dot` + the entry).
 for bad in "example.test." "example.test.:443" ".example.test." "1.2.3.4." "1.2.3.4.:443"; do
-    before147="$(md5sum "$S147/s147-allowlist" | cut -d' ' -f1)"
+    before147="$(md5sum "$S147_PROXY" | cut -d' ' -f1)"
     : > "$STATE/opslog"
-    o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock allow s147 "$bad" 2>&1)"; r147=$?
-    after147="$(md5sum "$S147/s147-allowlist" | cut -d' ' -f1)"
+    o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock allow s147 "$bad" 2>&1)"; r147=$?
+    after147="$(md5sum "$S147_PROXY" | cut -d' ' -f1)"
     if [[ "$r147" == 2 && "$before147" == "$after147" && "$o147" == *"trailing dot"* && "$o147" == *"$bad"* && ! -s "$STATE/opslog" ]]; then
         a147 pass
     else
@@ -11708,15 +12591,15 @@ done
 
 # 2. File-path reject: a hand-edited dead line fails ensure CLOSED (and
 #    a host:port one likewise) with the same sentence.
-printf 'handedit.example.test\nexample.test.\n' > "$S147/s147-allowlist"
-o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock ensure s147 2>&1)"; r147=$?
+printf 'handedit.example.test\nexample.test.\n' > "$S147_PROXY"
+o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock ensure s147 2>&1)"; r147=$?
 if [[ "$r147" != 0 && "$o147" == *"trailing dot"* && "$o147" == *"example.test."* ]]; then
     a147 pass
 else
     a147 fail "file-path trailing-dot reject fails ensure closed (rc=$r147 out: $(printf '%s' "$o147" | tail -1))"
 fi
-printf 'handedit.example.test\nexample.test.:8443\n' > "$S147/s147-allowlist"
-o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock ensure s147 2>&1)"; r147=$?
+printf 'handedit.example.test\nexample.test.:8443\n' > "$S147_PROXY"
+o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock ensure s147 2>&1)"; r147=$?
 if [[ "$r147" != 0 && "$o147" == *"trailing dot"* ]]; then
     a147 pass
 else
@@ -11735,15 +12618,15 @@ fi
 # 4. Positive controls: bare names, leading-dot suffixes, port forms —
 #    all still accepted; a mid-name empty label is still the DNS-length
 #    reject (NOT the trailing-dot shape).
-printf 'starter.example.test\n' > "$S147/s147-allowlist"
-before147="$(md5sum "$S147/s147-allowlist" | cut -d' ' -f1)"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock allow s147 example.test >/dev/null 2>&1; r147=$?
-grep -q '^example.test$' "$S147/s147-allowlist" && [[ "$r147" == 0 ]] \
+printf 'starter.example.test\n' > "$S147_PROXY"
+before147="$(md5sum "$S147_PROXY" | cut -d' ' -f1)"
+ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock allow s147 example.test >/dev/null 2>&1; r147=$?
+grep -q '^example.test$' "$S147_PROXY" && [[ "$r147" == 0 ]] \
     && a147 pass || a147 fail "positive control: allow example.test still rc 0 (rc=$r147)"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock allow s147 .example.test >/dev/null 2>&1; r147=$?
-grep -q '^\.example\.test$' "$S147/s147-allowlist" && [[ "$r147" == 0 ]] \
+ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock allow s147 .example.test >/dev/null 2>&1; r147=$?
+grep -q '^\.example\.test$' "$S147_PROXY" && [[ "$r147" == 0 ]] \
     && a147 pass || a147 fail "positive control: allow .example.test (leading-dot suffix) still rc 0 (rc=$r147)"
-o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock allow s147 a..b 2>&1)"; r147=$?
+o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock allow s147 a..b 2>&1)"; r147=$?
 if [[ "$r147" == 2 && "$o147" == *"DNS length limits"* && "$o147" != *"trailing dot"* ]]; then
     a147 pass
 else
@@ -11757,29 +12640,39 @@ cat > "$STATE/containers-egresslock-gateway-s147.access.log" <<EOF
 $(date +%s).000    120 10.199.86.5 TCP_DENIED/403 0 CONNECT example.test.:443 - HIER_NONE/- -
 $(date +%s).000    120 10.199.86.5 TCP_DENIED/403 0 CONNECT blocked.example.test:443 - HIER_NONE/- -
 EOF
-o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock denied s147 --all 2>/dev/null)"; r147=$?
+o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock denied s147 --all 2>/dev/null)"; r147=$?
 if [[ "$r147" == 0 && "$o147" == *"blocked.example.test"* && "$o147" != *"example.test.:443"* ]]; then
     a147 pass
 else
     a147 fail "denied silently skips the trailing-dot candidate (rc=$r147 out: $o147)"
 fi
 
-# 5. allow-host / conf: the CLI and the parser name the same shape.
-o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147/s147.conf")" egresslock allow-host s147 example.test.:443 2>&1)"; r147=$?
+# 5. allow-host / direct.allowlist: the CLI and the parser name the same
+#    shape.
+o147="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S147_CONF")" egresslock allow-host s147 example.test.:443 2>&1)"; r147=$?
 if [[ "$r147" == 2 && "$o147" == *"trailing dot"* ]]; then
     a147 pass
 else
     a147 fail "allow-host trailing-dot reject (rc=$r147 out: $(printf '%s' "$o147" | tail -1))"
 fi
-grep -q 'rule allow-host' "$S147/s147.conf" \
-    && a147 fail "rejected allow-host must not have written the conf" || a147 pass
-printf 'profile s147b 10.199.87.0/24\n    rule allow-host example.test.:443\n    gateway 10.199.87.2 3128 s147b-allowlist\n' > "$S147/s147b.conf"
-: > "$S147/s147b-allowlist"
-o147="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S147/s147b.conf")" egresslock list 2>&1)"; r147=$?
-if [[ "$r147" == 2 && "$o147" == *"trailing dot"* && "$o147" == *"b.conf:"* ]]; then
+grep -q 'example.test' "$S147_DIRECT" \
+    && a147 fail "rejected allow-host must not have written direct.allowlist" || a147 pass
+mkdir -p "$S147/profiles/s147b"
+cat > "$S147/profiles/s147b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.87.0/24
+gateway_ip = 10.199.87.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$S147/profiles/s147b/proxy.allowlist"
+printf 'example.test.:443\n' > "$S147/profiles/s147b/direct.allowlist"
+o147="$(ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S147/profiles/s147b/profile.conf")" egresslock list 2>&1)"; r147=$?
+if [[ "$r147" == 2 && "$o147" == *"trailing dot"* && "$o147" == *"direct.allowlist:"* ]]; then
     a147 pass
 else
-    a147 fail "conf parser trailing-dot reject for allow-host (rc=$r147 out: $(printf '%s' "$o147" | tail -1))"
+    a147 fail "direct allowlist parser trailing-dot reject (rc=$r147 out: $(printf '%s' "$o147" | tail -1))"
 fi
 section_end egl147
 fi # EGL-451: shard gate for egl147
@@ -11795,6 +12688,21 @@ fi # EGL-451: shard gate for egl147
 if shard_section_run egl139; then
 section_begin egl139 "EGL-139 conntrack revocation flush"
 a139() { assert "$@"; }
+write_egl139_profile() { # <root> <name> <subnet> <gateway_ip>
+    local root="$1" name="$2" subnet="$3" gateway_ip="$4"
+    local dir="$root/profiles/$name"
+    mkdir -p "$dir"
+    cat > "$dir/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gateway_ip
+gateway_port = 3128
+[policy]
+EOF
+    : > "$dir/proxy.allowlist"
+    : > "$dir/direct.allowlist"
+}
 
 # EGL-362 P1: the four reset blocks below repeat a green fixture setup on
 # every leg. Freeze the fixture-ready $EH+$STATE once per block and restore
@@ -11808,45 +12716,40 @@ if ! rm -rf "$SNAP139" || ! mkdir -p "$SNAP139"; then
     a139 fail "EGL-362: cannot create the egl139 snapshot root $SNAP139"
 fi
 EH="$TESTROOT/h139140"; rm -rf "$EH"; mkdir -p "$EH"
-cat > "$EH/two.conf" <<'EOF'
-profile two 10.199.60.0/24
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:8080
-    gateway 10.199.60.2 3128 two-allowlist
+write_egl139_profile "$EH" two 10.199.60.0/24 10.199.60.2
+cat > "$EH/profiles/two/direct.allowlist" <<'EOF'
+git.example.test:2222
+cache.example.test:8080
 EOF
-: > "$EH/two-allowlist"
-cat > "$EH/plain.conf" <<'EOF'
-profile plain 10.199.61.0/24
-    gateway 10.199.61.2 3128 plain-allowlist
-EOF
-: > "$EH/plain-allowlist"
-export ARCMOCK_PASSWD_HOME="$(conf_home "$EH/two.conf")"
+write_egl139_profile "$EH" plain 10.199.61.0/24 10.199.61.2
+export ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/two/profile.conf")"
+EHST="$ARCMOCK_PASSWD_HOME/.local/state/egresslock/profiles"
 env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two >/dev/null 2>&1
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/plain.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure plain >/dev/null 2>&1
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/plain/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure plain >/dev/null 2>&1
 
-# 1. ensure writes the pin record beside the conf, conf order, from the
-#    installed chain; no staging temp left behind; .pins is never loaded
-#    as a conf (scoped list of two.conf stays one-profile-per-conf).
-[[ -f "$EH/two.pins" ]] \
+# 1. ensure writes the pin record in the profile state dir, in direct-rule
+#    order, from the installed chain; no staging temp left behind; .pins is
+#    never loaded as a profile (scoped list of profiles/two stays one row).
+[[ -f "$EHST/two/pins" ]] \
     && a139 pass || a139 fail "ensure wrote the pin record (two.pins missing)"
-r140="$(cat "$EH/two.pins")"
+r140="$(cat "$EHST/two/pins")"
 if [[ "$r140" == $'git.example.test|2222 192.0.2.10\ncache.example.test|8080 192.0.2.11' ]]; then
     a139 pass
 else
     a139 fail "pin record content (got: $(echo "$r140" | tr '\n' '|'))"
 fi
-[[ -z "$(ls "$EH"/two.pins.* 2>/dev/null)" ]] \
+[[ -z "$(ls -A "$EHST/two" 2>/dev/null | grep -E '^\.pins\.egl-tmp\.' || true)" ]] \
     && a139 pass || a139 fail "pin record write left staging temp files"
-list_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$EH/two.conf")" egresslock list 2>/dev/null)"
+list_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$EH/profiles/two/profile.conf")" egresslock list 2>/dev/null)"
 if [[ "$list_out" == *"two"* && "$list_out" != *".pins"* ]]; then
     a139 pass
 else
     a139 fail "scoped list must not treat .pins as a conf (out: $list_out)"
 fi
 # 2. zero-allow-host profile: NO record, verify silent-green.
-[[ ! -e "$EH/plain.pins" ]] \
+[[ ! -e "$EHST/plain/pins" ]] \
     && a139 pass || a139 fail "zero-allow-host profile must have no pin record"
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/plain.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify plain 2>&1)"; v_rc=$?
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/plain/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify plain 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 && "$v_out" != *"pin record"* && "$v_out" != *"drift:"* ]]; then
     a139 pass
 else
@@ -11865,7 +12768,7 @@ fi
 env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two >/dev/null 2>&1
 # 4. missing record (the 0.4.x upgrade shape) -> fail closed named
 #    re-ensure; NEVER a live-chain adoption.
-mv "$EH/two.pins" "$EH/two.pins.bak"
+mv "$EHST/two/pins" "$EH/two.pins.bak"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 && "$v_out" == *"verify: pin record missing for profile 'two' — re-run as $ENSURE_ACCT: egresslock ensure two"* \
       && "$v_out" != *"does not match the expected ruleset"* ]]; then
@@ -11873,7 +12776,7 @@ if [[ "$v_rc" == 1 && "$v_out" == *"verify: pin record missing for profile 'two'
 else
     a139 fail "missing record -> named re-ensure failure, no stacked chain line (rc=$v_rc, out: $v_out)"
 fi
-mv "$EH/two.pins.bak" "$EH/two.pins"
+mv "$EH/two.pins.bak" "$EHST/two/pins"
 # 4b. same direct-rule count, ports swapped -> named port-order row with
 #     the sibling re-run hint and no stacked generic chain line (EGL-131-D2).
 mapfile -t two_lines < "$STATE/nft/egresslock.p_two"
@@ -11902,7 +12805,7 @@ else
     a139 fail "port-order fixture: direct rules not found in the chain (2222=$two_a 8080=$two_b)"
 fi
 # 5. corrupt record line -> same fail-closed class, named.
-printf 'git.example.test|2222 not-an-ip\n' > "$EH/two.pins"
+printf 'git.example.test|2222 not-an-ip\n' > "$EHST/two/pins"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 && "$v_out" == *"pin record corrupt for profile 'two'"* ]]; then
     a139 pass
@@ -11910,7 +12813,7 @@ else
     a139 fail "corrupt record -> named fail-closed (rc=$v_rc, out: $v_out)"
 fi
 # 6. record with a STALE extra entry (not a conf pin) -> corrupt, named.
-printf 'git.example.test|2222 192.0.2.10\ncache.example.test|8080 192.0.2.11\nghost.example.test|9 192.0.2.99\n' > "$EH/two.pins"
+printf 'git.example.test|2222 192.0.2.10\ncache.example.test|8080 192.0.2.11\nghost.example.test|9 192.0.2.99\n' > "$EHST/two/pins"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 && "$v_out" == *"pin record corrupt for profile 'two'"* ]]; then
     a139 pass
@@ -11923,7 +12826,7 @@ env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two >/dev/null 2>&1
 #    channel then warns against the RECORD's pinned value (rc stays 0).
 export EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.99"
 env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two >/dev/null 2>&1
-r140="$(cat "$EH/two.pins")"
+r140="$(cat "$EHST/two/pins")"
 [[ "$r140" == $'git.example.test|2222 192.0.2.99\ncache.example.test|8080 192.0.2.11' ]] \
     && a139 pass || a139 fail "ensure rewrote the record from the fresh resolve (got: $(echo "$r140" | tr '\n' '|'))"
 unset EGRESSLOCK_MOCK_DNS
@@ -11934,7 +12837,7 @@ else
     a139 fail "record-vs-resolver movement is the warn channel, rc 0 (rc=$v_rc, out: $v_out)"
 fi
 # 8. the drift warn never mutated the policy (record untouched).
-grep -q 'git.example.test|2222 192.0.2.99' "$EH/two.pins" \
+grep -q 'git.example.test|2222 192.0.2.99' "$EHST/two/pins" \
     && a139 pass || a139 fail "drift check must not rewrite the pin record"
 env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two >/dev/null 2>&1
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
@@ -11955,7 +12858,7 @@ CTTABLE="$STATE/nft/conntrack-table"
 #    the post-assert, rc 0.
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431997 ESTABLISHED src=10.199.60.7 dst=192.0.2.11 sport=40001 dport=8080 src=192.0.2.11 dst=10.0.2.15 sport=8080 dport=40001 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
-if [[ "$d_rc" == 0 && "$d_out" == *"removed: rule allow-host git.example.test:2222"* ]]; then
+if [[ "$d_rc" == 0 && "$d_out" == *"removed: git.example.test:2222 from "*"profiles/two/direct.allowlist"* ]]; then
     a139 pass
 else
     a139 fail "disallow-host success after flush (rc=$d_rc, out: $d_out)"
@@ -11986,11 +12889,11 @@ if grep -qF 'dst=192.0.2.11 ' "$CTTABLE" && ! grep -qF 'dst=192.0.2.10 ' "$CTTAB
 else
     a139 fail "scoped delete: revoked tuple gone, sibling pin's entry untouched (table: $(tr '\n' '|' < "$CTTABLE"))"
 fi
-! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
     && a139 pass || a139 fail "conf line removed"
 # 10. the remaining record covers the surviving pin; verify green.
-[[ "$(cat "$EH/two.pins")" == 'cache.example.test|8080 192.0.2.11' ]] \
-    && a139 pass || a139 fail "record rewritten after revocation (got: $(cat "$EH/two.pins"))"
+[[ "$(cat "$EHST/two/pins")" == 'cache.example.test|8080 192.0.2.11' ]] \
+    && a139 pass || a139 fail "record rewritten after revocation (got: $(cat "$EHST/two/pins"))"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 [[ "$v_rc" == 0 ]] \
     && a139 pass || a139 fail "verify green after revocation (rc=$v_rc, out: $v_out)"
@@ -12007,7 +12910,7 @@ d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 CONNTRACK_BIN=/nonexistent/conntrack 
 tx_after="$(grep -c . "$ARCMOCK_STATE/callorder.log" 2>/dev/null || echo 0)"
 if [[ "$d_rc" == 1 && "$d_out" == *"is not executable"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && [[ "$tx_before" == "$tx_after" ]]; then
     a139 pass
 else
@@ -12021,7 +12924,7 @@ d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.exam
 rm -f "$ARCMOCK_STATE/nft/conntrack-probe-fails"
 if [[ "$d_rc" == 1 && "$d_out" == *"conntrack probe failed"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf"; then
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist"; then
     a139 pass
 else
     a139 fail "denied ctnetlink aborts at the probe (rc=$d_rc, out: $(echo "$d_out" | head -2 | tr '\n' '|'))"
@@ -12043,7 +12946,7 @@ if [[ "$d_rc" == 1 && "$d_out" == *"still has a live conntrack entry"* \
       && "$d_out" != *"retry disallow-host"* \
       && "$d_out" != *"sudo apt install conntrack"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf"; then
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist"; then
     a139 pass
 else
     a139 fail "surviving ESTABLISHED entry dies loudly (rc=$d_rc, out: $(echo "$d_out" | tail -1))"
@@ -12171,7 +13074,7 @@ if [[ "$d_rc" == 1 && "$d_out" == *"cannot read the rootless netns conntrack tab
    && ! grep -qE '^Error: cannot read the rootless netns conntrack table.*-D ' <<<"$d_out" \
    && grep -qxF "$S3_139" <<<"$d_out" \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf"; then
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist"; then
     a139 pass
 else
     a139 fail "failed -L read dies at the read with the -L hint (rc=$d_rc, out: $(echo "$d_out" | tr '\n' '|' | head -c 500))"
@@ -12261,7 +13164,7 @@ e231_list_fail_case() { # e231_list_fail_case <marker> <label>
           && "$d_out" == *"state: conf line removed, ruleset swapped, ct unproven"* \
           && "$d_out" == *"$TESTROOT/bin/conntrack -L -p tcp --dport 2222 -d 192.0.2.10"* ]] \
        && ! grep -q 'removed:' <<<"$d_out" \
-       && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf"; then
+       && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist"; then
         a139 pass
     else
         a139 fail "failed -L shape $label dies at the read, no removed: (rc=$d_rc, out: $(echo "$d_out" | tail -1))"
@@ -12368,37 +13271,33 @@ d_out="$(CONNTRACK_BIN=-x env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-
     && a139 pass || a139 fail "CONNTRACK_BIN leading-dash guard (rc=$d_rc, out: $(echo "$d_out" | head -2 | tr '\n' '|'))"
 
 # EGL-219: the set-shaped pin record / verify zip / multi-daddr flush.
-cat > "$EH/mset.conf" <<'EOF'
-profile mset 10.199.62.0/24
-    rule allow-host duo.example.test:443
-    gateway 10.199.62.2 3128 mset-allowlist
+write_egl139_profile "$EH" mset 10.199.62.0/24 10.199.62.2
+cat > "$EH/profiles/mset/direct.allowlist" <<'EOF'
+duo.example.test:443
 EOF
-: > "$EH/mset-allowlist"
-cat > "$EH/dup.conf" <<'EOF'
-profile dup 10.199.63.0/24
-    rule allow-host dup.example.test:8443
-    rule allow-host dup.example.test:8443
-    gateway 10.199.63.2 3128 dup-allowlist
+write_egl139_profile "$EH" dup 10.199.63.0/24 10.199.63.2
+cat > "$EH/profiles/dup/direct.allowlist" <<'EOF'
+dup.example.test:8443
+dup.example.test:8443
 EOF
-: > "$EH/dup-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.21+192.0.2.20,dup.example.test=192.0.2.31+192.0.2.30" \
     egresslock ensure mset >/dev/null 2>&1
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="dup.example.test=192.0.2.30+192.0.2.31" \
     egresslock ensure dup >/dev/null 2>&1
 
 # 16. multi-A record content: one line per conf entry, value = the
 #     sorted set; the chain carries one accept per member.
-[[ "$(cat "$EH/mset.pins")" == 'duo.example.test|443 192.0.2.20 192.0.2.21' ]] \
-    && a139 pass || a139 fail "multi-A record content (got: $(cat "$EH/mset.pins"))"
+[[ "$(cat "$EHST/mset/pins")" == 'duo.example.test|443 192.0.2.20 192.0.2.21' ]] \
+    && a139 pass || a139 fail "multi-A record content (got: $(cat "$EHST/mset/pins"))"
 if [[ "$(grep -c 'ip daddr 192.0.2.20 tcp dport 443' "$STATE/nft/egresslock.p_mset")" == 1 \
       && "$(grep -c 'ip daddr 192.0.2.21 tcp dport 443' "$STATE/nft/egresslock.p_mset")" == 1 ]]; then
     a139 pass
 else
     a139 fail "multi-A chain accepts missing"
 fi
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21" egresslock verify mset 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 && "$v_out" != *"drift:"* ]]; then
     a139 pass
@@ -12411,8 +13310,8 @@ fi
 #     token in the record -> verify green (drift warns on the set
 #     change, rc 0).
 sed -i '/ip daddr 192.0.2.21 tcp dport 443/d' "$STATE/nft/egresslock.p_mset"
-printf 'duo.example.test|443 192.0.2.20\n' > "$EH/mset.pins"
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+printf 'duo.example.test|443 192.0.2.20\n' > "$EHST/mset/pins"
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21" egresslock verify mset 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 && "$v_out" == *"drift: host duo.example.test resolved to 192.0.2.20,192.0.2.21 but the policy pins 192.0.2.20 — re-run ensure to update"* ]]; then
     a139 pass
@@ -12423,18 +13322,18 @@ fi
 # 18. one-member tamper -> named rc-1 mismatch; the record value in the
 #     message is the entry's whole set, the chain value the tampered
 #     member.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21" \
     egresslock ensure mset >/dev/null 2>&1
 sed -i 's/ip daddr 192.0.2.21 tcp dport 443/ip daddr 192.0.2.77 tcp dport 443/' \
     "$STATE/nft/egresslock.p_mset"
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify mset 2>&1)"; v_rc=$?
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify mset 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 && "$v_out" == *"verify: direct pin daddr mismatch for duo.example.test:443 (record: 192.0.2.20 192.0.2.21, chain: 192.0.2.77) — re-run as $ENSURE_ACCT: egresslock ensure mset"* ]]; then
     a139 pass
 else
     a139 fail "one-member tamper -> named set mismatch rc 1 (rc=$v_rc, out: $v_out)"
 fi
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21" \
     egresslock ensure mset >/dev/null 2>&1
 
@@ -12442,9 +13341,9 @@ env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PRO
 #     the ensure writes its identical record line twice; the reader
 #     collapses identicals; the count is Σ per conf entry (4 accepts,
 #     2 entries x 2 members) -> verify green, NOT a false mismatch.
-[[ "$(cat "$EH/dup.pins")" == $'dup.example.test|8443 192.0.2.30 192.0.2.31\ndup.example.test|8443 192.0.2.30 192.0.2.31' ]] \
-    && a139 pass || a139 fail "duplicate conf entry writes identical record lines (got: $(cat "$EH/dup.pins" | tr '\n' '|'))"
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+[[ "$(cat "$EHST/dup/pins")" == $'dup.example.test|8443 192.0.2.30 192.0.2.31\ndup.example.test|8443 192.0.2.30 192.0.2.31' ]] \
+    && a139 pass || a139 fail "duplicate conf entry writes identical record lines (got: $(cat "$EHST/dup/pins" | tr '\n' '|'))"
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="dup.example.test=192.0.2.30+192.0.2.31" egresslock verify dup 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 && "$v_out" != *"drift:"* ]]; then
     a139 pass
@@ -12454,8 +13353,8 @@ fi
 
 # 20. disagreeing duplicate key -> named corrupt rc 1 (strictness gain
 #     over the old silent last-wins).
-printf 'dup.example.test|8443 192.0.2.30 192.0.2.31\ndup.example.test|8443 192.0.2.30 192.0.2.99\n' > "$EH/dup.pins"
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify dup 2>&1)"; v_rc=$?
+printf 'dup.example.test|8443 192.0.2.30 192.0.2.31\ndup.example.test|8443 192.0.2.30 192.0.2.99\n' > "$EHST/dup/pins"
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify dup 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 && "$v_out" == *"disagreeing duplicate key for dup.example.test:8443) — re-run as $ENSURE_ACCT: egresslock ensure dup"* ]]; then
     a139 pass
 else
@@ -12463,24 +13362,24 @@ else
 fi
 
 # 21. repeated address within one line -> named corrupt.
-printf 'dup.example.test|8443 192.0.2.30 192.0.2.30\n' > "$EH/dup.pins"
-v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify dup 2>&1)"; v_rc=$?
+printf 'dup.example.test|8443 192.0.2.30 192.0.2.30\n' > "$EHST/dup/pins"
+v_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify dup 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 && "$v_out" == *"repeated address in line: 'dup.example.test|8443 192.0.2.30 192.0.2.30') — re-run as $ENSURE_ACCT: egresslock ensure dup"* ]]; then
     a139 pass
 else
     a139 fail "repeated token in record line -> named corrupt (rc=$v_rc, out: $v_out)"
 fi
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="dup.example.test=192.0.2.30+192.0.2.31" \
     egresslock ensure dup >/dev/null 2>&1
 
 # 22. D9: a corrupt pin record aborts disallow-host named BEFORE the
 #     conf mutation — no removed: line, conf line still present.
-printf 'duo.example.test|443 not-an-ip\n' > "$EH/mset.pins"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host mset duo.example.test:443 2>&1)"; d_rc=$?
+printf 'duo.example.test|443 not-an-ip\n' > "$EHST/mset/pins"
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host mset duo.example.test:443 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 && "$d_out" == *"disallow --direct: pin record unreadable for profile 'mset' (corrupt line: 'duo.example.test|443 not-an-ip') — re-run as $ENSURE_ACCT: egresslock ensure mset"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host duo.example.test:443' "$EH/mset.conf"; then
+   && grep -qxF 'duo.example.test:443' "$EH/profiles/mset/direct.allowlist"; then
     a139 pass
 else
     a139 fail "corrupt record aborts disallow-host named (rc=$d_rc, out: $(echo "$d_out" | head -2 | tr '\n' '|'))"
@@ -12488,12 +13387,12 @@ fi
 
 # 23. D9: a missing record file aborts disallow-host named, likewise
 #     before the mutation.
-mv "$EH/mset.pins" "$EH/mset.pins.bak"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host mset duo.example.test:443 2>&1)"; d_rc=$?
-mv "$EH/mset.pins.bak" "$EH/mset.pins"
+mv "$EHST/mset/pins" "$EH/mset.pins.bak"
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host mset duo.example.test:443 2>&1)"; d_rc=$?
+mv "$EH/mset.pins.bak" "$EHST/mset/pins"
 if [[ "$d_rc" == 1 && "$d_out" == *"disallow --direct: pin record unreadable for profile 'mset' (missing file)"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host duo.example.test:443' "$EH/mset.conf"; then
+   && grep -qxF 'duo.example.test:443' "$EH/profiles/mset/direct.allowlist"; then
     a139 pass
 else
     a139 fail "missing record aborts disallow-host named (rc=$d_rc, out: $(echo "$d_out" | head -2 | tr '\n' '|'))"
@@ -12502,12 +13401,12 @@ fi
 # 24. disallow-host flushes EVERY pinned member's conntrack tuple
 #     (-D then -L per member), `removed:` last; a single-address pin
 #     stays byte-identical (leg 9 above).
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21" \
     egresslock ensure mset >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.62.5 dst=192.0.2.20 sport=50001 dport=443 src=192.0.2.20 dst=10.0.2.15 sport=443 dport=50001 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=10.199.62.6 dst=192.0.2.21 sport=50002 dport=443 src=192.0.2.21 dst=10.0.2.15 sport=443 dport=50002 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/mset.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host mset duo.example.test:443 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/mset/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host mset duo.example.test:443 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.62.5 --sport 50001 -d 192.0.2.20 --dport 443' "$CTLOG" \
    && grep -qxF 'conntrack -L -p tcp --dport 443 -d 192.0.2.20' "$CTLOG" \
@@ -12517,10 +13416,10 @@ if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
 else
     a139 fail "multi-member flush (-D/-L per member) (rc=$d_rc, log: $(tr '\n' '|' < "$CTLOG"))"
 fi
-! grep -q 'rule allow-host duo.example.test:443' "$EH/mset.conf" \
+! grep -qxF 'duo.example.test:443' "$EH/profiles/mset/direct.allowlist" \
     && a139 pass || a139 fail "multi-member disallow removed the conf line"
 # The revoked profile now has zero allow-hosts: its record is removed.
-[[ ! -e "$EH/mset.pins" ]] \
+[[ ! -e "$EHST/mset/pins" ]] \
     && a139 pass || a139 fail "zero-allow-host record removed after revocation"
 
 # EGL-295: the post-swap port reconcile. Fixture `rot` 10.199.64.0/24 with
@@ -12528,14 +13427,12 @@ fi
 # `keep.example.test:2222`; keep stays fixed). The ct table models the
 # account netns: the OLD rot entry (192.0.2.20, in-subnet), the keep entry
 # (192.0.2.30, still accepted) and a foreign source (169.254.2.5).
-cat > "$EH/rot.conf" <<'EOF'
-profile rot 10.199.64.0/24
-    rule allow-host rot.example.test:2222
-    rule allow-host keep.example.test:2222
-    gateway 10.199.64.2 3128 rot-allowlist
+write_egl139_profile "$EH" rot 10.199.64.0/24 10.199.64.2
+cat > "$EH/profiles/rot/direct.allowlist" <<'EOF'
+rot.example.test:2222
+keep.example.test:2222
 EOF
-: > "$EH/rot-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.20,keep.example.test=192.0.2.30" \
     egresslock ensure rot >/dev/null 2>&1
 # e295-a. rotated pin: pinned flow to .20, then the EGL-219 refresh moves it
@@ -12545,10 +13442,10 @@ env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROB
 #     (EGL-313: no unconditional broad -D when the member has no row).
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.64.5 dst=192.0.2.20 sport=58666 dport=2222 src=192.0.2.20 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=10.199.64.7 dst=192.0.2.21 sport=58668 dport=2222 src=192.0.2.21 dst=10.0.2.15 sport=2222 dport=58668 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=10.199.64.6 dst=192.0.2.30 sport=40001 dport=2222 src=192.0.2.30 dst=10.0.2.15 sport=2222 dport=40001 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=169.254.2.5 dst=192.0.2.40 sport=50000 dport=2222 src=192.0.2.40 dst=10.0.2.15 sport=2222 dport=50000 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock ensure rot >/dev/null 2>&1
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
@@ -12567,13 +13464,13 @@ grep -qF 'dst=192.0.2.30 ' "$CTTABLE" && grep -qF 'dst=192.0.2.40 ' "$CTTABLE" \
 # e295-b. the reconcile's enumerate read fails -> fail closed named with
 #     the S6 line (`conntrack unproven`; `removed:` unprinted; the
 #     -d-scoped member read already succeeded first).
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock allow-host rot rot.example.test:2222 >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.64.6 dst=192.0.2.30 sport=40001 dport=2222 src=192.0.2.30 dst=10.0.2.15 sport=2222 dport=40001 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
 touch "$ARCMOCK_STATE/nft/conntrack-list-port-fails"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-list-port-fails"
@@ -12594,13 +13491,13 @@ fi
 #     token (rc 0 + `removed:` over a live reply-seen flow); now the
 #     reconcile flushes .20, the scoped -L returns the row, and the v2
 #     witness dies rc 1 naming the profile-scoped verb (EGL-327).
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock allow-host rot rot.example.test:2222 >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 117 SYN_SENT2 src=10.199.64.5 dst=192.0.2.20 sport=58666 dport=2222 src=192.0.2.20 dst=10.0.2.15 sport=2222 dport=58666 mark=0 zone=0 use=1\n' > "$CTTABLE"
 : > "$CTLOG"
 touch "$ARCMOCK_STATE/nft/conntrack-delete-fails"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-delete-fails"
@@ -12625,12 +13522,12 @@ fi
 # member; each admitted row is flushed by its exact original tuple. The
 # accepted keep member's reversed row stays (accepted-set skip) and no
 # delete names it.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock allow-host rot rot.example.test:2222 >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.20 dst=10.199.64.5 sport=2222 dport=58666 src=10.199.64.5 dst=192.0.2.20 sport=58666 dport=2222 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.30 dst=10.199.64.6 sport=2222 dport=40001 src=10.199.64.6 dst=192.0.2.30 sport=40001 dport=2222 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
@@ -12648,13 +13545,13 @@ fi
 # EGL-312 same fixture, delete-fails: the admitted reversed row's
 # exact-tuple delete fails, the peer witness still sees the row and the
 # command dies rc 1 named (S1r, the peer's direction); nothing completed.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock allow-host rot rot.example.test:2222 >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.20 dst=10.199.64.5 sport=2222 dport=58666 src=10.199.64.5 dst=192.0.2.20 sport=58666 dport=2222 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=192.0.2.30 dst=10.199.64.6 sport=2222 dport=40001 src=10.199.64.6 dst=192.0.2.30 sport=40001 dport=2222 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
 touch "$ARCMOCK_STATE/nft/conntrack-delete-fails"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-delete-fails"
@@ -12722,13 +13619,13 @@ fi
 # for the unaccepted earlier address is admitted by the reconcile (the
 # parse class admits the digit-bearing token) and flushed; with
 # conntrack-delete-fails the M1 state-free witness dies named.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock allow-host rot rot.example.test:2222 >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 117 SYN_SENT2 src=192.0.2.20 dst=10.199.64.5 sport=2222 dport=58666 src=10.199.64.5 dst=192.0.2.20 sport=58666 dport=2222 mark=0 zone=0 use=1\n' > "$CTTABLE"
 : > "$CTLOG"
 touch "$ARCMOCK_STATE/nft/conntrack-delete-fails"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-delete-fails"
@@ -12795,12 +13692,12 @@ fi
 : > "$CTTABLE"
 
 # sport-only enumerate (reconcile reversed read): earlier reads fine.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock allow-host rot rot.example.test:2222 >/dev/null 2>&1
 : > "$CTLOG"
 touch "$ARCMOCK_STATE/nft/conntrack-list-sport-fails"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host rot rot.example.test:2222 2>&1)"; d_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-list-sport-fails"
@@ -12828,25 +13725,24 @@ reset311() {
         return 0
     fi
     local setup_out="" setup_rc=0
-    cat > "$EH/rot.conf" <<'EOF'
-profile rot 10.199.64.0/24
-    rule allow-host rot.example.test:2222
-    rule allow-host keep.example.test:2222
-    gateway 10.199.64.2 3128 rot-allowlist
+    write_egl139_profile "$EH" rot 10.199.64.0/24 10.199.64.2
+    cat > "$EH/profiles/rot/direct.allowlist" <<'EOF'
+rot.example.test:2222
+keep.example.test:2222
 EOF
     rm -f "$STATE/nft/fail-list-chain-after-flush" \
           "$STATE/nft/partial-list-chain-after-flush" \
           "$STATE/nft/empty-list-chain-after-flush" \
           "$STATE/nft/header-list-chain-after-flush" \
           "$STATE/nft/garbage-list-chain-after-flush"
-    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.20,keep.example.test=192.0.2.30" \
         egresslock ensure rot 2>&1)"; setup_rc=$?
     if [[ "$setup_rc" -ne 0 ]]; then
         a139 fail "reset311 first ensure not green (rc=$setup_rc, out: $(echo "$setup_out" | tail -1))"
         return 1
     fi
-    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
         egresslock ensure rot 2>&1)"; setup_rc=$?
     if [[ "$setup_rc" -ne 0 ]]; then
@@ -12866,7 +13762,7 @@ seed311() {
 }
 run311() { # run311 [marker]
     [[ -n "${1:-}" ]] && touch "$STATE/nft/$1"
-    e311_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    e311_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.21,keep.example.test=192.0.2.30" \
         egresslock disallow-host rot rot.example.test:2222 2>&1)"; e311_rc=$?
 }
@@ -12940,22 +13836,20 @@ grep -qxF 'conntrack -D -p tcp -s 10.199.64.7 --sport 58668 -d 192.0.2.21 --dpor
 #     10.199.80.0/24: rr.example.test:2222 rotates 192.0.2.50 -> .51;
 #     sh.example.test:2222 stays .50. A .51 in-scope row keeps the member
 #     leg observable (EGL-313: exact-tuple delete; .50 gets no -D).
-cat > "$EH/rot2.conf" <<'EOF'
-profile rot2 10.199.80.0/24
-    rule allow-host rr.example.test:2222
-    rule allow-host sh.example.test:2222
-    gateway 10.199.80.2 3128 rot2-allowlist
+write_egl139_profile "$EH" rot2 10.199.80.0/24 10.199.80.2
+cat > "$EH/profiles/rot2/direct.allowlist" <<'EOF'
+rr.example.test:2222
+sh.example.test:2222
 EOF
-: > "$EH/rot2-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rr.example.test=192.0.2.50,sh.example.test=192.0.2.50" \
     egresslock ensure rot2 >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.80.5 dst=192.0.2.50 sport=58666 dport=2222 src=192.0.2.50 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=10.199.80.6 dst=192.0.2.51 sport=58667 dport=2222 src=192.0.2.51 dst=10.0.2.15 sport=2222 dport=58667 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rr.example.test=192.0.2.51,sh.example.test=192.0.2.50" \
     egresslock ensure rot2 >/dev/null 2>&1
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="rr.example.test=192.0.2.51,sh.example.test=192.0.2.50" \
     egresslock disallow-host rot2 rr.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
@@ -12970,20 +13864,18 @@ fi
 
 # EGL-313: the cross-profile delete-scope battery (R-EGL-306-3 F3).
 # Fixture `xg` 10.199.96.0/24 with one name pin (xg.example.test:2222 ->
-# 192.0.2.60) and a gateway line (gateway 10.199.96.2 3128 xg-allowlist) so
-# the gateway-source class is real. Four rows to the same 192.0.2.60:2222:
+# 192.0.2.60) in profiles/xg so the gateway-source class is real. Four
+# rows to the same 192.0.2.60:2222:
 # (1) revoked rule's own workload flow (10.199.96.5, deleted), (2) gateway
 # source (10.199.96.2, excluded in-subnet — no accepted gateway-leg side
 # effect), (3) independently authorized profile-B source (10.199.81.5), and
 # (4) foreign source (169.254.2.5) — both preserved. The old daddr+dport
 # delete removed every source for the destination.
-cat > "$EH/xg.conf" <<'EOF'
-profile xg 10.199.96.0/24
-    rule allow-host xg.example.test:2222
-    gateway 10.199.96.2 3128 xg-allowlist
+write_egl139_profile "$EH" xg 10.199.96.0/24 10.199.96.2
+cat > "$EH/profiles/xg/direct.allowlist" <<'EOF'
+xg.example.test:2222
 EOF
-: > "$EH/xg-allowlist"
-xg_ensure_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/xg.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+xg_ensure_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/xg/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="xg.example.test=192.0.2.60" \
     egresslock ensure xg 2>&1)"; xg_ensure_rc=$?
 [[ "$xg_ensure_rc" == 0 ]] \
@@ -12997,7 +13889,7 @@ XG_ROWS='ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.96.5 dst=192.0.2.60 sport=58
 #     already gone — still exactly one exact-tuple -D).
 printf "${XG_ROWS}" > "$CTTABLE"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/xg.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/xg/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="xg.example.test=192.0.2.60" \
     egresslock disallow-host xg xg.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
@@ -13022,15 +13914,15 @@ fi
 #     the mock-DNS refresh, the e295-a idiom), reseed the four rows
 #     against the EARLIER address 192.0.2.60, revoke; the reconcile's
 #     flush uses the same scope — only the workload row goes.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/xg.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/xg/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="xg.example.test=192.0.2.60" \
     egresslock allow-host xg xg.example.test:2222 >/dev/null 2>&1
 printf "${XG_ROWS}" > "$CTTABLE"
 : > "$CTLOG"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/xg.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/xg/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="xg.example.test=192.0.2.61" \
     egresslock ensure xg >/dev/null 2>&1
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/xg.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/xg/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="xg.example.test=192.0.2.61" \
     egresslock disallow-host xg xg.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
@@ -13051,7 +13943,7 @@ if grep -qF 'src=10.199.96.2 ' "$CTTABLE" && grep -qF 'src=10.199.81.5 ' "$CTTAB
 else
     a139 fail "e313-b rows: workload row deleted; gateway/profile-B/foreign preserved (table: $(tr '\n' '|' < "$CTTABLE"))"
 fi
-ARCMOCK_PASSWD_HOME="$(conf_home "$EH/xg.conf")" egresslock teardown xg >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/xg/profile.conf")" egresslock teardown xg >/dev/null 2>&1 || true
 : > "$CTTABLE"
 
 # e313-c: the flush recheck (witness) read fails -> die named AT the read,
@@ -13072,7 +13964,7 @@ if [[ "$d_rc" == 1 && "$d_out" == *"cannot read the rootless netns conntrack tab
       && "$d_out" == *"$TESTROOT/bin/conntrack -L -p tcp --dport 2222 -d 192.0.2.10"* \
       && "$d_out" != *"fresh packets now drop"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && grep -qF 'src=10.199.60.5 ' "$CTTABLE"; then
     a139 pass
 else
@@ -13081,48 +13973,44 @@ fi
 : > "$CTTABLE"
 
 # EGL-296: the live_pin_daddr full-agreement refusal gate. Fixtures
-# `gate.conf` + `gate2.conf` (G4's `never` has never.conf; default mock DNS
+# profiles/gate + profiles/gate2 (G4's profiles/never; default mock DNS
 # "git.example.test=192.0.2.10,gitXexample.test=192.0.2.12,cache.example.test=192.0.2.11";
 # chain tampering edits $STATE/nft/egresslock.p_<profile> as leg 3 does).
 # Subnets 66-68 avoid the live EGL-295 `rot` network. G8's both-drifted
-# corner uses $EH/gate8.conf (gate3, 10.199.69.0/24, three entries —
+# corner uses profiles/gate3 (10.199.69.0/24, three entries —
 # R-EGL-296-2 F2).
-cat > "$EH/gate.conf" <<'EOF'
-profile gate 10.199.66.0/24
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:8080
-    gateway 10.199.66.2 3128 gate-allowlist
+write_egl139_profile "$EH" gate 10.199.66.0/24 10.199.66.2
+cat > "$EH/profiles/gate/direct.allowlist" <<'EOF'
+git.example.test:2222
+cache.example.test:8080
 EOF
-: > "$EH/gate-allowlist"
-cat > "$EH/gate2.conf" <<'EOF'
-profile gate2 10.199.67.0/24
-    rule allow-host git.example.test:9999
-    rule allow-host cache.example.test:9999
-    gateway 10.199.67.2 3128 gate2-allowlist
+write_egl139_profile "$EH" gate2 10.199.67.0/24 10.199.67.2
+cat > "$EH/profiles/gate2/direct.allowlist" <<'EOF'
+git.example.test:9999
+cache.example.test:9999
 EOF
-: > "$EH/gate2-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate >/dev/null 2>&1
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate2 >/dev/null 2>&1
 
 # 25. G1 — b1 count mismatch (the deleted-pin-rule shape): refuse named
 #     S2 BEFORE the conf mutation; nothing changed, no flush.
 sed -i '/ip daddr 192.0.2.10 tcp dport 2222/d' "$STATE/nft/egresslock.p_gate"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate git.example.test:2222 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate git.example.test:2222 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: the installed direct rules for profile 'gate' no longer match its pin record — expected 2, found 1 (direct rule count mismatch); nothing was changed; re-run as $ENSURE_ACCT: egresslock ensure gate
 then retry as $ENSURE_ACCT: egresslock disallow gate git.example.test:2222 --direct"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/gate.conf" \
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/gate/direct.allowlist" \
    && [[ "$(grep -c conntrack "$CTLOG")" == 1 ]] && grep -qxF 'conntrack -C' "$CTLOG"; then
     a139 pass
 else
     a139 fail "G1 count-mismatch refusal, nothing changed (rc=$d_rc, out: $(echo "$d_out" | head -1), log: $(tr '\n' '|' < "$CTLOG"))"
 fi
 # 26. G2 — b2 cross-port reorder: positional zip refuses S3, no flush.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate >/dev/null 2>&1
 awk '
   /ip daddr 192.0.2.10 tcp dport 2222/ { gitline=$0; next }
@@ -13130,11 +14018,11 @@ awk '
   { print }' "$STATE/nft/egresslock.p_gate" > "$STATE/nft/egresslock.p_gate.tmp" \
     && mv "$STATE/nft/egresslock.p_gate.tmp" "$STATE/nft/egresslock.p_gate"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate git.example.test:2222 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate git.example.test:2222 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: the installed direct rules for profile 'gate' are in a different order than the config — config expects git.example.test:2222, the installed rule has port 8080 (direct rule port order mismatch)"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/gate.conf" \
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/gate/direct.allowlist" \
    && ! grep -qF 'conntrack -D' "$CTLOG" && ! grep -qF 'conntrack -L' "$CTLOG"; then
     a139 pass
 else
@@ -13147,46 +14035,44 @@ awk '
   { print }' "$STATE/nft/egresslock.p_gate2" > "$STATE/nft/egresslock.p_gate2.tmp" \
     && mv "$STATE/nft/egresslock.p_gate2.tmp" "$STATE/nft/egresslock.p_gate2"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: a pinned address for git.example.test:9999 no longer matches the installed rule in profile 'gate2' — pin record: 192.0.2.10, installed rule: 192.0.2.11 (direct pin daddr mismatch)"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:9999' "$EH/gate2.conf" \
+   && grep -qxF 'git.example.test:9999' "$EH/profiles/gate2/direct.allowlist" \
    && ! grep -qF 'conntrack -D' "$CTLOG" && ! grep -qF 'conntrack -L' "$CTLOG"; then
     a139 pass
 else
     a139 fail "G3 same-port reorder refusal, nothing changed (rc=$d_rc, out: $(echo "$d_out" | head -1), log: $(tr '\n' '|' < "$CTLOG"))"
 fi
 # 28. G4 — chain absent (never ensured): refuse S1, conf line stays.
-cat > "$EH/never.conf" <<'EOF'
-profile never 10.199.68.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.68.2 3128 never-allowlist
+write_egl139_profile "$EH" never 10.199.68.0/24 10.199.68.2
+cat > "$EH/profiles/never/direct.allowlist" <<'EOF'
+git.example.test:2222
 EOF
-: > "$EH/never-allowlist"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/never.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow never git.example.test:2222 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/never/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow never git.example.test:2222 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: profile 'never' has no installed firewall rules, or they cannot be read — nothing was changed; re-run as $ENSURE_ACCT: egresslock ensure never
 then retry as $ENSURE_ACCT: egresslock disallow never git.example.test:2222 --direct"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/never.conf" \
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/never/direct.allowlist" \
    && ! grep -qF 'conntrack -D' "$CTLOG" && ! grep -qF 'conntrack -L' "$CTLOG"; then
     a139 pass
 else
     a139 fail "G4 chain-absent refusal, nothing changed (rc=$d_rc, out: $(echo "$d_out" | head -1), log: $(tr '\n' '|' < "$CTLOG"))"
 fi
 # 29. G5 — daddr tamper: refuse S4 with the tampered member.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate2 >/dev/null 2>&1
 sed -i 's/ip daddr 192.0.2.10 tcp dport 9999/ip daddr 192.0.2.77 tcp dport 9999/' \
     "$STATE/nft/egresslock.p_gate2"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: a pinned address for git.example.test:9999 no longer matches the installed rule in profile 'gate2' — pin record: 192.0.2.10, installed rule: 192.0.2.77 (direct pin daddr mismatch)"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:9999' "$EH/gate2.conf"; then
+   && grep -qxF 'git.example.test:9999' "$EH/profiles/gate2/direct.allowlist"; then
     a139 pass
 else
     a139 fail "G5 daddr-tamper refusal, nothing changed (rc=$d_rc, out: $(echo "$d_out" | head -1))"
@@ -13195,19 +14081,19 @@ fi
 #     record identical-lines collapse, count 4 == 4 accepts, full zip
 #     passes, both members flushed (-D+-L), both conf lines gone,
 #     record file removed.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="dup.example.test=192.0.2.30+192.0.2.31" \
     egresslock ensure dup >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.63.5 dst=192.0.2.30 sport=51001 dport=8443 src=192.0.2.30 dst=10.0.2.15 sport=8443 dport=51001 [ASSURED] mark=0 zone=0 use=2\nipv4 2 tcp 6 431998 ESTABLISHED src=10.199.63.6 dst=192.0.2.31 sport=51002 dport=8443 src=192.0.2.31 dst=10.0.2.15 sport=8443 dport=51002 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/dup.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS="dup.example.test=192.0.2.30+192.0.2.31" egresslock disallow-host dup dup.example.test:8443 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/dup/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS="dup.example.test=192.0.2.30+192.0.2.31" egresslock disallow-host dup dup.example.test:8443 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.63.5 --sport 51001 -d 192.0.2.30 --dport 8443' "$CTLOG" \
    && grep -qxF 'conntrack -L -p tcp --dport 8443 -d 192.0.2.30' "$CTLOG" \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.63.6 --sport 51002 -d 192.0.2.31 --dport 8443' "$CTLOG" \
    && grep -qxF 'conntrack -L -p tcp --dport 8443 -d 192.0.2.31' "$CTLOG" \
-   && [[ "$(grep -c 'rule allow-host dup.example.test:8443' "$EH/dup.conf")" == 0 ]] \
-   && [[ ! -e "$EH/dup.pins" ]]; then
+   && [[ "$(grep -cxF 'dup.example.test:8443' "$EH/profiles/dup/direct.allowlist")" == 0 ]] \
+   && [[ ! -e "$EHST/dup/pins" ]]; then
     a139 pass
 else
     a139 fail "G6 legal duplicate stays green (rc=$d_rc, out: $(echo "$d_out" | head -1), log: $(tr '\n' '|' < "$CTLOG"))"
@@ -13215,13 +14101,13 @@ fi
 : > "$CTTABLE"
 # 31. G7 — healthy path unchanged: post-tamper heal via ensure, then the
 #     disallow flushes the target member only; `removed:` last.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.66.5 dst=192.0.2.10 sport=52001 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=52001 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate git.example.test:2222 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate git.example.test:2222 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
-   && [[ "$(tail -1 <<<"$d_out")" == "removed: rule allow-host git.example.test:2222"* ]] \
+   && [[ "$(tail -1 <<<"$d_out")" == "removed: git.example.test:2222 from "*"profiles/gate/direct.allowlist" ]] \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.66.5 --sport 52001 -d 192.0.2.10 --dport 2222' "$CTLOG" \
    && grep -qxF 'conntrack -L -p tcp --dport 2222 -d 192.0.2.10' "$CTLOG" \
    && ! grep -qF -- '-d 192.0.2.11' "$CTLOG"; then
@@ -13235,24 +14121,22 @@ fi
 #     the chain is short in step with the record — the count check
 #     passes (2==2), so only the full-agreement zip's D9 die (the
 #     "no entry for" branch inside the zip) can refuse; nothing changed.
-cat > "$EH/gate3.conf" <<'EOF'
-profile gate3 10.199.69.0/24
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:8080
-    rule allow-host gitXexample.test:3333
-    gateway 10.199.69.2 3128 gate3-allowlist
+write_egl139_profile "$EH" gate3 10.199.69.0/24 10.199.69.2
+cat > "$EH/profiles/gate3/direct.allowlist" <<'EOF'
+git.example.test:2222
+cache.example.test:8080
+gitXexample.test:3333
 EOF
-: > "$EH/gate3-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate3.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate3/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate3 >/dev/null 2>&1
 sed -i '/ip daddr 192.0.2.12 tcp dport 3333/d' "$STATE/nft/egresslock.p_gate3"
-sed -i '/^gitXexample.test|3333 /d' "$EH/gate3.pins"
+sed -i '/^gitXexample.test|3333 /d' "$EHST/gate3/pins"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate3.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host gate3 git.example.test:2222 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate3/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host gate3 git.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: pin record unreadable for profile 'gate3' (no entry for gitXexample.test:3333) — re-run as $ENSURE_ACCT: egresslock ensure gate3"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host gitXexample.test:3333' "$EH/gate3.conf" \
+   && grep -qxF 'gitXexample.test:3333' "$EH/profiles/gate3/direct.allowlist" \
    && ! grep -qF 'conntrack -D' "$CTLOG" && ! grep -qF 'conntrack -L' "$CTLOG"; then
     a139 pass
 else
@@ -13262,20 +14146,20 @@ fi
 # 33. G9 — matching-output failed read (behavior-change pin): rc 1 + S1
 #     rendered for gate2, conf/chain/record byte-identical, no flush,
 #     marker consumed. (Pre-fix: rc 0 + removed:.)
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure gate2 >/dev/null 2>&1
 cp "$STATE/nft/egresslock.p_gate2" "$STATE/g9-chain"
-cp "$EH/gate2.pins" "$STATE/g9-pins"
+cp "$EHST/gate2/pins" "$STATE/g9-pins"
 : > "$STATE/nft/fail-list-chain-output-rc1"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"Error: disallow --direct: profile 'gate2' has no installed firewall rules, or they cannot be read — nothing was changed; re-run as $ENSURE_ACCT: egresslock ensure gate2
 then retry as $ENSURE_ACCT: egresslock disallow gate2 git.example.test:9999 --direct"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:9999' "$EH/gate2.conf" \
+   && grep -qxF 'git.example.test:9999' "$EH/profiles/gate2/direct.allowlist" \
    && cmp -s "$STATE/nft/egresslock.p_gate2" "$STATE/g9-chain" \
-   && cmp -s "$EH/gate2.pins" "$STATE/g9-pins" \
+   && cmp -s "$EHST/gate2/pins" "$STATE/g9-pins" \
    && [[ "$(grep -c conntrack "$CTLOG")" == 1 ]] && grep -qxF 'conntrack -C' "$CTLOG" \
    && [[ ! -f "$STATE/nft/fail-list-chain-output-rc1" ]]; then
     a139 pass
@@ -13286,13 +14170,13 @@ fi
 #     right refusal, wrong cause).
 : > "$STATE/nft/fail-list-chain-partial-rc1"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"Error: disallow --direct: profile 'gate2' has no installed firewall rules, or they cannot be read"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:9999' "$EH/gate2.conf" \
+   && grep -qxF 'git.example.test:9999' "$EH/profiles/gate2/direct.allowlist" \
    && cmp -s "$STATE/nft/egresslock.p_gate2" "$STATE/g9-chain" \
-   && cmp -s "$EH/gate2.pins" "$STATE/g9-pins" \
+   && cmp -s "$EHST/gate2/pins" "$STATE/g9-pins" \
    && [[ "$(grep -c conntrack "$CTLOG")" == 1 ]] && grep -qxF 'conntrack -C' "$CTLOG" \
    && [[ ! -f "$STATE/nft/fail-list-chain-partial-rc1" ]]; then
     a139 pass
@@ -13303,14 +14187,14 @@ fi
 #     remove the marker in the leg so later legs' nft runs stay clean.
 : > "$STATE/netns-nft-fails"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
 rm -f "$STATE/netns-nft-fails"
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"Error: disallow --direct: profile 'gate2' has no installed firewall rules, or they cannot be read"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && grep -q 'rule allow-host git.example.test:9999' "$EH/gate2.conf" \
+   && grep -qxF 'git.example.test:9999' "$EH/profiles/gate2/direct.allowlist" \
    && cmp -s "$STATE/nft/egresslock.p_gate2" "$STATE/g9-chain" \
-   && cmp -s "$EH/gate2.pins" "$STATE/g9-pins" \
+   && cmp -s "$EHST/gate2/pins" "$STATE/g9-pins" \
    && [[ "$(grep -c conntrack "$CTLOG")" == 1 ]] && grep -qxF 'conntrack -C' "$CTLOG"; then
     a139 pass
 else
@@ -13320,12 +14204,12 @@ fi
 #     removed:, scoped -D+-L, conf line gone, record key gone.
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.67.5 dst=192.0.2.10 sport=53001 dport=9999 src=192.0.2.10 dst=10.0.2.15 sport=9999 dport=53001 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c 'removed:' <<<"$d_out")" == 1 ]] \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.67.5 --sport 53001 -d 192.0.2.10 --dport 9999' "$CTLOG" \
    && grep -qxF 'conntrack -L -p tcp --dport 9999 -d 192.0.2.10' "$CTLOG" \
-   && [[ "$(grep -c 'rule allow-host git.example.test:9999' "$EH/gate2.conf")" == 0 ]] \
-   && ! grep -q '^git.example.test|9999 ' "$EH/gate2.pins"; then
+   && [[ "$(grep -cxF 'git.example.test:9999' "$EH/profiles/gate2/direct.allowlist")" == 0 ]] \
+   && ! grep -q '^git.example.test|9999 ' "$EHST/gate2/pins"; then
     a139 pass
 else
     a139 fail "G12 healthy + NXDOMAIN target revokes (rc=$d_rc, out: $(echo "$d_out" | head -1), log: $(tr '\n' '|' < "$CTLOG"))"
@@ -13335,19 +14219,19 @@ fi
 #     the tampered chain no longer matches it, so the state is unproved:
 #     inspect, never a conf-only delete or a failing disallow); retry S2;
 #     nothing changed; exactly two probes.
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow-host gate2 git.example.test:9999 >/dev/null 2>&1
 sed -i '/ip daddr 192.0.2.10 tcp dport 9999/d' "$STATE/nft/egresslock.p_gate2"
 # Snapshots are the POST-tamper refusal-start state: the cmp below proves
 # the deadlocked window (S2 refusal + the cannot-resolve ensure + the
 # retry refusal) changed nothing beyond the deliberate drift tamper.
-cp "$EH/gate2.conf" "$STATE/g13-conf"
+cp "$EH/profiles/gate2/direct.allowlist" "$STATE/g13-conf"
 cp "$STATE/nft/egresslock.p_gate2" "$STATE/g13-chain"
-cp "$EH/gate2.pins" "$STATE/g13-pins"
+cp "$EHST/gate2/pins" "$STATE/g13-pins"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
-e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock ensure gate2 2>&1)"; e_rc=$?
-d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d2_rc=$?
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d_rc=$?
+e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock ensure gate2 2>&1)"; e_rc=$?
+d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock disallow gate2 git.example.test:9999 --direct 2>&1)"; d2_rc=$?
 if [[ "$d_rc" == 1 && "$d_out" == *"(direct rule count mismatch)"* ]] \
    && [[ "$d_out" == *"expected 2, found 1"* ]] \
    && [[ "$e_rc" == 1 && "$e_out" == *"Error: cannot resolve git.example.test"* ]] \
@@ -13357,9 +14241,9 @@ if [[ "$d_rc" == 1 && "$d_out" == *"(direct rule count mismatch)"* ]] \
    && [[ "$e_out" != *"egresslock disallow gate2 git.example.test:9999 --direct"* ]] \
    && [[ "$e_out" != *"no live flows"* && "$e_out" != *"delete the line"* ]] \
    && [[ "$d2_rc" == 1 && "$d2_out" == *"(direct rule count mismatch)"* ]] \
-   && cmp -s "$EH/gate2.conf" "$STATE/g13-conf" \
+   && cmp -s "$EH/profiles/gate2/direct.allowlist" "$STATE/g13-conf" \
    && cmp -s "$STATE/nft/egresslock.p_gate2" "$STATE/g13-chain" \
-   && cmp -s "$EH/gate2.pins" "$STATE/g13-pins" \
+   && cmp -s "$EHST/gate2/pins" "$STATE/g13-pins" \
    && [[ "$(grep -c conntrack "$CTLOG")" == 2 ]] \
    && grep -qxF 'conntrack -C' "$CTLOG" && ! grep -qF 'conntrack -D' "$CTLOG" && ! grep -qF 'conntrack -L' "$CTLOG" \
    && ! grep -q 'removed:' <<<"$d_out$d2_out"; then
@@ -13370,13 +14254,13 @@ fi
 # 38. G14 — removal heals in the mock: delete the conf line by hand,
 #     ensure under the override resolves the sibling only; verify green;
 #     record + chain lack the target.
-sed -i '/rule allow-host git.example.test:9999/d' "$EH/gate2.conf"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock ensure gate2 2>&1)"; d_rc=$?
-d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/gate2.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock verify gate2 2>&1)"; d2_rc=$?
+sed -i '/^git\.example\.test:9999$/d' "$EH/profiles/gate2/direct.allowlist"
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock ensure gate2 2>&1)"; d_rc=$?
+d2_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/gate2/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='git.example.test=' egresslock verify gate2 2>&1)"; d2_rc=$?
 if [[ "$d_rc" == 0 && "$d2_rc" == 0 ]] \
    && ! grep -q 'ip daddr 192.0.2.10 tcp dport 9999' "$STATE/nft/egresslock.p_gate2" \
-   && ! grep -q '^git.example.test|9999 ' "$EH/gate2.pins" \
-   && grep -q 'rule allow-host cache.example.test:9999' "$EH/gate2.conf"; then
+   && ! grep -q '^git.example.test|9999 ' "$EHST/gate2/pins" \
+   && grep -qxF 'cache.example.test:9999' "$EH/profiles/gate2/direct.allowlist"; then
     a139 pass
 else
     a139 fail "G14 removal heals (ensure rc=$d_rc, verify rc=$d2_rc, out: $(echo "$d_out" | head -1))"
@@ -13396,17 +14280,15 @@ reset307() {
         return 0
     fi
     local setup_out="" setup_rc=0
-    cat > "$EH/shr.conf" <<'EOF'
-profile shr 10.199.65.0/24
-    rule allow-host aa.example.test:2222
-    rule allow-host bb.example.test:2222
-    gateway 10.199.65.2 3128 shr-allowlist
+    write_egl139_profile "$EH" shr 10.199.65.0/24 10.199.65.2
+    cat > "$EH/profiles/shr/direct.allowlist" <<'EOF'
+aa.example.test:2222
+bb.example.test:2222
 EOF
-: > "$EH/shr-allowlist"
     rm -f "$STATE/nft/fail-list-chain-read-n" \
           "$STATE/nft/fail-list-chain-after-flush" \
           "$STATE/nft/f-list-reads"
-    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/shr.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/shr/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
         egresslock ensure shr 2>&1)"; setup_rc=$?
     if [[ "$setup_rc" -ne 0 ]]; then
@@ -13434,14 +14316,14 @@ EOF
 # address:port, so the member flush is skipped entirely (no -D at all)
 # and the reconcile's accepted-skip keeps the row; rc 0 + one removed:.
 reset307
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/shr.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/shr/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
     egresslock disallow-host shr aa.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c '^removed:' <<<"$d_out")" == 1 ]] \
    && ! grep -q 'conntrack -D' "$CTLOG" \
    && grep -qF 'dst=192.0.2.70 ' "$CTTABLE" \
-   && ! grep -q 'rule allow-host aa.example.test:2222' "$EH/shr.conf" \
-   && grep -q 'rule allow-host bb.example.test:2222' "$EH/shr.conf" \
+   && ! grep -qxF 'aa.example.test:2222' "$EH/profiles/shr/direct.allowlist" \
+   && grep -qxF 'bb.example.test:2222' "$EH/profiles/shr/direct.allowlist" \
    && grep -q 'ip daddr 192.0.2.70 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_shr"; then
     a139 pass
 else
@@ -13459,7 +14341,7 @@ fi
 # e307-b: severance resumes when the last grant goes — revoking the
 # sibling flushes the shared row (-D naming -d 192.0.2.70, the
 # land-order-safe match) and the row is gone; rc 0 + one removed:.
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/shr.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/shr/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
     egresslock disallow-host shr bb.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c '^removed:' <<<"$d_out")" == 1 ]] \
@@ -13483,7 +14365,7 @@ S3_307="disallow --direct: the revocation is only half done — the rule is out 
 # cleared only after the reconcile proves — EGL-354).
 reset307
 printf '2\n' > "$STATE/nft/fail-list-chain-read-n"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/shr.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/shr/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
     egresslock disallow-host shr aa.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 0 && "$(grep -c '^removed:' <<<"$d_out")" == 1 ]] \
@@ -13506,7 +14388,7 @@ reset307
 : > "$STATE/nft/fail-list-chain-after-flush"
 printf '2\n' > "$STATE/nft/fail-list-chain-read-n"
 S1_307="Error: cannot read the firewall rules for profile 'shr' after the rule was removed (rc=1): Error: mock nft: netlink read of chain 'p_shr' failed once (fail-list-chain-after-flush); state: conf line removed, ruleset swapped, conntrack unproven; next action: the rule is already out and the firewall already replaced, but any connection left on port 2222 cannot be checked against the removed rule while the rules are unreadable — inspect what is left: podman unshare --rootless-netns $TESTROOT/bin/nft list chain inet egresslock p_shr; podman unshare --rootless-netns $TESTROOT/bin/conntrack -L -p tcp --dport 2222; then delete a leftover by hand: podman unshare --rootless-netns $TESTROOT/bin/conntrack -D -p tcp --dport 2222 -d DESTINATION"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/shr.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/shr/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
     egresslock disallow-host shr aa.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 && "$(grep -qxF "$S1_307" <<<"$d_out"; echo $?)" == 0 ]] \
@@ -13535,13 +14417,12 @@ reset_rot219() {
         return 0
     fi
     local setup_out="" setup_rc=0
-    cat > "$EH/rot.conf" <<'EOF'
-profile rot 10.199.64.0/24
-    rule allow-host rot.example.test:2222
-    rule allow-host keep.example.test:2222
-    gateway 10.199.64.2 3128 rot-allowlist
+    write_egl139_profile "$EH" rot 10.199.64.0/24 10.199.64.2
+    cat > "$EH/profiles/rot/direct.allowlist" <<'EOF'
+rot.example.test:2222
+keep.example.test:2222
 EOF
-    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    setup_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.20,keep.example.test=192.0.2.30" \
         egresslock ensure rot 2>&1)"; setup_rc=$?
     if [[ "$setup_rc" -ne 0 ]]; then
@@ -13551,7 +14432,7 @@ EOF
     snap139 reset_rot219 || return 1
 }
 d9_disallow() { # d9_disallow <host:port> — fills d9_out/d9_rc
-    d9_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/rot.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    d9_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/rot/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS="rot.example.test=192.0.2.20,keep.example.test=192.0.2.30" \
         egresslock disallow-host rot "$1" 2>&1)"; d9_rc=$?
 }
@@ -13559,8 +14440,8 @@ d9_expect() { # d9_expect <desc> <cause-substr>
     if [[ "$d9_rc" == 1 && "$d9_out" == *"disallow --direct: pin record unreadable for profile 'rot'"*"$2"* ]] \
        && ! grep -q 'removed:' <<<"$d9_out" \
        && ! grep -qE 'conntrack -D ' "$CTLOG" \
-       && grep -q 'rule allow-host rot.example.test:2222' "$EH/rot.conf" \
-       && grep -q 'rule allow-host keep.example.test:2222' "$EH/rot.conf"; then
+       && grep -qxF 'rot.example.test:2222' "$EH/profiles/rot/direct.allowlist" \
+       && grep -qxF 'keep.example.test:2222' "$EH/profiles/rot/direct.allowlist"; then
         a139 pass
     else
         a139 fail "$1 (rc=$d9_rc, out: $(echo "$d9_out" | tail -1))"
@@ -13568,26 +14449,26 @@ d9_expect() { # d9_expect <desc> <cause-substr>
 }
 reset_rot219
 # a. permission-denied read: mapfile's own status is the read proof.
-chmod 000 "$EH/rot.pins"
+chmod 000 "$EHST/rot/pins"
 : > "$CTLOG"
 d9_disallow rot.example.test:2222
-chmod 644 "$EH/rot.pins"
+chmod 644 "$EHST/rot/pins"
 d9_expect "d9-read chmod-000: named cannot-read rc 1, nothing changed" "cannot read "
 reset_rot219
 # b. empty record: coverage names the missing key (not a count shape).
-: > "$EH/rot.pins"
+: > "$EHST/rot/pins"
 : > "$CTLOG"
 d9_disallow rot.example.test:2222
 d9_expect "d9-read empty record: named no-entry rc 1, nothing changed" "no entry for rot.example.test:2222"
 reset_rot219
 # c. missing TARGET line (target is the second conf entry).
-printf 'rot.example.test|2222 192.0.2.20\n' > "$EH/rot.pins"
+printf 'rot.example.test|2222 192.0.2.20\n' > "$EHST/rot/pins"
 : > "$CTLOG"
 d9_disallow keep.example.test:2222
 d9_expect "d9-read missing target line: named no-entry rc 1, nothing changed" "no entry for keep.example.test:2222"
 reset_rot219
 # d. missing PREDECESSOR line (first conf entry; target is the second).
-printf 'keep.example.test|2222 192.0.2.30\n' > "$EH/rot.pins"
+printf 'keep.example.test|2222 192.0.2.30\n' > "$EHST/rot/pins"
 : > "$CTLOG"
 d9_disallow keep.example.test:2222
 d9_expect "d9-read missing predecessor line: named no-entry rc 1, nothing changed" "no entry for rot.example.test:2222"
@@ -13598,31 +14479,29 @@ reset_rot219
 # with live `gate`; PROC-065). `duo` is a two-address name: the corrupted
 # line keeps the 2-token size so Σ-size still matches and only the
 # repeated-token check refuses.
-cat > "$EH/fail.conf" <<'EOF'
-profile fail 10.199.105.0/24
-    rule allow-host duo.example.test:443
-    rule allow-host keep.example.test:443
-    gateway 10.199.105.2 3128 fail-allowlist
+write_egl139_profile "$EH" fail 10.199.105.0/24 10.199.105.2
+cat > "$EH/profiles/fail/direct.allowlist" <<'EOF'
+duo.example.test:443
+keep.example.test:443
 EOF
-: > "$EH/fail-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/fail/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock ensure fail >/dev/null 2>&1
-printf 'duo.example.test|443 192.0.2.20 192.0.2.20\nkeep.example.test|443 192.0.2.30\n' > "$EH/fail.pins"
+printf 'duo.example.test|443 192.0.2.20 192.0.2.20\nkeep.example.test|443 192.0.2.30\n' > "$EHST/fail/pins"
 : > "$CTLOG"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/fail/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host fail duo.example.test:443 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 \
       && "$d_out" == *"disallow --direct: pin record unreadable for profile 'fail' (repeated address in line: 'duo.example.test|443 192.0.2.20 192.0.2.20') — re-run as $ENSURE_ACCT: egresslock ensure fail"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
    && ! grep -qE 'conntrack -D ' "$CTLOG" \
-   && grep -q 'rule allow-host duo.example.test:443' "$EH/fail.conf"; then
+   && grep -qxF 'duo.example.test:443' "$EH/profiles/fail/direct.allowlist"; then
     a139 pass
 else
     a139 fail "d9-read repeated-token line: named rc 1, nothing changed (rc=$d_rc, out: $(echo "$d_out" | head -1))"
 fi
-env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/fail/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock ensure fail >/dev/null 2>&1
 
@@ -13638,7 +14517,7 @@ printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.105.6 dst=192.0.2.21 sport=59
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.105.7 dst=192.0.2.30 sport=59103 dport=443 src=192.0.2.30 dst=10.0.2.15 sport=443 dport=59103 [ASSURED] mark=0 zone=0 use=2\n' >> "$CTTABLE"
 : > "$CTLOG"
 printf '192.0.2.20\n' > "$STATE/nft/conntrack-list-fail-daddr"
-d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/fail/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="duo.example.test=192.0.2.20+192.0.2.21,keep.example.test=192.0.2.30" \
     egresslock disallow-host fail duo.example.test:443 2>&1)"; d_rc=$?
 S3_139D="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized fail 443 (drops the connections on port 443 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
@@ -13655,8 +14534,8 @@ if [[ "$d_rc" == 1 \
 else
     a139 fail "fail loop: first-member die + one-line S3 rc 1 (rc=$d_rc, out: $(echo "$d_out" | tr '\n' '|' | head -c 600))"
 fi
-if ! grep -q 'rule allow-host duo.example.test:443' "$EH/fail.conf" \
-   && grep -q 'rule allow-host keep.example.test:443' "$EH/fail.conf" \
+if ! grep -qxF 'duo.example.test:443' "$EH/profiles/fail/direct.allowlist" \
+   && grep -qxF 'keep.example.test:443' "$EH/profiles/fail/direct.allowlist" \
    && ! grep -q 'ip daddr 192.0.2.20 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_fail" \
    && ! grep -q 'ip daddr 192.0.2.21 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_fail" \
    && grep -q 'ip daddr 192.0.2.30 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_fail" \
@@ -13665,7 +14544,7 @@ if ! grep -q 'rule allow-host duo.example.test:443' "$EH/fail.conf" \
    && grep -qF 'dst=192.0.2.30 ' "$CTTABLE"; then
     a139 pass
 else
-    a139 fail "fail loop: duo conf/accepts gone, keep intact, all three rows remain (conf: $(tr '\n' '|' < "$EH/fail.conf" | head -c 240); table: $(tr '\n' '|' < "$CTTABLE" | head -c 360))"
+    a139 fail "fail loop: duo direct rules/accepts gone, keep intact, all three rows remain (direct: $(tr '\n' '|' < "$EH/profiles/fail/direct.allowlist" | head -c 240); table: $(tr '\n' '|' < "$CTTABLE" | head -c 360))"
 fi
 # The S3-printed recovery command run verbatim: both duo rows go (the
 # earlier .20 member included), the keep row stays; exactly those -D
@@ -13674,7 +14553,7 @@ cmd139="${d_out##*end the leftover connections: }"; cmd139="${cmd139%% (drops*}"
 [[ "$cmd139" == "egresslock drop-unauthorized fail 443" ]] \
     && a139 pass || a139 fail "fail loop: printed command parsed verbatim ('$cmd139')"
 : > "$CTLOG"
-u139="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/fail.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd139" 2>&1)"; u139_rc=$?
+u139="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/fail/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd139" 2>&1)"; u139_rc=$?
 if [[ "$u139_rc" == 0 ]] \
    && grep -qE "^drop-unauthorized: no leftover connection on port 443 .*profile 'fail'" <<<"$u139" \
    && ! grep -qF 'dst=192.0.2.20 ' "$CTTABLE" \
@@ -13833,7 +14712,7 @@ e460_ct_line="$(grep -n '^conntrack -D ' "$STATE/execlog" | head -1 | cut -d: -f
 e460_gw_line="$(grep -n '^exec egresslock-gateway-two ' "$STATE/execlog" | head -1 | cut -d: -f1)"
 e460_last="$(printf '%s\n' "$d_out" | tail -n1)"
 if [[ "$d_rc" == 0 ]] \
-   && [[ "$e460_last" == *"removed: rule allow-host git.example.test:2222 from "*"two.conf" ]] \
+   && [[ "$e460_last" == *"removed: git.example.test:2222 from "*"profiles/two/direct.allowlist" ]] \
    && [[ -n "$e460_ct_line" && -n "$e460_gw_line" && "$e460_ct_line" -lt "$e460_gw_line" ]] \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE"; then
     a139 pass
@@ -13864,7 +14743,7 @@ printf '%s\n' \
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
 p3_last="$(printf '%s\n' "$d_out" | tail -n1)"
 if [[ "$d_rc" == 0 ]] \
-   && [[ "$p3_last" == *"removed: rule allow-host git.example.test:2222 from "*"two.conf" ]] \
+   && [[ "$p3_last" == *"removed: git.example.test:2222 from "*"profiles/two/direct.allowlist" ]] \
    && ! grep -qE 'ESTABLISHED.*(dst=192\.0\.2\.10 .*dport=2222|src=192\.0\.2\.10 .*sport=2222)' "$CTTABLE" \
    && grep -qE 'ESTABLISHED.*dst=192\.0\.2\.11 .*dport=8080' "$CTTABLE" \
    && grep -qF 'ip daddr 192.0.2.11 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_two" \
@@ -13901,7 +14780,7 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" != *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
    && [[ "$d_out" != *"next action: end the leftover connections: egresslock drop-unauthorized two 2222"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && grep -q '^conntrack -D ' "$STATE/execlog"; then
     a139 pass
@@ -13960,7 +14839,7 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" != *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
    && [[ "$d_out" != *"conntrack not proven clean"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && grep -qF 'dst=192.0.2.11 ' "$CTTABLE" \
    && grep -qF 'ip daddr 192.0.2.10 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_two" \
@@ -14011,7 +14890,7 @@ rm -f "$STATE/nft/f-done" "$STATE/nft/inject460-done" "$STATE/nft/inject460-remo
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 NFT_BIN="$E460_NFT_TRANSIENT" egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
 e460_last="$(printf '%s\n' "$d_out" | tail -n1)"
 if [[ "$d_rc" == 0 ]] \
-   && [[ "$e460_last" == *"removed: rule allow-host git.example.test:2222 from "*"two.conf" ]] \
+   && [[ "$e460_last" == *"removed: git.example.test:2222 from "*"profiles/two/direct.allowlist" ]] \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && ! grep -qF 'ip daddr 192.0.2.10 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_two" \
    && [[ -f "$STATE/nft/inject460-done" && -f "$STATE/nft/inject460-removed" ]] \
@@ -14051,7 +14930,7 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" != *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
    && [[ "$d_out" != *"conntrack not proven clean"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && [[ "$e460_l7_marker" == consumed ]] \
    && [[ "$e460_l7_reads" == "$POST_SWAP_CHAIN_READS" ]]; then
@@ -14088,7 +14967,7 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" != *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
    && [[ "$d_out" != *"conntrack not proven clean"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && [[ "$e460_l8_reads" == "$POST_SWAP_CHAIN_READS" ]] \
    && [[ -f "$STATE/nft/ct-latch460-done" ]] \
    && [[ -n "$e460_l8_an_run" && -n "$e460_l8_an_rm" ]]; then
@@ -14110,7 +14989,7 @@ E480_WITNESS_DROP="if a connection the policy no longer allows is believed to ha
 E480_S2="disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced, and the rule could not be put back — state: config line removed, ruleset not replaced (the revocation ended no connection) — next action: fix the underlying failure, then put the rule back and retry: egresslock allow two git.example.test:2222 --direct, then egresslock disallow two git.example.test:2222 --direct"
 E480_S2W="disallow --direct: warning: a pending-revocation record is in place, so a plain 'egresslock ensure two' will finish the revocation (it removes the rule from the firewall and ends the connections the policy no longer allows). To abort instead, restore the rule first (the allow command above)."
 e480_reset() { # e480_reset — green `two` fixture, no record/markers
-    rm -rf "$EH/two.revoke-pending" 2>/dev/null || true
+    rm -rf "$EHST/two/revoke-pending" 2>/dev/null || true
     rm -f "$STATE/nft/conntrack-list-fails" \
           "$STATE/nft/conntrack-delete-fails" \
           "$STATE/nft/fail-list-chain-read-n" \
@@ -14123,8 +15002,10 @@ e480_reset() { # e480_reset — green `two` fixture, no record/markers
     # L9g removes the sibling grant; restore the canonical fixture so the
     # later legs keep a remaining allow-host (the EGL-460 ordinal-7
     # shape) and the S1/S2 resolution triggers still have a second pin.
-    grep -q 'rule allow-host cache.example.test:8080' "$EH/two.conf" 2>/dev/null \
-        || sed -i '/^[[:space:]]*gateway[[:space:]]/i\    rule allow-host cache.example.test:8080' "$EH/two.conf"
+    if ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" 2>/dev/null \
+       || ! grep -qxF 'cache.example.test:8080' "$EH/profiles/two/direct.allowlist" 2>/dev/null; then
+        printf 'git.example.test:2222\ncache.example.test:8080\n' > "$EH/profiles/two/direct.allowlist"
+    fi
     env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allow-host two git.example.test:2222 >/dev/null 2>&1
 }
 
@@ -14143,20 +15024,20 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" == *"cannot read the rootless netns conntrack table"* ]] \
    && [[ "$d_out" == *"$S3_139"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]] \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && [[ "$(cat "$EHST/two/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]] \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -q 'ip daddr 192.0.2.10 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_two"; then
     a139 pass
 else
-    a139 fail "L9a abort leaves the pending record (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9a abort leaves the pending record (rc=$d_rc, record: $(cat "$EHST/two/revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
 fi
-cp "$EH/two.revoke-pending" "$STATE/a480-record" 2>/dev/null
+cp "$EHST/two/revoke-pending" "$STATE/a480-record" 2>/dev/null
 : > "$CTLOG"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 ]] \
    && grep -qxF "$E480_WITNESS" <<<"$v_out" \
    && grep -qxF "$E480_WITNESS_DROP" <<<"$v_out" \
-   && cmp -s "$EH/two.revoke-pending" "$STATE/a480-record" \
+   && cmp -s "$EHST/two/revoke-pending" "$STATE/a480-record" \
    && grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && [[ ! -s "$CTLOG" ]]; then
     a139 pass
@@ -14168,7 +15049,7 @@ ve_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify --ensured 2>&1)"; 
 if [[ "$ve_rc" == 1 ]] \
    && grep -q "verify: profile 'two' FAILED revocation verification" <<<"$ve_out" \
    && grep -q "unfinished revocation for profile 'two'" <<<"$ve_out" \
-   && cmp -s "$EH/two.revoke-pending" "$STATE/a480-record" \
+   && cmp -s "$EHST/two/revoke-pending" "$STATE/a480-record" \
    && [[ ! -s "$CTLOG" ]]; then
     a139 pass
 else
@@ -14177,72 +15058,72 @@ fi
 h_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; h_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$h_rc" == 0 && "$v_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.10 --dport 2222' "$CTLOG" \
    && ! grep -q 'removed:' <<<"$h_out"; then
     a139 pass
 else
-    a139 fail "L9a ensure heals the abort (ensure=$h_rc verify=$v_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), out: $(printf '%s\n' "$h_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9a ensure heals the abort (ensure=$h_rc verify=$v_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), out: $(printf '%s\n' "$h_out" | tail -2 | tr '\n' '|'))"
 fi
 
 # L9b — a seeded record + row heals on a plain ensure (the conf line was
 # removed by a previous committed revocation; no `disallow` runs).
 e480_reset || a139 fail "L9b setup: reset two"
-sed -i '/rule allow-host git.example.test:2222/d' "$EH/two.conf"
-printf 'git.example.test|2222 192.0.2.10\n' > "$EH/two.revoke-pending"
+sed -i '/^git\.example\.test:2222$/d' "$EH/profiles/two/direct.allowlist"
+printf 'git.example.test|2222 192.0.2.10\n' > "$EHST/two/revoke-pending"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.10 --dport 2222' "$CTLOG"; then
     a139 pass
 else
-    a139 fail "L9b seeded record heals on plain ensure (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$e_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9b seeded record heals on plain ensure (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$e_out" | tail -2 | tr '\n' '|'))"
 fi
 
 # L9c — reboot shape: conntrack is empty, so the heal clears the record
 # with no -D at all.
 e480_reset || a139 fail "L9c setup: reset two"
-sed -i '/rule allow-host git.example.test:2222/d' "$EH/two.conf"
-printf 'git.example.test|2222 192.0.2.10\n' > "$EH/two.revoke-pending"
+sed -i '/^git\.example\.test:2222$/d' "$EH/profiles/two/direct.allowlist"
+printf 'git.example.test|2222 192.0.2.10\n' > "$EHST/two/revoke-pending"
 : > "$CTTABLE"; : > "$CTLOG"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && ! grep -q 'conntrack -D' "$CTLOG"; then
     a139 pass
 else
-    a139 fail "L9c empty-conntrack reboot heal (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), ctlog: $(tr '\n' '|' < "$CTLOG"))"
+    a139 fail "L9c empty-conntrack reboot heal (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), ctlog: $(tr '\n' '|' < "$CTLOG"))"
 fi
 
 # L9d — EGL-307 shared daddr:port stays accepted through the sibling
 # grant; the heal keeps the row and still clears the record.
 reset307 || a139 fail "L9d setup: reset shr"
-printf 'aa.example.test|2222 192.0.2.70\n' > "$EH/shr.revoke-pending"
+printf 'aa.example.test|2222 192.0.2.70\n' > "$EHST/shr/revoke-pending"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.65.5 dst=192.0.2.70 sport=58666 dport=2222 src=192.0.2.70 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
-e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/shr.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+e_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$EH/profiles/shr/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
     egresslock ensure shr 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 ]] \
-   && [[ ! -e "$EH/shr.revoke-pending" ]] \
+   && [[ ! -e "$EHST/shr/revoke-pending" ]] \
    && grep -qF 'dst=192.0.2.70 ' "$CTTABLE" \
    && ! grep -q 'conntrack -D' "$CTLOG"; then
     a139 pass
 else
-    a139 fail "L9d accepted sibling grant kept, record cleared (rc=$e_rc, record: $([[ -e "$EH/shr.revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(tr '\n' '|' < "$CTLOG"))"
+    a139 fail "L9d accepted sibling grant kept, record cleared (rc=$e_rc, record: $([[ -e "$EHST/shr/revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(tr '\n' '|' < "$CTLOG"))"
 fi
 
 # L9e — a heal flush failure dies named (S1 survivor), keeps the record
 # and the row; the retry heals.
 e480_reset || a139 fail "L9e setup: reset two"
-sed -i '/rule allow-host git.example.test:2222/d' "$EH/two.conf"
-printf 'git.example.test|2222 192.0.2.10\n' > "$EH/two.revoke-pending"
+sed -i '/^git\.example\.test:2222$/d' "$EH/profiles/two/direct.allowlist"
+printf 'git.example.test|2222 192.0.2.10\n' > "$EHST/two/revoke-pending"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 : > "$CTLOG"
 touch "$ARCMOCK_STATE/nft/conntrack-delete-fails"
@@ -14250,26 +15131,26 @@ e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-delete-fails"
 if [[ "$e_rc" == 1 ]] \
    && [[ "$e_out" == *"still has a live conntrack entry"* ]] \
-   && [[ -f "$EH/two.revoke-pending" ]] \
+   && [[ -f "$EHST/two/revoke-pending" ]] \
    && grep -qF 'dst=192.0.2.10 ' "$CTTABLE"; then
     a139 pass
 else
-    a139 fail "L9e heal flush failure keeps the record (rc=$e_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$e_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9e heal flush failure keeps the record (rc=$e_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$e_out" | tail -2 | tr '\n' '|'))"
 fi
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && ! grep -qF 'dst=192.0.2.10 ' "$CTTABLE"; then
     a139 pass
 else
-    a139 fail "L9e retry heals after the flush failure (rc=$e_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone))"
+    a139 fail "L9e retry heals after the flush failure (rc=$e_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone))"
 fi
 
 # L9f — a record-write failure (a directory at the path) dies named
 # before the conf delete; the conf and chain are untouched.
 e480_reset || a139 fail "L9f setup: reset two"
-mkdir "$EH/two.revoke-pending" || a139 fail "L9f setup: directory target"
-cp "$EH/two.conf" "$STATE/f480-conf"
+mkdir "$EHST/two/revoke-pending" || a139 fail "L9f setup: directory target"
+cp "$EH/profiles/two/direct.allowlist" "$STATE/f480-conf"
 cp "$STATE/nft/egresslock.p_two" "$STATE/f480-chain"
 : > "$CTLOG"
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
@@ -14277,61 +15158,61 @@ if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" == *"cannot record the pending revocation for profile 'two'"* ]] \
    && [[ "$d_out" == *"the rule git.example.test:2222 was not removed and the firewall was not changed"* ]] \
    && ! grep -q 'removed:' <<<"$d_out" \
-   && cmp -s "$EH/two.conf" "$STATE/f480-conf" \
+   && cmp -s "$EH/profiles/two/direct.allowlist" "$STATE/f480-conf" \
    && cmp -s "$STATE/nft/egresslock.p_two" "$STATE/f480-chain" \
-   && [[ -d "$EH/two.revoke-pending" ]] \
+   && [[ -d "$EHST/two/revoke-pending" ]] \
    && ! grep -q 'conntrack -D' "$CTLOG"; then
     a139 pass
 else
     a139 fail "L9f record-write refusal before the delete (rc=$d_rc, out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
 fi
-rmdir "$EH/two.revoke-pending" 2>/dev/null || true
+rmdir "$EHST/two/revoke-pending" 2>/dev/null || true
 
 # L9g — multi-entry + union: one key carries an earlier member not in
 # the conf; a plain ensure flushes every listed member and clears both
 # entries (a union that dropped a member would leave .99 behind).
 e480_reset || a139 fail "L9g setup: reset two"
-sed -i '/rule allow-host git.example.test:2222/d; /rule allow-host cache.example.test:8080/d' "$EH/two.conf"
-printf 'git.example.test|2222 192.0.2.10 192.0.2.99\ncache.example.test|8080 192.0.2.11\n' > "$EH/two.revoke-pending"
+sed -i '/^git\.example\.test:2222$/d; /^cache\.example\.test:8080$/d' "$EH/profiles/two/direct.allowlist"
+printf 'git.example.test|2222 192.0.2.10 192.0.2.99\ncache.example.test|8080 192.0.2.11\n' > "$EHST/two/revoke-pending"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.6 dst=192.0.2.99 sport=58667 dport=2222 src=192.0.2.99 dst=10.0.2.15 sport=2222 dport=58667 [ASSURED] mark=0 zone=0 use=2\n' >> "$CTTABLE"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.7 dst=192.0.2.11 sport=58668 dport=8080 src=192.0.2.11 dst=10.0.2.15 sport=8080 dport=58668 [ASSURED] mark=0 zone=0 use=2\n' >> "$CTTABLE"
 : > "$CTLOG"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && [[ ! -s "$CTTABLE" ]] \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.10 --dport 2222' "$CTLOG" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.99 --dport 2222' "$CTLOG" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.11 --dport 8080' "$CTLOG"; then
     a139 pass
 else
-    a139 fail "L9g multi-entry/union heal (rc=$e_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
+    a139 fail "L9g multi-entry/union heal (rc=$e_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
 fi
 
 # L9h — pre-commit abort (S1 restore succeeded): the record unwinds to
-# the prior line; then with no record a manual conf edit + plain ensure
+# the prior line; then with no record a manual direct.allowlist edit + plain ensure
 # makes no conntrack call at all (the no-record byte-for-byte invariant).
 e480_reset || a139 fail "L9h setup: reset two"
-printf 'git.example.test|2222 192.0.2.50\n' > "$EH/two.revoke-pending"
+printf 'git.example.test|2222 192.0.2.50\n' > "$EHST/two/revoke-pending"
 : > "$CTLOG"
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' \
     egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
 if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" == *"disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced and the rule was put back"* ]] \
-   && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.50' ]] \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && [[ "$(cat "$EHST/two/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.50' ]] \
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -q 'removed:' <<<"$d_out"; then
     a139 pass
 else
-    a139 fail "L9h S1 unwind restores the prior line (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -1))"
+    a139 fail "L9h S1 unwind restores the prior line (rc=$d_rc, record: $(cat "$EHST/two/revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -1))"
 fi
-rm -f "$EH/two.revoke-pending"
-sed -i '/rule allow-host git.example.test:2222/d' "$EH/two.conf"
+rm -f "$EHST/two/revoke-pending"
+sed -i '/^git\.example\.test:2222$/d' "$EH/profiles/two/direct.allowlist"
 : > "$CTTABLE"; : > "$CTLOG"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && [[ ! -s "$CTLOG" ]] \
    && ! grep -q 'unfinished revocation' <<<"$e_out"; then
     a139 pass
@@ -14344,7 +15225,7 @@ fi
 # its row is deleted, `removed:` prints, the record is gone, and the
 # post-swap chain-read ordinal stays 7 (EGL-460 L1-L8).
 e480_reset || a139 fail "L9j setup: reset two"
-printf 'git.example.test|2222 192.0.2.10 192.0.2.99\n' > "$EH/two.revoke-pending"
+printf 'git.example.test|2222 192.0.2.10 192.0.2.99\n' > "$EHST/two/revoke-pending"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.6 dst=192.0.2.99 sport=58667 dport=2222 src=192.0.2.99 dst=10.0.2.15 sport=2222 dport=58667 [ASSURED] mark=0 zone=0 use=2\n' >> "$CTTABLE"
 : > "$CTLOG"
@@ -14361,8 +15242,8 @@ e480_reads="$(cat "$STATE/nft/f-list-reads" 2>/dev/null)"
 e480_d99="$(grep -nE 'conntrack -D .*-d 192\.0\.2\.99 --dport 2222' "$CTLOG" | head -1 | cut -d: -f1)"
 e480_broad="$(grep -nE '^conntrack -L -p tcp --dport 2222$' "$CTLOG" | head -1 | cut -d: -f1)"
 if [[ "$d_rc" == 0 ]] \
-   && [[ "$e480_last" == *"removed: rule allow-host git.example.test:2222 from "*"two.conf" ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ "$e480_last" == *"removed: git.example.test:2222 from "*"profiles/two/direct.allowlist" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && [[ ! -s "$CTTABLE" ]] \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.10 --dport 2222' "$CTLOG" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.99 --dport 2222' "$CTLOG" \
@@ -14370,41 +15251,41 @@ if [[ "$d_rc" == 0 ]] \
    && [[ "$e480_reads" == "$POST_SWAP_CHAIN_READS" ]]; then
     a139 pass
 else
-    a139 fail "L9j armed success after union (rc=$d_rc reads=$e480_reads d99=$e480_d99 broad=$e480_broad last=$e480_last, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
+    a139 fail "L9j armed success after union (rc=$d_rc reads=$e480_reads d99=$e480_d99 broad=$e480_broad last=$e480_last, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
 fi
 
 # L9k — S2w rewrite: the S2 state line stays byte-identical and the
 # warning now says the pending record makes a plain ensure finish the
 # revocation. The record is left; that ensure then heals it.
 e480_reset || a139 fail "L9k setup: reset two"
-printf '%s\n' "$EH" > "$STATE/nft/confdir-unwritable"
+printf '%s\n' "$EH/profiles/two" > "$STATE/nft/confdir-unwritable"
 : > "$CTLOG"
 d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' \
     egresslock disallow-host two git.example.test:2222 2>&1)"; d_rc=$?
-chmod 0755 "$EH"
-rm -f "$EH"/two.conf.* 2>/dev/null || true
+chmod 0755 "$EH/profiles/two"
+rm -f "$EH/profiles/two"/.direct.allowlist.egl-tmp.* "$EH/profiles/two"/direct.allowlist.egl-tmp.* 2>/dev/null || true
 if [[ "$d_rc" == 1 ]] \
    && grep -qxF "$E480_S2" <<<"$d_out" \
    && grep -qxF "$E480_S2W" <<<"$d_out" \
-   && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]] \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && [[ "$(cat "$EHST/two/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]] \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -q 'removed:' <<<"$d_out"; then
     a139 pass
 else
-    a139 fail "L9k S2 state unchanged + new S2w + record left (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9k S2 state unchanged + new S2w + record left (rc=$d_rc, record: $(cat "$EHST/two/revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
 fi
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
-if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] && [[ ! -e "$EH/two.revoke-pending" ]]; then
+if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] && [[ ! -e "$EHST/two/revoke-pending" ]]; then
     a139 pass
 else
-    a139 fail "L9k S2's documented ensure heals (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone))"
+    a139 fail "L9k S2's documented ensure heals (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone))"
 fi
 
 # L9l — empty file = absent (a crashed clear): verify green, ensure
 # proceeds. A corrupt record is a named fail-closed refusal in both.
 e480_reset || a139 fail "L9l setup: reset two"
-: > "$EH/two.revoke-pending"
+: > "$EHST/two/revoke-pending"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 if [[ "$v_rc" == 0 && "$e_rc" == 0 ]] && ! grep -q 'unfinished revocation' <<<"$v_out$e_out"; then
@@ -14412,20 +15293,20 @@ if [[ "$v_rc" == 0 && "$e_rc" == 0 ]] && ! grep -q 'unfinished revocation' <<<"$
 else
     a139 fail "L9l empty record is absent (verify=$v_rc ensure=$e_rc, out: $(printf '%s\n' "$v_out$e_out" | tail -2 | tr '\n' '|'))"
 fi
-rm -f "$EH/two.revoke-pending"
-printf 'not a record\n' > "$EH/two.revoke-pending"
-cp "$EH/two.conf" "$STATE/l480-conf"
+rm -f "$EHST/two/revoke-pending"
+printf 'not a record\n' > "$EHST/two/revoke-pending"
+cp "$EH/profiles/two/direct.allowlist" "$STATE/l480-conf"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$e_rc" == 1 && "$v_rc" == 1 ]] \
    && [[ "$e_out" == *"pending-revocation record"*"is unreadable or corrupt"* ]] \
    && [[ "$v_out" == *"pending-revocation record"*"is unreadable or corrupt"* ]] \
-   && cmp -s "$EH/two.conf" "$STATE/l480-conf"; then
+   && cmp -s "$EH/profiles/two/direct.allowlist" "$STATE/l480-conf"; then
     a139 pass
 else
     a139 fail "L9l corrupt record fail-closed in ensure+verify (ensure=$e_rc verify=$v_rc, out: $(printf '%s\n' "$e_out$v_out" | tail -2 | tr '\n' '|'))"
 fi
-rm -f "$EH/two.revoke-pending"
+rm -f "$EHST/two/revoke-pending"
 : > "$CTTABLE"; : > "$CTLOG"
 
 # L9m — the record write unions a prior same-key member: an abort after
@@ -14434,7 +15315,7 @@ rm -f "$EH/two.revoke-pending"
 # address too. Mutation (f): drop the file-level union -> the record
 # keeps only this capture (.10), and the .99 row survives the heal.
 e480_reset || a139 fail "L9m setup: reset two"
-printf 'git.example.test|2222 192.0.2.10 192.0.2.99\n' > "$EH/two.revoke-pending"
+printf 'git.example.test|2222 192.0.2.10 192.0.2.99\n' > "$EHST/two/revoke-pending"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$CTTABLE"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.60.6 dst=192.0.2.99 sport=58667 dport=2222 src=192.0.2.99 dst=10.0.2.15 sport=2222 dport=58667 [ASSURED] mark=0 zone=0 use=2\n' >> "$CTTABLE"
 : > "$CTLOG"
@@ -14443,23 +15324,23 @@ d_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow-host two git.exam
 rm -f "$ARCMOCK_STATE/nft/conntrack-list-fails"
 if [[ "$d_rc" == 1 ]] \
    && [[ "$d_out" == *"cannot read the rootless netns conntrack table"* ]] \
-   && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10 192.0.2.99' ]] \
-   && ! grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && [[ "$(cat "$EHST/two/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10 192.0.2.99' ]] \
+   && ! grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -q 'removed:' <<<"$d_out"; then
     a139 pass
 else
-    a139 fail "L9m abort leaves the unioned record (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9m abort leaves the unioned record (rc=$d_rc, record: $(cat "$EHST/two/revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -2 | tr '\n' '|'))"
 fi
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
    && [[ ! -s "$CTTABLE" ]] \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.10 --dport 2222' "$CTLOG" \
    && grep -qE 'conntrack -D .*-d 192\.0\.2\.99 --dport 2222' "$CTLOG"; then
     a139 pass
 else
-    a139 fail "L9m ensure heals both unioned members (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
+    a139 fail "L9m ensure heals both unioned members (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), table: $(tr '\n' '|' < "$CTTABLE"), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'))"
 fi
 
 # L9n — a clear failure after the proof: the record delete fails in the
@@ -14470,7 +15351,7 @@ fi
 e480_reset || a139 fail "L9n setup: reset two"
 # The engine's confdir is the account-home path (a symlink to $EH), so
 # the record path it names is the confhome spelling, not "$EH/...".
-E480_RECPATH="$ARCMOCK_PASSWD_HOME/.config/egresslock/two.revoke-pending"
+E480_RECPATH="$ARCMOCK_PASSWD_HOME/.local/state/egresslock/profiles/two/revoke-pending"
 E480_CLEAR_FAIL="Error: cannot clear the finished revocation from the pending-revocation record ($E480_RECPATH) for profile 'two': the connections were proven ended, but the record could not be updated — retry later as $ENSURE_ACCT: egresslock ensure two"
 mkdir -p "$TESTROOT/bin-rm480"
 cat > "$TESTROOT/bin-rm480/rm" <<'EOF'
@@ -14490,10 +15371,10 @@ if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
        && [[ "$d_out" == *"disallow --direct: the rule is out of the firewall and this run ended"* ]] \
        && [[ "$d_out" == *"conntrack check clean"* ]] \
        && ! grep -q 'removed:' <<<"$d_out" \
-       && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
+       && [[ "$(cat "$EHST/two/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
         a139 pass
     else
-        a139 fail "L9n clear failure keeps the record and the confirmed disclosure (rc=$d_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
+        a139 fail "L9n clear failure keeps the record and the confirmed disclosure (rc=$d_rc, record: $(cat "$EHST/two/revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
     fi
 else
     # The static engine clears the record with unlink(2), so the PATH
@@ -14502,19 +15383,19 @@ else
     # egl-runtime `conntrack::tests::failed_clear_keeps_the_record_and_names_the_cause`.
     if [[ "$d_rc" == 0 ]] \
        && [[ "$(grep -c '^removed:' <<<"$d_out")" == 1 ]] \
-       && [[ ! -e "$EH/two.revoke-pending" ]]; then
+       && [[ ! -e "$EHST/two/revoke-pending" ]]; then
         a139 pass
     else
-        a139 fail "L9n rm-shim inert: in-process clear succeeds (rc=$d_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
+        a139 fail "L9n rm-shim inert: in-process clear succeeds (rc=$d_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$d_out" | tail -3 | tr '\n' '|'))"
     fi
 fi
 rm -rf "$TESTROOT/bin-rm480"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
-if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] && [[ ! -e "$EH/two.revoke-pending" ]]; then
+if [[ "$e_rc" == 0 && "$v_rc" == 0 ]] && [[ ! -e "$EHST/two/revoke-pending" ]]; then
     a139 pass
 else
-    a139 fail "L9n ensure after the clear failure heals (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$e_out$v_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9n ensure after the clear failure heals (ensure=$e_rc verify=$v_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), out: $(printf '%s\n' "$e_out$v_out" | tail -2 | tr '\n' '|'))"
 fi
 
 # L9o — the failed-unwind shape: a record entry whose conf line is still
@@ -14523,24 +15404,24 @@ fi
 # still accepted). Mutation: drop the conf_has_allow_host skip in
 # verify_revoke_pending -> verify prints the witness at rc 1 and reds.
 e480_reset || a139 fail "L9o setup: reset two"
-printf '%s\n' 'git.example.test|2222 192.0.2.10' > "$EH/two.revoke-pending"
+printf '%s\n' 'git.example.test|2222 192.0.2.10' > "$EHST/two/revoke-pending"
 v_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock verify two 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 ]] \
    && [[ "$v_out" != *"unfinished revocation"* ]] \
-   && [[ "$(cat "$EH/two.revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
+   && [[ "$(cat "$EHST/two/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
     a139 pass
 else
-    a139 fail "L9o still-present conf line is not unfinished (rc=$v_rc, record: $(cat "$EH/two.revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$v_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9o still-present conf line is not unfinished (rc=$v_rc, record: $(cat "$EHST/two/revoke-pending" 2>/dev/null || echo missing), out: $(printf '%s\n' "$v_out" | tail -2 | tr '\n' '|'))"
 fi
 : > "$CTLOG"
 e_out="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure two 2>&1)"; e_rc=$?
 if [[ "$e_rc" == 0 ]] \
-   && [[ ! -e "$EH/two.revoke-pending" ]] \
-   && grep -q 'rule allow-host git.example.test:2222' "$EH/two.conf" \
+   && [[ ! -e "$EHST/two/revoke-pending" ]] \
+   && grep -qxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" \
    && ! grep -q 'conntrack -D' "$CTLOG"; then
     a139 pass
 else
-    a139 fail "L9o ensure clears the failed-unwind record without a flush (rc=$e_rc, record: $([[ -e "$EH/two.revoke-pending" ]] && echo present || echo gone), conf: $(grep -c 'rule allow-host git.example.test:2222' "$EH/two.conf" 2>/dev/null), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'), out: $(printf '%s\n' "$e_out" | tail -2 | tr '\n' '|'))"
+    a139 fail "L9o ensure clears the failed-unwind record without a flush (rc=$e_rc, record: $([[ -e "$EHST/two/revoke-pending" ]] && echo present || echo gone), conf: $(grep -cxF 'git.example.test:2222' "$EH/profiles/two/direct.allowlist" 2>/dev/null), ctlog: $(grep 'conntrack -D' "$CTLOG" | tr '\n' '|'), out: $(printf '%s\n' "$e_out" | tail -2 | tr '\n' '|'))"
 fi
 
 egl139_pass=$pass; egl139_fail=$fail
@@ -14561,6 +15442,21 @@ fi # EGL-451: egl140 alias rides egl139's window
 if shard_section_run egl362; then
 section_begin egl362 "EGL-362 mock fidelity regressions"
 a362() { assert "$@"; }
+write_egl362_profile() { # <root> <name> <subnet> <gateway_ip>
+    local root="$1" name="$2" subnet="$3" gateway_ip="$4"
+    local dir="$root/profiles/$name"
+    mkdir -p "$dir"
+    cat > "$dir/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gateway_ip
+gateway_port = 3128
+[policy]
+EOF
+    : > "$dir/proxy.allowlist"
+    : > "$dir/direct.allowlist"
+}
 
 ROW362='ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.113.5 dst=192.0.2.10 sport=58666 dport=443 src=192.0.2.10 dst=10.0.2.15 sport=443 dport=58666 [ASSURED] mark=0 zone=0 use=2'
 CT362="$STATE/nft/conntrack-table"
@@ -14713,23 +15609,21 @@ fi
 # compare mock hid: a leading-zero row field is still the same flow, so
 # the engine must fail closed (no `removed:`) instead of claiming success.
 H362E="$TESTROOT/h362e"; rm -rf "$H362E"; mkdir -p "$H362E"
-cat > "$H362E/ct.conf" <<'EOF'
-profile ct 10.199.113.0/24
-    rule allow-host zero.example.test:443
-    gateway 10.199.113.2 3128 ct-allowlist
+write_egl362_profile "$H362E" ct 10.199.113.0/24 10.199.113.2
+cat > "$H362E/profiles/ct/direct.allowlist" <<'EOF'
+zero.example.test:443
 EOF
-: > "$H362E/ct-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/ct.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/profiles/ct/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="zero.example.test=192.0.2.90" \
     egresslock ensure ct >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.113.5 dst=192.0.2.90 sport=40000 dport=443 src=192.0.2.90 dst=10.0.2.15 sport=443 dport=40000 [ASSURED] mark=0 zone=0 use=2\n' > "$CT362"
 : > "$STATE/conntrack.log"
-f1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/ct.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+f1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/profiles/ct/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="zero.example.test=192.0.2.90" \
     egresslock disallow-host ct zero.example.test:0443 2>&1)"; f1_rc=$?
 if [[ "$f1_rc" == 0 && "$(grep -c 'removed:' <<<"$f1_out")" == 1 \
       && ! -s "$CT362" ]] \
-   && ! grep -q 'rule allow-host zero.example.test:443' "$H362E/ct.conf"; then
+   && ! grep -qxF 'zero.example.test:443' "$H362E/profiles/ct/direct.allowlist"; then
     a362 pass
 else
     a362 fail "end-to-end :0443 revokes the canonical dport=443 flow (rc=$f1_rc, out: $(echo "$f1_out" | tail -1), table: $(tr '\n' '|' < "$CT362"))"
@@ -14738,18 +15632,16 @@ fi
 # base awk compared it numerically), so a string-compare mock reports the
 # delete as a no-op yet the engine still prints `removed:` — the false
 # success this regression must catch.
-cat > "$H362E/ct.conf" <<'EOF'
-profile ct 10.199.113.0/24
-    rule allow-host zero.example.test:443
-    gateway 10.199.113.2 3128 ct-allowlist
+write_egl362_profile "$H362E" ct 10.199.113.0/24 10.199.113.2
+cat > "$H362E/profiles/ct/direct.allowlist" <<'EOF'
+zero.example.test:443
 EOF
-: > "$H362E/ct-allowlist"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/ct.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/profiles/ct/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="zero.example.test=192.0.2.90" \
     egresslock ensure ct >/dev/null 2>&1
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.113.5 dst=192.0.2.90 sport=40000 dport=0443 src=192.0.2.90 dst=10.0.2.15 sport=443 dport=40000 [ASSURED] mark=0 zone=0 use=2\n' > "$CT362"
 : > "$STATE/conntrack.log"
-f1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/ct.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+f1_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H362E/profiles/ct/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="zero.example.test=192.0.2.90" \
     egresslock disallow-host ct zero.example.test:0443 2>&1)"; f1_rc=$?
 # The invariant is state-vs-claim, not one fixed exit: the mock matches
@@ -14785,28 +15677,43 @@ if shard_section_run egl305; then
 section_begin egl305 "EGL-305 disallow-host partial-failure recovery (state i restore/disclose + state ii disclose)"
 a305() { assert "$@"; }
 
-H305="$TESTROOT/h305"; rm -rf "$H305"; mkdir -p "$H305"
-cat > "$H305/pristine.conf" <<'EOF'
-profile t305 10.199.170.0/24
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:8080
-    gateway 10.199.170.2 3128 t305-allowlist
+H305="$TESTROOT/h305"; rm -rf "$H305"
+H305_T="$H305/profiles/t305"; H305_P="$H305/profiles/p305"
+mkdir -p "$H305_T" "$H305_P"
+cat > "$H305_T/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.170.0/24
+gateway_ip = 10.199.170.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H305/t305-allowlist"
-cat > "$H305/p305.conf" <<'EOF'
-profile p305 10.199.171.0/24
-    gateway 10.199.171.2 3128 p305-allowlist
+: > "$H305_T/proxy.allowlist"
+cat > "$H305/pristine.direct" <<'EOF'
+git.example.test:2222
+cache.example.test:8080
 EOF
-: > "$H305/p305-allowlist"
-export ARCMOCK_PASSWD_HOME="$(conf_home "$H305/t305.conf")"
+cp "$H305/pristine.direct" "$H305_T/direct.allowlist"
+cat > "$H305_P/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.171.0/24
+gateway_ip = 10.199.171.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H305_P/proxy.allowlist"
+: > "$H305_P/direct.allowlist"
+export ARCMOCK_PASSWD_HOME="$(conf_home "$H305_T/profile.conf")"
+H305STATE="$ARCMOCK_PASSWD_HOME/.local/state/egresslock/profiles/t305"
 C305LOG="$ARCMOCK_STATE/conntrack.log"
 A305CT="$STATE/nft/conntrack-table"
 CHAIN305="$STATE/nft/egresslock.p_t305"
 reset305() {
-    cp "$H305/pristine.conf" "$H305/t305.conf"
+    cp "$H305/pristine.direct" "$H305_T/direct.allowlist"
     rm -f "$STATE/nft/fail-list-chain-after-f" "$STATE/nft/confdir-unwritable" "$STATE/nft/confdir-unwritable-seen" "$STATE/nft/f-done"
     env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure t305 >/dev/null 2>&1
-    env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305/p305.conf")" egresslock ensure p305 >/dev/null 2>&1
+    env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305_P/profile.conf")" egresslock ensure p305 >/dev/null 2>&1
     : > "$C305LOG"; : > "$A305CT"
 }
 S1_305='disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced and the rule was put back — state: rule restored, ruleset not replaced (the rule is back in the config; the revocation ended no connection) — next action: fix the underlying failure, then retry: egresslock disallow t305 git.example.test:2222 --direct'
@@ -14822,7 +15729,7 @@ S4_305="Error: cannot record the installed pins for profile 't305' (the just-ins
 # probe ran, no `removed:`. Then the S1-documented retry works
 # end-to-end (rc 0, removed:, the member -D/-L pair).
 reset305
-cp "$H305/t305.conf" "$H305/pre.conf"
+cp "$H305_T/direct.allowlist" "$H305/pre.direct"
 cp "$CHAIN305" "$H305/chain.pre"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.170.5 dst=192.0.2.10 sport=58666 dport=2222 src=192.0.2.10 dst=10.0.2.15 sport=2222 dport=58666 [ASSURED] mark=0 zone=0 use=2\n' > "$A305CT"
 d305="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
@@ -14831,8 +15738,8 @@ if [[ "$d305_rc" == 1 ]] && grep -qxF "$S1_305" <<<"$d305"; then
 else
     a305 fail "L1 rc 1 + S1 exact (rc=$d305_rc, out: $d305)"
 fi
-cmp -s "$H305/pre.conf" "$H305/t305.conf" \
-    && a305 pass || a305 fail "L1 conf restored byte-identical (diff: $(diff "$H305/pre.conf" "$H305/t305.conf" | tr '\n' '|'))"
+cmp -s "$H305/pre.direct" "$H305_T/direct.allowlist" \
+    && a305 pass || a305 fail "L1 direct.allowlist restored byte-identical (diff: $(diff "$H305/pre.direct" "$H305_T/direct.allowlist" | tr '\n' '|'))"
 cmp -s "$H305/chain.pre" "$CHAIN305" \
     && a305 pass || a305 fail "L1 chain file unchanged"
 [[ "$(cat "$A305CT")" == *'dst=192.0.2.10 sport=58666 dport=2222'* ]] \
@@ -14845,7 +15752,7 @@ cmp -s "$H305/chain.pre" "$CHAIN305" \
     && a305 pass || a305 fail "L1 must not print S2/S3 (out: $d305)"
 : > "$C305LOG"
 d305="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
-if [[ "$d305_rc" == 0 && "$d305" == *'removed: rule allow-host git.example.test:2222'* && "$d305" != *'disallow --direct:'* ]]; then
+if [[ "$d305_rc" == 0 && "$d305" == *"removed: git.example.test:2222 from $ARCMOCK_PASSWD_HOME/.config/egresslock/profiles/t305/direct.allowlist"* && "$d305" != *'disallow --direct:'* ]]; then
     a305 pass
 else
     a305 fail "L1 retry (S1's documented next step) rc 0 + removed:, no disclosure (rc=$d305_rc, out: $d305)"
@@ -14867,20 +15774,19 @@ expected_log305=$'conntrack -C\nconntrack -L -p tcp --dport 2222 -d 192.0.2.10\n
 # fails -> S2 + S2w, conf line gone, no `removed:`. The test restores the
 # mode.
 reset305
-printf '%s\n' "$H305" > "$STATE/nft/confdir-unwritable"
+printf '%s\n' "$H305_T" > "$STATE/nft/confdir-unwritable"
 d305="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
-chmod 0755 "$H305"
-# The unwritable-dir injection above made the conf dir 0555, so the
-# die-free EXIT-trap cleanup could not unlink the private pre-delete
-# copy; remove it here so later legs' leftover checks don't see it.
-rm -f "$H305"/t305.conf.* 2>/dev/null || true
+chmod 0700 "$H305_T"
+# The unwritable-dir injection above made the profile dir 0555; clear any
+# temp left by the failed restore so later legs' leftover checks don't see it.
+rm -f "$H305_T"/.direct.allowlist.egl-tmp.* 2>/dev/null || true
 if [[ "$d305_rc" == 1 ]] && grep -qxF "$S2_305" <<<"$d305" && grep -qxF "$S2W_305" <<<"$d305"; then
     a305 pass
 else
     a305 fail "L2 rc 1 + S2 exact + S2w warning (rc=$d305_rc, out: $d305)"
 fi
-grep -qF 'rule allow-host git.example.test:2222' "$H305/t305.conf" \
-    && a305 fail "L2 restore failed -> the conf line stays gone" \
+grep -qF 'git.example.test:2222' "$H305_T/direct.allowlist" \
+    && a305 fail "L2 restore failed -> the direct.allowlist line stays gone" \
     || a305 pass
 [[ "$(cat "$C305LOG")" == 'conntrack -C' && "$d305" != *'removed:'* && "$d305" != *"the revocation is only half done"* ]] \
     && a305 pass || a305 fail "L2 pre-swap shape intact (log: $(tr '\n' '|' < "$C305LOG"), out: $d305)"
@@ -14906,8 +15812,8 @@ if [[ "$d305_rc" == 1 ]] && grep -qxF "$S4_305" <<<"$d305" && grep -qxF "$S3_305
 else
     a305 fail "L3 rc 1 + S4 cause + S3 line (rc=$d305_rc, out: $d305)"
 fi
-grep -qF 'rule allow-host git.example.test:2222' "$H305/t305.conf" \
-    && a305 fail "L3 conf line removed by the delete" \
+grep -qF 'git.example.test:2222' "$H305_T/direct.allowlist" \
+    && a305 fail "L3 direct.allowlist line removed by the delete" \
     || a305 pass
 grep -qF '192.0.2.10' "$CHAIN305" \
     && a305 fail "L3 the swapped chain no longer accepts the target" \
@@ -14959,15 +15865,15 @@ fi
 # the delete and restore actually ran instead of trusting the final
 # state alone.
 reset305
-sed -i 's|^\([[:space:]]*rule allow-host git\.example\.test:2222\)$|\1 # ssh|' "$H305/t305.conf"
-if ! grep -qxF '    rule allow-host git.example.test:2222 # ssh' "$H305/t305.conf"; then
+sed -i 's|^\(git\.example\.test:2222\)$|\1 # ssh|' "$H305_T/direct.allowlist"
+if ! grep -qxF 'git.example.test:2222 # ssh' "$H305_T/direct.allowlist"; then
     a305 fail "L5b EGL-397 comment edit did not land (refusing to re-test the literal path)"
 else
-    printf '# metadata\0tail' >> "$H305/t305.conf"
-    cp "$H305/t305.conf" "$H305/pre.l5b"
-    sed -e '\|^    rule allow-host git\.example\.test:2222 # ssh$|d' \
+    printf '# metadata\0tail' >> "$H305_T/direct.allowlist"
+    cp "$H305_T/direct.allowlist" "$H305/pre.l5b"
+    sed -e '\|^git\.example\.test:2222 # ssh$|d' \
         "$H305/pre.l5b" > "$H305/l5b.exp.postdelete"
-    printf '%s\n%s\n' "$H305/t305.conf" "$H305/l5b.postdelete" \
+    printf '%s\n%s\n' "$H305_T/direct.allowlist" "$H305/l5b.postdelete" \
         > "$STATE/nft/conf-witness-after-delete"
     cp "$CHAIN305" "$H305/chain.l5b"
     : > "$C305LOG"
@@ -14983,8 +15889,8 @@ else
     else
         a305 fail "L5b EGL-397 the delete actually ran before the failure (post-delete conf missing or not the expected line-removed bytes)"
     fi
-    cmp -s "$H305/pre.l5b" "$H305/t305.conf" \
-        && a305 pass || a305 fail "L5b EGL-397 conf restored byte-identical including the comment and NUL tail (diff: $(diff "$H305/pre.l5b" "$H305/t305.conf" | tr '\n' '|'))"
+    cmp -s "$H305/pre.l5b" "$H305_T/direct.allowlist" \
+        && a305 pass || a305 fail "L5b EGL-397 direct.allowlist restored byte-identical including the comment and NUL tail (diff: $(diff "$H305/pre.l5b" "$H305_T/direct.allowlist" | tr '\n' '|'))"
     cmp -s "$H305/chain.l5b" "$CHAIN305" \
         && a305 pass || a305 fail "L5b EGL-397 chain file unchanged"
     [[ "$(cat "$C305LOG")" == 'conntrack -C' ]] \
@@ -14992,13 +15898,13 @@ else
     [[ "$d305" != *'removed:'* ]] \
         && a305 pass || a305 fail "L5b EGL-397 must not print removed: on the partial-failure path"
     d305="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
-    if [[ "$d305_rc" == 0 && "$d305" == *'removed: rule allow-host git.example.test:2222'* && "$d305" != *'disallow --direct:'* ]]; then
+    if [[ "$d305_rc" == 0 && "$d305" == *"removed: git.example.test:2222 from $ARCMOCK_PASSWD_HOME/.config/egresslock/profiles/t305/direct.allowlist"* && "$d305" != *'disallow --direct:'* ]]; then
         a305 pass
     else
         a305 fail "L5b EGL-397 commented-rule retry rc 0 + removed: (rc=$d305_rc, out: $d305)"
     fi
-    if compgen -G "$H305/t305.conf.*" >/dev/null; then
-        a305 fail "L5b EGL-397 pre-delete copy left behind after the completed retry ($(compgen -G "$H305/t305.conf.*" | tr '\n' ' '))"
+    if compgen -G "$H305_T/.direct.allowlist.egl-tmp.*" >/dev/null; then
+        a305 fail "L5b EGL-397 pre-delete copy left behind after the completed retry ($(compgen -G "$H305_T/.direct.allowlist.egl-tmp.*" | tr '\n' ' '))"
     else
         a305 pass
     fi
@@ -15006,19 +15912,21 @@ else
 fi
 
 # L6, pre-mutation silence (the CONF_DELETED_COMMITTED gate + the
-# pre-delete arm + the cmd_disallow_host EXIT trap): the conf dir is
-# made unwritable BEFORE the run, so the EGL-480 pending-revocation
-# record write (the first mutation-window write, die-or-succeed) dies
-# at its mktemp while the disallow context is already armed — the
-# COMMITTED gate must keep the armed trap silent (nothing was mutated):
-# rc 1 with the named record-write refusal only, no disallow --direct:
-# line, the conf untouched, the conntrack log only the -C probe.
-# Restore the mode first.
+# pre-delete arm + the cmd_disallow_host EXIT trap): the pending-record
+# path is made unreadable BEFORE the run (a directory at EGL-793's
+# state-dir revoke-pending path survives the writable state-dir
+# validation and fails the pending-record scan), so the EGL-480
+# pending-revocation refusal (the first mutation-window write,
+# die-or-succeed) dies while the disallow context is already armed —
+# the COMMITTED gate must keep the armed trap silent (nothing was
+# mutated): rc 1 with the named record-write refusal only, no
+# disallow --direct: line, the conf untouched, the conntrack log only
+# the -C probe. Remove the obstruction first.
 reset305
-cp "$H305/t305.conf" "$H305/pre305conf"
-chmod 0555 "$H305"
+cp "$H305_T/direct.allowlist" "$H305/pre305.direct"
+mkdir "$H305STATE/revoke-pending"
 d305="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
-chmod 0755 "$H305"
+rmdir "$H305STATE/revoke-pending"
 if [[ "$d305_rc" == 1 && "$d305" == *'cannot record the pending revocation'* \
    && "$d305" == *'was not removed and the firewall was not changed'* \
    && "$d305" != *'disallow --direct:'* && "$d305" != *'nothing was revoked'* ]]; then
@@ -15026,8 +15934,8 @@ if [[ "$d305_rc" == 1 && "$d305" == *'cannot record the pending revocation'* \
 else
     a305 fail "L6 pre-delete failure stayed silent beyond its named die (rc=$d305_rc, out: $d305)"
 fi
-cmp -s "$H305/pre305conf" "$H305/t305.conf" \
-    && a305 pass || a305 fail "L6 conf untouched when the delete never committed (diff: $(diff "$H305/pre305conf" "$H305/t305.conf" | tr '\n' '|'))"
+cmp -s "$H305/pre305.direct" "$H305_T/direct.allowlist" \
+    && a305 pass || a305 fail "L6 direct.allowlist untouched when the delete never committed (diff: $(diff "$H305/pre305.direct" "$H305_T/direct.allowlist" | tr '\n' '|'))"
 [[ "$(cat "$C305LOG")" == 'conntrack -C' ]] \
     && a305 pass || a305 fail "L6 only the -C probe ran before the delete died (log: $(tr '\n' '|' < "$C305LOG"))"
 
@@ -15038,79 +15946,81 @@ cmp -s "$H305/pre305conf" "$H305/t305.conf" \
 # S1 retry and the S2 allow-host/disallow-host pair are run VERBATIM
 # (as printed) and must touch only the selected file.
 reset305
-mkdir -p "$H305/custom dir" "$H305/home/.config/egresslock"
-cp "$H305/pristine.conf" "$H305/quilt"
-cp "$H305/pristine.conf" "$H305/custom dir/t305.conf"
-: > "$H305/custom dir/t305-allowlist"
-cat > "$H305/home/.config/egresslock/t305.conf" <<'EOF'
-profile t305 10.200.100.0/24
-    gateway 10.200.100.2 3128 t305-allowlist
+C305="$H305/custom dir"; C305T="$C305/profiles/t305"
+D305="$H305/home/.config/egresslock/profiles/t305"
+mkdir -p "$C305T" "$D305"
+cp "$H305_T/profile.conf" "$C305T/profile.conf"
+: > "$C305T/proxy.allowlist"
+cp "$H305/pristine.direct" "$C305T/direct.allowlist"
+C305HOME="$(conf_home "$C305T/profile.conf")"
+H305CSTATE="$C305HOME/.local/state/egresslock/profiles/t305"
+cat > "$D305/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.200.100.0/24
+gateway_ip = 10.200.100.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H305/home/.config/egresslock/t305-allowlist"
-cp "$H305/home/.config/egresslock/t305.conf" "$H305/quilt.default"
-Q305="$(printf '%q' "$H305/custom dir/t305.conf")"
+: > "$D305/proxy.allowlist"
+: > "$D305/direct.allowlist"
+cp "$D305/profile.conf" "$H305/decoy.profile.pre"
 S1Q_305="disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced and the rule was put back — state: rule restored, ruleset not replaced (the rule is back in the config; the revocation ended no connection) — next action: fix the underlying failure, then retry: egresslock disallow t305 git.example.test:2222 --direct"
 S2Q_305="disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced, and the rule could not be put back — state: config line removed, ruleset not replaced (the revocation ended no connection) — next action: fix the underlying failure, then put the rule back and retry: egresslock allow t305 git.example.test:2222 --direct, then egresslock disallow t305 git.example.test:2222 --direct"
 S2WQ_305="disallow --direct: warning: a pending-revocation record is in place, so a plain 'egresslock ensure t305' will finish the revocation (it removes the rule from the firewall and ends the connections the policy no longer allows). To abort instead, restore the rule first (the allow command above)."
 # EGL-481-D5: reset305 ensures p305 against the H305 confdir, but this
-# L7 sequence switches to the custom-dir confdir (only t305.conf). The
+# L7 sequence switches to the custom-dir confdir (only t305). The
 # p305 chain is then correctly unexpected under D2's per-confdir set;
 # this fixture never asserts it, so drop it before the switch.
 rm -f "$STATE/nft/egresslock.p_p305"
 # Seed state via the custom conf only (creates the custom confdir's
-# t305.pins; the decoy default conf is never ensured).
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" egresslock ensure t305 2>&1)"; e305_rc=$?
-if [[ "$e305_rc" == 0 && -f "$H305/custom dir/t305.pins" ]]; then
+# t305 pins; the decoy default profile is never ensured).
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" egresslock ensure t305 2>&1)"; e305_rc=$?
+if [[ "$e305_rc" == 0 && -f "$H305CSTATE/pins" ]]; then
     a305 pass
 else
     a305 fail "L7 custom-conf ensure seeds the custom confdir's pins (rc=$e305_rc, out: $d305)"
 fi
-# S1 path: the L1 failure shape via --config (DNS override kills the
-# sibling resolve; the rule is restored, the printed retry carries
-# --config). Run that printed retry verbatim -> rc 0 + removed:.
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
+# S1 path: the L1 failure shape (DNS override kills the sibling resolve;
+# the rule is restored; the printed retry reloads the fixed confdir).
+# Run that printed retry verbatim -> rc 0 + removed:.
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
 if [[ "$d305_rc" == 1 ]] && grep -qxF "$S1Q_305" <<<"$d305"; then
     a305 pass
 else
-    a305 fail "L7 S1 rc 1 + exact --config rendering (rc=$d305_rc, out: $d305)"
+    a305 fail "L7 S1 rc 1 + exact rendering (rc=$d305_rc, out: $d305)"
 fi
 retry305="${d305##*then retry: }"
-[[ "$retry305" == "$S1Q_305" || "$retry305" == "egresslock disallow t305 git.example.test:2222 --direct" ]] \
-    && a305 pass || a305 fail "L7 S1 printed retry parsed verbatim: '$retry305'"
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" bash -c "$retry305" 2>&1)"; d305_rc=$?
-if [[ "$d305_rc" == 0 && "$d305" == *'removed: rule allow-host git.example.test:2222'* ]]; then
+[[ "$retry305" == "$S1Q_305" || "$retry305" == "egresslock disallow t305 git.example.test:2222 --direct" ]]     && a305 pass || a305 fail "L7 S1 printed retry parsed verbatim: '$retry305'"
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" bash -c "$retry305" 2>&1)"; d305_rc=$?
+if [[ "$d305_rc" == 0 && "$d305" == *"removed: git.example.test:2222 from $C305HOME/.config/egresslock/profiles/t305/direct.allowlist"* ]]; then
     a305 pass
 else
     a305 fail "L7 verbatim S1 retry rc 0 + removed: (rc=$d305_rc, out: $d305)"
 fi
-cmp -s "$H305/quilt.default" "$H305/home/.config/egresslock/t305.conf" \
-    && a305 pass || a305 fail "L7 conflicting default conf stays byte-identical (diff: $(diff "$H305/quilt.default" "$H305/home/.config/egresslock/t305.conf" | tr '\n' '|'))"
-[[ ! -e "$H305/home/.config/egresslock/t305.pins" ]] \
-    && a305 pass || a305 fail "L7 no decoy pin record created in the default confdir"
+cmp -s "$H305/decoy.profile.pre" "$D305/profile.conf"     && a305 pass || a305 fail "L7 conflicting default profile.conf stays byte-identical (diff: $(diff "$H305/decoy.profile.pre" "$D305/profile.conf" | tr '\n' '|'))"
+[[ ! -e "$H305/home/.local/state/egresslock/profiles/t305/pins" ]]     && a305 pass || a305 fail "L7 no decoy pin record created in the default confdir"
 # S2 path: the L2 injections against the custom conf (the marker
-# chmods the CUSTOM conf dir post-delete; the restore mktemp fails):
-# rc 1 + S2/S2w exact with the quoted --config; then run BOTH printed
-# commands verbatim (DNS override unset, as S2 itself instructs):
-# allow-host puts the rule back (rc 0), disallow-host completes
-# (rc 0 + removed:); only the selected file changed throughout.
-cp "$H305/pristine.conf" "$H305/custom dir/t305.conf"
+# chmods the CUSTOM profile dir post-delete; the restore mktemp fails):
+# rc 1 + S2/S2w exact; then run BOTH printed commands verbatim (DNS
+# override unset, as S2 itself instructs): allow-host puts the rule back
+# (rc 0), disallow-host completes (rc 0 + removed:); only the selected
+# direct.allowlist changed throughout.
+cp "$H305/pristine.direct" "$C305T/direct.allowlist"
 # Re-stage the rule AND refresh the custom confdir's pins record (the
 # S1 path's post-deletion ensure dropped the revoked pin from it —
 # live_pin_daddr refuses pre-mutation on a missing entry, named).
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" egresslock ensure t305 2>&1)"; e305_rc=$?
-[[ "$e305_rc" == 0 ]] \
-    && a305 pass || a305 fail "L7 S2 re-seed ensure rc 0 (rc=$e305_rc, out: $d305)"
-printf '%s\n' "$H305/custom dir" > "$STATE/nft/confdir-unwritable"
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
-chmod 0755 "$H305/custom dir"
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" egresslock ensure t305 2>&1)"; e305_rc=$?
+[[ "$e305_rc" == 0 ]]     && a305 pass || a305 fail "L7 S2 re-seed ensure rc 0 (rc=$e305_rc, out: $d305)"
+printf '%s\n' "$C305T" > "$STATE/nft/confdir-unwritable"
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" egresslock disallow t305 git.example.test:2222 --direct 2>&1)"; d305_rc=$?
+chmod 0700 "$C305T"
 if [[ "$d305_rc" == 1 ]] && grep -qxF "$S2Q_305" <<<"$d305" && grep -qxF "$S2WQ_305" <<<"$d305"; then
     a305 pass
 else
-    a305 fail "L7 S2 rc 1 + exact --config S2/S2w rendering (rc=$d305_rc, out: $d305)"
+    a305 fail "L7 S2 rc 1 + exact S2/S2w rendering (rc=$d305_rc, out: $d305)"
 fi
-grep -qxF 'rule allow-host git.example.test:2222' "$H305/custom dir/t305.conf" \
-    && a305 fail "L7 S2 restore failed -> the conf line stays gone" \
-    || a305 pass
+grep -qxF 'git.example.test:2222' "$C305T/direct.allowlist"     && a305 fail "L7 S2 restore failed -> the direct.allowlist line stays gone"     || a305 pass
 pair305="${d305##*then put the rule back and retry: }"
 hop305="${pair305%%, then *}"
 hop2_305="${pair305#*, then }"
@@ -15119,24 +16029,21 @@ hop2_305="${hop2_305%%$'\n'*}"
 [[ "$hop305" == "egresslock allow t305 git.example.test:2222 --direct" \
     && "$hop2_305" == "egresslock disallow t305 git.example.test:2222 --direct" ]] \
     && a305 pass || a305 fail "L7 S2 printed pair parsed verbatim ('$hop305' / '$hop2_305')"
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" bash -c "$hop305" 2>&1)"; d305_rc=$?
-if [[ "$d305_rc" == 0 && "$d305" == *'added: rule allow-host git.example.test:2222'* ]]; then
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" bash -c "$hop305" 2>&1)"; d305_rc=$?
+if [[ "$d305_rc" == 0 && "$d305" == *"added: git.example.test:2222 to $C305HOME/.config/egresslock/profiles/t305/direct.allowlist"* ]]; then
     a305 pass
 else
     a305 fail "L7 verbatim S2 allow-host rc 0, rule back (rc=$d305_rc, out: $d305)"
 fi
-d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H305/custom dir/t305.conf")" bash -c "$hop2_305" 2>&1)"; d305_rc=$?
-if [[ "$d305_rc" == 0 && "$d305" == *'removed: rule allow-host git.example.test:2222'* ]]; then
+d305="$(env HOME="$H305/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$C305T/profile.conf")" bash -c "$hop2_305" 2>&1)"; d305_rc=$?
+if [[ "$d305_rc" == 0 && "$d305" == *"removed: git.example.test:2222 from $C305HOME/.config/egresslock/profiles/t305/direct.allowlist"* ]]; then
     a305 pass
 else
     a305 fail "L7 verbatim S2 disallow-host rc 0 + removed: (rc=$d305_rc, out: $d305)"
 fi
-grep -qxF 'rule allow-host git.example.test:2222' "$H305/custom dir/t305.conf" \
-    && a305 fail "L7 the retry removed the custom conf line at the end" \
-    || a305 pass
-cmp -s "$H305/quilt.default" "$H305/home/.config/egresslock/t305.conf" \
-    && a305 pass || a305 fail "L7 conflicting default conf byte-identical throughout the S2 path (diff: $(diff "$H305/quilt.default" "$H305/home/.config/egresslock/t305.conf" | tr '\n' '|'))"
-rm -rf "$H305/custom dir" "$H305/home" "$H305/quilt" "$H305/quilt.default" "$H305/pre305conf"
+grep -qxF 'git.example.test:2222' "$C305T/direct.allowlist"     && a305 fail "L7 the retry removed the custom direct.allowlist line at the end"     || a305 pass
+cmp -s "$H305/decoy.profile.pre" "$D305/profile.conf"     && a305 pass || a305 fail "L7 conflicting default profile.conf byte-identical throughout the S2 path (diff: $(diff "$H305/decoy.profile.pre" "$D305/profile.conf" | tr '\n' '|'))"
+rm -rf "$C305" "$H305/home" "$H305/decoy.profile.pre" "$H305/pre305.direct"
 egresslock teardown t305 >/dev/null 2>&1 || true
 : > "$A305CT"
 
@@ -15161,23 +16068,37 @@ if shard_section_run egl317; then
 section_begin egl317 "EGL-317 drop-unauthorized recovery command"
 a317() { assert "$@"; }
 
-H317="$TESTROOT/h317"; rm -rf "$H317"; mkdir -p "$H317"
+H317="$TESTROOT/h317"; rm -rf "$H317"
+T317="$H317/profiles/t317"; P317="$H317/profiles/p317"
+mkdir -p "$T317" "$P317"
 CTLOG317="$ARCMOCK_STATE/conntrack.log"
 TT317="$STATE/nft/conntrack-table"
 BIN317="$TESTROOT/bin/conntrack"
 NFT317="$TESTROOT/bin/nft"
-cat > "$H317/pristine.conf" <<'EOF'
-profile t317 10.199.96.0/24
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:2222
-    gateway 10.199.96.2 3128 t317-allowlist
+cat > "$T317/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.96.0/24
+gateway_ip = 10.199.96.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H317/t317-allowlist"
-cat > "$H317/p317.conf" <<'EOF'
-profile p317 10.199.73.0/24
-    gateway 10.199.73.2 3128 p317-allowlist
+: > "$T317/proxy.allowlist"
+cat > "$H317/pristine.direct" <<'EOF'
+git.example.test:2222
+cache.example.test:2222
 EOF
-: > "$H317/p317-allowlist"
+cp "$H317/pristine.direct" "$T317/direct.allowlist"
+cat > "$P317/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.73.0/24
+gateway_ip = 10.199.73.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$P317/proxy.allowlist"
+: > "$P317/direct.allowlist"
 # rows317: the ER table — git's earlier address (.10), the rotated-in
 # address (.20), the sibling grant's address (.11 — still accepted after
 # the revocation), an unrelated-port row, and a row sourced from the
@@ -15195,18 +16116,18 @@ EOF
 # ROTATED to .20 (the DNS refresh), p317 ensured, the full row set
 # staged, the seam markers/counters cleared, the conntrack log clean.
 reset317() {
-    cp "$H317/pristine.conf" "$H317/t317.conf"
+    cp "$H317/pristine.direct" "$T317/direct.allowlist"
     rm -f "$STATE/nft/fail-list-chain-after-f" "$STATE/nft/fail-list-chain-after-flush" \
           "$STATE/nft/fail-list-chain-read-n" "$STATE/nft/f-done" \
           "$STATE/nft/conntrack-list-fails" "$STATE/nft/conntrack-list-port-fails" \
           "$STATE/nft/conntrack-list-port-recheck-fails" "$STATE/nft/conntrack-list-scoped-hides" \
           "$STATE/nft/conntrack-port-reads" "$STATE/nft/conntrack-flush-reads"
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         egresslock ensure t317 >/dev/null 2>&1
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         EGRESSLOCK_MOCK_DNS='git.example.test=192.0.2.20' \
         egresslock ensure t317 >/dev/null 2>&1
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/p317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    env ARCMOCK_PASSWD_HOME="$(conf_home "$P317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         egresslock ensure p317 >/dev/null 2>&1
     : > "$STATE/nft/f-list-reads"
     rows317
@@ -15218,7 +16139,6 @@ s1_317() { # s1_317 <marker-tag>
     printf "Error: cannot read the firewall rules for profile 't317' after the rule was removed (rc=1): Error: mock nft: netlink read of chain 'p_t317' failed once (%s); state: conf line removed, ruleset swapped, conntrack unproven; next action: the rule is already out and the firewall already replaced, but any connection left on port 2222 cannot be checked against the removed rule while the rules are unreadable — inspect what is left: podman unshare --rootless-netns %s list chain inet egresslock p_t317; podman unshare --rootless-netns %s -L -p tcp --dport 2222; then delete a leftover by hand: podman unshare --rootless-netns %s -D -p tcp --dport 2222 -d DESTINATION" \
         "$1" "$NFT317" "$BIN317" "$BIN317"
 }
-Q317C="$(printf '%q' "$H317/t317.conf")"
 S3T317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized t317 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 OK317="^drop-unauthorized: no leftover connection on port 2222 .*profile 't317'"
 
@@ -15229,7 +16149,7 @@ OK317="^drop-unauthorized: no leftover connection on port 2222 .*profile 't317'"
 # and the p317 row preserved; exactly the .10/.20 -D tuples; no removed:.
 reset317
 rm -f "$STATE/nft/f-done"; : > "$STATE/nft/fail-list-chain-after-f"
-d317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+d317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS='git.example.test=192.0.2.20' \
     egresslock disallow-host t317 git.example.test:2222 2>&1)"; d317_rc=$?
 if [[ "$d317_rc" == 1 ]] \
@@ -15245,7 +16165,7 @@ cmd317="${d317##*end the leftover connections: }"; cmd317="${cmd317%% (drops*}"
 [[ "$cmd317" == "egresslock drop-unauthorized t317 2222" ]] \
     && a317 pass || a317 fail "L1 printed command parsed verbatim ('$cmd317')"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd317" 2>&1)"; u317_rc=$?
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 bash -c "$cmd317" 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317"; then
     a317 pass
 else
@@ -15270,7 +16190,7 @@ fi
 
 # L2 repeat after success: rc 0 + success; no new -D.
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317" \
    && ! grep -q '^conntrack -D ' "$CTLOG317"; then
@@ -15284,7 +16204,7 @@ fi
 rows317
 "$BIN317" -D -p tcp -s 10.199.96.5 --sport 58666 -d 192.0.2.10 --dport 2222 >/dev/null 2>&1
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317" \
    && [[ "$(grep -c '^conntrack -D ' "$CTLOG317")" == 1 ]] \
@@ -15298,12 +16218,12 @@ fi
 # L4 no refusal, authorized dest preserved (D6): the grant is still in the
 # conf — an accepted dest row (.10) and the sibling (.11) are kept, the
 # unaccepted dest row (.20) is dropped; rc 0, only the .20 -D.
-cp "$H317/pristine.conf" "$H317/t317.conf"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+cp "$H317/pristine.direct" "$T317/direct.allowlist"
+env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure t317 >/dev/null 2>&1
 rows317
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 0 ]] && grep -qE "$OK317" <<<"$u317" \
    && grep -qF 'src=10.199.96.5 dst=192.0.2.10 ' "$TT317" \
@@ -15321,7 +16241,7 @@ fi
 rows317
 touch "$STATE/nft/conntrack-list-port-fails"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 rm -f "$STATE/nft/conntrack-list-port-fails"
 if [[ "$u317_rc" == 1 ]] \
@@ -15339,7 +16259,7 @@ fi
 # success (f-done hand-created; the marker consumed by the fire).
 : > "$STATE/nft/f-done"; : > "$STATE/nft/fail-list-chain-after-f"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 1 ]] \
    && grep -qxF "$(s1_317 fail-list-chain-after-f)" <<<"$u317" \
@@ -15358,7 +16278,7 @@ fi
 rows317
 : > "$STATE/nft/f-done"; : > "$STATE/nft/fail-list-chain-after-flush"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 1 ]] \
    && grep -qxF "$(s1_317 fail-list-chain-after-flush)" <<<"$u317" \
@@ -15378,7 +16298,7 @@ rows317
 rm -f "$STATE/nft/conntrack-port-reads"
 touch "$STATE/nft/conntrack-list-port-recheck-fails"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 rm -f "$STATE/nft/conntrack-list-port-recheck-fails" "$STATE/nft/conntrack-port-reads"
 if [[ "$u317_rc" == 1 ]] \
@@ -15399,13 +16319,13 @@ fi
 # no survivor die — but the witness pass's port-only enumerate is a
 # DIFFERENT read shape and still sees the rows -> F3 exact, rc 1, no
 # success. Witness arg ignored -> a false success (rc 0) and this pin red.
-sed -i '/rule allow-host git.example.test:2222/d' "$H317/t317.conf"
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+sed -i '/^git\.example\.test:2222/d' "$T317/direct.allowlist"
+env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure t317 >/dev/null 2>&1
 rows317
 touch "$STATE/nft/conntrack-list-scoped-hides"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 rm -f "$STATE/nft/conntrack-list-scoped-hides"
 if [[ "$u317_rc" == 1 ]] \
@@ -15422,13 +16342,13 @@ fi
 # L7 writer lock: with the account lock held exclusively and wait 0, the
 # command fails closed with the named contended line BEFORE any conf or
 # conntrack work (log delta empty), no success line.
-H317LOCKHOME="$(conf_home "$H317/t317.conf")"
+H317LOCKHOME="$(conf_home "$T317/profile.conf")"
 mkdir -p "$H317LOCKHOME/.local/state/egresslock"
 : > "$CTLOG317"
 exec 8>>"$H317LOCKHOME/.local/state/egresslock/engine.lock"
 flock -x 8
 printf 'pid=%s mode=write started=%s\n' 99997 "2026-01-01T00:00:00-07:00" >&8
-u317="$(EGRESSLOCK_LOCK_WAIT=0 env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(EGRESSLOCK_LOCK_WAIT=0 env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized t317 2222 2>&1)"; u317_rc=$?
 flock -u 8; exec 8>&-
 if [[ "$u317_rc" == 1 ]] \
@@ -15447,24 +16367,34 @@ fi
 # path, but the printed command resolves the same fixed confdir — the .20
 # row is dropped; decoy resolution would skip it and claim success. The
 # decoy never changes.
-mkdir -p "$H317/custom dir" "$H317/home/.config/egresslock"
-cat > "$H317/custom dir/q317.conf" <<'EOF'
-profile q317 10.199.79.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.79.2 3128 q317-allowlist
+CQ317="$H317/custom dir/profiles/q317"; DQ317="$H317/home/.config/egresslock/profiles/q317"
+mkdir -p "$CQ317" "$DQ317"
+cat > "$CQ317/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.79.0/24
+gateway_ip = 10.199.79.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H317/custom dir/q317-allowlist"
-cat > "$H317/home/.config/egresslock/q317.conf" <<'EOF'
-profile q317 10.200.101.0/24
-    gateway 10.200.101.2 3128 q317-allowlist
+: > "$CQ317/proxy.allowlist"
+printf 'git.example.test:2222\n' > "$CQ317/direct.allowlist"
+cat > "$DQ317/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.200.101.0/24
+gateway_ip = 10.200.101.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H317/home/.config/egresslock/q317-allowlist"
-cp "$H317/home/.config/egresslock/q317.conf" "$H317/decoy.pre"
+: > "$DQ317/proxy.allowlist"
+: > "$DQ317/direct.allowlist"
+cp "$DQ317/profile.conf" "$H317/decoy.pre"
 env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" egresslock ensure q317 >/dev/null 2>&1
+    ARCMOCK_PASSWD_HOME="$(conf_home "$CQ317/profile.conf")" egresslock ensure q317 >/dev/null 2>&1
 env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS='git.example.test=192.0.2.20' \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" egresslock ensure q317 >/dev/null 2>&1
+    ARCMOCK_PASSWD_HOME="$(conf_home "$CQ317/profile.conf")" egresslock ensure q317 >/dev/null 2>&1
 S3Q317="disallow --direct: the revocation is only half done — the rule is out of the firewall, but the connections that were open were not ended — state: conf line removed, ruleset swapped, conntrack not proven clean; next action: end the leftover connections: egresslock drop-unauthorized q317 2222 (drops the connections on port 2222 the policy no longer allows, keeps the connections the policy still allows, then checks none remain; safe to run again)"
 OKQ317="^drop-unauthorized: no leftover connection on port 2222 .*profile 'q317'"
 # EGL-460: the flush/reconcile now runs between the swap and the gateway
@@ -15477,7 +16407,7 @@ rm -f "$STATE/nft/f-done" "$STATE/nft/fail-list-chain-after-f"
 touch "$ARCMOCK_STATE/nft/conntrack-list-fails"
 d317="$(env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS='git.example.test=192.0.2.20' \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" egresslock disallow-host q317 git.example.test:2222 2>&1)"; d317_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$CQ317/profile.conf")" egresslock disallow-host q317 git.example.test:2222 2>&1)"; d317_rc=$?
 rm -f "$ARCMOCK_STATE/nft/conntrack-list-fails"
 if [[ "$d317_rc" == 1 ]] \
    && [[ "$d317" == *"cannot read the rootless netns conntrack table"* ]] \
@@ -15491,13 +16421,13 @@ cmd317="${d317##*end the leftover connections: }"; cmd317="${cmd317%% (drops*}"
     && a317 pass || a317 fail "L8 printed command parsed verbatim ('$cmd317')"
 printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.79.5 dst=192.0.2.20 sport=59001 dport=2222 src=192.0.2.20 dst=10.0.2.15 sport=2222 dport=59001 [ASSURED] mark=0 zone=0 use=2\n' > "$TT317"
 : > "$CTLOG317"
-u317="$(env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" bash -c "$cmd317" 2>&1)"; u317_rc=$?
+u317="$(env HOME="$H317/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$CQ317/profile.conf")" bash -c "$cmd317" 2>&1)"; u317_rc=$?
 if [[ "$u317_rc" == 0 ]] \
    && grep -qE "$OKQ317" <<<"$u317" \
    && ! grep -qF 'dst=192.0.2.20 ' "$TT317" \
    && grep -qxF 'conntrack -D -p tcp -s 10.199.79.5 --sport 59001 -d 192.0.2.20 --dport 2222' "$CTLOG317" \
-   && cmp -s "$H317/home/.config/egresslock/q317.conf" "$H317/decoy.pre" \
-   && [[ ! -e "$H317/home/.config/egresslock/q317.pins" ]]; then
+   && cmp -s "$DQ317/profile.conf" "$H317/decoy.pre" \
+   && [[ ! -e "$H317/home/.local/state/egresslock/profiles/q317/pins" ]]; then
     a317 pass
 else
     a317 fail "L8 verbatim command uses the selected conf's scope (rc=$u317_rc, out: $u317, table: $(tr '\n' '|' < "$TT317" | head -c 300))"
@@ -15522,17 +16452,17 @@ done
 [[ "$u317_ok" == 1 ]] \
     && a317 pass || a317 fail "L9 bad port rc 2 exact (last: $u317)"
 : > "$CTLOG317"
-u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+u317="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock drop-unauthorized nosuchprof 2222 2>&1)"; u317_rc=$?
-if [[ "$u317_rc" == 2 && "$u317" == *"no profile config: "*"nosuchprof.conf' not found"* ]] && [[ ! -s "$CTLOG317" ]]; then
+if [[ "$u317_rc" == 2 && "$u317" == *"no profile config: "*"nosuchprof/profile.conf' not found"* ]] && [[ ! -s "$CTLOG317" ]]; then
     a317 pass
 else
     a317 fail "L9 unknown profile rc 2, conf-loaded, nothing read (rc=$u317_rc, out: $u317)"
 fi
 
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/t317.conf")" egresslock teardown t317 >/dev/null 2>&1 || true
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/p317.conf")" egresslock teardown p317 >/dev/null 2>&1 || true
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H317/custom dir/q317.conf")" egresslock teardown q317 >/dev/null 2>&1 || true
+env ARCMOCK_PASSWD_HOME="$(conf_home "$T317/profile.conf")" egresslock teardown t317 >/dev/null 2>&1 || true
+env ARCMOCK_PASSWD_HOME="$(conf_home "$P317/profile.conf")" egresslock teardown p317 >/dev/null 2>&1 || true
+env ARCMOCK_PASSWD_HOME="$(conf_home "$CQ317/profile.conf")" egresslock teardown q317 >/dev/null 2>&1 || true
 : > "$TT317"
 egl317_pass=$pass; egl317_fail=$fail
 section_end egl317
@@ -15568,12 +16498,17 @@ DNSGW350="10.199.158.1"
 PINIP350="192.0.2.10"
 CONTROL350="192.0.2.99"
 CHAIN350="$STATE/nft/egresslock.p_drift"
-cat > "$H350/drift.conf" <<'EOF'
-profile drift 10.199.158.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.158.2 3128 drift-allowlist
+mkdir -p "$H350/profiles/drift"
+cat > "$H350/profiles/drift/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.158.0/24
+gateway_ip = 10.199.158.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H350/drift-allowlist"
+: > "$H350/profiles/drift/proxy.allowlist"
+printf 'git.example.test:2222\n' > "$H350/profiles/drift/direct.allowlist"
 
 # classify350: the accept-line oracle. Only the three emitted classes are
 # known; anything else is "unclassified" and the section fails by line.
@@ -15597,7 +16532,7 @@ classify350() { # classify350 <accept-line> -> baseline|mac|daddr <ip> <port>|un
     echo "unclassified"
 }
 
-DRIFT_HOME350="$(conf_home "$H350/drift.conf")"
+DRIFT_HOME350="$(conf_home "$H350/profiles/drift/profile.conf")"
 setup350_out="$(env ARCMOCK_PASSWD_HOME="$DRIFT_HOME350" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure drift 2>&1)"; setup350_rc=$?
 if [[ "$setup350_rc" == 0 && -f "$CHAIN350" ]]; then
@@ -15772,25 +16707,39 @@ if shard_section_run egl318; then
 section_begin egl318 "EGL-318 disallow-host failure-handler hardening (cleanup guards, S1T, S2 accuracy)"
 a318() { assert "$@"; }
 
-H318="$TESTROOT/h318"; rm -rf "$H318"; mkdir -p "$H318"
-cat > "$H318/pristine.conf" <<'EOF'
-profile t318 10.199.108.0/24
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:8080
-    gateway 10.199.108.2 3128 t318-allowlist
+H318="$TESTROOT/h318"; rm -rf "$H318"
+H318_T="$H318/profiles/t318"; H318_P="$H318/profiles/p318"
+mkdir -p "$H318_T" "$H318_P"
+cat > "$H318_T/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.108.0/24
+gateway_ip = 10.199.108.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$H318/t318-allowlist"
-cat > "$H318/p318.conf" <<'EOF'
-profile p318 10.199.109.0/24
-    gateway 10.199.109.2 3128 p318-allowlist
+: > "$H318_T/proxy.allowlist"
+cat > "$H318/pristine.direct" <<'EOF'
+git.example.test:2222
+cache.example.test:8080
 EOF
-: > "$H318/p318-allowlist"
-export ARCMOCK_PASSWD_HOME="$(conf_home "$H318/t318.conf")"
+cp "$H318/pristine.direct" "$H318_T/direct.allowlist"
+cat > "$H318_P/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.109.0/24
+gateway_ip = 10.199.109.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$H318_P/proxy.allowlist"
+: > "$H318_P/direct.allowlist"
+export ARCMOCK_PASSWD_HOME="$(conf_home "$H318_T/profile.conf")"
 reset318() {
-    cp "$H318/pristine.conf" "$H318/t318.conf"
+    cp "$H318/pristine.direct" "$H318_T/direct.allowlist"
     rm -f "$STATE/rm-container-fails" "$STATE/nft/confdir-unwritable" "$STATE/nft/f-done"
     env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure t318 >/dev/null 2>&1
-    env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H318/p318.conf")" egresslock ensure p318 >/dev/null 2>&1
+    env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H318_P/profile.conf")" egresslock ensure p318 >/dev/null 2>&1
 }
 S1_318="disallow --direct: nothing was revoked — the reinstall failed before the policy was replaced and the rule was put back — state: rule restored, ruleset not replaced (the rule is back in the config; the revocation ended no connection) — next action: fix the underlying failure, then retry: egresslock disallow t318 git.example.test:2222 --direct"
 S1T_318="disallow --direct: note: the failed reinstall removed containers it had started for profile 't318' — if the profile is not running now, start it again as $ENSURE_ACCT: egresslock ensure t318"
@@ -15802,7 +16751,7 @@ S2W_318="disallow --direct: warning: a pending-revocation record is in place, so
 # the cleanup removes the anchor (removal line BEFORE S1), and the S1T
 # trailer names the removal and the start-again command.
 reset318
-cp "$H318/t318.conf" "$H318/pre.conf"
+cp "$H318_T/direct.allowlist" "$H318/pre.direct"
 rm -f "$STATE/running/egresslock-anchor-t318"
 d318="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t318 git.example.test:2222 --direct 2>&1)"; d318_rc=$?
 if [[ "$d318_rc" == 1 ]] \
@@ -15817,13 +16766,13 @@ n318_rm="$(grep -nF "removed container 'egresslock-anchor-t318' (rm -f)" <<<"$d3
 n318_s1="$(grep -nF "$S1_318" <<<"$d318" | head -n1 | cut -d: -f1)"
 [[ -n "$n318_rm" && -n "$n318_s1" && "$n318_rm" -lt "$n318_s1" ]] \
     && a318 pass || a318 fail "H1 the cleanup removal line precedes S1 (removed@$n318_rm, s1@$n318_s1)"
-cmp -s "$H318/pre.conf" "$H318/t318.conf" \
-    && a318 pass || a318 fail "H1 conf restored byte-identical (diff: $(diff "$H318/pre.conf" "$H318/t318.conf" | tr '\n' '|'))"
+cmp -s "$H318/pre.direct" "$H318_T/direct.allowlist" \
+    && a318 pass || a318 fail "H1 conf restored byte-identical (diff: $(diff "$H318/pre.direct" "$H318_T/direct.allowlist" | tr '\n' '|'))"
 [[ -f "$STATE/running/egresslock-anchor-p318" ]] \
     && a318 pass || a318 fail "H1 the unrelated p318 anchor is still running"
 # the S1T-printed start-again command works as printed (the skip-probe
 # env knob is the mock environment's, not part of the printed command).
-d318="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H318/t318.conf")" egresslock ensure t318 2>&1)"; d318_rc=$?
+d318="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 ARCMOCK_PASSWD_HOME="$(conf_home "$H318_T/profile.conf")" egresslock ensure t318 2>&1)"; d318_rc=$?
 if [[ "$d318_rc" == 0 && -f "$STATE/running/egresslock-anchor-t318" ]]; then
     a318 pass
 else
@@ -15835,7 +16784,7 @@ egresslock teardown t318 >/dev/null 2>&1 || true
 # fail; the warning prints (before S1), the trailer stays absent (no
 # successful removal recorded), the failure stays named.
 reset318
-cp "$H318/t318.conf" "$H318/pre.conf"
+cp "$H318_T/direct.allowlist" "$H318/pre.direct"
 rm -f "$STATE/running/egresslock-anchor-t318"
 : > "$STATE/rm-container-fails"
 d318="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t318 git.example.test:2222 --direct 2>&1)"; d318_rc=$?
@@ -15856,8 +16805,8 @@ n318_warn="$(grep -nF 'cleanup: removal failed:' <<<"$d318" | head -n1 | cut -d:
 n318_s1="$(grep -nF "$S1_318" <<<"$d318" | head -n1 | cut -d: -f1)"
 [[ -n "$n318_warn" && -n "$n318_s1" && "$n318_warn" -lt "$n318_s1" ]] \
     && a318 pass || a318 fail "H2 the removal-failure warning precedes S1 (warn@$n318_warn, s1@$n318_s1)"
-cmp -s "$H318/pre.conf" "$H318/t318.conf" \
-    && a318 pass || a318 fail "H2 conf restored byte-identical (diff: $(diff "$H318/pre.conf" "$H318/t318.conf" | tr '\n' '|'))"
+cmp -s "$H318/pre.direct" "$H318_T/direct.allowlist" \
+    && a318 pass || a318 fail "H2 conf restored byte-identical (diff: $(diff "$H318/pre.direct" "$H318_T/direct.allowlist" | tr '\n' '|'))"
 egresslock teardown t318 >/dev/null 2>&1 || true
 
 # H3 — converged profile (negative): the anchor is running and unowned,
@@ -15881,11 +16830,11 @@ fi
 # anchor is removed), S2w stays, the removal was recorded (no trailer —
 # S1-only), the conf line stays gone.
 reset318
-cp "$H318/t318.conf" "$H318/pre.conf"
+cp "$H318_T/direct.allowlist" "$H318/pre.direct"
 rm -f "$STATE/running/egresslock-anchor-t318"
-printf '%s\n' "$H318" > "$STATE/nft/confdir-unwritable"
+printf '%s\n' "$H318_T" > "$STATE/nft/confdir-unwritable"
 d318="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS='cache.example.test=' egresslock disallow t318 git.example.test:2222 --direct 2>&1)"; d318_rc=$?
-chmod 0755 "$H318"
+chmod 0700 "$H318_T"
 if [[ "$d318_rc" == 1 ]] \
    && grep -qxF "$S2_318" <<<"$d318" \
    && grep -qxF "$S2W_318" <<<"$d318" \
@@ -15896,15 +16845,15 @@ if [[ "$d318_rc" == 1 ]] \
 else
     a318 fail "H4 rc 1 + S2/S2w exact, no running-rules claim, removal recorded, no trailer (rc=$d318_rc, out: $d318)"
 fi
-grep -qF 'rule allow-host git.example.test:2222' "$H318/t318.conf" \
-    && a318 fail "H4 restore failed -> the conf line stays gone" \
+grep -qF 'git.example.test:2222' "$H318_T/direct.allowlist" \
+    && a318 fail "H4 restore failed -> the direct.allowlist line stays gone" \
     || a318 pass
 
 # H5a — a failed `removed container` diagnostic write cannot lose the
 # disclosure: the write fails, the removal is still recorded, S1 + S1T
 # still print, no removal line.
 reset318
-cp "$H318/t318.conf" "$H318/pre.conf"
+cp "$H318_T/direct.allowlist" "$H318/pre.direct"
 rm -f "$STATE/running/egresslock-anchor-t318"
 d318="$(
   echo() { case "${1:-}" in "removed container "*) return 1;; esac; builtin echo "$@"; }
@@ -15933,15 +16882,15 @@ else
         a318 fail "H5a echo shim inert: S1/S1T and the removal line still print (rc=$d318_rc, out: $d318)"
     fi
 fi
-cmp -s "$H318/pre.conf" "$H318/t318.conf" \
-    && a318 pass || a318 fail "H5a conf restored byte-identical (diff: $(diff "$H318/pre.conf" "$H318/t318.conf" | tr '\n' '|'))"
+cmp -s "$H318/pre.direct" "$H318_T/direct.allowlist" \
+    && a318 pass || a318 fail "H5a conf restored byte-identical (diff: $(diff "$H318/pre.direct" "$H318_T/direct.allowlist" | tr '\n' '|'))"
 egresslock teardown t318 >/dev/null 2>&1 || true
 
 # H5b — a failed `cleanup: removal failed` diagnostic write: the removal
 # fails, its named write fails, S1 still prints, no trailer (nothing was
 # removed), no warning line.
 reset318
-cp "$H318/t318.conf" "$H318/pre.conf"
+cp "$H318_T/direct.allowlist" "$H318/pre.direct"
 rm -f "$STATE/running/egresslock-anchor-t318"
 : > "$STATE/rm-container-fails"
 d318="$(
@@ -15972,15 +16921,15 @@ else
         a318 fail "H5b echo shim inert: S1 exact, no trailer, named removal warning (rc=$d318_rc, out: $d318)"
     fi
 fi
-cmp -s "$H318/pre.conf" "$H318/t318.conf" \
-    && a318 pass || a318 fail "H5b conf restored byte-identical (diff: $(diff "$H318/pre.conf" "$H318/t318.conf" | tr '\n' '|'))"
+cmp -s "$H318/pre.direct" "$H318_T/direct.allowlist" \
+    && a318 pass || a318 fail "H5b conf restored byte-identical (diff: $(diff "$H318/pre.direct" "$H318_T/direct.allowlist" | tr '\n' '|'))"
 
 # H6 — success path unchanged: healthy disallow-host -> rc 0, removed:,
 # no disclosure and no trailer.
 reset318
 d318="$(env EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock disallow t318 git.example.test:2222 --direct 2>&1)"; d318_rc=$?
 if [[ "$d318_rc" == 0 ]] \
-   && [[ "$d318" == *'removed: rule allow-host git.example.test:2222'* ]] \
+   && [[ "$d318" == *"removed: git.example.test:2222 from $ARCMOCK_PASSWD_HOME/.config/egresslock/profiles/t318/direct.allowlist"* ]] \
    && [[ "$d318" != *'disallow --direct:'* ]] \
    && ! grep -qF "$S1T_318" <<<"$d318"; then
     a318 pass
@@ -15989,7 +16938,7 @@ else
 fi
 
 egresslock teardown t318 >/dev/null 2>&1 || true
-env ARCMOCK_PASSWD_HOME="$(conf_home "$H318/p318.conf")" egresslock teardown p318 >/dev/null 2>&1 || true
+env ARCMOCK_PASSWD_HOME="$(conf_home "$H318_P/profile.conf")" egresslock teardown p318 >/dev/null 2>&1 || true
 egl318_pass=$pass; egl318_fail=$fail
 section_end egl318
 fi # EGL-451: shard gate for egl318
@@ -16003,22 +16952,33 @@ if shard_section_run egl206; then
 section_begin egl206 "EGL-206 checkpoint-annotation refusal + live hardening"
 e206() { assert "$@"; }
 
-S206="$TESTROOT/s206"; rm -rf "$S206"; mkdir -p "$S206"
-cat > "$S206/s206.conf" <<'EOF'
-profile s206 10.199.98.0/24
-    gateway 10.199.98.2 3128 s206-allowlist
+S206="$TESTROOT/s206"; rm -rf "$S206"
+mkdir -p "$S206/profiles/s206" "$S206/profiles/s206b"
+cat > "$S206/profiles/s206/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.98.0/24
+gateway_ip = 10.199.98.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S206/s206-allowlist"
-cat > "$S206/s206b.conf" <<'EOF'
-profile s206b 10.199.99.0/24
-    gateway 10.199.99.2 3128 s206b-allowlist
+printf '# starter\n' > "$S206/profiles/s206/proxy.allowlist"
+: > "$S206/profiles/s206/direct.allowlist"
+cat > "$S206/profiles/s206b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.99.0/24
+gateway_ip = 10.199.99.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S206/s206b-allowlist"
+: > "$S206/profiles/s206b/proxy.allowlist"
+: > "$S206/profiles/s206b/direct.allowlist"
 
 # D2a-1: annotated gateway image refused named, with no run of it (the
 # anchor still starts first — ensure_anchor precedes the gateway).
 : > "$STATE/image-annotated-localhost_egresslock-gateway_latest"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"io.podman.annotations.checkpoint.runtime.name"* \
       && "$e206_out" == *"CVE-2026-94603"* ]] \
    && ! grep -q -- '--name egresslock-gateway-s206' "$STATE/runlog"; then
@@ -16033,7 +16993,7 @@ rm -f "$STATE/image-annotated-localhost_egresslock-gateway_latest"
 : > "$STATE/images/localhost_base_latest"
 : > "$STATE/image-annotated-localhost_base_latest"
 e206_out="$(env EGRESSLOCK_ANCHOR_IMAGE="localhost/base:latest" \
-    ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
+    ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"io.podman.annotations.checkpoint.runtime.name"* ]] \
    && ! grep -q -- '--name egresslock-anchor-s206b' "$STATE/runlog"; then
     e206 pass
@@ -16049,7 +17009,7 @@ rm -f "$STATE/image-annotated-localhost_base_latest"
 # preflight (the live-matrix 32/16 regression).
 rm -f "$STATE/images/docker.io_library_alpine_latest"
 : > "$STATE/callorder.log"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" == 0 ]] \
    && grep -q '^podman pull docker.io/library/alpine:latest$' "$STATE/callorder.log" \
    && [[ "$(grep -n '^podman pull docker.io/library/alpine:latest$' "$STATE/callorder.log" | head -1 | cut -d: -f1)" \
@@ -16061,11 +17021,11 @@ fi
 
 # D2a-4 (R-EGL-206-2 #1): missing anchor image whose pull FAILS dies
 # named, with no anchor run (fail closed, never a silent run).
-ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
 rm -f "$STATE/images/docker.io_library_alpine_latest"
 : > "$STATE/pull-fails"
 e206_runs_before="$(wc -l < "$STATE/runlog")"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
 e206_runs_after="$(wc -l < "$STATE/runlog")"
 if [[ "$e206_rc" != 0 && "$e206_out" == *"pulling it failed"* \
       && "$e206_out" == *"CVE-2026-94603"* ]] \
@@ -16079,12 +17039,12 @@ rm -f "$STATE/pull-fails"
 # D2a-5 (R-EGL-206-2 #1): an ANNOTATED image absent from the store is
 # pulled first, then refused named — the refusal stays preventative
 # even on first-create, with no run of the pulled image.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
 rm -f "$STATE/images/docker.io_library_alpine_latest"
 : > "$STATE/image-annotated-docker.io_library_alpine_latest"
 : > "$STATE/callorder.log"
 e206_runs_before="$(wc -l < "$STATE/runlog")"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
 e206_runs_after="$(wc -l < "$STATE/runlog")"
 if [[ "$e206_rc" != 0 && "$e206_out" == *"io.podman.annotations.checkpoint.runtime.name"* \
       && "$e206_out" == *"CVE-2026-94603"* ]] \
@@ -16099,15 +17059,15 @@ rm -f "$STATE/image-annotated-docker.io_library_alpine_latest"
 : > "$STATE/images/docker.io_library_alpine_latest"
 
 # Clean slate for the D2b cases: green ensure for the gateway profile.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock teardown s206 >/dev/null 2>&1 || true
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
+ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock teardown s206 >/dev/null 2>&1 || true
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
 [[ "$e206_rc" == 0 ]] \
     && e206 pass || e206 fail "D2b setup: clean ensure green (rc=$e206_rc, out: $e206_out)"
 
 # D2b-1: live gateway CapEff non-zero fails verify named (no HostConfig
 # oracle involved).
 : > "$STATE/caps-bad-egresslock-gateway-s206"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock verify s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock verify s206 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"gateway container 'egresslock-gateway-s206' CapEff"* ]]; then
     e206 pass
 else
@@ -16117,7 +17077,7 @@ rm -f "$STATE/caps-bad-egresslock-gateway-s206"
 
 # D2b-2: live gateway NoNewPrivs 0 fails verify named.
 : > "$STATE/caps-nnp-egresslock-gateway-s206"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock verify s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock verify s206 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"gateway container 'egresslock-gateway-s206' NoNewPrivs"* ]]; then
     e206 pass
 else
@@ -16127,7 +17087,7 @@ rm -f "$STATE/caps-nnp-egresslock-gateway-s206"
 
 # D2b-3: unreadable status fails closed named — on verify…
 : > "$STATE/caps-unreadable-egresslock-gateway-s206"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock verify s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock verify s206 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"hardening state unreadable"* ]]; then
     e206 pass
 else
@@ -16136,7 +17096,7 @@ fi
 rm -f "$STATE/caps-unreadable-egresslock-gateway-s206"
 # …and on ensure (the start assertion dies named, never a silent pass).
 : > "$STATE/caps-unreadable-egresslock-gateway-s206"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"hardening state unreadable"* ]]; then
     e206 pass
 else
@@ -16146,15 +17106,15 @@ rm -f "$STATE/caps-unreadable-egresslock-gateway-s206"
 
 # D2b-4: a mismatched anchor fails BOTH verify verbs (bare profile: the
 # anchor is the only kit container).
-ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
+ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock ensure s206b 2>&1)"; e206_rc=$?
 [[ "$e206_rc" == 0 ]] \
     && e206 pass || e206 fail "D2b setup: bare-profile ensure green (rc=$e206_rc, out: $e206_out)"
 : > "$STATE/caps-bad-egresslock-anchor-s206b"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock verify s206b 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock verify s206b 2>&1)"; e206_rc=$?
 [[ "$e206_rc" != 0 && "$e206_out" == *"anchor container 'egresslock-anchor-s206b' CapEff"* ]] \
     && e206 pass || e206 fail "D2b anchor mismatch fails plain verify named (rc=$e206_rc, out: $e206_out)"
-e206_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock verify --ensured 2>&1)"; e206_rc=$?
+e206_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock verify --ensured 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"anchor container 'egresslock-anchor-s206b' CapEff"* \
       && "$e206_out" == *"FAILED anchor hardening verification"* ]]; then
     e206 pass
@@ -16166,12 +17126,12 @@ rm -f "$STATE/caps-bad-egresslock-anchor-s206b"
 # D2b-5: converged short-circuit is caps-aware — a converged gateway
 # whose live caps went bad is REPLACED (rm+run in the opslog), never
 # blessed; with the image fixed, the next ensure is green again.
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
 [[ "$e206_rc" == 0 ]] \
     && e206 pass || e206 fail "D2b setup: ensure green before converged case (rc=$e206_rc, out: $e206_out)"
 : > "$STATE/caps-bad-egresslock-gateway-s206"
 : > "$STATE/opslog"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
 if [[ "$e206_rc" != 0 && "$e206_out" == *"gateway container 'egresslock-gateway-s206' CapEff"* ]] \
    && grep -q 'podman rm -f egresslock-gateway-s206' "$STATE/opslog" \
    && grep -q -- '--name egresslock-gateway-s206' "$STATE/opslog"; then
@@ -16180,12 +17140,12 @@ else
     e206 fail "D2b converged bad-caps gateway replaced, named (rc=$e206_rc, out: $e206_out, ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null | head -c 400))"
 fi
 rm -f "$STATE/caps-bad-egresslock-gateway-s206"
-e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
+e206_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock ensure s206 2>&1)"; e206_rc=$?
 [[ "$e206_rc" == 0 && "$e206_out" == *"allowlist applied, health verified"* ]] \
     && e206 pass || e206 fail "D2b ensure green again after the fix (rc=$e206_rc, out: $e206_out)"
 
-ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206.conf")" egresslock teardown s206 >/dev/null 2>&1 || true
-ARCMOCK_PASSWD_HOME="$(conf_home "$S206/s206b.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206/profile.conf")" egresslock teardown s206 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S206/profiles/s206b/profile.conf")" egresslock teardown s206b >/dev/null 2>&1 || true
 section_end egl206
 fi # EGL-451: shard gate for egl206
 
@@ -16200,17 +17160,28 @@ if shard_section_run egl208; then
 section_begin egl208 "EGL-208 assert_kit_caps fail-closed removal"
 e208() { assert "$@"; }
 
-S208="$TESTROOT/s208"; rm -rf "$S208"; mkdir -p "$S208"
-cat > "$S208/s208.conf" <<'EOF'
-profile s208 10.199.100.0/24
-    gateway 10.199.100.2 3128 s208-allowlist
+S208="$TESTROOT/s208"; rm -rf "$S208"
+mkdir -p "$S208/profiles/s208" "$S208/profiles/s208b"
+cat > "$S208/profiles/s208/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.100.0/24
+gateway_ip = 10.199.100.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S208/s208-allowlist"
-cat > "$S208/s208b.conf" <<'EOF'
-profile s208b 10.199.101.0/24
-    gateway 10.199.101.2 3128 s208b-allowlist
+printf '# starter\n' > "$S208/profiles/s208/proxy.allowlist"
+: > "$S208/profiles/s208/direct.allowlist"
+cat > "$S208/profiles/s208b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.101.0/24
+gateway_ip = 10.199.101.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S208/s208b-allowlist"
+: > "$S208/profiles/s208b/proxy.allowlist"
+: > "$S208/profiles/s208b/direct.allowlist"
 
 # EGL-208-1: fresh-start gateway bad caps — the die carries the named
 # CapEff problem AND the removal clause; the container is gone
@@ -16219,7 +17190,7 @@ EOF
 # stale-removal rm sits before the run line — order is the pin).
 : > "$STATE/caps-bad-egresslock-gateway-s208"
 : > "$STATE/opslog"
-e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208.conf")" egresslock ensure s208 2>&1)"; e208_rc=$?
+e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208/profile.conf")" egresslock ensure s208 2>&1)"; e208_rc=$?
 e208_runline="$(grep -n -- '--name egresslock-gateway-s208' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e208_rmafter="$(awk -v r="$e208_runline" '$0=="podman rm -f egresslock-gateway-s208"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
 if [[ "$e208_rc" == 1 && "$e208_out" == *"gateway container 'egresslock-gateway-s208' CapEff"* \
@@ -16237,7 +17208,7 @@ rm -f "$STATE/caps-bad-egresslock-gateway-s208"
 # missing); the anchor dies pre-policy, nothing left running.
 : > "$STATE/caps-bad-egresslock-anchor-s208b"
 : > "$STATE/opslog"
-e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208b.conf")" egresslock ensure s208b 2>&1)"; e208_rc=$?
+e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208b/profile.conf")" egresslock ensure s208b 2>&1)"; e208_rc=$?
 e208_runline="$(grep -n -- '--name egresslock-anchor-s208b' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e208_rmafter="$(awk -v r="$e208_runline" '$0=="podman rm -f egresslock-anchor-s208b"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
 if [[ "$e208_rc" == 1 && "$e208_out" == *"anchor container 'egresslock-anchor-s208b' CapEff"* \
@@ -16256,7 +17227,7 @@ rm -f "$STATE/caps-bad-egresslock-anchor-s208b"
 # container state is still present (never silently reported removed).
 : > "$STATE/caps-bad-egresslock-gateway-s208"
 : > "$STATE/rm-container-fails"
-e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208.conf")" egresslock ensure s208 2>&1)"; e208_rc=$?
+e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208/profile.conf")" egresslock ensure s208 2>&1)"; e208_rc=$?
 if [[ "$e208_rc" == 1 && "$e208_out" == *"gateway container 'egresslock-gateway-s208' CapEff"* \
       && "$e208_out" == *"removal failed:"* \
       && "$e208_out" == *"could not be removed and may still be running"* \
@@ -16267,17 +17238,17 @@ else
     e208 fail "removal failure loud with the manual command (rc=$e208_rc, out: $e208_out, running=$([[ -f "$STATE/running/egresslock-gateway-s208" ]] && echo yes || echo no))"
 fi
 rm -f "$STATE/rm-container-fails" "$STATE/caps-bad-egresslock-gateway-s208"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208.conf")" egresslock teardown s208 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208/profile.conf")" egresslock teardown s208 >/dev/null 2>&1 || true
 
 # EGL-208-4 (Q2 pin): verify removes nothing — bad caps + a running
 # gateway → verify rc 1 naming the state, the container still running
 # after, and no rm in the opslog at all.
-e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208.conf")" egresslock ensure s208 2>&1)"; e208_rc=$?
+e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208/profile.conf")" egresslock ensure s208 2>&1)"; e208_rc=$?
 [[ "$e208_rc" == 0 ]] \
     && e208 pass || e208 fail "EGL-208 setup: green ensure before the verify pin (rc=$e208_rc, out: $e208_out)"
 : > "$STATE/opslog"
 : > "$STATE/caps-bad-egresslock-gateway-s208"
-e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208.conf")" egresslock verify s208 2>&1)"; e208_rc=$?
+e208_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208/profile.conf")" egresslock verify s208 2>&1)"; e208_rc=$?
 if [[ "$e208_rc" == 1 && "$e208_out" == *"verify: gateway container 'egresslock-gateway-s208' CapEff"* ]] \
    && [[ -f "$STATE/running/egresslock-gateway-s208" ]] \
    && ! grep -q '^podman rm' "$STATE/opslog"; then
@@ -16286,8 +17257,8 @@ else
     e208 fail "verify named the bad caps and removed nothing (rc=$e208_rc, out: $e208_out, running=$([[ -f "$STATE/running/egresslock-gateway-s208" ]] && echo yes || echo no))"
 fi
 rm -f "$STATE/caps-bad-egresslock-gateway-s208"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208.conf")" egresslock teardown s208 >/dev/null 2>&1 || true
-ARCMOCK_PASSWD_HOME="$(conf_home "$S208/s208b.conf")" egresslock teardown s208b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208/profile.conf")" egresslock teardown s208 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S208/profiles/s208b/profile.conf")" egresslock teardown s208b >/dev/null 2>&1 || true
 section_end egl208
 fi # EGL-451: shard gate for egl208
 
@@ -16322,23 +17293,38 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$TESTROOT/bin-nosleep/sleep"
 chmod +x "$TESTROOT/bin-nosleep/sleep"
 E217PATH="$TESTROOT/bin-nosleep:$PATH"
 
-S217="$TESTROOT/s217"; rm -rf "$S217"; mkdir -p "$S217"
-cat > "$S217/s217.conf" <<'EOF'
-profile s217 10.199.102.0/24
-    gateway 10.199.102.2 3128 s217-allowlist
+S217="$TESTROOT/s217"; rm -rf "$S217"
+mkdir -p "$S217/profiles/s217" "$S217/profiles/s217b" "$S217/profiles/s217f"
+cat > "$S217/profiles/s217/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.102.0/24
+gateway_ip = 10.199.102.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S217/s217-allowlist"
-cat > "$S217/s217b.conf" <<'EOF'
-profile s217b 10.199.103.0/24
-    gateway 10.199.103.2 3128 s217b-allowlist
+printf '# starter\n' > "$S217/profiles/s217/proxy.allowlist"
+: > "$S217/profiles/s217/direct.allowlist"
+cat > "$S217/profiles/s217b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.103.0/24
+gateway_ip = 10.199.103.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S217/s217b-allowlist"
-cat > "$S217/s217f.conf" <<'EOF'
-profile s217f 10.199.104.0/24
-    rule allow-host nonexistent.example.test:8080
-    gateway 10.199.104.2 3128 s217f-allowlist
+: > "$S217/profiles/s217b/proxy.allowlist"
+: > "$S217/profiles/s217b/direct.allowlist"
+cat > "$S217/profiles/s217f/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.104.0/24
+gateway_ip = 10.199.104.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S217/s217f-allowlist"
+: > "$S217/profiles/s217f/proxy.allowlist"
+printf 'nonexistent.example.test:8080\n' > "$S217/profiles/s217f/direct.allowlist"
 
 # EGL-217-1: anchor wait die — the run registers the anchor (run-sick)
 # but it never reports running; the die used to leave the
@@ -16348,7 +17334,7 @@ EOF
 # nothing left registered/running.
 : > "$STATE/run-sick-egresslock-anchor-s217b"
 : > "$STATE/opslog"
-e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217b.conf")" egresslock ensure s217b 2>&1)"; e217_rc=$?
+e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217b/profile.conf")" egresslock ensure s217b 2>&1)"; e217_rc=$?
 e217_runline="$(grep -n -- '--name egresslock-anchor-s217b' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e217_rmafter="$(awk -v r="$e217_runline" '$0=="podman rm -f egresslock-anchor-s217b"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
 if [[ "$e217_rc" == 1 \
@@ -16370,7 +17356,7 @@ rm -f "$STATE/run-sick-egresslock-anchor-s217b"
 # line and its own rm-after-run pin; nothing left registered/running.
 : > "$STATE/probe-fails-egresslock-gateway-s217"
 : > "$STATE/opslog"
-e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
+e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
 e217_gwrun="$(grep -n -- '--name egresslock-gateway-s217' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e217_gwrmafter="$(awk -v r="$e217_gwrun" '$0=="podman rm -f egresslock-gateway-s217"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
 e217_anrun="$(grep -n -- '--name egresslock-anchor-s217' "$STATE/opslog" | head -1 | cut -d: -f1)"
@@ -16398,14 +17384,14 @@ rm -f "$STATE/probe-fails-egresslock-gateway-s217"
 # (before restart) removes the broken gateway: rm AFTER `podman restart`
 # (tests/lib.sh's restart arm). The anchor was never owned and is
 # untouched — the R2-doesn't-touch-anchor boundary.
-e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
+e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
 [[ "$e217_rc" == 0 ]] \
     && e217 pass || e217 fail "EGL-217 setup: green ensure before the apply-die pin (rc=$e217_rc, out: $e217_out)"
-printf 'changed.example.test\n' >> "$S217/s217-allowlist"
+printf 'changed.example.test\n' >> "$S217/profiles/s217/proxy.allowlist"
 : > "$STATE/reload-probe-fails-egresslock-gateway-s217"
 : > "$STATE/probe-fails-egresslock-gateway-s217"
 : > "$STATE/opslog"
-e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
+e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
 e217_restart="$(grep -n '^podman restart' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e217_rmafter="$(awk -v r="$e217_restart" '$0=="podman rm -f egresslock-gateway-s217"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
 e217_gwrun="$(grep -c -- '--name egresslock-gateway-s217' "$STATE/opslog" || true)"
@@ -16431,7 +17417,7 @@ rm -f "$STATE/reload-probe-fails-egresslock-gateway-s217" \
 # anchor started this run with its M3 line and the rm-after-run pin. The
 # rule-gen stderr wording is EGL-120-D1's — deliberately not pinned here.
 : > "$STATE/opslog"
-e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217f.conf")" egresslock ensure s217f 2>&1)"; e217_rc=$?
+e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217f/profile.conf")" egresslock ensure s217f 2>&1)"; e217_rc=$?
 e217_runline="$(grep -n -- '--name egresslock-anchor-s217f' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e217_rmafter="$(awk -v r="$e217_runline" '$0=="podman rm -f egresslock-anchor-s217f"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
 if [[ "$e217_rc" == 1 \
@@ -16455,10 +17441,10 @@ fi
 # rm-container-fails is global and the reset's own removals must work.
 # Never green-ensure first — a converged pair short-circuits
 # ensure_gateway and the pin would never fire.
-ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock teardown s217 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock teardown s217 >/dev/null 2>&1 || true
 : > "$STATE/probe-fails-egresslock-gateway-s217"
 : > "$STATE/rm-container-fails"
-e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
+e217_out="$(PATH="$E217PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
 if [[ "$e217_rc" == 1 \
       && "$e217_out" == *"gateway container 'egresslock-gateway-s217' did not become healthy"* \
       && "$e217_out" == *"cleanup: removal failed:"* \
@@ -16479,13 +17465,13 @@ rm -f "$STATE/probe-fails-egresslock-gateway-s217" "$STATE/rm-container-fails"
 # container`, both containers still registered. The A2 full-sweep
 # alternative fails this.
 rm -f "$STATE/probe-fails-egresslock-gateway-s217" "$STATE/rm-container-fails"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock teardown s217 >/dev/null 2>&1 || true
-e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
+ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock teardown s217 >/dev/null 2>&1 || true
+e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
 [[ "$e217_rc" == 0 ]] \
     && e217 pass || e217 fail "EGL-217 setup: green ensure before the no-collateral pin (rc=$e217_rc, out: $e217_out)"
 : > "$STATE/opslog"
-printf '    rule allow-host nonexistent.example.test:8080\n' >> "$S217/s217.conf"
-e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
+printf 'nonexistent.example.test:8080\n' >> "$S217/profiles/s217/direct.allowlist"
+e217_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock ensure s217 2>&1)"; e217_rc=$?
 if [[ "$e217_rc" == 1 \
       && "$e217_out" != *"removed container"* ]] \
    && ! grep -q '^podman rm -f egresslock-anchor-s217' "$STATE/opslog" \
@@ -16496,9 +17482,9 @@ if [[ "$e217_rc" == 1 \
 else
     e217 fail "failing refresh on a converged pair removes nothing (rc=$e217_rc, out: $e217_out, an_running=$([[ -f "$STATE/running/egresslock-anchor-s217" ]] && echo yes || echo no), gw_running=$([[ -f "$STATE/running/egresslock-gateway-s217" ]] && echo yes || echo no))"
 fi
-ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217.conf")" egresslock teardown s217 >/dev/null 2>&1 || true
-ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217b.conf")" egresslock teardown s217b >/dev/null 2>&1 || true
-ARCMOCK_PASSWD_HOME="$(conf_home "$S217/s217f.conf")" egresslock teardown s217f >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217/profile.conf")" egresslock teardown s217 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217b/profile.conf")" egresslock teardown s217b >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S217/profiles/s217f/profile.conf")" egresslock teardown s217f >/dev/null 2>&1 || true
 # EGL-481-D5: teardown removes no mock nft chain (the live table belongs
 # to the container netns), so the s217-family chains from the legs above
 # would be foreign to s250's separate confdir — verify now names them.
@@ -16512,14 +17498,19 @@ rm -f "$STATE"/nft/egresslock.p_s217*
 # (the disarm) leaves rc 1 with NO cleanup. Deleting it makes
 # ensure_cleanup remove the marked anchor (R-EGL-217-3 finding 1;
 # EGL-242 T2 §10).
-S250="$TESTROOT/s250"; rm -rf "$S250"; mkdir -p "$S250"
-cat > "$S250/s250.conf" <<'EOF'
-profile s250 10.199.106.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.106.2 3128 s250-allowlist
+S250="$TESTROOT/s250"; rm -rf "$S250"
+mkdir -p "$S250/profiles/s250"
+cat > "$S250/profiles/s250/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.106.0/24
+gateway_ip = 10.199.106.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S250/s250-allowlist"
-e250_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S250/s250.conf")" egresslock ensure s250 2>&1)"; e250_rc=$?
+: > "$S250/profiles/s250/proxy.allowlist"
+printf 'git.example.test:2222\n' > "$S250/profiles/s250/direct.allowlist"
+e250_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S250/profiles/s250/profile.conf")" egresslock ensure s250 2>&1)"; e250_rc=$?
 [[ "$e250_rc" == 0 ]] \
     && e217 pass || e217 fail "EGL-250 setup: green ensure before the disarm pin (rc=$e250_rc, out: $e250_out)"
 # Stop the anchor: registered in the mock store, not running.
@@ -16530,7 +17521,7 @@ printf 'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.106.5 dst=192.0.2.10 sport=58
 : > "$STATE/conntrack.log"
 : > "$STATE/opslog"
 touch "$STATE/nft/conntrack-delete-fails"
-e250_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S250/s250.conf")" egresslock disallow-host s250 git.example.test:2222 2>&1)"; e250_rc=$?
+e250_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S250/profiles/s250/profile.conf")" egresslock disallow-host s250 git.example.test:2222 2>&1)"; e250_rc=$?
 rm -f "$STATE/nft/conntrack-delete-fails"
 e250_run="$(grep -n -- '--name egresslock-anchor-s250' "$STATE/opslog" | head -1 | cut -d: -f1)"
 e250_rmafter="$(awk -v r="$e250_run" '$0=="podman rm -f egresslock-anchor-s250"{ if (NR>r) {print NR; exit} }' "$STATE/opslog")"
@@ -16547,7 +17538,7 @@ if [[ "$e250_rc" == 1 \
 else
     e217 fail "post-ensure failure keeps the replaced anchor; disarm held (rc=$e250_rc, out: $e250_out, run=$e250_run, rmafter=$e250_rmafter, running=$([[ -f "$STATE/running/egresslock-anchor-s250" ]] && echo yes || echo no))"
 fi
-ARCMOCK_PASSWD_HOME="$(conf_home "$S250/s250.conf")" egresslock teardown s250 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S250/profiles/s250/profile.conf")" egresslock teardown s250 >/dev/null 2>&1 || true
 : > "$STATE/nft/conntrack-table"
 section_end egl217
 fi # EGL-451: shard gate for egl217
@@ -16992,7 +17983,7 @@ fi
 : > "$STATE/stop-hang-egresslock-gateway-s223"
 : > "$STATE/opslog"
 hang_t0=$SECONDS
-o="$(timeout --kill-after=1s 20s env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/s223.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure --replace-gateway s223 2>&1)"; rc=$?
+o="$(timeout --kill-after=1s 20s env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/profiles/s223/profile.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure --replace-gateway s223 2>&1)"; rc=$?
 hang_elapsed=$((SECONDS - hang_t0))
 rm -f "$STATE/stop-hang-egresslock-gateway-s223"
 if [[ "$rc" == 0 \
@@ -17025,13 +18016,14 @@ fi
 # must load <profile>.conf (the flag must not reach resolve_conf_for as
 # the profile name; the resolution line names it) and the replace still
 # happens (EGL-223 dispatch pin).
-mkdir -p "$S223/.config/egresslock"
-cp "$S223/s223.conf" "$S223/.config/egresslock/s223.conf"
-printf 'git.example.test\n' > "$S223/.config/egresslock/s223-allowlist"
+mkdir -p "$S223/.config/egresslock/profiles/s223"
+cp "$S223/profiles/s223/profile.conf" "$S223/.config/egresslock/profiles/s223/profile.conf"
+printf 'git.example.test\n' > "$S223/.config/egresslock/profiles/s223/proxy.allowlist"
+: > "$S223/.config/egresslock/profiles/s223/direct.allowlist"
 o="$(env HOME="$S223" ARCMOCK_PASSWD_HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure --replace-gateway s223 2>&1)"; rc=$?
 if [[ "$rc" == 0 \
-      && "$o" == *"using config $S223/.config/egresslock/s223.conf"* \
+      && "$o" == *"using config $S223/.config/egresslock/profiles/s223/profile.conf"* \
       && "$o" == *"--replace-gateway — replacing the running container"* \
       && "$o" == *"ready (allowlist applied, health verified)"* ]] \
    && grep -q '^podman rm -f egresslock-gateway-s223$' "$STATE/opslog"; then
@@ -17076,11 +18068,10 @@ fi
 # a conf with no gateway line no longer loads: the named parse error (rc 2)
 # is the refusal (EGL-441 removed the unreachable --replace-gateway guard).
 # No container change either way.
-o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/nogw/s223ng.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/nogw/profiles/s223ng/profile.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure --replace-gateway s223ng 2>&1)"; rc=$?
 if [[ "$rc" == 2 \
-      && "$o" == *"profile 's223ng' has no 'gateway' directive"* \
-      && "$o" == *"fix: add a gateway line to this conf"* ]] \
+      && "$o" == *"missing required key 'gateway_ip' in section [network]"* ]] \
    && ! grep -qE '^podman rm .* s223ng' "$STATE/opslog"; then
     a223 pass
 else
@@ -17204,14 +18195,19 @@ if shard_section_run egl97; then
 section_begin egl97 "EGL-97 rm retry converges one ensure pass"
 a97() { assert "$@"; }
 
-S97="$TESTROOT/s97"; rm -rf "$S97"; mkdir -p "$S97"
+S97="$TESTROOT/s97"; rm -rf "$S97"; mkdir -p "$S97/profiles/s97"
 : > "$STATE/images/localhost_egresslock-gateway_latest"
-cat > "$S97/s97.conf" <<'EOF'
-profile s97 10.199.107.0/24
-    gateway 10.199.107.2 3128 s97-allowlist
+cat > "$S97/profiles/s97/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.107.0/24
+gateway_ip = 10.199.107.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test\n' > "$S97/s97-allowlist"
-run97() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S97/s97.conf")" HOME="$S97" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+printf 'git.example.test\n' > "$S97/profiles/s97/proxy.allowlist"
+: > "$S97/profiles/s97/direct.allowlist"
+run97() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S97/profiles/s97/profile.conf")" HOME="$S97" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # Healthy seed (unasserted — assert 2 starts from the healthy pair
 # assert 1 reconverged, so no second seed is needed).
@@ -17256,10 +18252,29 @@ fi # EGL-451: shard gate for egl97
 if shard_section_run egl228; then
 section_begin egl228 "EGL-228 argv shape before config load"
 a228() { assert "$@"; }
-E228="$TESTROOT/e228"; mkdir -p "$E228/.config/egresslock"
-printf 'profile main 10.89.0.0/24\n    frobnicate yes\n    gateway 10.89.0.2 3128 main-allowlist\n' > "$E228/.config/egresslock/main.conf"
-: > "$E228/.config/egresslock/main-allowlist"
-printf 'profile ng 10.89.1.0/24\n' > "$E228/ng.conf"
+E228="$TESTROOT/e228"
+E228DIR="$E228/.config/egresslock/profiles/main"
+mkdir -p "$E228DIR"
+cat > "$E228DIR/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.89.0.0/24
+gateway_ip = 10.89.0.2
+gateway_port = 3128
+frobnicate = yes
+EOF
+: > "$E228DIR/proxy.allowlist"
+: > "$E228DIR/direct.allowlist"
+E228NG="$E228/ngconf/profiles/ng"
+mkdir -p "$E228NG"
+cat > "$E228NG/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.89.1.0/24
+gateway_port = 3128
+EOF
+: > "$E228NG/proxy.allowlist"
+: > "$E228NG/direct.allowlist"
 E228EMPTY="$TESTROOT/e228-empty"; rm -rf "$E228EMPTY"; mkdir -p "$E228EMPTY"
 e228miss() { # e228miss <args...> — missing profile conf (empty confdir)
     env ARCMOCK_PASSWD_HOME="$E228EMPTY" HOME="$E228EMPTY" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
@@ -17278,19 +18293,19 @@ e228home() { # e228home <args...> — empty confdir
 o="$(e228miss ensure --replace-gateway --replace-gateway main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: ensure takes --replace-gateway only once."* \
    && "$o" == *"usage: egresslock ensure [--replace-gateway] PROFILE"* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "dup + missing conf (rc=$rc, out: $o)"
 
 # e228-dup-flag-malformed-conf
 o="$(e228mal ensure --replace-gateway --replace-gateway main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: ensure takes --replace-gateway only once."* \
-   && "$o" != *"unknown directive"* ]] && a228 pass \
+   && "$o" != *"unknown key"* ]] && a228 pass \
    || a228 fail "dup + malformed conf (rc=$rc, out: $o)"
 
 # e228-dup-flag-unreadable-conf
-chmod 000 "$E228/.config/egresslock/main.conf"
+chmod 000 "$E228DIR/profile.conf"
 o="$(e228mal ensure --replace-gateway --replace-gateway main)"; rc=$?
-chmod 644 "$E228/.config/egresslock/main.conf"
+chmod 600 "$E228DIR/profile.conf"
 [[ "$rc" == 2 && "$o" == *"Error: ensure takes --replace-gateway only once."* \
    && "$o" != *"Permission denied"* ]] && a228 pass \
    || a228 fail "dup + unreadable conf (rc=$rc, out: $o)"
@@ -17298,13 +18313,13 @@ chmod 644 "$E228/.config/egresslock/main.conf"
 # e228-unknown-flag-missing-conf
 o="$(e228miss ensure --bogus main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: ensure takes --replace-gateway or --yes only."* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "unknown flag + missing conf (rc=$rc, out: $o)"
 
 # e228-network-extra-missing-conf
 o="$(e228miss network p extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: network takes no extra arguments."* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "network extra + missing conf (rc=$rc, out: $o)"
 
 # e228-network-quoted-empty-extra-missing-conf (EGL-450): a quoted empty
@@ -17312,44 +18327,44 @@ o="$(e228miss network p extra)"; rc=$?
 o="$(e228miss network main "")"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: network takes no extra arguments."* \
    && "$o" == *"usage: egresslock network PROFILE"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "network quoted-empty extra + missing conf (rc=$rc, out: $o)"
 
 # e228-allow-bad-entry-missing-conf
 o="$(e228miss allow main 1.2.3.4)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"IPv4 literal"* && "$o" != *"config file not found"* ]] \
+[[ "$rc" == 2 && "$o" == *"IPv4 literal"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "allow literal + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-all-missing-conf (EGL-310: --all is not a hidden mode)
 o="$(e228miss allowlist --all main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"unknown allowlist option '--all'"* \
    && "$o" == *"usage: egresslock allowlist [--direct] PROFILE"* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "allowlist --all + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-dup-direct-missing-conf
 o="$(e228miss allowlist --direct --direct main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"allowlist takes --direct only once."* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "dup --direct + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-extra-missing-conf
 o="$(e228miss allowlist main --direct extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"allowlist takes one profile name."* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "allowlist extra positional + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-direct-flag-missing-conf
 o="$(e228miss allowlist-direct main --direct)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"the direct view is already selected; drop --direct."* \
    && "$o" == *"usage: egresslock allowlist PROFILE --direct"* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "allowlist-direct flag + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-direct-extra-missing-conf
 o="$(e228miss allowlist-direct main extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"allowlist-direct takes one profile name."* \
-   && "$o" != *"config file not found"* ]] && a228 pass \
+   && "$o" != *"no profile config"* ]] && a228 pass \
    || a228 fail "allowlist-direct extra + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-unknown-flag-missing-conf (R-EGL-310-3 F3: the generic
@@ -17357,14 +18372,14 @@ o="$(e228miss allowlist-direct main extra)"; rc=$?
 o="$(e228miss allowlist --bogus main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"unknown allowlist option '--bogus'"* \
    && "$o" == *"usage: egresslock allowlist [--direct] PROFILE"* \
-   && "$o" != *"config file not found"* && "$o" != *"direct entries"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"direct entries"* ]] \
    && a228 pass || a228 fail "allowlist unknown flag + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-direct-unknown-flag-missing-conf
 o="$(e228miss allowlist-direct --bogus main)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"unknown allowlist-direct option '--bogus'"* \
    && "$o" == *"usage: egresslock allowlist PROFILE --direct"* \
-   && "$o" != *"config file not found"* && "$o" != *"direct entries"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"direct entries"* ]] \
    && a228 pass || a228 fail "allowlist-direct unknown flag + missing conf (rc=$rc, out: $o)"
 
 # e228-allowlist-direct-missing-conf (valid argv reaches the conf load:
@@ -17381,7 +18396,7 @@ o="$(e228miss allowlist-direct main)"; rc=$?
 # e228-verify-ensured-extra-missing-conf
 o="$(e228miss verify --ensured p)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: verify --ensured takes no profile argument."* \
-   && "$o" != *"config file not found"* ]] \
+   && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "verify --ensured extra + missing conf (rc=$rc, out: $o)"
 
 # EGL-133: bare verify names the valid forms at the pre-config gate
@@ -17392,7 +18407,7 @@ o="$(e228miss verify)"; rc=$?
    && "$o" == *"usage: egresslock verify PROFILE"* \
    && "$o" == *"       egresslock verify all"* \
    && "$o" == *"       egresslock verify --ensured   (profiles with a running anchor)"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* \
    && "$o" != *"using config"* ]] && a228 pass \
    || a228 fail "verify bare usage + missing conf (rc=$rc, out: $o)"
 
@@ -17401,7 +18416,7 @@ o="$(e228miss verify)"; rc=$?
 o="$(e228miss verify --ensure)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: unknown verify option '--ensure' (accepted: PROFILE, all, --ensured)."* \
    && "$o" == *"usage: egresslock verify PROFILE, all, or --ensured"* \
-   && "$o" != *"invalid profile name"* && "$o" != *"config file not found"* \
+   && "$o" != *"invalid profile name"* && "$o" != *"no profile config"* \
    && "$o" != *"no profile config"* && "$o" != *"using config"* ]] \
    && a228 pass || a228 fail "verify unknown flag + missing conf (rc=$rc, out: $o)"
 
@@ -17411,7 +18426,7 @@ o="$(e228miss verify --ensure extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: unknown verify option '--ensure' (accepted: PROFILE, all, --ensured)."* \
    && "$o" == *"usage: egresslock verify PROFILE, all, or --ensured"* \
    && "$o" != *"takes no extra arguments"* && "$o" != *"invalid profile name"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "verify unknown flag + extra + missing conf (rc=$rc, out: $o)"
 
 # EGL-379: extra argv is a named usage error on verify/rules/list/teardown,
@@ -17421,7 +18436,7 @@ o="$(e228miss verify --ensure extra)"; rc=$?
 o="$(e228miss verify main --ensured)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: verify takes no extra arguments."* \
    && "$o" == *"usage: egresslock verify PROFILE, all, or --ensured"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* \
    && "$o" != *"using config"* ]] && a228 pass \
    || a228 fail "verify extra + missing conf (rc=$rc, out: $o)"
 
@@ -17429,7 +18444,7 @@ o="$(e228miss verify main --ensured)"; rc=$?
 # trailing token is a real positional)
 o="$(e228miss verify main "")"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: verify takes no extra arguments."* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "verify quoted-empty extra (rc=$rc, out: $o)"
 
 # e228-teardown-all-runtime-missing-conf (the destructive footgun: the
@@ -17437,28 +18452,28 @@ o="$(e228miss verify main "")"; rc=$?
 o="$(e228miss teardown all --runtime)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: teardown all accepts only --yes."* \
    && "$o" == *"usage: egresslock teardown PROFILE, all [--yes], or --orphans"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* \
    && "$o" != *"using config"* ]] && a228 pass \
    || a228 fail "teardown all --runtime + missing conf (rc=$rc, out: $o)"
 
 # e228-teardown-extra-missing-conf
 o="$(e228miss teardown main extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: teardown takes no extra arguments."* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "teardown extra + missing conf (rc=$rc, out: $o)"
 
 # e228-list-extra-missing-conf
 o="$(e228miss list extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: list takes no extra arguments."* \
    && "$o" == *"usage: egresslock list"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "list extra + missing conf (rc=$rc, out: $o)"
 
 # e228-rules-extra-missing-conf
 o="$(e228miss rules main extra)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"Error: rules takes no extra arguments."* \
    && "$o" == *"usage: egresslock rules PROFILE"* \
-   && "$o" != *"config file not found"* && "$o" != *"no profile config"* ]] \
+   && "$o" != *"no profile config"* && "$o" != *"no profile config"* ]] \
    && a228 pass || a228 fail "rules extra + missing conf (rc=$rc, out: $o)"
 
 # e228-teardown-runtime-extra-message (EGL-519-D5: the retired form is a
@@ -17499,10 +18514,10 @@ o="$(e228home teardown)"; rc=$?
 # e228-nongw-shape-wins (D8): the argv shape error still precedes the
 # config load, so a gateway-less conf (EGL-366-D3: a parse error now)
 # never masks it.
-o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E228/ng.conf")" HOME="$E228" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+o="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$E228NG/profile.conf")" HOME="$E228" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow ng 1.2.3.4 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"IPv4 literal"* \
-   && "$o" != *"has no 'gateway' directive"* ]] && a228 pass \
+   && "$o" != *"missing required key 'gateway_ip'"* ]] && a228 pass \
    || a228 fail "nongw shape wins (rc=$rc, out: $o)"
 
 # e228-usage-no-disclosure (D4)
@@ -17512,7 +18527,7 @@ o="$(e228mal ensure --bogus main)"; rc=$?
 
 # e228-valid-argv-config-error
 o="$(e228mal ensure main)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"unknown directive"* ]] && a228 pass \
+[[ "$rc" == 2 && "$o" == *"unknown key 'frobnicate' in section [network]"* ]] && a228 pass \
    || a228 fail "valid argv still config-errors (rc=$rc, out: $o)"
 
 # e228-valid-argv-no-conf
@@ -17530,13 +18545,19 @@ mkdir -p "$E228STATE/nft" "$E228STATE/networks" "$E228STATE/running" \
     "$E228STATE/containers" "$E228STATE/runargs" "$E228STATE/images"
 : > "$E228STATE/images/localhost_egresslock-gateway_latest"
 : > "$E228STATE/images/docker.io_library_alpine_latest"
-cat > "$E228OK/main.conf" <<'EOF'
-profile main 10.89.9.0/24
-    gateway 10.89.9.2 3128 main-allowlist
+mkdir -p "$E228OK/profiles/main"
+cat > "$E228OK/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.89.9.0/24
+gateway_ip = 10.89.9.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$E228OK/main-allowlist"
+: > "$E228OK/profiles/main/proxy.allowlist"
+: > "$E228OK/profiles/main/direct.allowlist"
 e228ok() { # e228ok <args...> — converged-profile fixture, isolated mock state
-    env ARCMOCK_STATE="$E228STATE" ARCMOCK_PASSWD_HOME="$(conf_home "$E228OK/main.conf")" \
+    env ARCMOCK_STATE="$E228STATE" ARCMOCK_PASSWD_HOME="$(conf_home "$E228OK/profiles/main/profile.conf")" \
         HOME="$E228OK" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@" 2>&1
 }
 
@@ -17580,7 +18601,7 @@ seed_s223
 # Reuses egl223's seeded fixture: s223's gateway is running healthy
 # (the section left it converged) and the default image is in the store.
 r203run() { # r203run <recipe-line> — the env'd composed-recipe invocation
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/s223.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/profiles/s223/profile.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
         bash -c "$1" 2>&1
 }
 
@@ -17622,18 +18643,29 @@ fi
 #     converged on the old image (no image compare in the converge
 #     predicate). EGL-323: one profile per conf — each profile gets its
 #     own conf file (the one-per-conf rule; same fixture coverage).
-cat > "$S223/s223a.conf" <<'EOF'
-profile s223a 10.199.98.0/24
-    gateway 10.199.98.2 3128 s223a-allowlist
+mkdir -p "$S223/profiles/s223a" "$S223/profiles/s223b"
+cat > "$S223/profiles/s223a/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.98.0/24
+gateway_ip = 10.199.98.2
+gateway_port = 3128
+[policy]
 EOF
-cat > "$S223/s223b.conf" <<'EOF'
-profile s223b 10.199.99.0/24
-    gateway 10.199.99.2 3128 s223b-allowlist
+printf 'git.example.test\n' > "$S223/profiles/s223a/proxy.allowlist"
+: > "$S223/profiles/s223a/direct.allowlist"
+cat > "$S223/profiles/s223b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.99.0/24
+gateway_ip = 10.199.99.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test\n' > "$S223/s223a-allowlist"
-printf 'git.example.test\n' > "$S223/s223b-allowlist"
+printf 'git.example.test\n' > "$S223/profiles/s223b/proxy.allowlist"
+: > "$S223/profiles/s223b/direct.allowlist"
 run2g() { # run2g <verb> [...flags] <profile> — conf picked by the profile arg
-    env ARCMOCK_PASSWD_HOME="$(conf_home "$S223/${@: -1}.conf")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+    env ARCMOCK_PASSWD_HOME="$(conf_home "$S223")" HOME="$S223" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
 }
 o="$(run2g ensure s223a 2>&1)"; rcA=$?
 o="$(run2g ensure s223b 2>&1)"; rcB=$?
@@ -17672,13 +18704,13 @@ o="$(run2g teardown s223b 2>&1)"; rc=$?
 # EGL-532-D6: seed_s223 must re-seed when either fixture file is lost — the
 # done marker keys on both, not just the chain. Delete each in turn and
 # re-seed; both must come back.
-rm -f "$S223/s223.conf"
+rm -f "$S223/profiles/s223/profile.conf"
 seed_s223
-[[ -f "$S223/s223.conf" && -f "$S223/s223-allowlist" ]] \
+[[ -f "$S223/profiles/s223/profile.conf" && -f "$S223/profiles/s223/proxy.allowlist" ]] \
     && e203r pass || e203r fail "D6: re-seed after conf loss restores both fixture files"
-rm -f "$S223/s223-allowlist"
+rm -f "$S223/profiles/s223/proxy.allowlist"
 seed_s223
-[[ -f "$S223/s223.conf" && -f "$S223/s223-allowlist" ]] \
+[[ -f "$S223/profiles/s223/profile.conf" && -f "$S223/profiles/s223/proxy.allowlist" ]] \
     && e203r pass || e203r fail "D6: re-seed after allowlist loss restores both fixture files"
 
 section_end egl203r
@@ -17692,21 +18724,26 @@ if shard_section_run egl283; then
 section_begin egl283 "EGL-283 verify exec-failure naming"
 e283() { assert "$@"; }
 
-S283="$TESTROOT/s283"; rm -rf "$S283"; mkdir -p "$S283"
-cat > "$S283/s283.conf" <<'EOF'
-profile s283 10.199.102.0/24
-    gateway 10.199.102.2 3128 s283-allowlist
+S283="$TESTROOT/s283"; rm -rf "$S283"; mkdir -p "$S283/profiles/s283"
+cat > "$S283/profiles/s283/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.102.0/24
+gateway_ip = 10.199.102.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S283/s283-allowlist"
+printf '# starter\n' > "$S283/profiles/s283/proxy.allowlist"
+: > "$S283/profiles/s283/direct.allowlist"
 e283_gw="egresslock-gateway-s283"
 
-e283_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S283/s283.conf")" egresslock ensure s283 2>&1)"; e283_rc=$?
+e283_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S283/profiles/s283/profile.conf")" egresslock ensure s283 2>&1)"; e283_rc=$?
 [[ "$e283_rc" == 0 ]] \
     && e283 pass || e283 fail "EGL-283 setup: green ensure (rc=$e283_rc, out: $e283_out)"
 
 # 1. Genuine parse rejection: squid ran, rc 1 — its error is surfaced.
 : > "$STATE/allowlist-invalid"
-e283_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S283/s283.conf")" egresslock verify s283 2>&1)"; e283_rc=$?
+e283_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S283/profiles/s283/profile.conf")" egresslock verify s283 2>&1)"; e283_rc=$?
 if [[ "$e283_rc" == 1 && "$e283_out" == *"verify: gateway squid config invalid: mock squid: config invalid"* ]]; then
     e283 pass
 else
@@ -17719,7 +18756,7 @@ rm -f "$STATE/allowlist-invalid"
 # rc still 1 (fail closed). Per-container knob: the anchor's caps read
 # is untouched.
 : > "$STATE/exec-fails-$e283_gw"
-e283_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S283/s283.conf")" egresslock verify s283 2>&1)"; e283_rc=$?
+e283_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S283/profiles/s283/profile.conf")" egresslock verify s283 2>&1)"; e283_rc=$?
 if [[ "$e283_rc" == 1 \
       && "$e283_out" == *"verify: gateway container '$e283_gw' not exec-able"* \
       && "$e283_out" == *"container state improper"* \
@@ -17732,7 +18769,7 @@ rm -f "$STATE/exec-fails-$e283_gw"
 
 # 3. verify removes nothing (drift signal, EGL-208 Q2 family pin).
 [[ -f "$STATE/running/$e283_gw" ]] && e283 pass || e283 fail "EGL-283 verify removed the container"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S283/s283.conf")" egresslock teardown s283 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S283/profiles/s283/profile.conf")" egresslock teardown s283 >/dev/null 2>&1 || true
 section_end egl283
 fi # EGL-451: shard gate for egl283
 
@@ -17741,16 +18778,21 @@ if shard_section_run egl227; then
 section_begin egl227 "EGL-227 account lock serialization"
 e227() { assert "$@"; }
 
-S227="$TESTROOT/s227"; rm -rf "$S227"; mkdir -p "$S227"
+S227="$TESTROOT/s227"; rm -rf "$S227"; mkdir -p "$S227/profiles/s227"
 rm -f "$STATE/egl227-fd9-leak" "$STATE/egl227-lock-lost"
-cat > "$S227/s227.conf" <<'EOF'
-profile s227 10.199.103.0/24
-    gateway 10.199.103.2 3128 s227-allowlist
+cat > "$S227/profiles/s227/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.103.0/24
+gateway_ip = 10.199.103.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S227/s227-allowlist"
+printf '# starter\n' > "$S227/profiles/s227/proxy.allowlist"
+: > "$S227/profiles/s227/direct.allowlist"
 # EGL-325: the conf's directory is the account confdir, so the account
 # home (and therefore the lock path) is the synthetic passwd home.
-E227HOME="$(conf_home "$S227/s227.conf")"
+E227HOME="$(conf_home "$S227/profiles/s227/profile.conf")"
 rm -rf "$E227HOME/.local/state"
 e227_lock="$E227HOME/.local/state/egresslock/engine.lock"
 
@@ -17770,14 +18812,14 @@ ARCMOCK_STATE="$STATE" ARCMOCK_LOCKCTL="$S227/lockctl-control" \
 rm -f "$STATE/egl227-lock-lost"
 
 # 1. Read-only verbs take no lock and create no lock file.
-ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/s227.conf")" egresslock list >/dev/null 2>&1
+ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/profiles/s227/profile.conf")" egresslock list >/dev/null 2>&1
 [[ ! -e "$e227_lock" ]] && e227 pass || e227 fail "EGL-227 list created the lock file"
 
 # 2. A green ensure takes and releases the lock (kernel release on exit).
 #    EGL-645: arm the parent-held control; the first create reaches
 #    `podman unshare` (netns probe) and `podman network create` — the two
 #    spawners the EGL-632 walk measured leaking fd 9 into slirp4netns.
-e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
+e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 0 ]] && e227 pass || e227 fail "EGL-227 setup ensure (rc=$e227_rc, out: $e227_out)"
 exec 8>>"$e227_lock"
 if flock -n 8; then e227 pass; else e227 fail "EGL-227 lock not free after a green ensure"; fi
@@ -17802,13 +18844,13 @@ flock -u 8
 #     verb takes no lock, but since EGL-325 its CONFDIR also comes from
 #     that account-database home, so it fails closed named rather than
 #     guessing a directory ($HOME is never consulted).
-e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
+e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 1 && "$e227_out" == *"cannot resolve the account home for the account lock"* ]] \
     && e227 pass || e227 fail "EGL-227 unresolved account home fails closed named (rc=$e227_rc, out: $e227_out)"
-e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
+e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 1 && "$e227_out" == *"cannot resolve the account home for the account lock"* ]] \
     && e227 pass || e227 fail "EGL-227 verify needs the account home too (rc=$e227_rc, out: $e227_out)"
-e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/s227.conf")" egresslock list 2>&1)"; e227_rc=$?
+e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/profiles/s227/profile.conf")" egresslock list 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 1 && "$e227_out" == *"cannot resolve the account home for the config directory"* \
    && "$e227_out" != *"another egresslock command is running"* ]] \
     && e227 pass || e227 fail "EGL-227 read-only verb needs no LOCK but its confdir needs the account home (rc=$e227_rc, out: $e227_out)"
@@ -17820,7 +18862,7 @@ e227_out="$(ARCMOCK_PASSWD_MISSING=1 ARCMOCK_PASSWD_HOME="$(conf_home_ro "$S227/
 #     drop the rt_in_root close -> the fd-9 marker appears; move the
 #     close outside the subshell -> the lock-lost marker appears.
 rm -f "$STATE/egl227-fd9-leak" "$STATE/egl227-lock-lost"
-e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
+e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 0 ]] && e227 pass || e227 fail "EGL-227 free-lock verify (rc=$e227_rc, out: $e227_out)"
 [[ ! -e "$STATE/egl227-fd9-leak" ]] && e227 pass || e227 fail "EGL-645 verify's runtime child inherited fd 9 (a shared-lock holder blocks writers)"
 [[ ! -e "$STATE/egl227-lock-lost" ]] && e227 pass || e227 fail "EGL-645 verify dropped the shared account lock while a runtime child ran"
@@ -17829,12 +18871,12 @@ e227_out="$(ARCMOCK_LOCKCTL="$e227_lock" ARCMOCK_PASSWD_HOME="$(conf_home "$S227
 #    named fail-closed line, the holder record carried, nothing changed.
 flock -x 8
 printf 'pid=%s mode=write started=%s\n' 99999 "2026-01-01T00:00:00-07:00" >&8
-e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock allow s227 blocked.example.test:8080 2>&1)"; e227_rc=$?
+e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock allow s227 blocked.example.test:8080 2>&1)"; e227_rc=$?
 if [[ "$e227_rc" == 1 \
       && "$e227_out" == *"another egresslock command is running for this account"* \
       && "$e227_out" == *"holder: pid=99999"* \
       && "$e227_out" != *"added: blocked.example.test:8080"* ]] \
-      && ! grep -qxF "blocked.example.test:8080" "$S227/s227-allowlist"; then
+      && ! grep -qxF "blocked.example.test:8080" "$S227/profiles/s227/proxy.allowlist"; then
     e227 pass
 else
     e227 fail "EGL-227 writer contention named + untouched (rc=$e227_rc, out: $e227_out)"
@@ -17845,7 +18887,7 @@ fi
 #     still contends on the same lock, and no lock file appears under
 #     the alternate HOME.
 e227_alt="$S227/home-alt"; mkdir -p "$e227_alt"
-e227_out="$(EGRESSLOCK_LOCK_WAIT=0 env HOME="$e227_alt" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
+e227_out="$(EGRESSLOCK_LOCK_WAIT=0 env HOME="$e227_alt" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
 if [[ "$e227_rc" == 1 \
       && "$e227_out" == *"another egresslock command is running for this account"* \
       && ! -e "$e227_alt/.local/state/egresslock/engine.lock" ]]; then
@@ -17862,7 +18904,7 @@ e227_out="$(EGRESSLOCK_LOCK_WAIT=0 env HOME="$HOME" ARCMOCK_PASSWD_HOME="$E227HO
 # 5. Re-entrancy: the mutator's in-process ensure must not re-acquire
 #    (wait 0 would deadlock a double acquire).
 flock -u 8
-e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock allow s227 ok.example.test:8080 2>&1)"; e227_rc=$?
+e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock allow s227 ok.example.test:8080 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 0 && "$e227_out" == *"added: ok.example.test:8080"* ]] \
     && e227 pass || e227 fail "EGL-227 re-entrancy: mutator re-ensure deadlocked (rc=$e227_rc, out: $e227_out)"
 
@@ -17877,7 +18919,7 @@ e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.
 # 5c. F1 (green direction): on a free lock, the alternate-HOME command
 #     takes and releases the canonical lock; nothing is created under the
 #     alternate HOME.
-e227_out="$(env HOME="$e227_alt" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock allow s227 alt.example.test:8080 2>&1)"; e227_rc=$?
+e227_out="$(env HOME="$e227_alt" ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock allow s227 alt.example.test:8080 2>&1)"; e227_rc=$?
 if [[ "$e227_rc" == 0 && "$e227_out" == *"added: alt.example.test:8080"* \
       && -f "$e227_lock" && ! -e "$e227_alt/.local/state" ]]; then
     e227 pass
@@ -17888,21 +18930,21 @@ fi
 # 6. Shared readers degrade, writers still exclude them: verify proceeds
 #    under an exclusive holder (rc follows policy state, here 0) ...
 flock -x 8
-e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
+e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock verify s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 0 ]] && e227 pass || e227 fail "EGL-227 verify under exclusive holder (rc=$e227_rc, out: $e227_out)"
 flock -u 8
 # ... and an exclusive writer is refused while a shared holder is active.
 flock -s 8
-e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
+e227_out="$(EGRESSLOCK_LOCK_WAIT=0 ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 1 && "$e227_out" == *"another egresslock command is running for this account"* ]] \
     && e227 pass || e227 fail "EGL-227 writer excludes a shared holder (rc=$e227_rc, out: $e227_out)"
 flock -u 8; exec 8>&-
 
 # 7. A malformed wait override fails closed, named.
-e227_out="$(EGRESSLOCK_LOCK_WAIT=abc ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
+e227_out="$(EGRESSLOCK_LOCK_WAIT=abc ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock ensure s227 2>&1)"; e227_rc=$?
 [[ "$e227_rc" == 1 && "$e227_out" == *"EGRESSLOCK_LOCK_WAIT must be a non-negative integer"* ]] \
     && e227 pass || e227 fail "EGL-227 invalid wait override (rc=$e227_rc, out: $e227_out)"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S227/s227.conf")" egresslock teardown s227 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S227/profiles/s227/profile.conf")" egresslock teardown s227 >/dev/null 2>&1 || true
 section_end egl227
 fi # EGL-451: shard gate for egl227
 
@@ -17911,18 +18953,23 @@ if shard_section_run egl100; then
 section_begin egl100 "EGL-100 torn conf pair / generation error shape"
 e100() { assert "$@"; }
 
-S100="$TESTROOT/s100"; rm -rf "$S100"; mkdir -p "$S100"
+S100="$TESTROOT/s100"; rm -rf "$S100"; mkdir -p "$S100/profiles/s100"
 mkdir -p "$STATE/ips" "$STATE/containers"
-cat > "$S100/s100.conf" <<'EOF'
-profile s100 10.199.101.0/24
-    gateway 10.199.101.2 3128 s100-allowlist
+cat > "$S100/profiles/s100/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.101.0/24
+gateway_ip = 10.199.101.2
+gateway_port = 3128
+[policy]
 EOF
+: > "$S100/profiles/s100/direct.allowlist"
 
 # 1. Missing allowlist: ONE named line with the allow/disallow fix
 #    shape; the old mislabelling outer line is gone; rc 1 (fail closed).
-e100_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S100/s100.conf")" egresslock ensure s100 2>&1)"; e100_rc=$?
+e100_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S100/profiles/s100/profile.conf")" egresslock ensure s100 2>&1)"; e100_rc=$?
 if [[ "$e100_rc" == 1 \
-      && "$e100_out" == *"Error: allowlist file missing: "*"/s100-allowlist (check the profile's 'gateway' directive)"* \
+      && "$e100_out" == *"Error: allowlist file missing: "*"/profiles/s100/proxy.allowlist (expected profiles/s100/proxy.allowlist)"* \
       && "$e100_out" != *"invalid entries"* ]]; then
     e100 pass
 else
@@ -17937,21 +18984,21 @@ else
 fi
 # 3. Invalid entry: the inner named line only — no second
 #    "generation failed" stack line.
-printf '!!!garbage\n' > "$S100/s100-allowlist"
-e100_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S100/s100.conf")" egresslock ensure s100 2>&1)"; e100_rc=$?
+printf '!!!garbage\n' > "$S100/profiles/s100/proxy.allowlist"
+e100_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S100/profiles/s100/profile.conf")" egresslock ensure s100 2>&1)"; e100_rc=$?
 if [[ "$e100_rc" == 1 \
-      && "$e100_out" == *"invalid allowlist entry '!!!garbage'"* \
+      && "$e100_out" == *"invalid proxy allowlist target '!!!garbage'"* \
       && "$e100_out" != *"generation failed"* ]]; then
     e100 pass
 else
     e100 fail "invalid entry = one named line, no stack (rc=$e100_rc, out: $e100_out)"
 fi
 # 4. Success path unchanged: a valid allowlist still applies, rc 0.
-printf 'git.example.test:443\n' > "$S100/s100-allowlist"
-e100_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S100/s100.conf")" egresslock ensure s100 2>&1)"; e100_rc=$?
+printf 'git.example.test:443\n' > "$S100/profiles/s100/proxy.allowlist"
+e100_out="$(ARCMOCK_PASSWD_HOME="$(conf_home "$S100/profiles/s100/profile.conf")" egresslock ensure s100 2>&1)"; e100_rc=$?
 [[ "$e100_rc" == 0 && "$e100_out" == *"allowlist applied"* ]] \
     && e100 pass || e100 fail "valid allowlist baseline green (rc=$e100_rc)"
-ARCMOCK_PASSWD_HOME="$(conf_home "$S100/s100.conf")" egresslock teardown s100 >/dev/null 2>&1 || true
+ARCMOCK_PASSWD_HOME="$(conf_home "$S100/profiles/s100/profile.conf")" egresslock teardown s100 >/dev/null 2>&1 || true
 section_end egl100
 fi # EGL-451: shard gate for egl100
 
@@ -17963,12 +19010,17 @@ if shard_section_run egl259; then
 section_begin egl259 "EGL-259 denied _ABORTED"
 a259() { assert "$@"; }
 
-S259="$TESTROOT/h259"; rm -rf "$S259"; mkdir -p "$S259"
-cat > "$S259/gw.conf" <<'EOF'
-profile gw 10.199.88.0/24
-    gateway 10.199.88.2 3128 gw-allowlist
+S259="$TESTROOT/h259"; rm -rf "$S259"; mkdir -p "$S259/profiles/gw"
+cat > "$S259/profiles/gw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.88.0/24
+gateway_ip = 10.199.88.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S259/gw-allowlist"
+: > "$S259/profiles/gw/proxy.allowlist"
+: > "$S259/profiles/gw/direct.allowlist"
 : > "$STATE/running/egresslock-gateway-gw"
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(date +%s).000    120 10.199.88.5 TCP_DENIED_ABORTED/403 0 CONNECT aborted.example.test:443 - HIER_NONE/- -
@@ -17978,7 +19030,7 @@ EOF
 
 # 1. both _ABORTED deny entries are listed (CONNECT bare host; GET host:80);
 #    a non-deny *_ABORTED row stays excluded.
-d259_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S259/gw.conf")" egresslock denied gw 2>&1)"; d259_rc=$?
+d259_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S259/profiles/gw/profile.conf")" egresslock denied gw 2>&1)"; d259_rc=$?
 if [[ "$d259_rc" == 0 && "$d259_out" == *"aborted.example.test"* \
       && "$d259_out" == *"aborted-http.example.test:80"* \
       && "$d259_out" != *"notdenied.example.test"* ]]; then
@@ -17993,7 +19045,7 @@ fi
 cat > "$STATE/containers-egresslock-gateway-gw.access.log" <<EOF
 $(( $(date +%s) - 15 * 86400 )).000    120 10.199.88.5 TCP_DENIED_ABORTED/403 0 CONNECT stale-abort.example.test:443 - HIER_NONE/- -
 EOF
-w259_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S259/gw.conf")" egresslock denied gw 2>&1)"; w259_rc=$?
+w259_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S259/profiles/gw/profile.conf")" egresslock denied gw 2>&1)"; w259_rc=$?
 if [[ "$w259_rc" == 0 \
       && "$w259_out" == *"note: no denials in the last 14 days (older entries exist; denied PROFILE --days 0)"* \
       && "$w259_out" != *"stale-abort.example.test"* ]]; then
@@ -18001,7 +19053,7 @@ if [[ "$w259_rc" == 0 \
 else
     a259 fail "D2 window note fires for _ABORTED-only log (rc=$w259_rc, out: $w259_out)"
 fi
-z259_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S259/gw.conf")" egresslock denied gw --days 0 2>&1)"; z259_rc=$?
+z259_out="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$S259/profiles/gw/profile.conf")" egresslock denied gw --days 0 2>&1)"; z259_rc=$?
 [[ "$z259_rc" == 0 && "$z259_out" == *"stale-abort.example.test"* ]] \
     && a259 pass || a259 fail "D2 --days 0 lists the old _ABORTED deny (rc=$z259_rc, out: $z259_out)"
 
@@ -18270,7 +19322,7 @@ c286_err="$(env egresslock help ensure 2>&1 >/dev/null)"
 [[ -z "$c286_err" ]] \
     && e286 pass || e286 fail "help ensure conf-free (err: $c286_err)"
 c286b_rc=0
-c286b_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/v.conf")" egresslock help config 2>&1 >/dev/null)" || c286b_rc=$?
+c286b_err="$(env ARCMOCK_PASSWD_HOME="$(conf_home "$TESTROOT/validconf/profiles/v/profile.conf")" egresslock help config 2>&1 >/dev/null)" || c286b_rc=$?
 [[ "$c286b_rc" == 0 && -z "$c286b_err" ]] \
     && e286 pass || e286 fail "help config never resolves a conf (rc=$c286b_rc, err: $c286b_err)"
 
@@ -18308,30 +19360,51 @@ if shard_section_run egl365; then
 section_begin egl365 "EGL-365 unified allow/disallow paths"
 e365() { assert "$@"; }
 
-S365="$TESTROOT/h365"; rm -rf "$S365"; mkdir -p "$S365"
-cat > "$S365/main.conf" <<'EOF'
-profile main 10.199.120.0/24
-    gateway 10.199.120.2 3128 main-allowlist
+S365="$TESTROOT/h365"; rm -rf "$S365"
+mkdir -p "$S365/profiles/main" "$S365/profiles/nopin" "$S365/profiles/comment" \
+         "$S365/nogw/profiles/direct-only"
+cat > "$S365/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.120.0/24
+gateway_ip = 10.199.120.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S365/main-allowlist"
+: > "$S365/profiles/main/proxy.allowlist"
+: > "$S365/profiles/main/direct.allowlist"
 # EGL-366-D3: the old gateway-less (direct-only) shape lives in its own
 # confdir — it no longer loads, and a sibling here would poison $S365.
-mkdir -p "$S365/nogw"
-cat > "$S365/nogw/direct-only.conf" <<'EOF'
-profile direct-only 10.199.121.0/24
+cat > "$S365/nogw/profiles/direct-only/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.121.0/24
+gateway_port = 3128
+[policy]
 EOF
-cat > "$S365/nopin.conf" <<'EOF'
-profile nopin 10.199.122.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.122.2 3128 nopin-allowlist
+: > "$S365/nogw/profiles/direct-only/proxy.allowlist"
+: > "$S365/nogw/profiles/direct-only/direct.allowlist"
+cat > "$S365/profiles/nopin/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.122.0/24
+gateway_ip = 10.199.122.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S365/nopin-allowlist"
+: > "$S365/profiles/nopin/proxy.allowlist"
+printf 'git.example.test:2222\n' > "$S365/profiles/nopin/direct.allowlist"
 # F1(b) regression fixture: a commented proxy source line stays effective.
-cat > "$S365/comment.conf" <<'EOF'
-profile comment 10.199.123.0/24
-    gateway 10.199.123.2 3128 comment-allowlist
+cat > "$S365/profiles/comment/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.123.0/24
+gateway_ip = 10.199.123.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test:2222 # retained rule\n' > "$S365/comment-allowlist"
+printf 'git.example.test:2222 # retained rule\n' > "$S365/profiles/comment/proxy.allowlist"
+: > "$S365/profiles/comment/direct.allowlist"
 mkdir -p "$STATE/ips" "$STATE/containers" "$STATE/networks"
 # EGL-393: a sibling section sharing this shard can leave a stale
 # egresslock-main network (10.199.0.0/24) under the same name as this
@@ -18343,14 +19416,20 @@ echo "10.199.120.2" > "$STATE/containers/egresslock-gateway-main.ip"
 : > "$STATE/running/egresslock-gateway-comment"
 echo "egresslock-comment" > "$STATE/containers/egresslock-gateway-comment.net"
 echo "10.199.123.2" > "$STATE/containers/egresslock-gateway-comment.ip"
-E365HOME="$(conf_home "$S365/main.conf")"
-E365CHOME="$(conf_home "$S365/comment.conf")"
+E365HOME="$(conf_home "$S365/profiles/main/profile.conf")"
+E365CHOME="$(conf_home "$S365/profiles/comment/profile.conf")"
 run365() { env ARCMOCK_PASSWD_HOME="$E365HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 run365c() { env ARCMOCK_PASSWD_HOME="$E365CHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-run365d() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S365/nogw/direct-only.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-path_proxy="path: proxy — gateway allowlist $E365HOME/.config/egresslock/main-allowlist"
-path_direct="path: direct — firewall rule in $E365HOME/.config/egresslock/main.conf (does not change client proxy settings)"
-path_direct_comment="path: direct — firewall rule in $E365CHOME/.config/egresslock/comment.conf (does not change client proxy settings)"
+run365d() { env ARCMOCK_PASSWD_HOME="$(conf_home "$S365/nogw/profiles/direct-only/profile.conf")" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
+path_proxy="path: proxy — gateway allowlist $E365HOME/.config/egresslock/profiles/main/proxy.allowlist"
+path_direct="path: direct — firewall rule in $E365HOME/.config/egresslock/profiles/main/direct.allowlist (does not change client proxy settings)"
+path_direct_comment="path: direct — firewall rule in $E365CHOME/.config/egresslock/profiles/comment/direct.allowlist (does not change client proxy settings)"
+MAINPROXY="$E365HOME/.config/egresslock/profiles/main/proxy.allowlist"
+MAINDIRECT="$E365HOME/.config/egresslock/profiles/main/direct.allowlist"
+MAINCONF="$S365/profiles/main/profile.conf"
+COMMENTPROXY="$E365CHOME/.config/egresslock/profiles/comment/proxy.allowlist"
+COMMENTDIRECT="$E365CHOME/.config/egresslock/profiles/comment/direct.allowlist"
+COMMENTCONF="$S365/profiles/comment/profile.conf"
 note_8443_l1="note: port 8443 is not the usual HTTP(S) port. If example.test:8443 is a non-HTTP service, add a direct rule as well (this does not remove the allowlist entry):"
 note_8443_l2="  egresslock allow main example.test:8443 --direct"
 # Line-order proof: both fixed strings present and the first occurrence of
@@ -18385,8 +19464,8 @@ if [[ "$p1_rc" == 0 && "$p1_out" == *"$path_proxy"* \
       && "$(grep -c '^path:' <<<"$p1_out")" == 1 \
       && "$(e365_ordered "$p1_out" "$path_proxy" "added: example.test")" == 1 \
       && "$(grep -c '^note:' "$S365/p1.err")" == 0 ]] \
-      && grep -qxF 'example.test' "$S365/main-allowlist" \
-      && ! grep -q 'rule allow-host example.test' "$S365/main.conf"; then
+      && grep -qxF 'example.test' "$MAINPROXY" \
+      && ! grep -q '^example\.test$' "$MAINDIRECT"; then
     e365 pass
 else
     e365 fail "proxy default bare name (rc=$p1_rc, out: $p1_out, err: $(cat "$S365/p1.err"))"
@@ -18407,7 +19486,7 @@ if [[ "$p2_rc" == 0 && "$p2_out" == *"$path_proxy"* \
       && "$(grep -c '^note:' "$S365/p2.err")" == 1 \
       && "$(sed -n '/^note: port 8443 /,+1p' "$S365/p2.err")" == "$(printf '%s\n%s' "$note_8443_l1" "$note_8443_l2")" \
       && "$p2_out" != *"note:"* ]] \
-      && grep -qxF 'example.test:8443' "$S365/main-allowlist"; then
+      && grep -qxF 'example.test:8443' "$MAINPROXY"; then
     e365 pass
 else
     e365 fail "proxy non-80/443 hint on stderr (rc=$p2_rc, out: $p2_out, err: $p2_err)"
@@ -18427,7 +19506,7 @@ if [[ "$p2c_rc" == 0 && "$(grep -c '^path:' <<<"$p2c_out")" == 1 \
       && "$(e365_ordered "$p2c_out" "added: example.test:9443" "$p2c_note")" == 1 \
       && "$(e365_ordered "$p2c_out" "$p2c_note" "$p2c_cmd")" == 1 \
       && "$(e365_ordered "$p2c_out" "$p2c_cmd" "re-ensuring profile 'main' ...")" == 1 ]] \
-      && grep -qxF 'example.test:9443' "$S365/main-allowlist"; then
+      && grep -qxF 'example.test:9443' "$MAINPROXY"; then
     e365 pass
 else
     e365 fail "port hint ordering after entry, before re-ensuring (rc=$p2c_rc, out: $p2c_out)"
@@ -18441,7 +19520,7 @@ if [[ "$p2s_rc" == 0 && "$p2s_out" == *"$path_proxy"* \
       && "$p2s_out" == *"added: .suffix.example.test:2222"* \
       && "$(grep -c '^note:' "$S365/p2s.err")" == 0 \
       && "$p2s_out" != *"--direct"* ]] \
-      && grep -qxF '.suffix.example.test:2222' "$S365/main-allowlist"; then
+      && grep -qxF '.suffix.example.test:2222' "$MAINPROXY"; then
     e365 pass
 else
     e365 fail "leading-dot suffix is hint-silent (rc=$p2s_rc, out: $p2s_out, err: $(cat "$S365/p2s.err"))"
@@ -18459,8 +19538,8 @@ p2d_pin="$(e365_exec "$E365HOME" "$p2d_cmd" 2>&1)"; p2d_pin_rc=$?
 if [[ "$p2d_rc" == 0 && "$(cat "$S365/p2d.err")" == *"$p2d_note1"* \
       && "$p2d_cmd" == "egresslock allow main cache.example.test:9443 --direct" \
       && "$p2d_pin_rc" == 0 && "$p2d_pin" == *"$path_direct"* \
-      && "$(grep -c 'rule allow-host cache.example.test:9443' "$S365/main.conf")" == 1 ]] \
-      && grep -qxF 'cache.example.test:9443' "$S365/main-allowlist"; then
+      && "$(grep -cxF 'cache.example.test:9443' "$MAINDIRECT")" == 1 ]] \
+      && grep -qxF 'cache.example.test:9443' "$MAINPROXY"; then
     e365 pass
 else
     e365 fail "add-a-pin advice leaves both stores (rc=$p2d_rc/$p2d_pin_rc, cmd=[$p2d_cmd], out: $p2d_pin, err: $(cat "$S365/p2d.err"))"
@@ -18478,9 +19557,9 @@ if [[ "$p2e_rc" == 0 && "$p2e_err" == *"this does not remove the allowlist entry
       && "$p2e_cmd" == "egresslock allow comment git.example.test:2222 --direct" \
       && "$p2e_err" != *";"* && "$p2e_err" != *"disallow"* \
       && "$p2e_pin_rc" == 0 && "$p2e_pin" == *"$path_direct_comment"* \
-      && "$(grep -cxF 'git.example.test:2222 # retained rule' "$S365/comment-allowlist")" == 1 \
-      && "$(grep -cxF 'git.example.test:2222' "$S365/comment-allowlist")" == 1 \
-      && "$(grep -c 'rule allow-host git.example.test:2222' "$S365/comment.conf")" == 1 ]] \
+      && "$(grep -cxF 'git.example.test:2222 # retained rule' "$COMMENTPROXY")" == 1 \
+      && "$(grep -cxF 'git.example.test:2222' "$COMMENTDIRECT")" == 1 \
+      && "$(grep -cxF 'git.example.test:2222' "$COMMENTPROXY")" == 0 ]] \
       && grep -qx 'git.example.test' "$(mock_group_file egresslock-gateway-comment allowlist_p2222)"; then
     e365 pass
 else
@@ -18509,10 +19588,11 @@ else
     e365 fail "hint on already-present entry (rc=$p4_rc, out: $p4_out, err: $(cat "$S365/p4.err"))"
 fi
 
-# 4b. A leading-zero standard port is still the standard port: :0443 must
-#     not print the non-80/443 hint (numeric compare, not string compare).
+# 4b. A leading-zero standard port is still the standard port: :0443
+#     folds onto the already-present bare HTTPS entry, never prints the
+#     non-80/443 hint (numeric compare, not string compare).
 p4b_out="$(run365 allow main example.test:0443 2>"$S365/p4b.err")"; p4b_rc=$?
-if [[ "$p4b_rc" == 0 && "$p4b_out" == *"added: example.test:0443"* \
+if [[ "$p4b_rc" == 0 && "$p4b_out" == *"entry already present: example.test:0443"* \
       && "$(grep -c '^note:' "$S365/p4b.err")" == 0 ]]; then
     e365 pass
 else
@@ -18551,10 +19631,10 @@ if [[ "$p4d_rc" == 0 && "$(grep -c '^note:' "$S365/p4d.err")" == 1 \
       && "$(cat "$S365/p4d.err")" == *"port 673 is not the usual HTTP(S) port"* \
       && "$p4d_cmd" == "egresslock allow main d11a.example.test:673 --direct" \
       && "$p4d_direct_rc" == 0 && "$p4d_direct" == *"$path_direct"* ]] \
-      && grep -qxF 'd11a.example.test:0673' "$S365/main-allowlist" \
-      && grep -qx '    rule allow-host d11a.example.test:673' "$S365/main.conf" \
-      && ! grep -q 'rule allow-host d11a.example.test:0673' "$S365/main.conf" \
-      && grep -qx 'd11a.example.test|673 192.0.2.10' "$S365/main.pins" \
+      && grep -qxF 'd11a.example.test:0673' "$MAINPROXY" \
+      && grep -qxF 'd11a.example.test:673' "$MAINDIRECT" \
+      && ! grep -q 'd11a.example.test:0673' "$MAINDIRECT" \
+      && grep -qx 'd11a.example.test|673 192.0.2.10' "$E365HOME/.local/state/egresslock/profiles/main/pins" \
       && grep -q 'ip daddr 192.0.2.10 tcp dport 673 counter accept' "$STATE/nft/egresslock.p_main" \
       && ! grep -q 'ip daddr 192.0.2.10 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_main" \
       && [[ -n "$g365_p673" ]] && grep -qx 'd11a.example.test' "$g365_p673" \
@@ -18585,8 +19665,8 @@ if [[ "$p4e_rc" == 0 && "$(grep -c '^note:' "$S365/p4e.err")" == 0 \
       && "$(cat "$S365/p4f.err")" == *"port 8 is not the usual HTTP(S) port"* \
       && "$p4f_cmd" == "egresslock allow main d11c.example.test:8 --direct" \
       && "$p4f_direct_rc" == 0 ]] \
-      && grep -qx '    rule allow-host d11c.example.test:8' "$S365/main.conf" \
-      && grep -qx 'd11c.example.test|8 192.0.2.10' "$S365/main.pins" \
+      && grep -qxF 'd11c.example.test:8' "$MAINDIRECT" \
+      && grep -qx 'd11c.example.test|8 192.0.2.10' "$E365HOME/.local/state/egresslock/profiles/main/pins" \
       && grep -q 'ip daddr 192.0.2.10 tcp dport 8 counter accept' "$STATE/nft/egresslock.p_main" \
       && [[ -n "$g365_domains" ]] && grep -qxF 'd11b.example.test' "$g365_domains" \
       && [[ -z "$(compgen -G "$dep365/allowlist.p0443.*")" ]] \
@@ -18600,16 +19680,19 @@ else
 fi
 run365 disallow --direct main d11c.example.test:8 >/dev/null 2>&1
 
-# 5. --direct before the profile: direct path line, exactly one conf rule,
-#    allowlist untouched, no port hint. Removal uses the same path flag.
-p5_before="$(cat "$S365/main-allowlist")"
+# 5. --direct before the profile: direct path line, exactly one direct rule,
+#    allowlist and profile.conf untouched, no port hint. Removal uses the
+#    same path flag.
+p5_before="$(cat "$MAINPROXY")"
+p5_profile_before="$(sha256sum "$MAINCONF")"
 p5_out="$(run365 allow --direct main git.example.test:2222 2>"$S365/p5.err")"; p5_rc=$?
 if [[ "$p5_rc" == 0 && "$p5_out" == *"$path_direct"* \
-      && "$p5_out" == *"added: rule allow-host git.example.test:2222"* \
+      && "$p5_out" == *"added: git.example.test:2222 to $MAINDIRECT"* \
       && "$(grep -c '^path:' <<<"$p5_out")" == 1 \
-      && "$(grep -c 'rule allow-host git.example.test:2222' "$S365/main.conf")" == 1 \
-      && "$(cat "$S365/main-allowlist")" == "$p5_before" \
-      && "$(e365_ordered "$p5_out" "$path_direct" "added: rule allow-host git.example.test:2222")" == 1 \
+      && "$(grep -cxF 'git.example.test:2222' "$MAINDIRECT")" == 1 \
+      && "$(cat "$MAINPROXY")" == "$p5_before" \
+      && "$(sha256sum "$MAINCONF")" == "$p5_profile_before" \
+      && "$(e365_ordered "$p5_out" "$path_direct" "added: git.example.test:2222 to $MAINDIRECT")" == 1 \
       && "$(grep -c '^note:' "$S365/p5.err")" == 0 ]]; then
     e365 pass
 else
@@ -18618,9 +19701,10 @@ fi
 p5r_out="$(run365 disallow --direct main git.example.test:2222 2>&1)"; p5r_rc=$?
 if [[ "$p5r_rc" == 0 && "$p5r_out" == *"$path_direct"* \
       && "$(grep -c '^path:' <<<"$p5r_out")" == 1 \
-      && "$p5r_out" == *"removed: rule allow-host git.example.test:2222"* \
-      && "$(e365_ordered "$p5r_out" "$path_direct" "removed: rule allow-host git.example.test:2222")" == 1 ]] \
-      && ! grep -q 'rule allow-host git.example.test:2222' "$S365/main.conf"; then
+      && "$p5r_out" == *"removed: git.example.test:2222 from $MAINDIRECT"* \
+      && "$(e365_ordered "$p5r_out" "$path_direct" "removed: git.example.test:2222 from $MAINDIRECT")" == 1 \
+      && "$(sha256sum "$MAINCONF")" == "$p5_profile_before" ]] \
+      && ! grep -q 'git.example.test:2222' "$MAINDIRECT"; then
     e365 pass
 else
     e365 fail "disallow --direct before profile (rc=$p5r_rc, out: $p5r_out)"
@@ -18630,7 +19714,7 @@ fi
 #    coexistence case below.
 p6_out="$(run365 allow main git.example.test:2222 --direct 2>"$S365/p6.err")"; p6_rc=$?
 if [[ "$p6_rc" == 0 && "$p6_out" == *"$path_direct"* \
-      && "$(grep -c 'rule allow-host git.example.test:2222' "$S365/main.conf")" == 1 \
+      && "$(grep -cxF 'git.example.test:2222' "$MAINDIRECT")" == 1 \
       && "$(grep -c '^note:' "$S365/p6.err")" == 0 ]]; then
     e365 pass
 else
@@ -18640,8 +19724,9 @@ fi
 # 7. D1/D3/D4 refusals: duplicate flag, bare direct name, multiple
 #    destinations, shortcut-plus-flag, and the unaccepted protocol flags all
 #    exit 2 with no mutation.
-p7_before_conf="$(cat "$S365/main.conf")"
-p7_before_al="$(cat "$S365/main-allowlist")"
+p7_before_conf="$(cat "$MAINCONF")"
+p7_before_al="$(cat "$MAINPROXY")"
+p7_before_direct="$(cat "$MAINDIRECT")"
 p7_bad=0
 p7_dup="$(run365 allow --direct main --direct cache.example.test:8080 2>&1)"; p7_rc=$?
 [[ "$p7_rc" == 2 && "$p7_dup" == *"only once"* ]] || p7_bad=1
@@ -18657,8 +19742,9 @@ for pf in --http --https --proxy; do
     p7_proto="$(run365 allow main example.test:80 "$pf" 2>&1)"; p7_rc=$?
     [[ "$p7_rc" == 2 && "$p7_proto" == *"protocol flags (--http/--https/--proxy) are not accepted"* ]] || p7_bad=1
 done
-if [[ "$p7_bad" == 0 && "$(cat "$S365/main.conf")" == "$p7_before_conf" \
-      && "$(cat "$S365/main-allowlist")" == "$p7_before_al" ]]; then
+if [[ "$p7_bad" == 0 && "$(cat "$MAINCONF")" == "$p7_before_conf" \
+      && "$(cat "$MAINPROXY")" == "$p7_before_al" \
+      && "$(cat "$MAINDIRECT")" == "$p7_before_direct" ]]; then
     e365 pass
 else
     e365 fail "direct/flag refusals mutate nothing (bad=$p7_bad, dup=$p7_dup, bare=$p7_bare, short=$p7_short, multi=$p7_multi, flag=$p7_flag)"
@@ -18669,7 +19755,7 @@ fi
 #    required port with a runnable :443 example instead of `:<port>`.
 p8_out="$(run365 allow main 192.0.2.24:11434 2>&1)"; p8_rc=$?
 if [[ "$p8_rc" == 2 && "$p8_out" == *"retry with --direct: egresslock allow main 192.0.2.24:11434 --direct"* ]] \
-      && ! grep -qxF '192.0.2.24:11434' "$S365/main-allowlist"; then
+      && ! grep -qxF '192.0.2.24:11434' "$MAINPROXY"; then
     e365 pass
 else
     e365 fail "proxy literal refusal/retry (rc=$p8_rc, out: $p8_out)"
@@ -18682,7 +19768,7 @@ if [[ "$p8dot_rc" == 2 && "$p8dot_out" == *"retry with --direct: egresslock allo
       && [[ "$p8bare_rc" == 2 && "$p8bare_out" == *"the direct path requires a port, e.g. retry with: egresslock allow main 192.0.2.24:443 --direct"* ]] \
       && [[ "$p8bdot_rc" == 2 && "$p8bdot_out" == *"egresslock allow main 192.0.2.24:443 --direct"* ]] \
       && [[ "$p8bare_out" != *":<port>"* && "$p8bdot_out" != *":<port>"* ]] \
-      && ! grep -qxF '.192.0.2.24:11434' "$S365/main-allowlist"; then
+      && ! grep -qxF '.192.0.2.24:11434' "$MAINPROXY"; then
     e365 pass
 else
     e365 fail "D12 dotted/bare literal retries are runnable (rc=$p8dot_rc/$p8bare_rc/$p8bdot_rc, out: $p8dot_out | $p8bare_out | $p8bdot_out)"
@@ -18693,7 +19779,7 @@ p8_cmd="$(sed -n 's/.*retry with --direct: \(egresslock .*\)$/\1/p' <<<"$p8_out"
 p8b_out="$(e365_exec "$E365HOME" "$p8_cmd" 2>&1)"; p8b_rc=$?
 if [[ "$p8_cmd" == "egresslock allow main 192.0.2.24:11434 --direct" \
       && "$p8b_rc" == 0 && "$p8b_out" == *"$path_direct"* \
-      && "$(grep -c 'rule allow-host 192.0.2.24:11434' "$S365/main.conf")" == 1 ]]; then
+      && "$(grep -cxF '192.0.2.24:11434' "$MAINDIRECT")" == 1 ]]; then
     e365 pass
 else
     e365 fail "literal on direct path from the printed retry (rc=$p8b_rc, cmd=[$p8_cmd], out: $p8b_out)"
@@ -18708,8 +19794,8 @@ run365 disallow --direct main 192.0.2.24:11434 >/dev/null 2>&1
 #    wrong store -> one of these legs reds.
 run365 allow main git.example.test:2222 >/dev/null 2>&1
 run365 allow --direct main git.example.test:2222 >/dev/null 2>&1
-if grep -qxF 'git.example.test:2222' "$S365/main-allowlist" \
-   && grep -q 'rule allow-host git.example.test:2222' "$S365/main.conf" \
+if grep -qxF 'git.example.test:2222' "$MAINPROXY" \
+   && grep -qxF 'git.example.test:2222' "$MAINDIRECT" \
    && grep -qx 'git.example.test' "$(mock_group_file egresslock-gateway-main allowlist_p2222)"; then
     e365 pass
 else
@@ -18717,9 +19803,9 @@ else
 fi
 p9c_out="$(run365 disallow --direct main git.example.test:2222 2>&1)"; p9c_rc=$?
 if [[ "$p9c_rc" == 0 && "$p9c_out" == *"$path_direct"* ]] \
-      && [[ "$(e365_ordered "$p9c_out" "$path_direct" "removed: rule allow-host git.example.test:2222")" == 1 ]] \
-      && ! grep -q 'rule allow-host git.example.test:2222' "$S365/main.conf" \
-      && grep -qxF 'git.example.test:2222' "$S365/main-allowlist" \
+      && [[ "$(e365_ordered "$p9c_out" "$path_direct" "removed: git.example.test:2222 from $MAINDIRECT")" == 1 ]] \
+      && ! grep -q 'git.example.test:2222' "$MAINDIRECT" \
+      && grep -qxF 'git.example.test:2222' "$MAINPROXY" \
       && grep -qx 'git.example.test' "$(mock_group_file egresslock-gateway-main allowlist_p2222)"; then
     e365 pass
 else
@@ -18727,7 +19813,7 @@ else
 fi
 p9d_out="$(run365 disallow --direct main git.example.test:2222 2>&1)"; p9d_rc=$?
 if [[ "$p9d_rc" == 1 && "$p9d_out" == *"rule not present"* && "$p9d_out" == *"(direct path)"* ]] \
-      && grep -qxF 'git.example.test:2222' "$S365/main-allowlist" \
+      && grep -qxF 'git.example.test:2222' "$MAINPROXY" \
       && grep -qx 'git.example.test' "$(mock_group_file egresslock-gateway-main allowlist_p2222)"; then
     e365 pass
 else
@@ -18737,15 +19823,15 @@ run365 allow --direct main git.example.test:2222 >/dev/null 2>&1
 p9_out="$(run365 disallow main git.example.test:2222 2>&1)"; p9_rc=$?
 if [[ "$p9_rc" == 0 && "$p9_out" == *"$path_proxy"* ]] \
       && [[ "$(e365_ordered "$p9_out" "$path_proxy" "removed: git.example.test:2222")" == 1 ]] \
-      && ! grep -qxF 'git.example.test:2222' "$S365/main-allowlist" \
-      && grep -q 'rule allow-host git.example.test:2222' "$S365/main.conf"; then
+      && ! grep -qxF 'git.example.test:2222' "$MAINPROXY" \
+      && grep -qxF 'git.example.test:2222' "$MAINDIRECT"; then
     e365 pass
 else
     e365 fail "proxy disallow leaves the direct pin (rc=$p9_rc, out: $p9_out)"
 fi
 p9b_out="$(run365 disallow main git.example.test:2222 2>&1)"; p9b_rc=$?
 if [[ "$p9b_rc" == 1 && "$p9b_out" == *"entry not present: git.example.test:2222 (proxy path)"* ]] \
-      && grep -q 'rule allow-host git.example.test:2222' "$S365/main.conf"; then
+      && grep -qxF 'git.example.test:2222' "$MAINDIRECT"; then
     e365 pass
 else
     e365 fail "absent proxy path does not search direct (rc=$p9b_rc, out: $p9b_out)"
@@ -18756,22 +19842,22 @@ run365 disallow --direct main git.example.test:2222 >/dev/null 2>&1
 #     disallow-host remain full compat aliases; help marks the alias.
 p10_out="$(run365 allow-direct main cache.example.test:8080 2>&1)"; p10_rc=$?
 if [[ "$p10_rc" == 0 && "$p10_out" == *"$path_direct"* \
-      && "$(grep -c 'rule allow-host cache.example.test:8080' "$S365/main.conf")" == 1 ]]; then
+      && "$(grep -cxF 'cache.example.test:8080' "$MAINDIRECT")" == 1 ]]; then
     e365 pass
 else
     e365 fail "allow-direct shortcut (rc=$p10_rc, out: $p10_out)"
 fi
 p10b_out="$(run365 disallow-direct main cache.example.test:8080 2>&1)"; p10b_rc=$?
 [[ "$p10b_rc" == 0 && "$p10b_out" == *"$path_direct"* \
-   && "$p10b_out" == *"removed: rule allow-host cache.example.test:8080"* ]] \
+   && "$p10b_out" == *"removed: cache.example.test:8080 from $MAINDIRECT"* ]] \
     && e365 pass || e365 fail "disallow-direct shortcut (rc=$p10b_rc, out: $p10b_out)"
 p10c_out="$(run365 allow-host main cache.example.test:8080 2>&1)"; p10c_rc=$?
 [[ "$p10c_rc" == 0 && "$p10c_out" == *"$path_direct"* \
-   && "$(grep -c 'rule allow-host cache.example.test:8080' "$S365/main.conf")" == 1 ]] \
+   && "$(grep -cxF 'cache.example.test:8080' "$MAINDIRECT")" == 1 ]] \
     && e365 pass || e365 fail "allow-host compat alias (rc=$p10c_rc, out: $p10c_out)"
 p10d_out="$(run365 disallow-host main cache.example.test:8080 2>&1)"; p10d_rc=$?
 [[ "$p10d_rc" == 0 && "$p10d_out" == *"$path_direct"* \
-   && "$p10d_out" == *"removed: rule allow-host cache.example.test:8080"* ]] \
+   && "$p10d_out" == *"removed: cache.example.test:8080 from $MAINDIRECT"* ]] \
     && e365 pass || e365 fail "disallow-host compat alias (rc=$p10d_rc, out: $p10d_out)"
 # Flatten help's line wrapping before matching the honesty sentence
 # (F6): the phrase must be present, but it may be folded at any width.
@@ -18902,10 +19988,10 @@ run365 allow main git.example.test:9090 >/dev/null 2>&1
 run365 allow --direct main git.example.test:9090 >/dev/null 2>&1
 run365 allow main git.example.test:9091 >/dev/null 2>&1
 run365 allow --direct main git.example.test:9091 >/dev/null 2>&1
-p11l_direct9090="$(grep -c 'rule allow-host git.example.test:9090' "$S365/main.conf")"
-p11l_direct9091="$(grep -c 'rule allow-host git.example.test:9091' "$S365/main.conf")"
-p11l_proxy9090="$(grep -c '^git\.example\.test:9090$' "$S365/main-allowlist")"
-p11l_proxy9091="$(grep -c '^git\.example\.test:9091$' "$S365/main-allowlist")"
+p11l_direct9090="$(grep -cxF 'git.example.test:9090' "$MAINDIRECT")"
+p11l_direct9091="$(grep -cxF 'git.example.test:9091' "$MAINDIRECT")"
+p11l_proxy9090="$(grep -cxF 'git.example.test:9090' "$MAINPROXY")"
+p11l_proxy9091="$(grep -cxF 'git.example.test:9091' "$MAINPROXY")"
 # Pin the seed at exactly one each: a silently failed seed would make the
 # 0 == 0 no-mutation halves vacuous (the rc/message legs still name a
 # lock-list mutation, but the store halves would not).
@@ -18934,28 +20020,33 @@ else
     e365 fail "alias allow account lock gate (rc=$p11l_rc/$p11l2_rc)"
 fi
 if [[ "$p11l3_rc" == 1 && "$p11l3_out" == *"another egresslock command is running"* \
-      && "$(grep -c 'rule allow-host git.example.test:9090' "$S365/main.conf")" == "$p11l_direct9090" \
-      && "$(grep -c '^git\.example\.test:9090$' "$S365/main-allowlist")" == "$p11l_proxy9090" ]]; then
+      && "$(grep -cxF 'git.example.test:9090' "$MAINDIRECT")" == "$p11l_direct9090" \
+      && "$(grep -cxF 'git.example.test:9090' "$MAINPROXY")" == "$p11l_proxy9090" ]]; then
     e365 pass
 else
     e365 fail "disallow-direct account lock gate + no mutation (rc=$p11l3_rc, out: $p11l3_out)"
 fi
 if [[ "$p11l4_rc" == 1 && "$p11l4_out" == *"another egresslock command is running"* \
-      && "$(grep -c 'rule allow-host git.example.test:9091' "$S365/main.conf")" == "$p11l_direct9091" \
-      && "$(grep -c '^git\.example\.test:9091$' "$S365/main-allowlist")" == "$p11l_proxy9091" ]]; then
+      && "$(grep -cxF 'git.example.test:9091' "$MAINDIRECT")" == "$p11l_direct9091" \
+      && "$(grep -cxF 'git.example.test:9091' "$MAINPROXY")" == "$p11l_proxy9091" ]]; then
     e365 pass
 else
     e365 fail "disallow-host account lock gate + no mutation (rc=$p11l4_rc, out: $p11l4_out)"
 fi
 
 # 12. EGL-366-D3: a gateway-less (direct-only) profile no longer loads.
-#     The direct path is not a separate parse mode, so BOTH spellings stop
-#     at the named parse error and nothing is written to the conf.
+#     The v1 parser refuses the missing [network] gateway_ip before any
+#     direct-path write; both spellings stop at the named parse error and
+#     nothing is written to direct.allowlist or profile.conf.
+p12nogwconf="$S365/nogw/profiles/direct-only/profile.conf"
+p12nogwdirect="$S365/nogw/profiles/direct-only/direct.allowlist"
+p12_before_conf="$(sha256sum "$p12nogwconf")"
 p12_out="$(run365d allow-direct direct-only cache.example.test:8080 2>&1)"; p12_rc=$?
 p12b_out="$(run365d allow direct-only cache.example.test 2>&1)"; p12b_rc=$?
-if [[ "$p12_rc" == 2 && "$p12_out" == *"profile 'direct-only' has no 'gateway' directive"* \
-      && "$p12b_rc" == 2 && "$p12b_out" == *"profile 'direct-only' has no 'gateway' directive"* \
-      && "$(grep -c 'rule allow-host cache.example.test:8080' "$S365/nogw/direct-only.conf")" == 0 ]]; then
+if [[ "$p12_rc" == 2 && "$p12_out" == *"missing required key 'gateway_ip' in section [network]"* \
+      && "$p12b_rc" == 2 && "$p12b_out" == *"missing required key 'gateway_ip' in section [network]"* \
+      && "$(grep -c 'cache.example.test:8080' "$p12nogwdirect")" == 0 \
+      && "$(sha256sum "$p12nogwconf")" == "$p12_before_conf" ]]; then
     e365 pass
 else
     e365 fail "gateway-less direct path refused named (rc=$p12_rc/$p12b_rc, out: $p12_out / $p12b_out)"
@@ -19011,15 +20102,23 @@ fi
 #     (D12(e)); each alternative gets an independently reset fixture.
 S14="$S365/d14"; rm -rf "$S14"; mkdir -p "$S14"
 mk_d14_conf() {
-    cat > "$S14/d14.conf" <<'EOF'
-profile d14 10.199.124.0/24
-    gateway 10.199.124.2 3128 d14-allowlist
+    mkdir -p "$S14/profiles/d14"
+    cat > "$S14/profiles/d14/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.124.0/24
+gateway_ip = 10.199.124.2
+gateway_port = 3128
+[policy]
 EOF
+    : > "$S14/profiles/d14/proxy.allowlist"
+    : > "$S14/profiles/d14/direct.allowlist"
 }
 mk_d14_conf
-: > "$S14/d14-allowlist"
-D14HOME="$(conf_home "$S14/d14.conf")"
-D14CONF="$D14HOME/.config/egresslock/d14.conf"
+D14HOME="$(conf_home "$S14/profiles/d14/profile.conf")"
+D14CONF="$D14HOME/.config/egresslock/profiles/d14/direct.allowlist"
+D14PROXY="$D14HOME/.config/egresslock/profiles/d14/proxy.allowlist"
+D14STATE="$D14HOME/.local/state/egresslock/profiles/d14"
 : > "$STATE/running/egresslock-gateway-d14"
 echo "egresslock-d14" > "$STATE/containers/egresslock-gateway-d14.net"
 echo "10.199.124.2" > "$STATE/containers/egresslock-gateway-d14.ip"
@@ -19028,7 +20127,9 @@ mkdir -p "$S14/bin"
 cat > "$S14/bin/mktemp" <<'EOF'
 #!/usr/bin/env bash
 case ",${D14_PINMKTEMP:-}," in
-    *,on,*) for a in "$@"; do [[ "$a" == *"/d14"*.pins.?????? ]] && exit 1; done ;;
+    *,on,*) for a in "$@"; do
+        [[ "$a" == *"/d14"*.pins.?????? || "$a" == *"/profiles/d14/.pins.egl-tmp."* ]] && exit 1
+    done ;;
 esac
 exec /usr/bin/mktemp "$@"
 EOF
@@ -19036,8 +20137,7 @@ chmod +x "$S14/bin/mktemp"
 run14p() { env PATH="$S14/bin:$PATH" D14_PINMKTEMP=on ARCMOCK_PASSWD_HOME="$D14HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 reset14() {
     mk_d14_conf
-    : > "$S14/d14-allowlist"
-    rm -f "$S14/d14.pins" "$STATE/nft/egresslock.p_d14"
+    rm -f "$D14STATE/pins" "$STATE/nft/egresslock.p_d14"
     # EGL-465: after the first green ensure, every reset restores that exact
     # converged mock state instead of paying a teardown+ensure (the
     # egl389/egl392 state-pristine pattern). The legs below that assert the
@@ -19057,13 +20157,13 @@ seed14() { d14_clear_chains; run14 ensure d14 >/dev/null 2>&1; }
 d14_hint_cmd() { # <text> <prefix> -> the command after prefix
     sed -n "s/^$2 \\(egresslock .*\\)$/\\1/p" <<<"$1"
 }
-add14_rule() { printf '    rule allow-host %s\n' "$1" >> "$D14CONF"; }
+add14_rule() { printf '%s\n' "$1" >> "$D14CONF"; }
 
 # 15a. never-installed: a healthy chain with no pin key and no accept on
 #      8080, reached by an unresolvable `allow --direct` (the CLI path).
 reset14 || e365 fail "D14 never-installed seed ensure"
 o="$(run14 allow --direct d14 nonexistent.example.test:8080 2>&1)"; rc=$?
-d14_h1="hint: this rule is in $D14CONF but was not installed — no live flows were opened; delete the line 'rule allow-host nonexistent.example.test:8080' from $D14CONF"
+d14_h1="hint: this rule is in $D14CONF but was not installed — no live flows were opened; delete the line 'nonexistent.example.test:8080' from $D14CONF"
 d14_h2="hint: after that line is gone, for a same-host HTTP(S) service use: egresslock allow d14 nonexistent.example.test:8080"
 d14_h3="hint: after that line is gone, for a same-host non-HTTP service use: egresslock allow d14 169.254.1.2:8080 --direct"
 if [[ "$rc" == 1 && "$o" == *"cannot resolve nonexistent.example.test"* \
@@ -19076,11 +20176,11 @@ if [[ "$rc" == 1 && "$o" == *"cannot resolve nonexistent.example.test"* \
 else
     e365 fail "D14 never-installed branch (rc=$rc, out: $(echo "$o" | tr '\n' '|'))"
 fi
-d14_del_line="$(sed -n "s/^hint: this rule is in .*; delete the line '\\(rule allow-host [^']*\\)' from .*$/\\1/p" <<<"$o")"
+d14_del_line="$(sed -n "s/^hint: this rule is in .*; delete the line '\\([^']*\\)' from .*$/\\1/p" <<<"$o")"
 d14_del_conf="$(sed -n "s/^hint: this rule is in \\(.*\\) but was not installed.*$/\\1/p" <<<"$o")"
 d14_http_cmd="$(d14_hint_cmd "$o" 'hint: after that line is gone, for a same-host HTTP(S) service use:')"
 d14_ip_cmd="$(d14_hint_cmd "$o" 'hint: after that line is gone, for a same-host non-HTTP service use:')"
-if [[ "$d14_del_line" == "rule allow-host nonexistent.example.test:8080" \
+if [[ "$d14_del_line" == "nonexistent.example.test:8080" \
       && "$d14_del_conf" == "$D14CONF" \
       && "$d14_http_cmd" == "egresslock allow d14 nonexistent.example.test:8080" \
       && "$d14_ip_cmd" == "egresslock allow d14 169.254.1.2:8080 --direct" ]]; then
@@ -19090,11 +20190,11 @@ else
 fi
 # The named line is the only edit; a re-ensure is green and leaves no
 # pin record and no dport-8080 accept (never installed).
-{ grep -vxF "    $d14_del_line" "$d14_del_conf" || true; } > "$S14/d14.fix"
+{ grep -vxF "$d14_del_line" "$d14_del_conf" || true; } > "$S14/d14.fix"
 mv "$S14/d14.fix" "$d14_del_conf"
 o="$(run14 ensure d14 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"profile 'd14' ready (network egresslock-d14, policy verified)"* \
-      && ! -e "$S14/d14.pins" ]] \
+      && ! -e "$D14STATE/pins" ]] \
       && ! grep -q 'tcp dport 8080' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
@@ -19104,9 +20204,9 @@ fi
 reset14 || e365 fail "D14 HTTP-alternative reset"
 o="$(e365_exec "$D14HOME" "$d14_http_cmd" 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"added: nonexistent.example.test:8080"* ]] \
-      && grep -qxF 'nonexistent.example.test:8080' "$S14/d14-allowlist" \
-      && ! grep -q 'rule allow-host nonexistent.example.test' "$D14CONF" \
-      && [[ ! -e "$S14/d14.pins" ]] \
+      && grep -qxF 'nonexistent.example.test:8080' "$D14PROXY" \
+      && ! grep -q 'nonexistent.example.test' "$D14CONF" \
+      && [[ ! -e "$D14STATE/pins" ]] \
       && ! grep -q 'tcp dport 8080' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
@@ -19114,9 +20214,9 @@ else
 fi
 reset14 || e365 fail "D14 IP-alternative reset"
 o="$(e365_exec "$D14HOME" "$d14_ip_cmd" 2>&1)"; rc=$?
-if [[ "$rc" == 0 && "$o" == *"added: rule allow-host 169.254.1.2:8080"* ]] \
-      && grep -qx '    rule allow-host 169.254.1.2:8080' "$D14CONF" \
-      && grep -qx '169.254.1.2|8080 169.254.1.2' "$S14/d14.pins" \
+if [[ "$rc" == 0 && "$o" == *"added: 169.254.1.2:8080 to $D14CONF"* ]] \
+      && grep -qxF '169.254.1.2:8080' "$D14CONF" \
+      && grep -qx '169.254.1.2|8080 169.254.1.2' "$D14STATE/pins" \
       && grep -q 'ip daddr 169.254.1.2 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
@@ -19130,11 +20230,11 @@ reset14 || e365 fail "D14 installed seed ensure"
 add14_rule 'git.example.test:8080'
 o="$(run14 ensure d14 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"profile 'd14' ready (network egresslock-d14, policy verified)"* ]] \
-      && grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
+      && grep -qx 'git.example.test|8080 192.0.2.10' "$D14STATE/pins" \
       && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
-    e365 fail "D14 installed seed (rc=$rc, out: $o, pins: $(cat "$S14/d14.pins" 2>/dev/null))"
+    e365 fail "D14 installed seed (rc=$rc, out: $o, pins: $(cat "$D14STATE/pins" 2>/dev/null))"
 fi
 o="$(EGRESSLOCK_MOCK_DNS="git.example.test=" run14 ensure d14 2>&1)"; rc=$?
 d14_hinst="hint: this rule was installed before the resolve failure; the running firewall still allows it — remove it and end its flows with: egresslock disallow d14 git.example.test:8080 --direct"
@@ -19152,9 +20252,9 @@ else
     e365 fail "D14 installed revocation parses (cmd=[$d14_revoke])"
 fi
 o="$(e365_exec "$D14HOME" "$d14_revoke" 2>&1)"; rc=$?
-if [[ "$rc" == 0 && "$o" == *"removed: rule allow-host git.example.test:8080"* ]] \
-      && ! grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
-      && ! grep -q '^git\.example\.test|8080 ' "$S14/d14.pins" 2>/dev/null \
+if [[ "$rc" == 0 && "$o" == *"removed: git.example.test:8080 from $D14CONF"* ]] \
+      && ! grep -q 'git.example.test:8080' "$D14CONF" \
+      && ! grep -q '^git\.example\.test|8080 ' "$D14STATE/pins" 2>/dev/null \
       && ! grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
@@ -19169,8 +20269,8 @@ reset14 || e365 fail "D14 unknown-missing-pin seed ensure"
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     o="$(run14p allow --direct d14 git.example.test:8080 2>&1)"; rc=$?
     if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* \
-          && ! -e "$S14/d14.pins" ]] \
-          && grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
+          && ! -e "$D14STATE/pins" ]] \
+          && grep -q 'git.example.test:8080' "$D14CONF" \
           && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
         e365 pass
     else
@@ -19179,11 +20279,11 @@ if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 else
     # The static engine writes pins in-process, so the mktemp shim is
     # inert. Reproduce the same post-swap half state directly: a green
-    # allow installs the conf rule and chain, then the record is removed.
+    # allow installs the direct rule and chain, then the record is removed.
     run14 allow --direct d14 git.example.test:8080 >/dev/null 2>&1
-    rm -f "$S14/d14.pins"
-    if [[ ! -e "$S14/d14.pins" ]] \
-          && grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
+    rm -f "$D14STATE/pins"
+    if [[ ! -e "$D14STATE/pins" ]] \
+          && grep -q 'git.example.test:8080' "$D14CONF" \
           && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
         e365 pass
     else
@@ -19194,7 +20294,7 @@ o="$(EGRESSLOCK_MOCK_DNS="git.example.test=" run14 ensure d14 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"cannot resolve git.example.test"* \
       && "$o" == *"hint: the name did not resolve. Whether a firewall grant for this host:port is live is not proved."* \
       && "$o" == *"hint: inspect: egresslock verify d14"* \
-      && "$o" == *"hint: do not delete the conf line and re-ensure"* \
+      && "$o" == *"hint: do not delete the direct.allowlist line and re-ensure"* \
       && "$o" != *"no live flows"* && "$o" != *"was not installed"* \
       && "$o" != *"delete the line"* && "$o" != *"egresslock disallow"* ]] \
       && grep -q 'ip daddr 192.0.2.10 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
@@ -19213,7 +20313,7 @@ run14 ensure d14 >/dev/null 2>&1
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     o="$(EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.13" run14p ensure d14 2>&1)"; rc=$?
     if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* ]] \
-          && grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
+          && grep -qx 'git.example.test|8080 192.0.2.10' "$D14STATE/pins" \
           && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
         e365 pass
     else
@@ -19223,8 +20323,8 @@ else
     # Static engine: apply the .13 policy for real, then restore the old
     # .10 record to model the post-swap pin write that never landed.
     EGRESSLOCK_MOCK_DNS="git.example.test=192.0.2.13" run14 ensure d14 >/dev/null 2>&1
-    printf 'git.example.test|8080 192.0.2.10\n' > "$S14/d14.pins"
-    if grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
+    printf 'git.example.test|8080 192.0.2.10\n' > "$D14STATE/pins"
+    if grep -qx 'git.example.test|8080 192.0.2.10' "$D14STATE/pins" \
           && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
         e365 pass
     else
@@ -19236,7 +20336,7 @@ if [[ "$rc" == 1 && "$o" == *"hint: the name did not resolve. Whether a firewall
       && "$o" == *"hint: inspect: egresslock verify d14"* \
       && "$o" != *"egresslock disallow"* && "$o" != *"no live flows"* \
       && "$o" != *"was not installed"* && "$o" != *"delete the line"* ]] \
-      && grep -qx 'git.example.test|8080 192.0.2.10' "$S14/d14.pins" \
+      && grep -qx 'git.example.test|8080 192.0.2.10' "$D14STATE/pins" \
       && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
@@ -19244,7 +20344,7 @@ else
 fi
 o="$(run14 disallow --direct d14 git.example.test:8080 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"direct pin daddr mismatch"* ]] \
-      && grep -q 'rule allow-host git.example.test:8080' "$D14CONF" \
+      && grep -q 'git.example.test:8080' "$D14CONF" \
       && grep -q 'ip daddr 192.0.2.13 tcp dport 8080 counter accept' "$STATE/nft/egresslock.p_d14"; then
     e365 pass
 else
@@ -19260,8 +20360,8 @@ reset14 || e365 fail "D14 gateway-IP pin seed ensure"
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     o="$(EGRESSLOCK_MOCK_DNS="gwsrv.example.test=10.199.124.2" run14p allow --direct d14 gwsrv.example.test:2222 2>&1)"; rc=$?
     if [[ "$rc" == 1 && "$o" == *"cannot record the installed pins"* \
-          && ! -e "$S14/d14.pins" ]] \
-          && grep -q 'rule allow-host gwsrv.example.test:2222' "$D14CONF" \
+          && ! -e "$D14STATE/pins" ]] \
+          && grep -q 'gwsrv.example.test:2222' "$D14CONF" \
           && grep -q 'ip daddr 10.199.124.2 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_d14"; then
         e365 pass
     else
@@ -19271,9 +20371,9 @@ else
     # Static engine: same half state via a real green allow + record drop.
     EGRESSLOCK_MOCK_DNS="gwsrv.example.test=10.199.124.2" \
         run14 allow --direct d14 gwsrv.example.test:2222 >/dev/null 2>&1
-    rm -f "$S14/d14.pins"
-    if [[ ! -e "$S14/d14.pins" ]] \
-          && grep -q 'rule allow-host gwsrv.example.test:2222' "$D14CONF" \
+    rm -f "$D14STATE/pins"
+    if [[ ! -e "$D14STATE/pins" ]] \
+          && grep -q 'gwsrv.example.test:2222' "$D14CONF" \
           && grep -q 'ip daddr 10.199.124.2 tcp dport 2222 counter accept' "$STATE/nft/egresslock.p_d14"; then
         e365 pass
     else
@@ -19302,39 +20402,45 @@ fi
 #      reds; restore expansion -> the `${VAR}` leg loads and reds.
 mk_d14raw_conf() { # <dir> <profile> <subnet> <gwip>
     local dir="$1" prof="$2" subnet="$3" gwip="$4"
-    mkdir -p "$dir"
-    cat > "$dir/$prof.conf" <<EOF
-profile $prof $subnet
-    gateway $gwip 3128 $prof-allowlist
+    mkdir -p "$dir/profiles/$prof"
+    cat > "$dir/profiles/$prof/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gwip
+gateway_port = 3128
+[policy]
 EOF
-    : > "$dir/$prof-allowlist"
+    : > "$dir/profiles/$prof/proxy.allowlist"
+    : > "$dir/profiles/$prof/direct.allowlist"
     : > "$STATE/running/egresslock-gateway-$prof"
     echo "egresslock-$prof" > "$STATE/containers/egresslock-gateway-$prof.net"
     echo "$gwip" > "$STATE/containers/egresslock-gateway-$prof.ip"
 }
 S14R1="$S14/raw0673"
 mk_d14raw_conf "$S14R1" d14r1 10.199.125.0/24 10.199.125.2
-R1HOME="$(conf_home "$S14R1/d14r1.conf")"
-R1CONF="$R1HOME/.config/egresslock/d14r1.conf"
+R1HOME="$(conf_home "$S14R1/profiles/d14r1/profile.conf")"
+R1CONF="$R1HOME/.config/egresslock/profiles/d14r1/direct.allowlist"
+R1STATE="$R1HOME/.local/state/egresslock/profiles/d14r1"
 run14r1() { env ARCMOCK_PASSWD_HOME="$R1HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 d14_clear_chains # EGL-481-D5: only d14r1's chain may be live for its confdir
 run14r1 ensure d14r1 >/dev/null 2>&1 || e365 fail "D14 hand-edited :0673 seed ensure"
-printf '%s\n' '    rule allow-host gone.example.test:0673' >> "$R1CONF"
+printf '%s\n' 'gone.example.test:0673' >> "$R1CONF"
 o="$(run14r1 ensure d14r1 2>&1)"; rc=$?
-r1_line="$(sed -n "s/^hint: this rule is in .*; delete the line '\\(rule allow-host [^']*\\)' from .*$/\\1/p" <<<"$o")"
+r1_line="$(sed -n "s/^hint: this rule is in .*; delete the line '\\([^']*\\)' from .*$/\\1/p" <<<"$o")"
 if [[ "$rc" == 1 && "$o" == *"cannot resolve gone.example.test"* \
-      && "$r1_line" == "rule allow-host gone.example.test:0673" \
-      && "$(grep -Fc "    $r1_line" "$R1CONF")" == 1 \
-      && "$o" != *"rule allow-host gone.example.test:673'"* ]]; then
+      && "$r1_line" == "gone.example.test:0673" \
+      && "$(grep -Fcx "$r1_line" "$R1CONF")" == 1 \
+      && "$o" != *"gone.example.test:673'"* ]]; then
     e365 pass
 else
     e365 fail "D14 hand-edited :0673 delete instruction quotes the stored line (rc=$rc, line=[$r1_line], out: $(echo "$o" | tr '\n' '|'))"
 fi
-{ grep -vxF "    $r1_line" "$R1CONF" || true; } > "$S14R1/d14r1.fix"
+{ grep -vxF "$r1_line" "$R1CONF" || true; } > "$S14R1/d14r1.fix"
 mv "$S14R1/d14r1.fix" "$R1CONF"
 o="$(run14r1 ensure d14r1 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"profile 'd14r1' ready"* \
-      && ! -e "$S14R1/d14r1.pins" ]] \
+      && ! -e "$R1STATE/pins" ]] \
       && ! grep -q 'tcp dport 673' "$STATE/nft/egresslock.p_d14r1"; then
     e365 pass
 else
@@ -19342,28 +20448,29 @@ else
 fi
 S14R2="$S14/rawvar"
 mk_d14raw_conf "$S14R2" d14r2 10.199.126.0/24 10.199.126.2
-R2HOME="$(conf_home "$S14R2/d14r2.conf")"
-R2CONF="$R2HOME/.config/egresslock/d14r2.conf"
+R2HOME="$(conf_home "$S14R2/profiles/d14r2/profile.conf")"
+R2CONF="$R2HOME/.config/egresslock/profiles/d14r2/direct.allowlist"
+R2STATE="$R2HOME/.local/state/egresslock/profiles/d14r2"
 run14r2() { env D14VHOST=varhost.example.test ARCMOCK_PASSWD_HOME="$R2HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 d14_clear_chains # EGL-481-D5: only d14r2's chain may be live for its confdir
 run14r2 ensure d14r2 >/dev/null 2>&1 || e365 fail "D14 hand-edited \${VAR} seed ensure"
-printf '%s\n' '    rule allow-host ${D14VHOST}:8080' >> "$R2CONF"
+printf '%s\n' '${D14VHOST}:8080' >> "$R2CONF"
 o="$(run14r2 ensure d14r2 2>&1)"; rc=$?
 if [[ "$rc" == 2 && "$o" == *"env-var interpolation is not supported"* \
-      && "$o" == *"offending line:     rule allow-host \${D14VHOST}:8080"* \
+      && "$o" == *"offending line: \${D14VHOST}:8080"* \
       && "$o" == *"write the host as a literal name"* \
       && "$o" != *"cannot resolve"* && "$o" != *"delete the line"* \
-      && ! -e "$S14R2/d14r2.pins" ]] \
+      && ! -e "$R2STATE/pins" ]] \
       && ! grep -q 'tcp dport 8080' "$STATE/nft/egresslock.p_d14r2"; then
     e365 pass
 else
     e365 fail "D14 hand-edited \${VAR} is refused named, not resolved (rc=$rc, out: $(echo "$o" | tr '\n' '|'))"
 fi
-{ grep -vxF '    rule allow-host ${D14VHOST}:8080' "$R2CONF" || true; } > "$S14R2/d14r2.fix"
+{ grep -vxF '${D14VHOST}:8080' "$R2CONF" || true; } > "$S14R2/d14r2.fix"
 mv "$S14R2/d14r2.fix" "$R2CONF"
 o="$(run14r2 ensure d14r2 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"profile 'd14r2' ready"* \
-      && ! -e "$S14R2/d14r2.pins" ]] \
+      && ! -e "$R2STATE/pins" ]] \
       && ! grep -q 'tcp dport 8080' "$STATE/nft/egresslock.p_d14r2"; then
     e365 pass
 else
@@ -19385,11 +20492,12 @@ fi
 #      recovery leg that expects the other grant to survive.
 S14R3="$S14/upgrade"
 mk_d14raw_conf "$S14R3" d14r3 10.199.127.0/24 10.199.127.2
-R3HOME="$(conf_home "$S14R3/d14r3.conf")"
-R3CONF="$R3HOME/.config/egresslock/d14r3.conf"
+R3HOME="$(conf_home "$S14R3/profiles/d14r3/profile.conf")"
+R3CONF="$R3HOME/.config/egresslock/profiles/d14r3/direct.allowlist"
+R3STATE="$R3HOME/.local/state/egresslock/profiles/d14r3"
 R3DNS="old.example.test=192.0.2.77,keep.example.test=192.0.2.88,new.example.test=192.0.2.89"
 run14r3() { env EGRESSLOCK_MOCK_DNS="$R3DNS" ARCMOCK_PASSWD_HOME="$R3HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-printf '%s\n' '    rule allow-host old.example.test:443' '    rule allow-host keep.example.test:8443' >> "$R3CONF"
+printf '%s\n' 'old.example.test:443' 'keep.example.test:8443' >> "$R3CONF"
 d14_clear_chains # EGL-481-D5: only d14r3's chain may be live for its confdir
 run14r3 ensure d14r3 >/dev/null 2>&1 || e365 fail "D14 upgrade seed ensure"
 r3_table="$STATE/nft/conntrack-table"
@@ -19398,18 +20506,18 @@ printf '%s\n%s\n' \
     'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.127.5 dst=192.0.2.88 sport=40002 dport=8443 src=192.0.2.88 dst=10.0.2.15 sport=8443 dport=40002 [ASSURED] mark=0 zone=0 use=2' \
     > "$r3_table"
 # The upgrade: the templated host returns, plus an unrelated stale no-proxy.
-sed -i 's#rule allow-host old\.example\.test:443#rule allow-host ${OLD_HOST:-old.example.test}:443#' "$R3CONF"
-printf '%s\n' '    no-proxy ${STALE_NP}' >> "$R3CONF"
+sed -i 's#old\.example\.test:443#${OLD_HOST:-old.example.test}:443#' "$R3CONF"
+printf '%s\n' 'no-proxy ${STALE_NP}' >> "$R3CONF"
 r3_conf_before="$(sha256sum "$R3CONF")"
-r3_pin_before="$(sha256sum "$S14R3/d14r3.pins")"
+r3_pin_before="$(sha256sum "$R3STATE/pins")"
 r3_chain_before="$(sha256sum "$STATE/nft/egresslock.p_d14r3")"
 r3_table_before="$(sha256sum "$r3_table")"
 o="$(run14r3 ensure d14r3 2>&1)"; rc=$?
 if [[ "$rc" == 2 && "$o" == *"env-var interpolation is not supported"* \
-      && "$o" == *"offending line:     rule allow-host \${OLD_HOST:-old.example.test}:443"* \
+      && "$o" == *"offending line: \${OLD_HOST:-old.example.test}:443"* \
       && "$o" != *"started gateway"* \
       && "$(sha256sum "$R3CONF")" == "$r3_conf_before" \
-      && "$(sha256sum "$S14R3/d14r3.pins")" == "$r3_pin_before" \
+      && "$(sha256sum "$R3STATE/pins")" == "$r3_pin_before" \
       && "$(sha256sum "$STATE/nft/egresslock.p_d14r3")" == "$r3_chain_before" \
       && "$(sha256sum "$r3_table")" == "$r3_table_before" ]]; then
     e365 pass
@@ -19419,7 +20527,7 @@ fi
 o="$(run14r3 disallow --direct d14r3 keep.example.test:8443 2>&1)"; rc=$?
 if [[ "$rc" == 2 && "$o" == *"env-var interpolation is not supported"* \
       && "$(sha256sum "$R3CONF")" == "$r3_conf_before" \
-      && "$(sha256sum "$S14R3/d14r3.pins")" == "$r3_pin_before" \
+      && "$(sha256sum "$R3STATE/pins")" == "$r3_pin_before" \
       && "$(sha256sum "$STATE/nft/egresslock.p_d14r3")" == "$r3_chain_before" \
       && "$(sha256sum "$r3_table")" == "$r3_table_before" ]]; then
     e365 pass
@@ -19430,9 +20538,9 @@ fi
 # a direct disallow of the unrelated literal.
 sed -i 's#\${OLD_HOST:-old.example.test}#old.example.test#' "$R3CONF"
 o="$(run14r3 disallow --direct d14r3 keep.example.test:8443 2>&1)"; rc=$?
-if [[ "$rc" == 2 && "$o" == *"the 'no-proxy' directive was removed"* \
-      && "$o" == *"offending line:     no-proxy \${STALE_NP}"* \
-      && "$(sha256sum "$S14R3/d14r3.pins")" == "$r3_pin_before" \
+if [[ "$rc" == 2 && "$o" == *"invalid allowlist attribute '\${STALE_NP}' (expected key=value)"* \
+      && "$o" == *"offending line: no-proxy \${STALE_NP}"* \
+      && "$(sha256sum "$R3STATE/pins")" == "$r3_pin_before" \
       && "$(sha256sum "$STATE/nft/egresslock.p_d14r3")" == "$r3_chain_before" \
       && "$(sha256sum "$r3_table")" == "$r3_table_before" ]]; then
     e365 pass
@@ -19445,10 +20553,10 @@ fi
 sed -i '/no-proxy \${STALE_NP}/d' "$R3CONF"
 o="$(run14r3 disallow --direct d14r3 old.example.test:443 2>&1)"; rc=$?
 r3_keep_ok=0
-[[ "$rc" == 0 && "$o" == *"removed: rule allow-host old.example.test:443"* ]] && r3_keep_ok=1
-grep -q 'rule allow-host old.example.test:443' "$R3CONF" && r3_keep_ok=0
-grep -q 'rule allow-host keep.example.test:8443' "$R3CONF" || r3_keep_ok=0
-[[ "$(cat "$S14R3/d14r3.pins")" == 'keep.example.test|8443 192.0.2.88' ]] || r3_keep_ok=0
+[[ "$rc" == 0 && "$o" == *"removed: old.example.test:443 from $R3CONF"* ]] && r3_keep_ok=1
+grep -qF 'old.example.test:443' "$R3CONF" && r3_keep_ok=0
+grep -qF 'keep.example.test:8443' "$R3CONF" || r3_keep_ok=0
+[[ "$(cat "$R3STATE/pins")" == 'keep.example.test|8443 192.0.2.88' ]] || r3_keep_ok=0
 grep -q 'ip daddr 192.0.2.77 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r3" && r3_keep_ok=0
 grep -q 'ip daddr 192.0.2.88 tcp dport 8443 counter accept' "$STATE/nft/egresslock.p_d14r3" || r3_keep_ok=0
 grep -q 'dst=192.0.2.77 .*dport=443' "$r3_table" && r3_keep_ok=0
@@ -19467,30 +20575,31 @@ fi
 # and keeps the new authorized one.
 S14R4="$S14/refresh"
 mk_d14raw_conf "$S14R4" d14r4 10.199.128.0/24 10.199.128.2
-R4HOME="$(conf_home "$S14R4/d14r4.conf")"
-R4CONF="$R4HOME/.config/egresslock/d14r4.conf"
+R4HOME="$(conf_home "$S14R4/profiles/d14r4/profile.conf")"
+R4CONF="$R4HOME/.config/egresslock/profiles/d14r4/direct.allowlist"
+R4STATE="$R4HOME/.local/state/egresslock/profiles/d14r4"
 R4DNS="old.example.test=192.0.2.77,new.example.test=192.0.2.89"
 run14r4() { env EGRESSLOCK_MOCK_DNS="$R4DNS" ARCMOCK_PASSWD_HOME="$R4HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-printf '%s\n' '    rule allow-host old.example.test:443' >> "$R4CONF"
+printf '%s\n' 'old.example.test:443' >> "$R4CONF"
 d14_clear_chains # EGL-481-D5: only d14r4's chain may be live for its confdir
 run14r4 ensure d14r4 >/dev/null 2>&1 || e365 fail "D14 refresh seed ensure"
 r4_table="$STATE/nft/conntrack-table"
 printf '%s\n' \
     'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.128.5 dst=192.0.2.77 sport=40001 dport=443 src=192.0.2.77 dst=10.0.2.15 sport=443 dport=40001 [ASSURED] mark=0 zone=0 use=2' \
     > "$r4_table"
-sed -i 's#rule allow-host old\.example\.test:443#rule allow-host ${OLD_HOST:-old.example.test}:443#' "$R4CONF"
+sed -i 's#old\.example\.test:443#${OLD_HOST:-old.example.test}:443#' "$R4CONF"
 sed -i 's#\${OLD_HOST:-old.example.test}#new.example.test#' "$R4CONF"
 o="$(run14r4 ensure d14r4 2>&1)"; rc=$?
 r4_pre_ok=0
 [[ "$rc" == 0 ]] && r4_pre_ok=1
-[[ "$(cat "$S14R4/d14r4.pins")" == 'new.example.test|443 192.0.2.89' ]] || r4_pre_ok=0
+[[ "$(cat "$R4STATE/pins")" == 'new.example.test|443 192.0.2.89' ]] || r4_pre_ok=0
 grep -q 'ip daddr 192.0.2.89 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r4" || r4_pre_ok=0
 grep -q 'ip daddr 192.0.2.77 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r4" && r4_pre_ok=0
 grep -q 'dst=192.0.2.77 .*dport=443' "$r4_table" || r4_pre_ok=0
 if [[ "$r4_pre_ok" == 1 ]]; then
     e365 pass
 else
-    e365 fail "D14 refresh installs the new pin/accept and keeps the old flow before the drop (rc=$rc, table: $(tr '\n' '|' < "$r4_table"), pins: $(cat "$S14R4/d14r4.pins"))"
+    e365 fail "D14 refresh installs the new pin/accept and keeps the old flow before the drop (rc=$rc, table: $(tr '\n' '|' < "$r4_table"), pins: $(cat "$R4STATE/pins"))"
 fi
 printf '%s\n' \
     'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.128.5 dst=192.0.2.89 sport=40003 dport=443 src=192.0.2.89 dst=10.0.2.15 sport=443 dport=40003 [ASSURED] mark=0 zone=0 use=2' \
@@ -19500,7 +20609,7 @@ r4_drop_ok=0
 [[ "$rc" == 0 ]] && r4_drop_ok=1
 grep -q 'dst=192.0.2.77 .*dport=443' "$r4_table" && r4_drop_ok=0
 grep -q 'dst=192.0.2.89 .*dport=443' "$r4_table" || r4_drop_ok=0
-grep -qx 'new.example.test|443 192.0.2.89' "$S14R4/d14r4.pins" || r4_drop_ok=0
+grep -qx 'new.example.test|443 192.0.2.89' "$R4STATE/pins" || r4_drop_ok=0
 if [[ "$r4_drop_ok" == 1 ]]; then
     e365 pass
 else
@@ -19514,31 +20623,32 @@ fi
 # conf rule and accept; the sibling grant and the shared flow stay.
 S14R5="$S14/shared-disallow"
 mk_d14raw_conf "$S14R5" d14r5 10.199.129.0/24 10.199.129.2
-R5HOME="$(conf_home "$S14R5/d14r5.conf")"
-R5CONF="$R5HOME/.config/egresslock/d14r5.conf"
+R5HOME="$(conf_home "$S14R5/profiles/d14r5/profile.conf")"
+R5CONF="$R5HOME/.config/egresslock/profiles/d14r5/direct.allowlist"
+R5STATE="$R5HOME/.local/state/egresslock/profiles/d14r5"
 R5DNS="shared.example.test=192.0.2.77,sibling.example.test=192.0.2.77"
 run14r5() { env EGRESSLOCK_MOCK_DNS="$R5DNS" ARCMOCK_PASSWD_HOME="$R5HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-printf '%s\n' '    rule allow-host shared.example.test:443' '    rule allow-host sibling.example.test:443' >> "$R5CONF"
+printf '%s\n' 'shared.example.test:443' 'sibling.example.test:443' >> "$R5CONF"
 d14_clear_chains # EGL-481-D5: only d14r5's chain may be live for its confdir
 run14r5 ensure d14r5 >/dev/null 2>&1 || e365 fail "D14 shared-tuple seed ensure"
 r5_table="$STATE/nft/conntrack-table"
 printf '%s\n' \
     'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.129.5 dst=192.0.2.77 sport=40001 dport=443 src=192.0.2.77 dst=10.0.2.15 sport=443 dport=40001 [ASSURED] mark=0 zone=0 use=2' \
     > "$r5_table"
-sed -i 's#rule allow-host shared\.example\.test:443#rule allow-host ${SHARED_HOST:-shared.example.test}:443#' "$R5CONF"
+sed -i 's#shared\.example\.test:443#${SHARED_HOST:-shared.example.test}:443#' "$R5CONF"
 sed -i 's#\${SHARED_HOST:-shared.example.test}#shared.example.test#' "$R5CONF"
 o="$(run14r5 disallow --direct d14r5 shared.example.test:443 2>&1)"; rc=$?
 r5_ok=0
-[[ "$rc" == 0 && "$o" == *"removed: rule allow-host shared.example.test:443"* ]] && r5_ok=1
-grep -q 'rule allow-host shared.example.test:443' "$R5CONF" && r5_ok=0
-grep -q 'rule allow-host sibling.example.test:443' "$R5CONF" || r5_ok=0
-[[ "$(cat "$S14R5/d14r5.pins")" == 'sibling.example.test|443 192.0.2.77' ]] || r5_ok=0
+[[ "$rc" == 0 && "$o" == *"removed: shared.example.test:443 from $R5CONF"* ]] && r5_ok=1
+grep -qF 'shared.example.test:443' "$R5CONF" && r5_ok=0
+grep -qF 'sibling.example.test:443' "$R5CONF" || r5_ok=0
+[[ "$(cat "$R5STATE/pins")" == 'sibling.example.test|443 192.0.2.77' ]] || r5_ok=0
 [[ "$(grep -c 'ip daddr 192.0.2.77 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r5")" == 1 ]] || r5_ok=0
 grep -q 'dst=192.0.2.77 .*dport=443' "$r5_table" || r5_ok=0
 if [[ "$r5_ok" == 1 ]]; then
     e365 pass
 else
-    e365 fail "D14 shared-tuple disallow keeps the sibling grant/flow (rc=$rc, out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'), pins: $(cat "$S14R5/d14r5.pins"))"
+    e365 fail "D14 shared-tuple disallow keeps the sibling grant/flow (rc=$rc, out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'), pins: $(cat "$R5STATE/pins"))"
 fi
 : > "$r5_table"
 
@@ -19546,18 +20656,19 @@ fi
 # drop-unauthorized keeps a flow another remaining rule still authorizes.
 S14R6="$S14/shared-drop"
 mk_d14raw_conf "$S14R6" d14r6 10.199.131.0/24 10.199.131.2
-R6HOME="$(conf_home "$S14R6/d14r6.conf")"
-R6CONF="$R6HOME/.config/egresslock/d14r6.conf"
+R6HOME="$(conf_home "$S14R6/profiles/d14r6/profile.conf")"
+R6CONF="$R6HOME/.config/egresslock/profiles/d14r6/direct.allowlist"
+R6STATE="$R6HOME/.local/state/egresslock/profiles/d14r6"
 R6DNS="shared.example.test=192.0.2.77,sibling.example.test=192.0.2.77,newshared.example.test=192.0.2.89"
 run14r6() { env EGRESSLOCK_MOCK_DNS="$R6DNS" ARCMOCK_PASSWD_HOME="$R6HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-printf '%s\n' '    rule allow-host shared.example.test:443' '    rule allow-host sibling.example.test:443' >> "$R6CONF"
+printf '%s\n' 'shared.example.test:443' 'sibling.example.test:443' >> "$R6CONF"
 d14_clear_chains # EGL-481-D5: only d14r6's chain may be live for its confdir
 run14r6 ensure d14r6 >/dev/null 2>&1 || e365 fail "D14 shared-drop seed ensure"
 r6_table="$STATE/nft/conntrack-table"
 printf '%s\n' \
     'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.131.5 dst=192.0.2.77 sport=40001 dport=443 src=192.0.2.77 dst=10.0.2.15 sport=443 dport=40001 [ASSURED] mark=0 zone=0 use=2' \
     > "$r6_table"
-sed -i 's#rule allow-host shared\.example\.test:443#rule allow-host ${SHARED_HOST:-shared.example.test}:443#' "$R6CONF"
+sed -i 's#shared\.example\.test:443#${SHARED_HOST:-shared.example.test}:443#' "$R6CONF"
 sed -i 's#\${SHARED_HOST:-shared.example.test}#newshared.example.test#' "$R6CONF"
 run14r6 ensure d14r6 >/dev/null 2>&1 || e365 fail "D14 shared-drop refresh ensure"
 printf '%s\n' \
@@ -19568,8 +20679,8 @@ r6_ok=0
 [[ "$rc" == 0 ]] && r6_ok=1
 grep -q 'dst=192.0.2.77 .*dport=443' "$r6_table" || r6_ok=0
 grep -q 'dst=192.0.2.89 .*dport=443' "$r6_table" || r6_ok=0
-grep -qx 'sibling.example.test|443 192.0.2.77' "$S14R6/d14r6.pins" || r6_ok=0
-grep -qx 'newshared.example.test|443 192.0.2.89' "$S14R6/d14r6.pins" || r6_ok=0
+grep -qx 'sibling.example.test|443 192.0.2.77' "$R6STATE/pins" || r6_ok=0
+grep -qx 'newshared.example.test|443 192.0.2.89' "$R6STATE/pins" || r6_ok=0
 if [[ "$r6_ok" == 1 ]]; then
     e365 pass
 else
@@ -19584,39 +20695,40 @@ fi
 # not end the old flow — drop-unauthorized does.
 S14R7="$S14/stalepin"
 mk_d14raw_conf "$S14R7" d14r7 10.199.132.0/24 10.199.132.2
-R7HOME="$(conf_home "$S14R7/d14r7.conf")"
-R7CONF="$R7HOME/.config/egresslock/d14r7.conf"
+R7HOME="$(conf_home "$S14R7/profiles/d14r7/profile.conf")"
+R7CONF="$R7HOME/.config/egresslock/profiles/d14r7/direct.allowlist"
+R7STATE="$R7HOME/.local/state/egresslock/profiles/d14r7"
 R7DNS="old.example.test=192.0.2.77,rehost.example.test=192.0.2.88"
 run14r7() { env EGRESSLOCK_MOCK_DNS="$R7DNS" ARCMOCK_PASSWD_HOME="$R7HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 run14r7p() { env PATH="$S14/bin:$PATH" D14_PINMKTEMP=on EGRESSLOCK_MOCK_DNS="$R7DNS" ARCMOCK_PASSWD_HOME="$R7HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-printf '%s\n' '    rule allow-host old.example.test:443' >> "$R7CONF"
+printf '%s\n' 'old.example.test:443' >> "$R7CONF"
 d14_clear_chains # EGL-481-D5: only d14r7's chain may be live for its confdir
 run14r7 ensure d14r7 >/dev/null 2>&1 || e365 fail "D14 stale-pin seed ensure"
-sed -i 's#rule allow-host old\.example\.test:443#rule allow-host rehost.example.test:443#' "$R7CONF"
+sed -i 's#old\.example\.test:443#rehost.example.test:443#' "$R7CONF"
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     o="$(run14r7p ensure d14r7 2>&1)"; rc=$?
     r7_stale_ok=0
     [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* ]] && r7_stale_ok=1
     grep -q 'ip daddr 192.0.2.88 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r7" || r7_stale_ok=0
-    [[ "$(cat "$S14R7/d14r7.pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
+    [[ "$(cat "$R7STATE/pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
     if [[ "$r7_stale_ok" == 1 ]]; then
         e365 pass
     else
-        e365 fail "D14 stale-pin seed leaves the old record beside the new accept (rc=$rc, pins: $(cat "$S14R7/d14r7.pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
+        e365 fail "D14 stale-pin seed leaves the old record beside the new accept (rc=$rc, pins: $(cat "$R7STATE/pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
     fi
 else
     # Static engine: apply the .88 refresh for real, then restore the
     # old .77 record that the failed post-swap pin write would have left.
     o="$(run14r7 ensure d14r7 2>&1)"; rc=$?
-    printf 'old.example.test|443 192.0.2.77\n' > "$S14R7/d14r7.pins"
+    printf 'old.example.test|443 192.0.2.77\n' > "$R7STATE/pins"
     r7_stale_ok=0
     [[ "$rc" == 0 ]] && r7_stale_ok=1
     grep -q 'ip daddr 192.0.2.88 tcp dport 443 counter accept' "$STATE/nft/egresslock.p_d14r7" || r7_stale_ok=0
-    [[ "$(cat "$S14R7/d14r7.pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
+    [[ "$(cat "$R7STATE/pins")" == 'old.example.test|443 192.0.2.77' ]] || r7_stale_ok=0
     if [[ "$r7_stale_ok" == 1 ]]; then
         e365 pass
     else
-        e365 fail "D14 stale-pin half state not built (rc=$rc, pins: $(cat "$S14R7/d14r7.pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
+        e365 fail "D14 stale-pin half state not built (rc=$rc, pins: $(cat "$R7STATE/pins" 2>/dev/null), out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
     fi
 fi
 r7_table="$STATE/nft/conntrack-table"
@@ -19626,7 +20738,7 @@ printf '%s\n%s\n' \
     > "$r7_table"
 # Upgrade: the literal becomes a template again, then the operator follows
 # the stale record and writes old/.77.
-sed -i 's#rule allow-host rehost\.example\.test:443#rule allow-host ${OLD_HOST:-old.example.test}:443#' "$R7CONF"
+sed -i 's#rehost\.example\.test:443#${OLD_HOST:-old.example.test}:443#' "$R7CONF"
 sed -i 's#\${OLD_HOST:-old.example.test}#old.example.test#' "$R7CONF"
 o="$(run14r7 verify d14r7 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"verify: direct pin daddr mismatch for old.example.test:443 (record: 192.0.2.77, chain: 192.0.2.88)"* ]]; then
@@ -19635,14 +20747,14 @@ else
     e365 fail "D14 stale record is named by verify with the live chain address (rc=$rc, out: $(printf '%s' "$o" | tail -3 | tr '\n' '|'))"
 fi
 r7_conf_before="$(sha256sum "$R7CONF")"
-r7_pin_before="$(sha256sum "$S14R7/d14r7.pins")"
+r7_pin_before="$(sha256sum "$R7STATE/pins")"
 r7_chain_before="$(sha256sum "$STATE/nft/egresslock.p_d14r7")"
 r7_table_before="$(sha256sum "$r7_table")"
 o="$(run14r7 disallow --direct d14r7 old.example.test:443 2>&1)"; rc=$?
 r7_refuse_ok=0
 [[ "$rc" == 1 && "$o" == *"pin record: 192.0.2.77"* && "$o" == *"installed rule: 192.0.2.88"* && "$o" != *"removed:"* ]] && r7_refuse_ok=1
 [[ "$(sha256sum "$R7CONF")" == "$r7_conf_before" ]] || r7_refuse_ok=0
-[[ "$(sha256sum "$S14R7/d14r7.pins")" == "$r7_pin_before" ]] || r7_refuse_ok=0
+[[ "$(sha256sum "$R7STATE/pins")" == "$r7_pin_before" ]] || r7_refuse_ok=0
 [[ "$(sha256sum "$STATE/nft/egresslock.p_d14r7")" == "$r7_chain_before" ]] || r7_refuse_ok=0
 [[ "$(sha256sum "$r7_table")" == "$r7_table_before" ]] || r7_refuse_ok=0
 if [[ "$r7_refuse_ok" == 1 ]]; then
@@ -19653,11 +20765,11 @@ fi
 # The safe route: use the live literal, ensure rebuilds the record (it is
 # a refresh), then drop-unauthorized ends the old flow and keeps the live
 # one.
-sed -i 's#rule allow-host old\.example\.test:443#rule allow-host rehost.example.test:443#' "$R7CONF"
+sed -i 's#old\.example\.test:443#rehost.example.test:443#' "$R7CONF"
 o="$(run14r7 ensure d14r7 2>&1)"; rc=$?
 r7_refresh_ok=0
 [[ "$rc" == 0 ]] && r7_refresh_ok=1
-[[ "$(cat "$S14R7/d14r7.pins")" == 'rehost.example.test|443 192.0.2.88' ]] || r7_refresh_ok=0
+[[ "$(cat "$R7STATE/pins")" == 'rehost.example.test|443 192.0.2.88' ]] || r7_refresh_ok=0
 grep -q 'dst=192.0.2.77 .*dport=443' "$r7_table" || r7_refresh_ok=0
 grep -q 'dst=192.0.2.88 .*dport=443' "$r7_table" || r7_refresh_ok=0
 if [[ "$r7_refresh_ok" == 1 ]]; then
@@ -19684,19 +20796,20 @@ fi
 # disallow route works once the record exists.
 S14R8="$S14/missingpin"
 mk_d14raw_conf "$S14R8" d14r8 10.199.133.0/24 10.199.133.2
-R8HOME="$(conf_home "$S14R8/d14r8.conf")"
-R8CONF="$R8HOME/.config/egresslock/d14r8.conf"
+R8HOME="$(conf_home "$S14R8/profiles/d14r8/profile.conf")"
+R8CONF="$R8HOME/.config/egresslock/profiles/d14r8/direct.allowlist"
+R8STATE="$R8HOME/.local/state/egresslock/profiles/d14r8"
 R8DNS="old.example.test=192.0.2.77"
 run14r8() { env EGRESSLOCK_MOCK_DNS="$R8DNS" ARCMOCK_PASSWD_HOME="$R8HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-printf '%s\n' '    rule allow-host old.example.test:443' >> "$R8CONF"
+printf '%s\n' 'old.example.test:443' >> "$R8CONF"
 d14_clear_chains # EGL-481-D5: only d14r8's chain may be live for its confdir
 run14r8 ensure d14r8 >/dev/null 2>&1 || e365 fail "D14 missing-pin seed ensure"
 r8_table="$STATE/nft/conntrack-table"
 printf '%s\n' \
     'ipv4 2 tcp 6 431998 ESTABLISHED src=10.199.133.5 dst=192.0.2.77 sport=40001 dport=443 src=192.0.2.77 dst=10.0.2.15 sport=443 dport=40001 [ASSURED] mark=0 zone=0 use=2' \
     > "$r8_table"
-rm -f "$S14R8/d14r8.pins"
-sed -i 's#rule allow-host old\.example\.test:443#rule allow-host ${OLD_HOST:-old.example.test}:443#' "$R8CONF"
+rm -f "$R8STATE/pins"
+sed -i 's#old\.example\.test:443#${OLD_HOST:-old.example.test}:443#' "$R8CONF"
 r8_conf_before="$(sha256sum "$R8CONF")"
 r8_chain_before="$(sha256sum "$STATE/nft/egresslock.p_d14r8")"
 r8_table_before="$(sha256sum "$r8_table")"
@@ -19715,7 +20828,7 @@ sed -i 's#\${OLD_HOST:-old.example.test}#old.example.test#' "$R8CONF"
 o="$(run14r8 disallow --direct d14r8 old.example.test:443 2>&1)"; rc=$?
 r8_refuse_ok=0
 [[ "$rc" == 1 && "$o" == *"pin record unreadable for profile 'd14r8' (missing file)"* && "$o" != *"removed:"* ]] && r8_refuse_ok=1
-grep -q 'rule allow-host old.example.test:443' "$R8CONF" || r8_refuse_ok=0
+grep -qF 'old.example.test:443' "$R8CONF" || r8_refuse_ok=0
 [[ "$(sha256sum "$STATE/nft/egresslock.p_d14r8")" == "$r8_chain_before" ]] || r8_refuse_ok=0
 [[ "$(sha256sum "$r8_table")" == "$r8_table_before" ]] || r8_refuse_ok=0
 if [[ "$r8_refuse_ok" == 1 ]]; then
@@ -19726,16 +20839,16 @@ fi
 o="$(run14r8 ensure d14r8 2>&1)"; rc=$?
 r8_refresh_ok=0
 [[ "$rc" == 0 ]] && r8_refresh_ok=1
-[[ "$(cat "$S14R8/d14r8.pins")" == 'old.example.test|443 192.0.2.77' ]] || r8_refresh_ok=0
+[[ "$(cat "$R8STATE/pins")" == 'old.example.test|443 192.0.2.77' ]] || r8_refresh_ok=0
 grep -q 'dst=192.0.2.77 .*dport=443' "$r8_table" || r8_refresh_ok=0
 if [[ "$r8_refresh_ok" == 1 ]]; then
     e365 pass
 else
-    e365 fail "D14 ensure rebuilds a missing record without ending the flow (rc=$rc, pins: $(cat "$S14R8/d14r8.pins" 2>/dev/null), table: $(tr '\n' '|' < "$r8_table"))"
+    e365 fail "D14 ensure rebuilds a missing record without ending the flow (rc=$rc, pins: $(cat "$R8STATE/pins" 2>/dev/null), table: $(tr '\n' '|' < "$r8_table"))"
 fi
 o="$(run14r8 disallow --direct d14r8 old.example.test:443 2>&1)"; rc=$?
 r8_drop_ok=0
-[[ "$rc" == 0 && "$o" == *"removed: rule allow-host old.example.test:443"* ]] && r8_drop_ok=1
+[[ "$rc" == 0 && "$o" == *"removed: old.example.test:443 from $R8CONF"* ]] && r8_drop_ok=1
 grep -q 'dst=192.0.2.77 .*dport=443' "$r8_table" && r8_drop_ok=0
 if [[ "$r8_drop_ok" == 1 ]]; then
     e365 pass
@@ -19754,25 +20867,32 @@ if shard_section_run egl397; then
 section_begin egl397 "EGL-397 direct-rule identity on the parser's comment-stripped line"
 e397() { assert "$@"; }
 
-S397="$TESTROOT/h397"; rm -rf "$S397"; mkdir -p "$S397"
-cat > "$S397/p397.conf" <<'EOF'
-profile p397 10.199.140.0/24
-    rule allow-host literal.example.test:21
-    rule allow-host comment.example.test:22 # ssh
-    rule allow-host nospace.example.test:23#tight
-    rule allow-host dup.example.test:24 # first spelling
-    rule allow-host dup.example.test:024
-    # rule allow-host outonly.example.test:25
-    rule allow-host keep.example.test:26 # unrelated neighbor
-    gateway 10.199.140.2 3128 p397-allowlist
+S397="$TESTROOT/h397"; rm -rf "$S397"; mkdir -p "$S397/profiles/p397"
+cat > "$S397/profiles/p397/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.140.0/24
+gateway_ip = 10.199.140.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S397/p397-allowlist"
+: > "$S397/profiles/p397/proxy.allowlist"
+cat > "$S397/profiles/p397/direct.allowlist" <<'EOF'
+literal.example.test:21
+comment.example.test:22 # ssh
+nospace.example.test:23#tight
+dup.example.test:24 # first spelling
+dup.example.test:024
+# outonly.example.test:25
+keep.example.test:26 # unrelated neighbor
+EOF
 D397="literal.example.test=192.0.2.21,comment.example.test=192.0.2.22,nospace.example.test=192.0.2.23,dup.example.test=192.0.2.24,outonly.example.test=192.0.2.25,keep.example.test=192.0.2.26,fail.example.test=192.0.2.27"
-H397="$(conf_home "$S397/p397.conf")"
+H397="$(conf_home "$S397/profiles/p397/profile.conf")"
 run397() { env EGRESSLOCK_MOCK_DNS="$D397" ARCMOCK_PASSWD_HOME="$H397" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-CONF397="$S397/p397.conf"
+CONF397="$H397/.config/egresslock/profiles/p397/direct.allowlist"
+PROFILE397="$S397/profiles/p397/profile.conf"
 CHAIN397="$STATE/nft/egresslock.p_p397"
-PINS397="$S397/p397.pins"
+PINS397="$H397/.local/state/egresslock/profiles/p397/pins"
 # Build the expected conf: the current file minus exact lines.
 conf397_without() { # conf397_without <out> <exact-line>...
     local out="$1"; shift
@@ -19791,6 +20911,7 @@ run397 ensure p397 >/dev/null 2>&1 \
 #    leading-zero port, all count as present. `entry already present`,
 #    rc 0, no new line, existing bytes unchanged, and ensure still ran.
 cp "$CONF397" "$S397/pre.l1"
+cp "$PROFILE397" "$S397/pre.profile.l1"
 l1_out="$(run397 allow --direct p397 comment.example.test:22 2>"$S397/l1.err")"; l1_rc=$?
 l1t_out="$(run397 allow --direct p397 nospace.example.test:23 2>"$S397/l1t.err")"; l1t_rc=$?
 l1z_out="$(run397 allow --direct p397 comment.example.test:022 2>"$S397/l1z.err")"; l1z_rc=$?
@@ -19801,8 +20922,9 @@ if [[ "$l1_rc" == 0 && "$l1_out" == *"entry already present: comment.example.tes
       && "$(cat "$S397/l1.err")" == *"re-ensuring profile 'p397' ..."* \
       && "$(cat "$S397/l1t.err")" == *"re-ensuring profile 'p397' ..."* ]] \
       && cmp -s "$S397/pre.l1" "$CONF397" \
-      && [[ "$(grep -cF 'rule allow-host comment.example.test:22' "$CONF397")" == 1 \
-      && "$(grep -cF 'rule allow-host nospace.example.test:23' "$CONF397")" == 1 ]]; then
+      && cmp -s "$S397/pre.profile.l1" "$PROFILE397" \
+      && [[ "$(grep -cF 'comment.example.test:22' "$CONF397")" == 1 \
+      && "$(grep -cF 'nospace.example.test:23' "$CONF397")" == 1 ]]; then
     e397 pass
 else
     e397 fail "EGL-397 commented insert is already-present and idempotent (rc=$l1_rc/$l1t_rc/$l1z_rc, out: $l1_out | $l1t_out | $l1z_out)"
@@ -19852,12 +20974,12 @@ fi
 # 3. Insert side, commented-out-only: `added:`, exactly one new literal
 #    rule, and the commented-out line preserved.
 cp "$CONF397" "$S397/pre.l2"
-{ cat "$S397/pre.l2"; printf '%s\n' '    rule allow-host outonly.example.test:25'; } > "$S397/exp.l2"
+{ cat "$S397/pre.l2"; printf '%s\n' 'outonly.example.test:25'; } > "$S397/exp.l2"
 l2_out="$(run397 allow --direct p397 outonly.example.test:25 2>"$S397/l2.err")"; l2_rc=$?
-if [[ "$l2_rc" == 0 && "$l2_out" == *"added: rule allow-host outonly.example.test:25"* \
+if [[ "$l2_rc" == 0 && "$l2_out" == *"added: outonly.example.test:25 to $CONF397"* \
       && "$(cat "$S397/l2.err")" == *"re-ensuring profile 'p397' ..."* \
-      && "$(grep -cxF '    # rule allow-host outonly.example.test:25' "$CONF397")" == 1 \
-      && "$(grep -cxF '    rule allow-host outonly.example.test:25' "$CONF397")" == 1 ]] \
+      && "$(grep -cxF '# outonly.example.test:25' "$CONF397")" == 1 \
+      && "$(grep -cxF 'outonly.example.test:25' "$CONF397")" == 1 ]] \
       && cmp -s "$S397/exp.l2" "$CONF397"; then
     e397 pass
 else
@@ -19880,9 +21002,9 @@ fi
 #    included); every other byte is unchanged; chain and pin record drop
 #    the rule.
 cp "$CONF397" "$S397/pre.l3a"
-conf397_without "$S397/exp.l3a" '    rule allow-host comment.example.test:22 # ssh'
+conf397_without "$S397/exp.l3a" 'comment.example.test:22 # ssh'
 l3a_out="$(run397 disallow --direct p397 comment.example.test:22 2>&1)"; l3a_rc=$?
-if [[ "$l3a_rc" == 0 && "$l3a_out" == *"removed: rule allow-host comment.example.test:22"* \
+if [[ "$l3a_rc" == 0 && "$l3a_out" == *"removed: comment.example.test:22 from $CONF397"* \
       && "$l3a_out" != *"rule not present"* ]] \
       && cmp -s "$S397/exp.l3a" "$CONF397" \
       && ! grep -q 'ip daddr 192.0.2.22 tcp dport 22 counter accept' "$CHAIN397" \
@@ -19894,9 +21016,9 @@ fi
 
 # 6. Delete side, tight comment (no space before `#`).
 cp "$CONF397" "$S397/pre.l3t"
-conf397_without "$S397/exp.l3t" '    rule allow-host nospace.example.test:23#tight'
+conf397_without "$S397/exp.l3t" 'nospace.example.test:23#tight'
 l3t_out="$(run397 disallow --direct p397 nospace.example.test:23 2>&1)"; l3t_rc=$?
-if [[ "$l3t_rc" == 0 && "$l3t_out" == *"removed: rule allow-host nospace.example.test:23"* ]] \
+if [[ "$l3t_rc" == 0 && "$l3t_out" == *"removed: nospace.example.test:23 from $CONF397"* ]] \
       && cmp -s "$S397/exp.l3t" "$CONF397" \
       && ! grep -q 'ip daddr 192.0.2.23 tcp dport 23 counter accept' "$CHAIN397" \
       && ! grep -qF 'nospace.example.test|23 ' "$PINS397"; then
@@ -19909,10 +21031,10 @@ fi
 #    a comment and `:024`), unrelated comments stay byte-identical.
 cp "$CONF397" "$S397/pre.l3d"
 conf397_without "$S397/exp.l3d" \
-    '    rule allow-host dup.example.test:24 # first spelling' \
-    '    rule allow-host dup.example.test:024'
+    'dup.example.test:24 # first spelling' \
+    'dup.example.test:024'
 l3d_out="$(run397 disallow --direct p397 dup.example.test:24 2>&1)"; l3d_rc=$?
-if [[ "$l3d_rc" == 0 && "$l3d_out" == *"removed: rule allow-host dup.example.test:24"* ]] \
+if [[ "$l3d_rc" == 0 && "$l3d_out" == *"removed: dup.example.test:24 from $CONF397"* ]] \
       && cmp -s "$S397/exp.l3d" "$CONF397" \
       && ! grep -q 'ip daddr 192.0.2.24 tcp dport 24 counter accept' "$CHAIN397" \
       && ! grep -qF 'dup.example.test|24 ' "$PINS397"; then
@@ -19924,11 +21046,11 @@ fi
 # 8. Delete side next to a fully commented-out twin: only the real rule
 #    goes; the commented-out line is preserved.
 cp "$CONF397" "$S397/pre.l3o"
-conf397_without "$S397/exp.l3o" '    rule allow-host outonly.example.test:25'
+conf397_without "$S397/exp.l3o" 'outonly.example.test:25'
 l3o_out="$(run397 disallow --direct p397 outonly.example.test:25 2>&1)"; l3o_rc=$?
-if [[ "$l3o_rc" == 0 && "$l3o_out" == *"removed: rule allow-host outonly.example.test:25"* ]] \
+if [[ "$l3o_rc" == 0 && "$l3o_out" == *"removed: outonly.example.test:25 from $CONF397"* ]] \
       && cmp -s "$S397/exp.l3o" "$CONF397" \
-      && [[ "$(grep -cxF '    # rule allow-host outonly.example.test:25' "$CONF397")" == 1 ]] \
+      && [[ "$(grep -cxF '# outonly.example.test:25' "$CONF397")" == 1 ]] \
       && ! grep -q 'ip daddr 192.0.2.25 tcp dport 25 counter accept' "$CHAIN397"; then
     e397 pass
 else
@@ -19938,9 +21060,9 @@ fi
 # 9. Literal rules keep their established behavior (the egl365 legs stay
 #    green too; this is the direct-identity section's own control).
 cp "$CONF397" "$S397/pre.l3l"
-conf397_without "$S397/exp.l3l" '    rule allow-host literal.example.test:21'
+conf397_without "$S397/exp.l3l" 'literal.example.test:21'
 l3l_out="$(run397 disallow --direct p397 literal.example.test:21 2>&1)"; l3l_rc=$?
-if [[ "$l3l_rc" == 0 && "$l3l_out" == *"removed: rule allow-host literal.example.test:21"* ]] \
+if [[ "$l3l_rc" == 0 && "$l3l_out" == *"removed: literal.example.test:21 from $CONF397"* ]] \
       && cmp -s "$S397/exp.l3l" "$CONF397" \
       && ! grep -q 'ip daddr 192.0.2.21 tcp dport 21 counter accept' "$CHAIN397"; then
     e397 pass
@@ -19974,11 +21096,11 @@ fi
 #     newline and an embedded NUL survive byte-for-byte; only the matched
 #     commented rule line goes.
 cp "$CONF397" "$S397/pre.l6"
-conf397_without "$S397/exp.l6.base" '    rule allow-host keep.example.test:26 # unrelated neighbor'
+conf397_without "$S397/exp.l6.base" 'keep.example.test:26 # unrelated neighbor'
 { cat "$S397/exp.l6.base"; printf '# metadata\0tail'; } > "$S397/exp.l6"
 { cat "$S397/pre.l6"; printf '# metadata\0tail'; } > "$CONF397"
 l6_out="$(run397 disallow --direct p397 keep.example.test:26 2>&1)"; l6_rc=$?
-if [[ "$l6_rc" == 0 && "$l6_out" == *"removed: rule allow-host keep.example.test:26"* ]] \
+if [[ "$l6_rc" == 0 && "$l6_out" == *"removed: keep.example.test:26 from $CONF397"* ]] \
       && cmp -s "$S397/exp.l6" "$CONF397" \
       && ! grep -q 'ip daddr 192.0.2.26 tcp dport 26 counter accept' "$CHAIN397" \
       && ! grep -qF 'keep.example.test|26 ' "$PINS397" 2>/dev/null; then
@@ -19998,45 +21120,48 @@ section_begin egl310 "EGL-310 direct-lane allowlist view"
 e310() { assert "$@"; }
 
 S310="$TESTROOT/h310"; rm -rf "$S310"; mkdir -p "$S310"
-cat > "$S310/main.conf" <<'EOF'
-profile main 10.199.130.0/24
-    gateway 10.199.130.2 3128 main-allowlist
-    rule allow-host git.example.test:2222
-    rule allow-host no-such-host.invalid:9418
-    rule allow-host 192.0.2.24:11434
-    rule allow-host var.example.test:9022
+m310_mk_profile() { # <confdir> <name> <subnet> [gwip] [gwport]
+    local root="$1" name="$2" subnet="$3" gwip="${4:-}" port="${5:-3128}"
+    rm -rf "$root/profiles/$name"
+    mkdir -p "$root/profiles/$name"
+    {
+        printf 'schema = 1\n[network]\nsubnet = %s\n' "$subnet"
+        if [[ -n "$gwip" ]]; then
+            printf 'gateway_ip = %s\n' "$gwip"
+        fi
+        printf 'gateway_port = %s\n[policy]\n' "$port"
+    } > "$root/profiles/$name/profile.conf"
+    : > "$root/profiles/$name/proxy.allowlist"
+    : > "$root/profiles/$name/direct.allowlist"
+}
+m310_mk_profile "$S310" main 10.199.130.0/24 10.199.130.2
+cat > "$S310/profiles/main/direct.allowlist" <<'EOF'
+git.example.test:2222
+no-such-host.invalid:9418
+192.0.2.24:11434
+var.example.test:9022
 EOF
-: > "$S310/main-allowlist"
 # EGL-366-D3: the gateway-less (direct-only) shape lives in its own
 # confdir so the rejection cannot poison the $S310 aggregate.
-mkdir -p "$S310/nogw"
-cat > "$S310/nogw/direct-only.conf" <<'EOF'
-profile direct-only 10.199.131.0/24
-    rule allow-host cache.example.test:8080
+m310_mk_profile "$S310/nogw" direct-only 10.199.131.0/24
+cat > "$S310/nogw/profiles/direct-only/direct.allowlist" <<'EOF'
+cache.example.test:8080
 EOF
-cat > "$S310/noallow.conf" <<'EOF'
-profile noallow 10.199.132.0/24
-    gateway 10.199.132.2 3128 noallow-allowlist
-    rule allow-host missing-file.example.test:22
+m310_mk_profile "$S310/noallow" noallow 10.199.132.0/24 10.199.132.2
+rm -f "$S310/noallow/profiles/noallow/proxy.allowlist"
+cat > "$S310/noallow/profiles/noallow/direct.allowlist" <<'EOF'
+missing-file.example.test:22
 EOF
-cat > "$S310/empty.conf" <<'EOF'
-profile empty 10.199.133.0/24
-    gateway 10.199.133.2 3128 empty-allowlist
-EOF
-: > "$S310/empty-allowlist"
+m310_mk_profile "$S310/empty" empty 10.199.133.0/24 10.199.133.2
 # R-EGL-310-3 F1/F3: a malformed rule line must exit 2 with the named
 # config error and print no inventory on either spelling.
-cat > "$S310/badport.conf" <<'EOF'
-profile badport 10.199.134.0/24
-    gateway 10.199.134.2 3128 badport-allowlist
-    rule allow-host invalid:99999
-EOF
-: > "$S310/badport-allowlist"
-E310HOME="$(conf_home_ro "$S310/main.conf")"
-E310DHOME="$(conf_home_ro "$S310/nogw/direct-only.conf")"
-E310NHOME="$(conf_home_ro "$S310/noallow.conf")"
-E310EHOME="$(conf_home_ro "$S310/empty.conf")"
-E310BHOME="$(conf_home_ro "$S310/badport.conf")"
+m310_mk_profile "$S310/badport" badport 10.199.134.0/24 10.199.134.2
+printf 'invalid:99999\n' > "$S310/badport/profiles/badport/direct.allowlist"
+E310HOME="$(conf_home_ro "$S310/profiles/main/profile.conf")"
+E310DHOME="$(conf_home_ro "$S310/nogw/profiles/direct-only/profile.conf")"
+E310NHOME="$(conf_home_ro "$S310/noallow/profiles/noallow/profile.conf")"
+E310EHOME="$(conf_home_ro "$S310/empty/profiles/empty/profile.conf")"
+E310BHOME="$(conf_home_ro "$S310/badport/profiles/badport/profile.conf")"
 # EGL-454: host fields are literals, so the view needs no environment
 # control; these wrappers only scope the fixture confdir.
 run310() { env ARCMOCK_PASSWD_HOME="$E310HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
@@ -20044,7 +21169,7 @@ run310d() { env ARCMOCK_PASSWD_HOME="$E310DHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 e
 run310n() { env ARCMOCK_PASSWD_HOME="$E310NHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 run310e() { env ARCMOCK_PASSWD_HOME="$E310EHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 run310b() { env ARCMOCK_PASSWD_HOME="$E310BHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-h310="profile 'main' — 4 direct entries from the profile conf (pinned to addresses at ensure; traffic is not proxied):"
+h310="profile 'main' — 4 direct entries from the direct.allowlist (pinned to addresses at ensure; traffic is not proxied):"
 e310_expected="$(printf '%s\n%s\n%s\n%s\n%s' "$h310" \
     'git.example.test:2222' 'no-such-host.invalid:9418' '192.0.2.24:11434' 'var.example.test:9022')"
 
@@ -20054,7 +21179,7 @@ e310_expected="$(printf '%s\n%s\n%s\n%s\n%s' "$h310" \
 #    render at the compiled rules (the unresolvable name leg reds).
 p1_out="$(run310 allowlist main --direct 2>"$S310/p1.err")"; p1_rc=$?
 if [[ "$p1_rc" == 0 && "$p1_out" == "$e310_expected" \
-      && "$(cat "$S310/p1.err")" == "using config $E310HOME/.config/egresslock/main.conf" \
+      && "$(cat "$S310/p1.err")" == "using config $E310HOME/.config/egresslock/profiles/main/profile.conf" \
       && "$p1_out" != *"using config"* ]]; then
     e310 pass
 else
@@ -20070,7 +21195,7 @@ p2c_out="$(run310 allowlist-direct main 2>"$S310/p2c.err")"; p2c_rc=$?
 if [[ "$p2a_rc" == 0 && "$p2b_rc" == 0 && "$p2c_rc" == 0 \
       && "$p2a_out" == "$e310_expected" && "$p2b_out" == "$p2a_out" \
       && "$p2c_out" == "$p2a_out" \
-      && "$(cat "$S310/p2c.err")" == "using config $E310HOME/.config/egresslock/main.conf" ]]; then
+      && "$(cat "$S310/p2c.err")" == "using config $E310HOME/.config/egresslock/profiles/main/profile.conf" ]]; then
     e310 pass
 else
     e310 fail "flag positions + shortcut byte-identical (rc=$p2a_rc/$p2b_rc/$p2c_rc)"
@@ -20080,7 +21205,7 @@ fi
 #    `0 direct entries` (the shared EGL-375 template), rc 0.
 p3_out="$(run310e allowlist --direct empty 2>"$S310/p3.err")"; p3_rc=$?
 if [[ "$p3_rc" == 0 \
-      && "$p3_out" == "profile 'empty' — 0 direct entries from the profile conf (pinned to addresses at ensure; traffic is not proxied):" \
+      && "$p3_out" == "profile 'empty' — 0 direct entries from the direct.allowlist (pinned to addresses at ensure; traffic is not proxied):" \
       && "$(grep -c '^using config ' "$S310/p3.err")" == 1 ]]; then
     e310 pass
 else
@@ -20094,9 +21219,9 @@ p4_out="$(run310d allowlist --direct direct-only 2>&1)"; p4_rc=$?
 p4b_out="$(run310d allowlist-direct direct-only 2>&1)"; p4b_rc=$?
 p4c_out="$(run310d allowlist direct-only 2>&1)"; p4c_rc=$?
 if [[ "$p4_rc" == 2 && "$p4b_rc" == 2 && "$p4c_rc" == 2 \
-      && "$p4_out" == *"profile 'direct-only' has no 'gateway' directive"* \
-      && "$p4b_out" == *"profile 'direct-only' has no 'gateway' directive"* \
-      && "$p4c_out" == *"profile 'direct-only' has no 'gateway' directive"* \
+      && "$p4_out" == *"missing required key 'gateway_ip' in section [network]"* \
+      && "$p4b_out" == *"missing required key 'gateway_ip' in section [network]"* \
+      && "$p4c_out" == *"missing required key 'gateway_ip' in section [network]"* \
       && "$p4_out" != *"direct entries"* && "$p4b_out" != *"direct entries"* ]]; then
     e310 pass
 else
@@ -20108,9 +21233,9 @@ fi
 p5_out="$(run310n allowlist --direct noallow 2>/dev/null)"; p5_rc=$?
 p5b_out="$(run310n allowlist noallow 2>&1)"; p5b_rc=$?
 if [[ "$p5_rc" == 0 \
-      && "$p5_out" == "profile 'noallow' — 1 direct entries from the profile conf (pinned to addresses at ensure; traffic is not proxied):"$'\n'"missing-file.example.test:22" \
+      && "$p5_out" == "profile 'noallow' — 1 direct entries from the direct.allowlist (pinned to addresses at ensure; traffic is not proxied):"$'\n'"missing-file.example.test:22" \
       && "$p5b_rc" == 1 && "$p5b_out" == *"allowlist file missing:"* \
-      && "$p5b_out" == *"noallow-allowlist"* ]]; then
+      && "$p5b_out" == *"profiles/noallow/proxy.allowlist"* ]]; then
     e310 pass
 else
     e310 fail "missing proxy file: direct rc 0 / bare fails closed (rc=$p5_rc/$p5b_rc, out: $p5b_out)"
@@ -20120,20 +21245,21 @@ fi
 #    does not block the view; conf/allowlist bytes and modes are unchanged;
 #    no .pins appears; no ensure/mutation output. Mutation: take the lock or
 #    call ensure in the direct path.
-p6_conf="$E310HOME/.config/egresslock/main.conf"
-p6_al="$E310HOME/.config/egresslock/main-allowlist"
-p6_before="$(sha256sum "$p6_conf" "$p6_al")"
-p6_modes="$(stat -c '%a %n' "$p6_conf" "$p6_al")"
-p6_pins_before=0; [[ -e "$E310HOME/.config/egresslock/main.pins" ]] && p6_pins_before=1
+p6_conf="$E310HOME/.config/egresslock/profiles/main/profile.conf"
+p6_al="$E310HOME/.config/egresslock/profiles/main/proxy.allowlist"
+p6_direct="$E310HOME/.config/egresslock/profiles/main/direct.allowlist"
+p6_before="$(sha256sum "$p6_conf" "$p6_al" "$p6_direct")"
+p6_modes="$(stat -c '%a %n' "$p6_conf" "$p6_al" "$p6_direct")"
+p6_pins_before=0; [[ -e "$E310HOME/.local/state/egresslock/profiles/main/pins" ]] && p6_pins_before=1
 mkdir -p "$E310HOME/.local/state/egresslock"
 exec 8>>"$E310HOME/.local/state/egresslock/engine.lock"
 flock -x 8
 p6_out="$(EGRESSLOCK_LOCK_WAIT=0 run310 allowlist --direct main 2>"$S310/p6.err")"; p6_rc=$?
 p6b_out="$(EGRESSLOCK_LOCK_WAIT=0 run310 allowlist-direct main 2>"$S310/p6b.err")"; p6b_rc=$?
 flock -u 8; exec 8>&-
-p6_after="$(sha256sum "$p6_conf" "$p6_al")"
-p6_modes_after="$(stat -c '%a %n' "$p6_conf" "$p6_al")"
-p6_pins_after=0; [[ -e "$E310HOME/.config/egresslock/main.pins" ]] && p6_pins_after=1
+p6_after="$(sha256sum "$p6_conf" "$p6_al" "$p6_direct")"
+p6_modes_after="$(stat -c '%a %n' "$p6_conf" "$p6_al" "$p6_direct")"
+p6_pins_after=0; [[ -e "$E310HOME/.local/state/egresslock/profiles/main/pins" ]] && p6_pins_after=1
 if [[ "$p6_rc" == 0 && "$p6b_rc" == 0 \
       && "$p6_out" == "$e310_expected" && "$p6b_out" == "$p6_out" \
       && "$p6_before" == "$p6_after" && "$p6_modes" == "$p6_modes_after" \
@@ -20149,7 +21275,8 @@ fi
 
 # 6b. R-EGL-310-3 F3: an EXISTING pin record is untouched by both forms
 #     (bytes and mode), not only "absent stays absent".
-p6b_pins="$E310HOME/.config/egresslock/main.pins"
+p6b_pins="$E310HOME/.local/state/egresslock/profiles/main/pins"
+mkdir -p "$(dirname "$p6b_pins")"
 printf 'git.example.test|2222 192.0.2.10\n' > "$p6b_pins"
 chmod 640 "$p6b_pins"
 p6b_before="$(sha256sum "$p6b_pins")"
@@ -20200,8 +21327,9 @@ p9_out="$(run310b allowlist --direct badport 2>"$S310/p9.err")"; p9_rc=$?
 p9b_out="$(run310b allowlist-direct badport 2>"$S310/p9b.err")"; p9b_rc=$?
 p9_err="$(cat "$S310/p9.err")"; p9b_err="$(cat "$S310/p9b.err")"
 if [[ "$p9_rc" == 2 && "$p9b_rc" == 2 && -z "$p9_out" && -z "$p9b_out" \
-      && "$p9_err" == *"invalid port '99999'"* \
-      && "$p9b_err" == *"invalid port '99999'"* \
+      && "$p9_err" == *"invalid direct allowlist target 'invalid:99999'"* \
+      && "$p9_err" == *"port is outside 1-65535"* \
+      && "$p9b_err" == *"invalid direct allowlist target 'invalid:99999'"* \
       && "$p9_err" != *"direct entries"* && "$p9b_err" != *"direct entries"* ]]; then
     e310 pass
 else
@@ -20215,20 +21343,14 @@ fi
 #     the parse. This keeps the property the withdrawn expansion legs
 #     protected: a templated conf can never silently choose a destination,
 #     and a hand-edited no-proxy line can never silently survive.
-cat > "$S310/interp.conf" <<'EOF'
-profile interp 10.199.157.0/24
-    gateway 10.199.157.2 3128 interp-allowlist
-    rule allow-host ${EGL310_HOST:-var.example.test}:9022
-EOF
-: > "$S310/interp-allowlist"
-cat > "$S310/interpnp.conf" <<'EOF'
-profile interpnp 10.199.158.0/24
-    gateway 10.199.158.2 3128 interpnp-allowlist
-    no-proxy ${EGL310_HOST:-var.example.test}
-EOF
-: > "$S310/interpnp-allowlist"
-E310IHOME="$(conf_home_ro "$S310/interp.conf")"
-E310INHOME="$(conf_home_ro "$S310/interpnp.conf")"
+m310_mk_profile "$S310/interp" interp 10.199.157.0/24 10.199.157.2
+printf '%s\n' '${EGL310_HOST:-var.example.test}:9022' \
+    > "$S310/interp/profiles/interp/direct.allowlist"
+m310_mk_profile "$S310/interpnp" interpnp 10.199.158.0/24 10.199.158.2
+printf '%s\n' 'no-proxy valid.example' \
+    > "$S310/interpnp/profiles/interpnp/direct.allowlist"
+E310IHOME="$(conf_home_ro "$S310/interp/profiles/interp/profile.conf")"
+E310INHOME="$(conf_home_ro "$S310/interpnp/profiles/interpnp/profile.conf")"
 p9i_out="$(env ARCMOCK_PASSWD_HOME="$E310IHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist interp --direct 2>&1)"; p9i_rc=$?
 p9i2_out="$(env ARCMOCK_PASSWD_HOME="$E310IHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist-direct interp 2>&1)"; p9i2_rc=$?
 p9in_out="$(env ARCMOCK_PASSWD_HOME="$E310INHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist interpnp --direct 2>&1)"; p9in_rc=$?
@@ -20236,8 +21358,8 @@ p9in2_out="$(env ARCMOCK_PASSWD_HOME="$E310INHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1
 if [[ "$p9i_rc" == 2 && "$p9i2_rc" == 2 && "$p9in_rc" == 2 && "$p9in2_rc" == 2 \
       && "$p9i_out" == *"env-var interpolation is not supported"* \
       && "$p9i2_out" == *"env-var interpolation is not supported"* \
-      && "$p9in_out" == *"the 'no-proxy' directive was removed"* \
-      && "$p9in2_out" == *"the 'no-proxy' directive was removed"* \
+      && "$p9in_out" == *"invalid allowlist attribute 'valid.example' (expected key=value)"* \
+      && "$p9in2_out" == *"invalid allowlist attribute 'valid.example' (expected key=value)"* \
       && "$p9i_out" != *"direct entries"* && "$p9i2_out" != *"direct entries"* \
       && "$p9in_out" != *"direct entries"* && "$p9in2_out" != *"direct entries"* ]]; then
     e310 pass
@@ -20251,13 +21373,10 @@ fi
 #     leaves the pin, chain, and gateway-run log byte-identical. Mutation
 #     (focused `egl310`): warn-and-ignore the retired line — the sentinel
 #     is overwritten and the post-refusal state moves.
-cat > "$S310/npglob.conf" <<'EOF'
-profile npglob 10.199.159.0/24
-    gateway 10.199.159.2 3128 npglob-allowlist
-    no-proxy valid.example
-EOF
-: > "$S310/npglob-allowlist"
-E310NGHOME="$(conf_home_ro "$S310/npglob.conf")"
+m310_mk_profile "$S310/npglob" npglob 10.199.159.0/24 10.199.159.2
+printf '%s\n' 'no-proxy valid.example' \
+    > "$S310/npglob/profiles/npglob/direct.allowlist"
+E310NGHOME="$(conf_home_ro "$S310/npglob/profiles/npglob/profile.conf")"
 mkdir -p "$S310/cwd-match" "$S310/cwd-empty"
 npglob_run() { # <cwd> <home> <args...>
     local cwd="$1" home="$2"
@@ -20269,7 +21388,7 @@ p9c5_out="$(npglob_run "$S310/cwd-match" "$E310NGHOME" proxy-env npglob --out="$
 if [[ "$p9c5_rc" == 2 && -z "$p9c5_out" \
       && "$(cat "$S310/sentinel.env")" == "SENTINEL" \
       && -z "$(find "$S310" -maxdepth 1 -name 'sentinel.env.*' 2>/dev/null)" \
-      && "$(cat "$S310/p9c5.err")" == *"the 'no-proxy' directive was removed"* ]]; then
+      && "$(cat "$S310/p9c5.err")" == *"invalid allowlist attribute 'valid.example' (expected key=value)"* ]]; then
     e310 pass
 else
     e310 fail "retired no-proxy preserves a proxy-env --out sentinel (rc=$p9c5_rc, out: $p9c5_out, sentinel: $(head -c 40 "$S310/sentinel.env" 2>/dev/null))"
@@ -20281,13 +21400,9 @@ mkdir -p "$S310STG/nft" "$S310STG/networks" "$S310STG/running" \
          "$S310STG/containers" "$S310STG/images" "$S310STG/ips" "$S310STG/runargs"
 : > "$S310STG/images/localhost_egresslock-gateway_latest"
 : > "$S310STG/images/docker.io_library_alpine_latest"
-cat > "$S310/gensure.conf" <<'EOF'
-profile gensure 10.199.160.0/24
-    gateway 10.199.160.2 3128 gensure-allowlist
-    rule allow-host gen.example.test:443
-EOF
-: > "$S310/gensure-allowlist"
-E310GENHOME="$(conf_home "$S310/gensure.conf")"
+m310_mk_profile "$S310/gensure" gensure 10.199.160.0/24 10.199.160.2
+printf 'gen.example.test:443\n' > "$S310/gensure/profiles/gensure/direct.allowlist"
+E310GENHOME="$(conf_home "$S310/gensure/profiles/gensure/profile.conf")"
 gensure_run() { # <cwd> <args...>
     local cwd="$1"
     shift
@@ -20296,14 +21411,14 @@ gensure_run() { # <cwd> <args...>
 }
 gensure_run "$S310/cwd-empty" ensure gensure >/dev/null 2>&1 \
     || e310 fail "EGL-367 no-proxy: seed ensure failed"
-p9c6_pins="$E310GENHOME/.config/egresslock/gensure.pins"
+p9c6_pins="$E310GENHOME/.local/state/egresslock/profiles/gensure/pins"
 p9c6_chain="$S310STG/nft/egresslock.p_gensure"
 p9c6_pin_before="$(sha256sum "$p9c6_pins")"
 p9c6_chain_before="$(sha256sum "$p9c6_chain")"
 p9c6_runs_before="$(wc -l < "$S310STG/runlog")"
-printf '%s\n' '    no-proxy valid.example' >> "$E310GENHOME/.config/egresslock/gensure.conf"
+printf '%s\n' 'no-proxy valid.example' >> "$E310GENHOME/.config/egresslock/profiles/gensure/direct.allowlist"
 p9c6_out="$(gensure_run "$S310/cwd-match" ensure gensure 2>&1)"; p9c6_rc=$?
-if [[ "$p9c6_rc" == 2 && "$p9c6_out" == *"the 'no-proxy' directive was removed"* \
+if [[ "$p9c6_rc" == 2 && "$p9c6_out" == *"invalid allowlist attribute 'valid.example' (expected key=value)"* \
       && "$p9c6_out" != *"started gateway"* \
       && "$(sha256sum "$p9c6_pins")" == "$p9c6_pin_before" \
       && "$(sha256sum "$p9c6_chain")" == "$p9c6_chain_before" \
@@ -20317,22 +21432,18 @@ fi
 #     failure on both forms (the shell's raw redirection error used to
 #     exit 1 while the help pages promise 2). Mutation: drop the loader's
 #     readability guard — rc 1 with "Permission denied" reds this leg.
-cat > "$S310/unreadable.conf" <<'EOF'
-profile unreadable 10.199.138.0/24
-    gateway 10.199.138.2 3128 unreadable-allowlist
-    rule allow-host git.example.test:2222
-EOF
-: > "$S310/unreadable-allowlist"
-E310UHOME="$(conf_home_ro "$S310/unreadable.conf")"
-u310conf="$E310UHOME/.config/egresslock/unreadable.conf"
+m310_mk_profile "$S310/unreadable" unreadable 10.199.138.0/24 10.199.138.2
+printf 'git.example.test:2222\n' > "$S310/unreadable/profiles/unreadable/direct.allowlist"
+E310UHOME="$(conf_home_ro "$S310/unreadable/profiles/unreadable/profile.conf")"
+u310conf="$E310UHOME/.config/egresslock/profiles/unreadable/profile.conf"
 chmod 000 "$u310conf"
 p12_out="$(env ARCMOCK_PASSWD_HOME="$E310UHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist unreadable --direct 2>"$S310/p12.err")"; p12_rc=$?
 p12b_out="$(env ARCMOCK_PASSWD_HOME="$E310UHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist-direct unreadable 2>"$S310/p12b.err")"; p12b_rc=$?
 chmod 600 "$u310conf"
 p12_err="$(cat "$S310/p12.err")"; p12b_err="$(cat "$S310/p12b.err")"
 if [[ "$p12_rc" == 2 && "$p12b_rc" == 2 && -z "$p12_out" && -z "$p12b_out" \
-      && "$p12_err" == *"config file cannot be read"* \
-      && "$p12b_err" == *"config file cannot be read"* \
+      && "$p12_err" == *"policy file cannot be read"* \
+      && "$p12b_err" == *"policy file cannot be read"* \
       && "$p12_err" != *"direct entries"* && "$p12b_err" != *"direct entries"* ]]; then
     e310 pass
 else
@@ -20344,28 +21455,24 @@ fi
 #     gateway-port twin uses the same predicate. Mutation: restore the
 #     old `(( port < 1 || port > 65535 ))` checks — the wrap passes and
 #     both legs list/accept the entry.
-cat > "$S310/overflow.conf" <<'EOF'
-profile overflow 10.199.136.0/24
-    gateway 10.199.136.2 3128 overflow-allowlist
-    rule allow-host example.test:18446744073709551617
-EOF
-: > "$S310/overflow-allowlist"
-cat > "$S310/gwoverflow.conf" <<'EOF'
-profile gwoverflow 10.199.137.0/24
-    gateway 10.199.137.2 18446744073709551617 gwoverflow-allowlist
-EOF
-: > "$S310/gwoverflow-allowlist"
-E310OHOME="$(conf_home_ro "$S310/overflow.conf")"
-E310WHOME="$(conf_home_ro "$S310/gwoverflow.conf")"
+m310_mk_profile "$S310/overflow" overflow 10.199.136.0/24 10.199.136.2
+printf 'example.test:18446744073709551617\n' \
+    > "$S310/overflow/profiles/overflow/direct.allowlist"
+m310_mk_profile "$S310/gwoverflow" gwoverflow 10.199.137.0/24 10.199.137.2 18446744073709551617
+E310OHOME="$(conf_home_ro "$S310/overflow/profiles/overflow/profile.conf")"
+E310WHOME="$(conf_home_ro "$S310/gwoverflow/profiles/gwoverflow/profile.conf")"
 p13_out="$(env ARCMOCK_PASSWD_HOME="$E310OHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist overflow --direct 2>"$S310/p13.err")"; p13_rc=$?
 p13b_out="$(env ARCMOCK_PASSWD_HOME="$E310OHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist-direct overflow 2>"$S310/p13b.err")"; p13b_rc=$?
 p13c_out="$(env ARCMOCK_PASSWD_HOME="$E310WHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist gwoverflow --direct 2>"$S310/p13c.err")"; p13c_rc=$?
 p13_err="$(cat "$S310/p13.err")"; p13b_err="$(cat "$S310/p13b.err")"; p13c_err="$(cat "$S310/p13c.err")"
 if [[ "$p13_rc" == 2 && "$p13b_rc" == 2 && "$p13c_rc" == 2 \
       && -z "$p13_out" && -z "$p13b_out" && -z "$p13c_out" \
-      && "$p13_err" == *"invalid port '18446744073709551617' (expected 1-65535)"* \
-      && "$p13b_err" == *"invalid port '18446744073709551617' (expected 1-65535)"* \
-      && "$p13c_err" == *"invalid gateway port '18446744073709551617' (expected 1-65535)"* ]]; then
+      && "$p13_err" == *"invalid direct allowlist target 'example.test:18446744073709551617'"* \
+      && "$p13_err" == *"port is outside 1-65535"* \
+      && "$p13b_err" == *"invalid direct allowlist target 'example.test:18446744073709551617'"* \
+      && "$p13b_err" == *"port is outside 1-65535"* \
+      && "$p13c_err" == *"invalid gateway_port '18446744073709551617'"* \
+      && "$p13c_err" == *"port is outside 1-65535"* ]]; then
     e310 pass
 else
     e310 fail "overflow port rc 2 (rc=$p13_rc/$p13b_rc/$p13c_rc, err: $p13_err)"
@@ -20386,16 +21493,12 @@ fi
 
 # 15. R-EGL-310-6 F3: the digit-length bound must not shrink the accepted
 #     range — a 5-digit port at the 65535 ceiling still parses and lists.
-cat > "$S310/maxport.conf" <<'EOF'
-profile maxport 10.199.139.0/24
-    gateway 10.199.139.2 3128 maxport-allowlist
-    rule allow-host example.test:65535
-EOF
-: > "$S310/maxport-allowlist"
-E310MHOME="$(conf_home_ro "$S310/maxport.conf")"
+m310_mk_profile "$S310/maxport" maxport 10.199.139.0/24 10.199.139.2
+printf 'example.test:65535\n' > "$S310/maxport/profiles/maxport/direct.allowlist"
+E310MHOME="$(conf_home_ro "$S310/maxport/profiles/maxport/profile.conf")"
 p15_out="$(env ARCMOCK_PASSWD_HOME="$E310MHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allowlist maxport --direct 2>/dev/null)"; p15_rc=$?
 if [[ "$p15_rc" == 0 \
-      && "$p15_out" == "profile 'maxport' — 1 direct entries from the profile conf (pinned to addresses at ensure; traffic is not proxied):"$'\n'"example.test:65535" ]]; then
+      && "$p15_out" == "profile 'maxport' — 1 direct entries from the direct.allowlist (pinned to addresses at ensure; traffic is not proxied):"$'\n'"example.test:65535" ]]; then
     e310 pass
 else
     e310 fail "65535 ceiling still accepted (rc=$p15_rc, out: $p15_out)"
@@ -20414,7 +21517,7 @@ mkdir -p "$S310ST2/nft" "$S310ST2/networks" "$S310ST2/running" \
          "$S310ST2/containers" "$S310ST2/images" "$S310ST2/ips" "$S310ST2/runargs"
 : > "$S310ST2/images/localhost_egresslock-gateway_latest"
 : > "$S310ST2/images/docker.io_library_alpine_latest"
-p16_al="$E310HOME/.config/egresslock/main-allowlist"
+p16_al="$E310HOME/.config/egresslock/profiles/main/proxy.allowlist"
 p16_before="$(sha256sum "$p16_al")"
 p16_out="$(env ARCMOCK_STATE="$S310ST2" ARCMOCK_PASSWD_HOME="$E310HOME" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allow main example.test:18446744073709551617 2>&1)"; p16_rc=$?
@@ -20436,16 +21539,15 @@ fi
 #     stored-file call site, distinct from the argv one above). A
 #     dedicated gateway fixture keeps the parse the first failure.
 #     Mutation: the old arithmetic accepts the line and ensure proceeds.
-cat > "$S310/proxyoverflow.conf" <<'EOF'
-profile proxyoverflow 10.199.142.0/24
-    gateway 10.199.142.2 3128 proxyoverflow-allowlist
-EOF
-printf 'example.test:18446744073709551617\n' > "$S310/proxyoverflow-allowlist"
-E310POHOME="$(conf_home_ro "$S310/proxyoverflow.conf")"
+m310_mk_profile "$S310/proxyoverflow" proxyoverflow 10.199.142.0/24 10.199.142.2
+printf 'example.test:18446744073709551617\n' \
+    > "$S310/proxyoverflow/profiles/proxyoverflow/proxy.allowlist"
+E310POHOME="$(conf_home_ro "$S310/proxyoverflow/profiles/proxyoverflow/profile.conf")"
 p17_out="$(env ARCMOCK_STATE="$S310ST2" ARCMOCK_PASSWD_HOME="$E310POHOME" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure proxyoverflow 2>&1)"; p17_rc=$?
 if [[ "$p17_rc" == 1 \
-      && "$p17_out" == *"invalid port in allowlist entry 'example.test:18446744073709551617'"* \
+      && "$p17_out" == *"invalid proxy allowlist target 'example.test:18446744073709551617'"* \
+      && "$p17_out" == *"port is outside 1-65535"* \
       && "$p17_out" != *"started gateway"* ]]; then
     e310 pass
 else
@@ -20472,18 +21574,15 @@ s310st5_clean_chains() { rm -f "$S310ST5"/nft/egresslock.p_*; }
 #     compiler, pin record, and view — nft would read a raw `0443` as
 #     octal 291. Mutation: drop the cfg_rule normalization — the chain
 #     and pin carry `0443` and the view lists `:0443`.
-cat > "$S310/direct443.conf" <<'EOF'
-profile direct443 10.199.149.0/24
-    gateway 10.199.149.2 3128 direct443-allowlist
-    rule allow-host entry.example.test:0443
-EOF
-: > "$S310/direct443-allowlist"
-E310D4HOME="$(conf_home_ro "$S310/direct443.conf")"
+m310_mk_profile "$S310/direct443" direct443 10.199.149.0/24 10.199.149.2
+printf 'entry.example.test:0443\n' \
+    > "$S310/direct443/profiles/direct443/direct.allowlist"
+E310D4HOME="$(conf_home_ro "$S310/direct443/profiles/direct443/profile.conf")"
 s310st5_clean_chains # EGL-481-D5: leg 24 is the first fixture in this state
 p24_out="$(env ARCMOCK_STATE="$S310ST5" EGRESSLOCK_MOCK_DNS="entry.example.test=192.0.2.79" \
     ARCMOCK_PASSWD_HOME="$E310D4HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure direct443 2>&1)"; p24_rc=$?
-p24_pins="$(cat "$E310D4HOME/.config/egresslock/direct443.pins" 2>/dev/null || true)"
+p24_pins="$(cat "$E310D4HOME/.local/state/egresslock/profiles/direct443/pins" 2>/dev/null || true)"
 p24_chain="$(cat "$S310ST5/nft/egresslock.p_direct443" 2>/dev/null || true)"
 p24_view="$(env ARCMOCK_PASSWD_HOME="$E310D4HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allowlist direct443 --direct 2>/dev/null)"; p24v_rc=$?
@@ -20505,24 +21604,22 @@ fi
 # 24b. The CLI direct `allow` path uses the same normalization and the
 #      conf matcher treats a leading-zero spelling as the same rule:
 #      adding `:0443` stores/pins/emits `:443`, and the view lists it.
-cat > "$S310/cli443.conf" <<'EOF'
-profile cli443 10.199.153.0/24
-    gateway 10.199.153.2 3128 cli443-allowlist
-EOF
-: > "$S310/cli443-allowlist"
-E310C4HOME="$(conf_home_ro "$S310/cli443.conf")"
+m310_mk_profile "$S310/cli443" cli443 10.199.153.0/24 10.199.153.2
+E310C4HOME="$(conf_home_ro "$S310/cli443/profiles/cli443/profile.conf")"
+p24b_profile_before="$(sha256sum "$E310C4HOME/.config/egresslock/profiles/cli443/profile.conf")"
 s310st5_clean_chains # EGL-481-D5: leg 24b's confdir defines only cli443
 p24b_out="$(env ARCMOCK_STATE="$S310ST5" ARCMOCK_PASSWD_HOME="$E310C4HOME" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock allow cli443 192.0.2.77:0443 --direct 2>&1)"; p24b_rc=$?
-p24b_conf="$(cat "$E310C4HOME/.config/egresslock/cli443.conf" 2>/dev/null || true)"
-p24b_pins="$(cat "$E310C4HOME/.config/egresslock/cli443.pins" 2>/dev/null || true)"
+p24b_conf="$(cat "$E310C4HOME/.config/egresslock/profiles/cli443/direct.allowlist" 2>/dev/null || true)"
+p24b_pins="$(cat "$E310C4HOME/.local/state/egresslock/profiles/cli443/pins" 2>/dev/null || true)"
 p24b_chain="$(cat "$S310ST5/nft/egresslock.p_cli443" 2>/dev/null || true)"
 p24b_view="$(env ARCMOCK_PASSWD_HOME="$E310C4HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allowlist-direct cli443 2>/dev/null)"; p24bv_rc=$?
 if [[ "$p24b_rc" == 0 && "$p24bv_rc" == 0 \
-      && "$p24b_out" == *'added: rule allow-host 192.0.2.77:443 to '* \
-      && "$p24b_conf" == *'rule allow-host 192.0.2.77:443'* \
+      && "$p24b_out" == *'added: 192.0.2.77:443 to '* \
+      && "$p24b_conf" == *'192.0.2.77:443'* \
       && "$p24b_conf" != *':0443'* \
+      && "$(sha256sum "$E310C4HOME/.config/egresslock/profiles/cli443/profile.conf")" == "$p24b_profile_before" \
       && "$p24b_pins" == '192.0.2.77|443 192.0.2.77' \
       && "$p24b_chain" == *'ip daddr 192.0.2.77 tcp dport 443 counter accept'* \
       && "$p24b_view" == *'192.0.2.77:443'* ]]; then
@@ -20531,26 +21628,22 @@ else
     e310 fail "CLI :0443 normalizes into conf/pin/chain/view (rc=$p24b_rc/$p24bv_rc, pins: '$p24b_pins', out: $(printf '%s' "$p24b_out" | tail -2 | tr '\n' '|'))"
 fi
 
-# 25. R-EGL-310-16 F2: the gateway-hop port goes through the same
-#     normalization — a conf `gateway <ip> 0443` emits `tcp dport 443`,
-#     never the raw token nft would read as octal. Mutation: drop the
-#     cfg_gateway normalization.
-cat > "$S310/gw443.conf" <<'EOF'
-profile gw443 10.199.150.0/24
-    gateway 10.199.150.2 0443 gw443-allowlist
-EOF
-: > "$S310/gw443-allowlist"
-E310GW4HOME="$(conf_home_ro "$S310/gw443.conf")"
+# 25. R-EGL-310-16 F2: the v1 `profile.conf` grammar requires a canonical
+#     decimal gateway_port, so a hand-edited `0443` is refused rc 2 before
+#     any firewall rule is emitted (never read by nft as octal 291).
+m310_mk_profile "$S310/gw443" gw443 10.199.150.0/24 10.199.150.2 0443
+E310GW4HOME="$(conf_home_ro "$S310/gw443/profiles/gw443/profile.conf")"
 s310st5_clean_chains # EGL-481-D5: leg 25's confdir defines only gw443
 p25_out="$(env ARCMOCK_STATE="$S310ST5" ARCMOCK_PASSWD_HOME="$E310GW4HOME" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure gw443 2>&1)"; p25_rc=$?
 p25_chain="$(cat "$S310ST5/nft/egresslock.p_gw443" 2>/dev/null || true)"
-if [[ "$p25_rc" == 0 \
-      && "$p25_chain" == *'ip daddr 10.199.150.2 tcp dport 443 counter accept'* \
-      && "$p25_chain" != *'tcp dport 0443'* && "$p25_chain" != *'tcp dport 291'* ]]; then
+if [[ "$p25_rc" == 2 \
+      && "$p25_out" == *"invalid gateway_port '0443'"* \
+      && "$p25_out" == *"expected canonical decimal 1-65535, no leading zeros"* \
+      && -z "$p25_chain" ]]; then
     e310 pass
 else
-    e310 fail "gateway :0443 normalizes before nft (rc=$p25_rc, out: $(printf '%s' "$p25_out" | tail -2 | tr '\n' '|'))"
+    e310 fail "gateway :0443 refused as non-canonical (rc=$p25_rc, out: $(printf '%s' "$p25_out" | tail -2 | tr '\n' '|'))"
 fi
 
 # 26. R-EGL-310-16 F3: `drop-unauthorized ... 0443` must reconcile the
@@ -20558,13 +21651,10 @@ fi
 #     used to skip every canonical conntrack row and print a false clean
 #     witness. Mutation: drop the port normalization — no -D is issued
 #     and the leftover rows survive.
-cat > "$S310/dropport.conf" <<'EOF'
-profile dropport 10.199.151.0/24
-    gateway 10.199.151.2 3128 dropport-allowlist
-    rule allow-host 192.0.2.88:443
-EOF
-: > "$S310/dropport-allowlist"
-E310DPHOME="$(conf_home_ro "$S310/dropport.conf")"
+m310_mk_profile "$S310/dropport" dropport 10.199.151.0/24 10.199.151.2
+printf '192.0.2.88:443\n' \
+    > "$S310/dropport/profiles/dropport/direct.allowlist"
+E310DPHOME="$(conf_home_ro "$S310/dropport/profiles/dropport/profile.conf")"
 s310st5_clean_chains # EGL-481-D5: leg 26's confdir defines only dropport
 env ARCMOCK_STATE="$S310ST5" ARCMOCK_PASSWD_HOME="$E310DPHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure dropport >/dev/null 2>&1
@@ -20592,14 +21682,12 @@ fi
 #     one removed:. Mutation: drop the CLI normalization or the conf
 #     matcher's `0*` — the rule is reported absent / the shared flow is
 #     flushed.
-cat > "$S310/shared443.conf" <<'EOF'
-profile shared443 10.199.152.0/24
-    gateway 10.199.152.2 3128 shared443-allowlist
-    rule allow-host aa.example.test:0443
-    rule allow-host bb.example.test:443
+m310_mk_profile "$S310/shared443" shared443 10.199.152.0/24 10.199.152.2
+cat > "$S310/shared443/profiles/shared443/direct.allowlist" <<'EOF'
+aa.example.test:0443
+bb.example.test:443
 EOF
-: > "$S310/shared443-allowlist"
-E310SHHOME="$(conf_home_ro "$S310/shared443.conf")"
+E310SHHOME="$(conf_home_ro "$S310/shared443/profiles/shared443/profile.conf")"
 s310st5_clean_chains # EGL-481-D5: leg 27's confdir defines only shared443
 env ARCMOCK_STATE="$S310ST5" ARCMOCK_PASSWD_HOME="$E310SHHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
@@ -20610,12 +21698,12 @@ printf '%s\n' "$p27_row" > "$p26_table"
 p27_out="$(env ARCMOCK_STATE="$S310ST5" ARCMOCK_PASSWD_HOME="$E310SHHOME" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 EGRESSLOCK_MOCK_DNS="aa.example.test=192.0.2.70,bb.example.test=192.0.2.70" \
     egresslock disallow --direct shared443 aa.example.test:0443 2>&1)"; p27_rc=$?
-p27_conf="$(cat "$E310SHHOME/.config/egresslock/shared443.conf" 2>/dev/null || true)"
+p27_conf="$(cat "$E310SHHOME/.config/egresslock/profiles/shared443/direct.allowlist" 2>/dev/null || true)"
 if [[ "$p27_rc" == 0 && "$(grep -c '^removed:' <<<"$p27_out")" == 1 ]] \
       && ! grep -q 'conntrack -D' "$S310ST5/conntrack.log" \
       && grep -qF 'dst=192.0.2.70 ' "$p26_table" \
-      && ! grep -qF 'rule allow-host aa.example.test:0443' <<<"$p27_conf" \
-      && grep -qF 'rule allow-host bb.example.test:443' <<<"$p27_conf" \
+      && ! grep -qF 'aa.example.test:0443' <<<"$p27_conf" \
+      && grep -qF 'bb.example.test:443' <<<"$p27_conf" \
       && grep -q 'ip daddr 192.0.2.70 tcp dport 443 counter accept' "$S310ST5/nft/egresslock.p_shared443"; then
     e310 pass
 else
@@ -20629,22 +21717,20 @@ fi
 #     work once DNS recovers. Mutation: capture only the first deleted
 #     line (the old rollback) — the `:02222` line is lost and the conf
 #     hash differs.
-cat > "$S310/rollback.conf" <<'EOF'
-profile rollback 10.199.155.0/24
-    gateway 10.199.155.2 3128 rollback-allowlist
-    rule allow-host git.example.test:2222
-    rule allow-host git.example.test:02222
-    rule allow-host cache.example.test:8080
+m310_mk_profile "$S310/rollback" rollback 10.199.155.0/24 10.199.155.2
+cat > "$S310/rollback/profiles/rollback/direct.allowlist" <<'EOF'
+git.example.test:2222
+git.example.test:02222
+cache.example.test:8080
 EOF
-: > "$S310/rollback-allowlist"
-E310RBHOME="$(conf_home_ro "$S310/rollback.conf")"
+E310RBHOME="$(conf_home_ro "$S310/rollback/profiles/rollback/profile.conf")"
 S310ST6="$S310/state6"; rm -rf "$S310ST6"
 mkdir -p "$S310ST6/nft" "$S310ST6/networks" "$S310ST6/running" \
          "$S310ST6/containers" "$S310ST6/images" "$S310ST6/ips" "$S310ST6/runargs"
 : > "$S310ST6/images/localhost_egresslock-gateway_latest"
 : > "$S310ST6/images/docker.io_library_alpine_latest"
 p29_dns_ok="git.example.test=192.0.2.60,cache.example.test=192.0.2.61"
-p29_conf="$E310RBHOME/.config/egresslock/rollback.conf"
+p29_conf="$E310RBHOME/.config/egresslock/profiles/rollback/direct.allowlist"
 env ARCMOCK_STATE="$S310ST6" EGRESSLOCK_MOCK_DNS="$p29_dns_ok" \
     ARCMOCK_PASSWD_HOME="$E310RBHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure rollback >/dev/null 2>&1; p29_ensure_rc=$?
@@ -20670,7 +21756,7 @@ if [[ "$p29_ensure_rc" == 0 && "$p29_rc" == 1 \
       && "$p29_out" == *"nothing was revoked"* && "$p29_out" == *"rule restored"* \
       && "$p29_out" != *"could not be put back"* \
       && "$p29_before" == "$p29_after" && "$p29_chain_before" == "$p29_chain_after" \
-      && "$p29_conf_text" == *"rule allow-host git.example.test:02222"* \
+      && "$p29_conf_text" == *"git.example.test:02222"* \
       && "$p29r_rc" == 0 && "$(grep -c '^removed:' <<<"$p29_retry_out")" == 1 \
       && "$p29_conf_retry" != *"git.example.test:2222"* \
       && "$p29_conf_retry" != *"git.example.test:02222"* \
@@ -20691,21 +21777,19 @@ fi
 #     capture with the old unverified `cat "$conf"; printf x` — the
 #     truncated preimage is accepted, the pre-swap DNS failure restores
 #     it (losing the unrelated cache line) and prints "rule restored".
-cat > "$S310/confcapture.conf" <<'EOF'
-profile confcapture 10.199.156.0/24
-    gateway 10.199.156.2 3128 confcapture-allowlist
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:8080
+m310_mk_profile "$S310/confcapture" confcapture 10.199.156.0/24 10.199.156.2
+cat > "$S310/confcapture/profiles/confcapture/direct.allowlist" <<'EOF'
+git.example.test:2222
+cache.example.test:8080
 EOF
-: > "$S310/confcapture-allowlist"
-E310CCHOME="$(conf_home_ro "$S310/confcapture.conf")"
+E310CCHOME="$(conf_home_ro "$S310/confcapture/profiles/confcapture/profile.conf")"
 S310ST7="$S310/state7"; rm -rf "$S310ST7"
 mkdir -p "$S310ST7/nft" "$S310ST7/networks" "$S310ST7/running" \
          "$S310ST7/containers" "$S310ST7/images" "$S310ST7/ips" "$S310ST7/runargs"
 : > "$S310ST7/images/localhost_egresslock-gateway_latest"
 : > "$S310ST7/images/docker.io_library_alpine_latest"
 p30_dns_ok="git.example.test=192.0.2.62,cache.example.test=192.0.2.63"
-p30_conf="$E310CCHOME/.config/egresslock/confcapture.conf"
+p30_conf="$E310CCHOME/.config/egresslock/profiles/confcapture/direct.allowlist"
 env ARCMOCK_STATE="$S310ST7" EGRESSLOCK_MOCK_DNS="$p30_dns_ok" \
     ARCMOCK_PASSWD_HOME="$E310CCHOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure confcapture >/dev/null 2>&1; p30_ensure_rc=$?
@@ -20801,22 +21885,33 @@ if shard_section_run egl376; then
 section_begin egl376 "EGL-376 direct-path denial record"
 e376() { assert "$@"; }
 
-S376="$TESTROOT/h376"; rm -rf "$S376"; mkdir -p "$S376"
-cat > "$S376/e376.conf" <<'EOF'
-profile e376 10.199.176.0/24
-    gateway 10.199.176.2 3128 e376-allowlist
+S376="$TESTROOT/h376"; rm -rf "$S376"
+mkdir -p "$S376/profiles/e376" "$S376/profiles/dash-376"
+cat > "$S376/profiles/e376/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.176.0/24
+gateway_ip = 10.199.176.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S376/e376-allowlist"
+: > "$S376/profiles/e376/proxy.allowlist"
+: > "$S376/profiles/e376/direct.allowlist"
 # A dashed profile proves chain_of/set_of derive the same object name.
-cat > "$S376/dash-376.conf" <<'EOF'
-profile dash-376 10.199.177.0/24
-    gateway 10.199.177.2 3128 dash-376-allowlist
+cat > "$S376/profiles/dash-376/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.177.0/24
+gateway_ip = 10.199.177.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S376/dash-376-allowlist"
-H376="$(conf_home "$S376/e376.conf")"
+: > "$S376/profiles/dash-376/proxy.allowlist"
+: > "$S376/profiles/dash-376/direct.allowlist"
+H376="$(conf_home "$S376/profiles/e376/profile.conf")"
 S376SET="$STATE/nft/sets/egresslock"
 E376EMPTY="no direct-path TCP drops recorded for profile 'e376' (the list is empty or its entries have expired)"
-E376USE="using config $H376/.config/egresslock/e376.conf"
+E376USE="using config $H376/.config/egresslock/profiles/e376/profile.conf"
 E376SHARED="note: this view covers one lane and may be incomplete — a short or empty list is not proof nothing was denied. See: egresslock help denied."
 e376_err() { # -> using-config line + shared caveat, no trailing newline
     printf '%s\n%s' "$E376USE" "$E376SHARED"
@@ -21106,7 +22201,7 @@ fi
 rm -rf "$S376SET"
 run376 denied e376 --direct >"$S376/l14.out" 2>"$S376/l14.err"; l14_rc=$?
 if [[ "$l14_rc" == 1 && ! -s "$S376/l14.out" \
-      && "$(cat "$S376/l14.err")" == "using config $H376/.config/egresslock/e376.conf"$'\n'"$E376MISSING" ]]; then
+      && "$(cat "$S376/l14.err")" == "$E376USE"$'\n'"$E376MISSING" ]]; then
     e376 pass
 else
     e376 fail "missing set names ensure rc 1 (rc=$l14_rc err=[$(cat "$S376/l14.err" | tr '\n' '|')])"
@@ -21149,7 +22244,7 @@ mock_nft_set_add egresslock d_e376 192.0.2.8 80
 run376 denied e376 --direct >"$S376/l15.out" 2>"$S376/l15.err"; l15_rc=$?
 l15_err="$(cat "$S376/l15.err")"
 if [[ "$l15_rc" == 1 && ! -s "$S376/l15.out" \
-      && "$l15_err" == "using config $H376/.config/egresslock/e376.conf"$'\n'"$E376READ" \
+      && "$l15_err" == "$E376USE"$'\n'"$E376READ" \
       && "$l15_err" != *"do not keep a direct-path drop record"* \
       && "$l15_err" != *"$E376EMPTY"* && "$l15_err" != *" --rootless-netns nft "* ]]; then
     e376 pass
@@ -21162,7 +22257,7 @@ fi
 : > "$STATE/nft/fail-list-set-d_e376"; : > "$STATE/nft/fail-list-table"
 run376 denied e376 --direct >"$S376/l16.out" 2>"$S376/l16.err"; l16_rc=$?
 if [[ "$l16_rc" == 1 && ! -s "$S376/l16.out" \
-      && "$(cat "$S376/l16.err")" == "using config $H376/.config/egresslock/e376.conf"$'\n'"$E376READ" ]]; then
+      && "$(cat "$S376/l16.err")" == "$E376USE"$'\n'"$E376READ" ]]; then
     e376 pass
 else
     e376 fail "dual read failure is a read error (rc=$l16_rc err=[$(cat "$S376/l16.err" | tr '\n' '|')])"
@@ -21176,7 +22271,7 @@ run376 denied e376 --direct >"$S376/l17.out" 2>"$S376/l17.err"; l17_rc=$?
 l17_calls_after="$(grep -c '^nft -f ' "$STATE/callorder.log" 2>/dev/null || true)"
 run376 ensure e376 >/dev/null 2>&1; l17e_rc=$?
 if [[ "$l17_rc" == 1 && ! -s "$S376/l17.out" \
-      && "$(cat "$S376/l17.err")" == "using config $H376/.config/egresslock/e376.conf"$'\n'"$E376READ" \
+      && "$(cat "$S376/l17.err")" == "$E376USE"$'\n'"$E376READ" \
       && "$l17_calls_before" == "$l17_calls_after" && "$l17e_rc" == 0 ]]; then
     e376 pass
 else
@@ -21215,10 +22310,10 @@ chmod +x "$S376/bin-trace/nft"
 run376trace() { env TRACE376="$S376/trace.log" REAL_NFT="$TESTROOT/bin/nft" \
     PATH="$S376/bin-trace:$PATH" ARCMOCK_PASSWD_HOME="$H376" \
     EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-l19_conf="$H376/.config/egresslock/e376.conf"
-l19_al="$H376/.config/egresslock/e376-allowlist"
+l19_conf="$H376/.config/egresslock/profiles/e376/profile.conf"
+l19_al="$H376/.config/egresslock/profiles/e376/proxy.allowlist"
 l19_before="$(sha256sum "$l19_conf" "$l19_al")"
-l19_pins_before=0; [[ -e "$H376/.config/egresslock/e376.pins" ]] && l19_pins_before=1
+l19_pins_before=0; [[ -e "$H376/.local/state/egresslock/profiles/e376/pins" ]] && l19_pins_before=1
 l19_calls_before="$(grep -c '^nft -f ' "$STATE/callorder.log" 2>/dev/null || true)"
 : > "$S376/trace.log"
 run376trace denied e376 --direct >"$S376/l19.out" 2>/dev/null; l19_rc=$?
@@ -21229,7 +22324,7 @@ run376trace denied e376 --direct >/dev/null 2>/dev/null; l19m_rc=$?
 l19m_trace="$(cat "$S376/trace.log")"
 l19_calls_after="$(grep -c '^nft -f ' "$STATE/callorder.log" 2>/dev/null || true)"
 l19_after="$(sha256sum "$l19_conf" "$l19_al")"
-l19_pins_after=0; [[ -e "$H376/.config/egresslock/e376.pins" ]] && l19_pins_after=1
+l19_pins_after=0; [[ -e "$H376/.local/state/egresslock/profiles/e376/pins" ]] && l19_pins_after=1
 if [[ "$l19_rc" == 0 && "$l19m_rc" == 1 \
       && "$l19_trace" == "list set inet egresslock d_e376" \
       && "$l19m_trace" == "list set inet egresslock d_e376"$'\n'"list table inet egresslock" \
@@ -21266,16 +22361,22 @@ fi
 
 # 21. `--orphans` sweeps a conf-less profile's chain AND its d_ set, and
 #     leaves a live profile's set alone. The set line follows its chain.
-cat > "$S376/ghost376.conf" <<'EOF'
-profile ghost376 10.199.178.0/24
-    gateway 10.199.178.2 3128 ghost376-allowlist
+mkdir -p "$S376/profiles/ghost376"
+cat > "$S376/profiles/ghost376/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.178.0/24
+gateway_ip = 10.199.178.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S376/ghost376-allowlist"
+: > "$S376/profiles/ghost376/proxy.allowlist"
+: > "$S376/profiles/ghost376/direct.allowlist"
 run376 ensure e376 >/dev/null 2>&1 || e376 fail "EGL-376 orphans: e376 seed ensure failed"
 run376 ensure ghost376 >/dev/null 2>&1 || e376 fail "EGL-376 orphans: ghost376 seed ensure failed"
 mock_nft_set_add egresslock d_ghost376 192.0.2.44 8443
 mock_nft_set_add egresslock d_e376 192.0.2.45 8443
-rm -f "$S376/ghost376.conf" "$S376/ghost376-allowlist"
+rm -rf "$S376/profiles/ghost376"
 run376 teardown --orphans >"$S376/l21.out" 2>"$S376/l21.err"; l21_rc=$?
 o21_chain="$(grep -nxF 'removed nft chain inet egresslock p_ghost376' "$S376/l21.out" | cut -d: -f1 | head -1)"
 o21_set="$(grep -nxF 'removed nft set inet egresslock d_ghost376' "$S376/l21.out" | cut -d: -f1 | head -1)"
@@ -21440,13 +22541,18 @@ if shard_section_run egl369; then
 section_begin egl369 "EGL-369 gateway vocabulary rename"
 e369() { assert "$@"; }
 
-S369="$TESTROOT/h369"; rm -rf "$S369"; mkdir -p "$S369"
-cat > "$S369/g369.conf" <<'EOF'
-profile g369 10.199.140.0/24
-    gateway 10.199.140.2 3128 g369-allowlist
+S369="$TESTROOT/h369"; rm -rf "$S369"; mkdir -p "$S369/profiles/g369"
+cat > "$S369/profiles/g369/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.140.0/24
+gateway_ip = 10.199.140.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'no-port.example.test\nport.example.test:8443\n' > "$S369/g369-allowlist"
-E369HOME="$(conf_home_ro "$S369/g369.conf")"
+printf 'no-port.example.test\nport.example.test:8443\n' > "$S369/profiles/g369/proxy.allowlist"
+: > "$S369/profiles/g369/direct.allowlist"
+E369HOME="$(conf_home_ro "$S369/profiles/g369/profile.conf")"
 run369() { env ARCMOCK_PASSWD_HOME="$E369HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 G369=egresslock-gateway-g369
 
@@ -21673,36 +22779,39 @@ if shard_section_run egl366; then
 section_begin egl366 "EGL-366 every profile needs a gateway"
 e366() { assert "$@"; }
 
-# D1/D3: a gateway-less (direct-only) profile no longer loads — one named
-# error at the opening `profile` line, the gateway line + allowlist
-# recipe, rc 2, nothing on stdout. Mutation: delete the block-close
-# check -> leg 1/2/3 red (rc 0 and a list row), leg 4 red (the mutator
-# succeeds).
-S366="$TESTROOT/h366"; rm -rf "$S366"; mkdir -p "$S366"
+# EGL-795 D1/D3: the v1 profile.conf INI grammar requires [network] with
+# subnet, gateway_ip, and gateway_port; a gateway-less (direct-only)
+# profile fails closed at load with the line-attributed v1 parse error,
+# nothing on stdout, and every aggregate or mutating path enforces it.
+# Mutation: relax a required [network] key or skip parsing in an
+# aggregate/mutator -> the matching leg reds.
+S366="$TESTROOT/h366"; rm -rf "$S366"
 
-# 1. Allow-host rule only: the shape the filing found in the wild.
-cat > "$S366/hw.conf" <<'EOF'
-profile hw 10.199.150.0/24
-    rule allow-host git.example.test:443
+# 1. Gateway-less v1 profile (subnet only, no gateway_ip): aggregate load
+#    fails closed naming the profile.conf path.
+mkdir -p "$S366/hw/profiles/hw"
+cat > "$S366/hw/profiles/hw/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.150.0/24
 EOF
-H366="$(conf_home_ro "$S366/hw.conf")"
+: > "$S366/hw/profiles/hw/proxy.allowlist"
+: > "$S366/hw/profiles/hw/direct.allowlist"
+H366="$(conf_home_ro "$S366/hw/profiles/hw/profile.conf")"
 run366() { env ARCMOCK_PASSWD_HOME="$H366" egresslock "$@"; }
 
 o="$(run366 list 2>"$S366/e1")"; rc=$?
 if [[ "$rc" == 2 && -z "$o" \
       && "$(grep -c '^Error:' "$S366/e1")" == 1 \
-      && "$(cat "$S366/e1")" == *"hw.conf:1: profile 'hw' has no 'gateway' directive; every profile needs a gateway (a direct-only profile is not a supported mode)."* \
-      && "$(cat "$S366/e1")" == *"offending line: profile hw 10.199.150.0/24"* \
-      && "$(cat "$S366/e1")" == *"  fix: add a gateway line to this conf, e.g.: gateway 10.199.150.2 3128 hw-allowlist"* \
-      && "$(cat "$S366/e1")" == *"       (10.199.150.2 is an example address — any unused address strictly between the bridge gateway (first usable) and the anchor (last usable) works; 'egresslock init' uses the subnet's second usable one on a fresh profile)"* \
-      && "$(cat "$S366/e1")" == *"  fix: create $H366/.config/egresslock/hw-allowlist next to this conf (a new empty 0600 file allows no proxied destinations; if it already exists, review its entries first), then run as $ENSURE_ACCT: egresslock ensure hw"* ]]; then
+      && "$(cat "$S366/e1")" == *"$H366/.config/egresslock/profiles/hw/profile.conf:0: missing required key 'gateway_ip' in section [network]"* \
+      && "$(cat "$S366/e1")" != *"has no 'gateway' directive"* ]]; then
     e366 pass
 else
-    e366 fail "gateway-less allow-host conf is rejected named (rc=$rc, out: $o, err: $(cat "$S366/e1"))"
+    e366 fail "gateway-less profile is rejected named (rc=$rc, out: $o, err: $(cat "$S366/e1"))"
 fi
 
-# 1b. The resolution line still comes first (R7/EGL-117), then the one
-# named cause — never a generic line stacked over it.
+# 1b. The aggregate resolution line still comes first (R7/EGL-117), then
+#     the one named cause — never a generic line stacked over it.
 res366="$(grep -n '^using configs in' "$S366/e1" | head -1 | cut -d: -f1)"
 err366="$(grep -n '^Error:' "$S366/e1" | head -1 | cut -d: -f1)"
 if [[ -n "$res366" && -n "$err366" && "$res366" -lt "$err366" ]]; then
@@ -21711,197 +22820,192 @@ else
     e366 fail "resolution line precedes the named error (res=$res366 err=$err366)"
 fi
 
-# 2. Rules-free profile (the `profile` line alone): rejected too — the
-# check is global, not gated on a rule kind. Mutation: gate the check on
-# `rule allow-host` -> this leg reds while 1 stays green.
-cat > "$S366/rfree.conf" <<'EOF'
-profile rfree 10.199.151.0/24
-EOF
-H366R="$(conf_home_ro "$S366/rfree.conf")"
+# 2. Schema-only profile (no [network] section): rejected too — the check
+#    is global, not gated on one missing key; the fix line names the
+#    required section and its three keys.
+mkdir -p "$S366/rfree/profiles/rfree"
+printf 'schema = 1\n' > "$S366/rfree/profiles/rfree/profile.conf"
+: > "$S366/rfree/profiles/rfree/proxy.allowlist"
+: > "$S366/rfree/profiles/rfree/direct.allowlist"
+H366R="$(conf_home_ro "$S366/rfree/profiles/rfree/profile.conf")"
 o="$(env ARCMOCK_PASSWD_HOME="$H366R" egresslock list 2>"$S366/e2")"; rc=$?
 if [[ "$rc" == 2 && -z "$o" \
       && "$(grep -c '^Error:' "$S366/e2")" == 1 \
-      && "$(cat "$S366/e2")" == *"rfree.conf:1: profile 'rfree' has no 'gateway' directive"* \
-      && "$(cat "$S366/e2")" == *"fix: add a gateway line to this conf, e.g.: gateway 10.199.151.2 3128 rfree-allowlist"* ]]; then
+      && "$(cat "$S366/e2")" == *"$H366R/.config/egresslock/profiles/rfree/profile.conf:0: missing required [network] section"* \
+      && "$(cat "$S366/e2")" == *"  fix: add a [network] section with subnet, gateway_ip, and gateway_port"* ]]; then
     e366 pass
 else
-    e366 fail "rules-free gateway-less profile is rejected (rc=$rc, out: $o, err: $(cat "$S366/e2"))"
+    e366 fail "section-less profile is rejected with the [network] fix (rc=$rc, out: $o, err: $(cat "$S366/e2"))"
 fi
 
-# 3. `rule gateway-only` without a gateway: the retired line is a
-# silently-ignored no-op (EGL-554-D6, EGL-585-D1), then the generic
-# gateway-less error (attributed to the opening `profile` line) carries
-# the two fix lines — one Error, never the old directive-specific cause.
-cat > "$S366/gwo.conf" <<'EOF'
-profile gwo 10.199.152.0/24
-    rule gateway-only
+# 3. gateway_ip present but gateway_port absent: the second required
+#    gateway key is enforced independently (one Error, no Warning, empty
+#    stdout).
+mkdir -p "$S366/gwo/profiles/gwo"
+cat > "$S366/gwo/profiles/gwo/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.152.0/24
+gateway_ip = 10.199.152.2
 EOF
-H366G="$(conf_home_ro "$S366/gwo.conf")"
+: > "$S366/gwo/profiles/gwo/proxy.allowlist"
+: > "$S366/gwo/profiles/gwo/direct.allowlist"
+H366G="$(conf_home_ro "$S366/gwo/profiles/gwo/profile.conf")"
 o="$(env ARCMOCK_PASSWD_HOME="$H366G" egresslock list 2>"$S366/e3")"; rc=$?
 if [[ "$rc" == 2 && -z "$o" \
       && "$(grep -c '^Error:' "$S366/e3")" == 1 \
-      && "$(grep -c 'retired and ignored' "$S366/e3")" == 0 \
       && "$(grep -c '^Warning:' "$S366/e3")" == 0 \
-      && "$(cat "$S366/e3")" != *"Warning: $H366G/.config/egresslock/gwo.conf:2:"* \
-      && "$(cat "$S366/e3")" == *"profile 'gwo' has no 'gateway' directive; every profile needs a gateway (a direct-only profile is not a supported mode)."* \
-      && "$(cat "$S366/e3")" != *"has 'rule gateway-only' but no 'gateway' directive"* \
-      && "$(cat "$S366/e3")" == *"offending line: profile gwo 10.199.152.0/24"* \
-      && "$(cat "$S366/e3")" == *"fix: add a gateway line to this conf, e.g.: gateway 10.199.152.2 3128 gwo-allowlist"* \
-      && "$(cat "$S366/e3")" == *"fix: create $H366G/.config/egresslock/gwo-allowlist next to this conf"* ]]; then
+      && "$(cat "$S366/e3")" == *"$H366G/.config/egresslock/profiles/gwo/profile.conf:0: missing required key 'gateway_port' in section [network]"* \
+      && "$(cat "$S366/e3")" != *"missing required key 'gateway_ip'"* ]]; then
     e366 pass
 else
-    e366 fail "gateway-only miss is silent, then the generic cause + both fix lines (rc=$rc, out: $o, err: $(cat "$S366/e3"))"
+    e366 fail "gateway_port-less profile is rejected independently (rc=$rc, out: $o, err: $(cat "$S366/e3"))"
 fi
 
-# 4. A mutator fails closed at load: rc 2, the named cause, and the conf
-# bytes are untouched (nothing enforced or changed).
-before366="$(sha256sum "$H366/.config/egresslock/hw.conf" | cut -d' ' -f1)"
+# 4. A mutator fails closed at load: rc 2, the named cause, and the
+#    profile.conf bytes are untouched (nothing enforced or changed).
+before366="$(sha256sum "$H366/.config/egresslock/profiles/hw/profile.conf" | cut -d' ' -f1)"
 o="$(run366 allow hw git.example.test 2>"$S366/e4")"; rc=$?
-after366="$(sha256sum "$H366/.config/egresslock/hw.conf" | cut -d' ' -f1)"
+after366="$(sha256sum "$H366/.config/egresslock/profiles/hw/profile.conf" | cut -d' ' -f1)"
 if [[ "$rc" == 2 && -z "$o" && "$before366" == "$after366" \
-      && "$(cat "$S366/e4")" == *"profile 'hw' has no 'gateway' directive"* \
+      && "$(grep -c '^using config ' "$S366/e4")" == 1 \
+      && "$(cat "$S366/e4")" == *"$H366/.config/egresslock/profiles/hw/profile.conf:0: missing required key 'gateway_ip' in section [network]"* \
       && "$(cat "$S366/e4")" != *"added:"* ]]; then
     e366 pass
 else
-    e366 fail "mutator fails closed on a gateway-less conf, conf unchanged (rc=$rc, out: $o, err: $(cat "$S366/e4"))"
+    e366 fail "mutator fails closed on a gateway-less profile, conf unchanged (rc=$rc, out: $o, err: $(cat "$S366/e4"))"
 fi
 
-# 5. A valid `init` starter (which always writes a gateway) still loads,
-# lists, and answers the direct-lane view unchanged; EGL-554-D4 retired
-# the `rule gateway-only` line from the starter, so it carries only the
-# `profile` and `gateway` directives.
+# 5. A valid `init` starter (schema v1 INI with [network] gateway_ip/
+#    gateway_port, empty proxy/direct allowlists, 0700 dir, 0600 files)
+#    loads, lists, and answers the direct-lane view.
 rm -rf "$S366/init"; mkdir -p "$S366/init/.config/egresslock"
 i366="$(env HOME="$S366/init" ARCMOCK_PASSWD_HOME="$S366/init" egresslock init g366 --subnet 10.199.153.0/24 2>&1)"; irc=$?
+i366_prof="$S366/init/.config/egresslock/profiles/g366"
+i366_conf="$i366_prof/profile.conf"
 l366="$(env ARCMOCK_PASSWD_HOME="$S366/init" egresslock list 2>/dev/null)"; lrc=$?
 al366="$(env ARCMOCK_PASSWD_HOME="$S366/init" egresslock allowlist g366 --direct 2>/dev/null)"; alrc=$?
-i366_directives="$(grep -cvE '^[[:space:]]*(#|$)' "$S366/init/.config/egresslock/g366.conf")"
 if [[ "$irc" == 0 && "$lrc" == 0 && "$alrc" == 0 \
       && "$l366" == *"g366"*"10.199.153.0/24"* \
-      && "$al366" == *"profile 'g366' — 0 direct entries from the profile conf (pinned to addresses at ensure; traffic is not proxied):"* \
-      && "$i366_directives" == 2 \
-      && "$(grep -c 'gateway-only' "$S366/init/.config/egresslock/g366.conf")" == 0 ]]; then
+      && "$al366" == *"profile 'g366' — 0 direct entries from the direct.allowlist (pinned to addresses at ensure; traffic is not proxied):"* \
+      && -f "$i366_prof/proxy.allowlist" && -f "$i366_prof/direct.allowlist" \
+      && ! -s "$i366_prof/proxy.allowlist" && ! -s "$i366_prof/direct.allowlist" \
+      && "$(grep -cxF 'schema = 1' "$i366_conf")" == 1 \
+      && "$(grep -cxF '[network]' "$i366_conf")" == 1 \
+      && "$(grep -cxF 'subnet = 10.199.153.0/24' "$i366_conf")" == 1 \
+      && "$(grep -cxF 'gateway_ip = 10.199.153.2' "$i366_conf")" == 1 \
+      && "$(grep -cxF 'gateway_port = 3128' "$i366_conf")" == 1 \
+      && "$(grep -cE '^[[:space:]]*(profile |rule |gateway )' "$i366_conf")" == 0 \
+      && "$(grep -c 'gateway-only' "$i366_conf")" == 0 \
+      && "$(stat -c '%a' "$i366_prof")" == 700 \
+      && "$(stat -c '%a' "$i366_conf")" == 600 \
+      && "$(stat -c '%a' "$i366_prof/proxy.allowlist")" == 600 \
+      && "$(stat -c '%a' "$i366_prof/direct.allowlist")" == 600 ]]; then
     e366 pass
 else
-    e366 fail "init starter has only profile+gateway and loads; list/allowlist --direct unchanged (rc=$irc/$lrc/$alrc, directives=$i366_directives, list: $l366, direct: $al366)"
+    e366 fail "init starter has v1 network gateway and loads; list/allowlist --direct unchanged (rc=$irc/$lrc/$alrc, list: $l366, direct: $al366, out: $i366)"
 fi
 
-# 6. The aggregate path (append mode) names the offending file, and a
-# valid sibling still loads — one check, every conf file.
-rm -rf "$S366/agg"; mkdir -p "$S366/agg"
-printf 'profile aa 10.199.154.0/24\n    gateway 10.199.154.2 3128 aa-allowlist\n' > "$S366/agg/aa.conf"
-printf 'profile bb 10.199.155.0/24\n' > "$S366/agg/bb.conf"
+# 6. The aggregate path names the offending profile directory, and a
+#    valid sibling still loads — one check, every profile.
+rm -rf "$S366/agg"; mkdir -p "$S366/agg/profiles/aa" "$S366/agg/profiles/bb"
+cat > "$S366/agg/profiles/aa/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.154.0/24
+gateway_ip = 10.199.154.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$S366/agg/profiles/aa/proxy.allowlist"
+: > "$S366/agg/profiles/aa/direct.allowlist"
+cat > "$S366/agg/profiles/bb/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.155.0/24
+EOF
+: > "$S366/agg/profiles/bb/proxy.allowlist"
+: > "$S366/agg/profiles/bb/direct.allowlist"
 H366A="$(conf_home "$S366/agg")"
 o="$(env ARCMOCK_PASSWD_HOME="$H366A" egresslock list 2>"$S366/e6")"; rc=$?
 if [[ "$rc" == 2 && -z "$o" \
       && "$(cat "$S366/e6")" == *"(2 profiles)"* \
-      && "$(cat "$S366/e6")" == *"bb.conf:1: profile 'bb' has no 'gateway' directive"* \
-      && "$(cat "$S366/e6")" != *"aa.conf"* ]]; then
+      && "$(cat "$S366/e6")" == *"$H366A/.config/egresslock/profiles/bb/profile.conf:0: missing required key 'gateway_ip' in section [network]"* \
+      && "$(cat "$S366/e6")" != *"profiles/aa/"* ]]; then
     e366 pass
 else
-    e366 fail "aggregate load names the gateway-less file only (rc=$rc, out: $o, err: $(cat "$S366/e6"))"
+    e366 fail "aggregate load names the gateway-less profile only (rc=$rc, out: $o, err: $(cat "$S366/e6"))"
 fi
 
-# 7. Retired 2026-10-29 (operator docs rework, EGL-366): the
-#    profile-no-gateway troubleshooting page is deleted — the engine's
-#    `fix:` hint owns the 0600/new-file guidance now. That wording is
-#    pinned verbatim in leg 1 above; do not re-add a page-recipe leg.
-
-# 8. EGL-554-D3/D7, EGL-585-D1: a conf that still carries the retired
-#    line loads unchanged — same rc and stdout as its line-free twin —
-#    and both runs are silent (no stderr warning, no other stderr beyond
-#    the resolution line). Mutation: hard-error the line -> rc 2; re-add
-#    the per-load warning -> this leg reds; treat the line as unknown ->
-#    rc 2.
-cat > "$S366/retired.conf" <<'EOF'
-profile ret 10.199.156.0/24
-    rule gateway-only
-    gateway 10.199.156.2 3128 ret-allowlist
+# 7. gateway_ip must be strictly between the bridge gateway (first
+#    usable) and the anchor (last usable) of its subnet: the boundary
+#    machine address is rejected line-attributed with the offending line.
+mkdir -p "$S366/bound/profiles/b"
+cat > "$S366/bound/profiles/b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.156.0/24
+gateway_ip = 10.199.156.1
+gateway_port = 3128
 EOF
-: > "$S366/ret-allowlist"
-cat > "$S366/clean.conf" <<'EOF'
-profile ret 10.199.156.0/24
-    gateway 10.199.156.2 3128 ret-allowlist
-EOF
-H366RL="$(conf_home_ro "$S366/retired.conf")"
-H366CL="$(conf_home_ro "$S366/clean.conf")"
-o366r="$(env ARCMOCK_PASSWD_HOME="$H366RL" egresslock list 2>"$S366/e8r")"; rc366r=$?
-o366c="$(env ARCMOCK_PASSWD_HOME="$H366CL" egresslock list 2>"$S366/e8c")"; rc366c=$?
-e8r_rest="$(grep -v '^using config' "$S366/e8r")"
-e8c_rest="$(grep -v '^using config' "$S366/e8c")"
-if [[ "$rc366r" == 0 && "$rc366c" == 0 && "$o366r" == "$o366c" \
-      && "$e8r_rest" == "$e8c_rest" \
-      && "$(grep -c 'retired and ignored' "$S366/e8r")" == 0 \
-      && "$(grep -c '^Warning:' "$S366/e8r")" == 0 \
-      && "$(grep -c '^Error:' "$S366/e8r")" == 0 \
-      && "$(grep -c 'retired and ignored' "$S366/e8c")" == 0 ]]; then
+: > "$S366/bound/profiles/b/proxy.allowlist"
+: > "$S366/bound/profiles/b/direct.allowlist"
+H366B="$(conf_home_ro "$S366/bound/profiles/b/profile.conf")"
+o="$(env ARCMOCK_PASSWD_HOME="$H366B" egresslock list 2>"$S366/e7")"; rc=$?
+if [[ "$rc" == 2 && -z "$o" \
+      && "$(grep -c '^Error:' "$S366/e7")" == 1 \
+      && "$(cat "$S366/e7")" == *"$H366B/.config/egresslock/profiles/b/profile.conf:4: gateway_ip '10.199.156.1' is outside the usable range of profile subnet '10.199.156.0/24' (must be strictly between the bridge gateway '10.199.156.1' and the anchor address '10.199.156.254')"* \
+      && "$(cat "$S366/e7")" == *"offending line: gateway_ip = 10.199.156.1"* ]]; then
     e366 pass
 else
-    e366 fail "retired line loads unchanged and silently (rc=$rc366r/$rc366c, warn=$(grep -c 'retired and ignored' "$S366/e8r"), out: $(cat "$S366/e8r"))"
+    e366 fail "out-of-range gateway_ip is rejected line-attributed (rc=$rc, out: $o, err: $(cat "$S366/e7"))"
 fi
 
-# 8b. The timer's path: aggregate `verify --ensured` loads every conf on
-#     a 15-minute schedule, so the retired line must be silent there too
-#     (EGL-585-D1; EGL-415-D1/EGL-333-D6: unattended timer stderr is
-#     noise). Same rc/stdout as the line-free twin; no Warning bytes.
-vr="$(env ARCMOCK_PASSWD_HOME="$H366RL" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    egresslock verify --ensured 2>"$S366/e8vr")"; vrc_r=$?
-vc="$(env ARCMOCK_PASSWD_HOME="$H366CL" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
-    egresslock verify --ensured 2>"$S366/e8vc")"; vrc_c=$?
-e8vr_rest="$(grep -v '^using config' "$S366/e8vr")"
-e8vc_rest="$(grep -v '^using config' "$S366/e8vc")"
-if [[ "$vrc_r" == "$vrc_c" && "$vr" == "$vc" \
-      && "$e8vr_rest" == "$e8vc_rest" \
-      && "$(grep -c 'retired and ignored' "$S366/e8vr")" == 0 \
-      && "$(grep -c '^Warning:' "$S366/e8vr")" == 0 ]]; then
+# 8. The timer's aggregate path (`verify --ensured`) loads every profile
+#    too, so a gateway-less sibling fails closed there with rc 2 and the
+#    same named parse error.
+o="$(env ARCMOCK_PASSWD_HOME="$H366A" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    egresslock verify --ensured 2>"$S366/e8")"; vrc=$?
+if [[ "$vrc" == 2 && -z "$o" \
+      && "$(cat "$S366/e8")" == *"(2 profiles)"* \
+      && "$(cat "$S366/e8")" == *"$H366A/.config/egresslock/profiles/bb/profile.conf:0: missing required key 'gateway_ip' in section [network]"* ]]; then
     e366 pass
 else
-    e366 fail "aggregate verify --ensured is silent for the retired line (rc=$vrc_r/$vrc_c, out: $vr, err: $(cat "$S366/e8vr"))"
+    e366 fail "aggregate verify --ensured rejects the gateway-less profile (rc=$vrc, out: $o, err: $(cat "$S366/e8"))"
 fi
 
-# 9. EGL-585-D1: the retired line stays a silent no-op through the
-#    mutator's double load. `allow --direct` loads the conf, rewrites it
-#    (temp-validate + reload), and re-ensures; no warning may appear and
-#    the line must survive byte-for-byte. Mutation: re-add the per-load
-#    emit -> 1-2 warning lines.
-cat > "$S366/mut.conf" <<'EOF'
-profile mut 10.199.157.0/24
-    rule gateway-only
-    gateway 10.199.157.2 3128 mut-allowlist
+# 9. EGL-795 D6: a valid profile's direct mutation edits only
+#    direct.allowlist — profile.conf stays byte-identical (no inline
+#    direct rules are written into the v1 INI config) and no warnings.
+rm -rf "$S366/mut"
+mkdir -p "$S366/mut/profiles/mut"
+cat > "$S366/mut/profiles/mut/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.157.0/24
+gateway_ip = 10.199.157.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S366/mut-allowlist"
-H366M="$(conf_home_ro "$S366/mut.conf")"
+: > "$S366/mut/profiles/mut/proxy.allowlist"
+: > "$S366/mut/profiles/mut/direct.allowlist"
+H366M="$(conf_home_ro "$S366/mut/profiles/mut/profile.conf")"
+cp "$H366M/.config/egresslock/profiles/mut/profile.conf" "$S366/pre-mut-profile.conf"
 o="$(env ARCMOCK_PASSWD_HOME="$H366M" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock allow --direct mut git.example.test:443 2>"$S366/e9")"; rc=$?
-conf366m="$(cat "$H366M/.config/egresslock/mut.conf" 2>/dev/null)"
+prof366m="$H366M/.config/egresslock/profiles/mut/profile.conf"
+direct366m="$H366M/.config/egresslock/profiles/mut/direct.allowlist"
 if [[ "$rc" == 0 \
-      && "$(grep -c 'retired and ignored' "$S366/e9")" == 0 \
       && "$(grep -c '^Warning:' "$S366/e9")" == 0 \
-      && "$conf366m" == *"rule allow-host git.example.test:443"* \
-      && "$conf366m" == *"rule gateway-only"* \
-      && "$(grep -c '^Error:' "$S366/e9")" == 0 ]]; then
+      && "$(grep -c '^Error:' "$S366/e9")" == 0 \
+      && "$(cmp -s "$S366/pre-mut-profile.conf" "$prof366m" && echo same)" == same \
+      && "$(grep -cxF 'git.example.test:443' "$direct366m")" == 1 \
+      && "$o" == *"added: git.example.test:443 to $direct366m"* ]]; then
     e366 pass
 else
-    e366 fail "mutator reload is silent and keeps the retired line (rc=$rc, warns=$(grep -c 'retired and ignored' "$S366/e9"), conf: $(printf '%s' "$conf366m" | tr '\n' '|'), err: $(cat "$S366/e9"))"
+    e366 fail "direct mutation rewrites only direct.allowlist and leaves profile.conf byte-identical (rc=$rc, out: $o, err: $(cat "$S366/e9"))"
 fi
-
-# 10. EGL-554-D6: only the exact token retires — trailing text stays an
-#     unknown rule (rc 2), never a silent load.
-cat > "$S366/extra.conf" <<'EOF'
-profile extra 10.199.158.0/24
-    rule gateway-only extra
-    gateway 10.199.158.2 3128 extra-allowlist
-EOF
-: > "$S366/extra-allowlist"
-H366X="$(conf_home_ro "$S366/extra.conf")"
-o="$(env ARCMOCK_PASSWD_HOME="$H366X" egresslock list 2>"$S366/e10")"; rc=$?
-if [[ "$rc" == 2 && -z "$o" \
-      && "$(grep -c '^Error:' "$S366/e10")" == 1 \
-      && "$(cat "$S366/e10")" == *"unknown rule kind 'gateway-only extra' (expected allow-host HOST:PORT)"* \
-      && "$(cat "$S366/e10")" != *"is retired and ignored"* ]]; then
-    e366 pass
-else
-    e366 fail "trailing text after gateway-only stays unknown-rule rc 2 (rc=$rc, out: $o, err: $(cat "$S366/e10"))"
-fi
+env ARCMOCK_PASSWD_HOME="$H366M" egresslock teardown mut >/dev/null 2>&1 || true
 
 section_end egl366
 fi # EGL-451: shard gate for egl366
@@ -21918,17 +23022,28 @@ section_begin egl378 "EGL-378 inherited-CWD guard"
 e378() { assert "$@"; }
 
 S378="$TESTROOT/s378"; rm -rf "$S378"; mkdir -p "$S378" "$STATE/ips"
-cat > "$S378/s378.conf" <<'EOF'
-profile s378 10.199.160.0/24
-    gateway 10.199.160.2 3128 s378-allowlist
+mkdir -p "$S378/profiles/s378" "$S378/profiles/s378b" "$S378/profiles/s378c"
+cat > "$S378/profiles/s378/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.160.0/24
+gateway_ip = 10.199.160.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S378/s378-allowlist"
-cat > "$S378/s378b.conf" <<'EOF'
-profile s378b 10.199.161.0/24
-    gateway 10.199.161.2 3128 s378b-allowlist
+printf '# starter\n' > "$S378/profiles/s378/proxy.allowlist"
+: > "$S378/profiles/s378/direct.allowlist"
+cat > "$S378/profiles/s378b/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.161.0/24
+gateway_ip = 10.199.161.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S378/s378b-allowlist"
-E378HOME="$(conf_home "$S378/s378.conf")"
+printf '# starter\n' > "$S378/profiles/s378b/proxy.allowlist"
+: > "$S378/profiles/s378b/direct.allowlist"
+E378HOME="$(conf_home "$S378/profiles/s378/profile.conf")"
 
 # 1. Mock fidelity (the foundation): the mock itself models the startup
 #    chdir. Control leg: run it directly from a mode-000 directory; rc
@@ -22026,13 +23141,17 @@ printf '%s\n' "\$0" >> "$S378/conntrack-log"
 exec "$TESTROOT/bin/conntrack" "\$@"
 EOF
 chmod +x "$e378ctd/conntrack-rel"
-cat > "$S378/s378c.conf" <<'EOF'
-profile s378c 10.199.162.0/24
-    rule allow-host cache.example.test:8080
-    gateway 10.199.162.2 3128 s378c-allowlist
+cat > "$S378/profiles/s378c/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.162.0/24
+gateway_ip = 10.199.162.2
+gateway_port = 3128
+[policy]
 EOF
-printf '# starter\n' > "$S378/s378c-allowlist"
-E378HOME_CT="$(conf_home "$S378/s378c.conf")"
+printf '# starter\n' > "$S378/profiles/s378c/proxy.allowlist"
+printf 'cache.example.test:8080\n' > "$S378/profiles/s378c/direct.allowlist"
+E378HOME_CT="$(conf_home "$S378/profiles/s378c/profile.conf")"
 env ARCMOCK_PASSWD_HOME="$E378HOME_CT" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
     egresslock ensure s378c >/dev/null 2>&1 || true
 : > "$S378/conntrack-log"; : > "$STATE/conntrack.log"; : > "$STATE/nft/conntrack-table"
@@ -22247,22 +23366,27 @@ if shard_section_run egl389; then
 section_begin egl389 "EGL-389 proxy-path disallow failed-apply rollback + disclosure"
 e389() { assert "$@"; }
 
-S389="$TESTROOT/s389"; rm -rf "$S389"; mkdir -p "$S389"
-cat > "$S389/s389.conf" <<'EOF'
-profile s389 10.199.140.0/24
-    rule allow-host git.example.test:2222
-    gateway 10.199.140.2 3128 s389-allowlist
+S389="$TESTROOT/s389"; rm -rf "$S389"; mkdir -p "$S389/profiles/s389"
+cat > "$S389/profiles/s389/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.140.0/24
+gateway_ip = 10.199.140.2
+gateway_port = 3128
+[policy]
 EOF
-cp "$S389/s389.conf" "$S389/s389.conf.pristine"
+cp "$S389/profiles/s389/profile.conf" "$S389/s389-profile.conf.pristine"
 # The removal target SHARES its port group with a remaining entry (the
 # design's common skip-bless shape): after `disallow`, the candidate's
 # allowlist.p8443 differs from the deployed one while squid.conf is
 # byte-identical. Every deployed-file cmp below is therefore non-vacuous
 # — a missing D2 rollback leaves the staged one-entry file behind and
 # reds it.
-printf 'keep.example.test\nstay.example.test:8443\nrevoke.example.test:8443\n' > "$S389/s389-allowlist"
-H389="$(conf_home "$S389/s389.conf")"
-SRC389="$H389/.config/egresslock/s389-allowlist"
+printf 'git.example.test:2222\n' > "$S389/profiles/s389/direct.allowlist"
+printf 'keep.example.test\nstay.example.test:8443\nrevoke.example.test:8443\n' > "$S389/profiles/s389/proxy.allowlist"
+PROF389="$S389/profiles/s389"
+H389="$(conf_home "$PROF389/profile.conf")"
+SRC389="$H389/.config/egresslock/profiles/s389/proxy.allowlist"
 GW389="egresslock-gateway-s389"
 DEP389="$STATE/containers-$GW389.cfg"
 : > "$STATE/images/localhost_egresslock-gateway_latest"
@@ -22298,6 +23422,7 @@ E389PATH_LANDED="$TESTROOT/bin-mvlanded:$E389PATH"
 run389landed() { env PATH="$E389PATH_LANDED" ARCMOCK_PASSWD_HOME="$H389" HOME="$S389" EGRESSLOCK_SKIP_NETNS_PROBE=1 EGL473_MARK="$EGL473_MARK" egresslock "$@"; }
 reset389() {
     chmod 0755 "$S389" 2>/dev/null || true
+    chmod 0700 "$PROF389" 2>/dev/null || true
     rm -f "$STATE/allowlist-invalid" "$STATE/deployed-config-invalid" \
           "$STATE/mv-check-fails" "$STATE/rm-container-fails" \
           "$STATE"/cp-stage-fails-* "$STATE"/cp-snapshot-fails-* \
@@ -22311,10 +23436,10 @@ reset389() {
           "$STATE/nft/proxy-source-restore-fails" "$STATE/proxy-source-restore-fails-cp" \
           "$STATE"/proxy-source-restore-fails-rmf-* \
           "$STATE/nft/confdir-unwritable"*
-    cp "$S389/s389.conf.pristine" "$S389/s389.conf"
-    rm -rf "$S389/s389-allowlist"
-    rm -f "$S389"/s389-allowlist.egresslock-disallow-backup.*
-    printf 'keep.example.test\nstay.example.test:8443\nrevoke.example.test:8443\n' > "$S389/s389-allowlist"
+    cp "$S389/s389-profile.conf.pristine" "$PROF389/profile.conf"
+    rm -rf "$PROF389/proxy.allowlist"
+    rm -f "$PROF389"/proxy.allowlist.egresslock-disallow-backup.*
+    printf 'keep.example.test\nstay.example.test:8443\nrevoke.example.test:8443\n' > "$PROF389/proxy.allowlist"
     # EGL-389 runtime: after the first green ensure, every reset restores
     # that exact mock state instead of paying a teardown+ensure. A leg
     # whose cleanup removed the gateway gets its running marker back too,
@@ -22633,9 +23758,9 @@ d6_p8443="$(mock_group_file "$GW389" allowlist_p8443)"
 cp "$d6_domains" "$S389/pre-deploy6.domains"
 cp "$d6_p8443" "$S389/pre-deploy6.p8443"
 : > "$STATE/allowlist-invalid"
-printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
+printf '%s\n' "$PROF389" > "$STATE/proxy-source-restore-fails-cp"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/allowlist-invalid" "$STATE/proxy-source-restore-fails-cp"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
@@ -22659,9 +23784,9 @@ cmp -s "$S389/pre-deploy6.p8443" "$d6_p8443" \
 reset389
 rm -f "$STATE/running/$GW389"
 : > "$STATE/allowlist-invalid"
-printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
+printf '%s\n' "$PROF389" > "$STATE/proxy-source-restore-fails-cp"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/allowlist-invalid" "$STATE/proxy-source-restore-fails-cp"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2R_389")" <<<"$o" \
       && [[ "$o" != *"$S_P2W_389"* && "$o" != *"removed:"* ]] \
@@ -22677,9 +23802,9 @@ fi
 # S-P2n, no S-P2w.
 reset389
 rm -f "$STATE/running/$GW389"
-printf '%s\n' "$S389" > "$STATE/nft/proxy-source-restore-fails"
+printf '%s\n' "$PROF389" > "$STATE/nft/proxy-source-restore-fails"
 o="$(run389dns disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/nft/proxy-source-restore-fails"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2N_389")" <<<"$o" \
       && [[ "$o" != *"$S_P2W_389"* && "$o" != *"removed:"* ]] \
@@ -22698,9 +23823,9 @@ reset389
 rm -f "$STATE/running/$GW389"
 : > "$STATE/allowlist-invalid"
 : > "$STATE/rm-container-fails"
-printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
+printf '%s\n' "$PROF389" > "$STATE/proxy-source-restore-fails-cp"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/allowlist-invalid" "$STATE/rm-container-fails" "$STATE/proxy-source-restore-fails-cp"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2S_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
@@ -22724,7 +23849,7 @@ cp "$SRC389" "$S389/pre-source6e"
 printf '%s\n' "$SRC389" > "$STATE/replace-src-with-dir"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
 rm -f "$STATE/allowlist-invalid" "$STATE/replace-src-with-dir"
-bak="$(ls -1 "$S389"/s389-allowlist.egresslock-disallow-backup.* 2>/dev/null | head -n1)"
+bak="$(ls -1 "$PROF389"/proxy.allowlist.egresslock-disallow-backup.* 2>/dev/null | head -n1)"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2_389")" <<<"$o" \
       && grep -qxF "$S_P2W_389" <<<"$o" \
       && [[ "$o" != *"$S_P1_389"* && "$o" != *"$S_P1U_389"* && "$o" != *"removed:"* ]] \
@@ -22741,11 +23866,11 @@ rm -rf "$SRC389"
 # gateway -> S-P2u + S-P2w, never S-P2n (unknown is not "not running").
 reset389
 : > "$STATE/allowlist-invalid"
-printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
+printf '%s\n' "$PROF389" > "$STATE/proxy-source-restore-fails-cp"
 : > "$STATE/ps-fails-late"
 : > "$STATE/opslog"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/allowlist-invalid" "$STATE/proxy-source-restore-fails-cp" \
       "$STATE/ps-fails-late" "$STATE/ps-fails-active"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2U_389")" <<<"$o" \
@@ -22766,10 +23891,10 @@ reset389
 rm -f "$STATE/running/$GW389"
 : > "$STATE/allowlist-invalid"
 : > "$STATE/rm-container-fails"
-printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-cp"
+printf '%s\n' "$PROF389" > "$STATE/proxy-source-restore-fails-cp"
 : > "$STATE/ps-fails-late"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/allowlist-invalid" "$STATE/rm-container-fails" \
       "$STATE/proxy-source-restore-fails-cp" "$STATE/ps-fails-late" \
       "$STATE/ps-fails-active"
@@ -22796,10 +23921,10 @@ reset389
 : > "$STATE/probe-fails-active-$GW389"
 : > "$STATE/rm-container-fails"
 : > "$STATE/name-in-use-$GW389"
-printf '%s\n' "$S389" > "$STATE/proxy-source-restore-fails-rmf-$GW389"
+printf '%s\n' "$PROF389" > "$STATE/proxy-source-restore-fails-rmf-$GW389"
 : > "$STATE/opslog"
 o="$(run389 disallow s389 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 0755 "$S389"
+chmod 0755 "$S389"; chmod 0700 "$PROF389"
 rm -f "$STATE/probe-fails-active-$GW389" "$STATE/rm-container-fails" \
       "$STATE/name-in-use-$GW389" "$STATE/proxy-source-restore-fails-rmf-$GW389"
 if [[ "$rc" == 1 ]] && grep -qxF "$(e389_pin "$S_P2S_389")" <<<"$o" \
@@ -22853,7 +23978,7 @@ if [[ "$rc" == 1 ]] && grep -qxF "$S_P1_389" <<<"$o" \
 else
     e389 fail "L6i landed-nonzero restore -> S-P1, not S-P2 (rc=$rc, out: $o)"
 fi
-if [[ -z "$(compgen -G "$S389/s389-allowlist.egresslock-disallow-backup.*")" ]] \
+if [[ -z "$(compgen -G "$PROF389/proxy.allowlist.egresslock-disallow-backup.*")" ]] \
       && cmp -s "$S389/pre-source6i" "$SRC389"; then
     e389 pass
 else
@@ -23020,7 +24145,7 @@ if [[ "$rc" == 1 ]] && grep -qxF "$S_P1N_389" <<<"$o" \
       && [[ "$o" != *"$S_P1_389"* && "$o" != *"$S_P1U_389"* \
          && "$o" != *"$S_P1R_389"* ]] \
       && [[ ! -f "$STATE/running/$GW389" ]] \
-      && cmp -s "$S389/s389-allowlist" "$SRC389"; then
+      && cmp -s "$PROF389/proxy.allowlist" "$SRC389"; then
     e389 pass
 else
     e389 fail "L13 S-P1n restore-success/not-running (rc=$rc, out: $o)"
@@ -23189,6 +24314,7 @@ fi
 # refusal is pinned by the `egl402` section.
 
 chmod 0755 "$S389" 2>/dev/null || true
+chmod 0700 "$PROF389" 2>/dev/null || true
 run389 teardown s389 >/dev/null 2>&1 || true
 rm -f "$STATE"/restart-vanishes-* "$STATE"/cp-stage-fails-* \
       "$STATE"/cp-snapshot-fails-* "$STATE"/cp-restore-fails-* \
@@ -23196,7 +24322,7 @@ rm -f "$STATE"/restart-vanishes-* "$STATE"/cp-stage-fails-* \
       "$STATE/replace-src-with-dir" "$STATE/gateway-stops-at-verify" \
       "$STATE/nft/proxy-source-restore-fails" "$STATE/proxy-source-restore-fails-cp" \
       "$STATE/nft/confdir-unwritable"*
-rm -rf "$S389/s389-allowlist" "$S389"/s389-allowlist.egresslock-disallow-backup.*
+rm -rf "$PROF389/proxy.allowlist" "$PROF389"/proxy.allowlist.egresslock-disallow-backup.*
 section_end egl389
 fi # EGL-451: shard gate for egl389
 
@@ -23211,60 +24337,53 @@ if shard_section_run egl395; then
 section_begin egl395 "EGL-395 content-addressed gateway publication"
 e395() { assert "$@"; }
 
-S395="$TESTROOT/s395"; rm -rf "$S395"; mkdir -p "$S395"
-cat > "$S395/s395.conf" <<'EOF'
-profile s395 10.199.150.0/24
-    gateway 10.199.150.2 3128 s395-allowlist
+S395="$TESTROOT/s395"; rm -rf "$S395"; mkdir -p "$S395/profiles"
+mk395prof() { # <profile> <third-octet> — v1 profile dir (empty direct.allowlist)
+    local p="$1" third="$2"
+    mkdir -p "$S395/profiles/$p"
+    cat > "$S395/profiles/$p/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = 10.199.$third.0/24
+gateway_ip = 10.199.$third.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'keep.example.test\nshare.example.test:8443\nold.example.test:8443\n' > "$S395/s395-allowlist"
-cat > "$S395/s395u.conf" <<'EOF'
-profile s395u 10.199.151.0/24
-    gateway 10.199.151.2 3128 s395u-allowlist
-EOF
-printf 'safe.example.test:8443\nother.example.test:8443\n' > "$S395/s395u-allowlist"
-cat > "$S395/s395l.conf" <<'EOF'
-profile s395l 10.199.152.0/24
-    gateway 10.199.152.2 3128 s395l-allowlist
-EOF
-printf 'layout.example.test\n' > "$S395/s395l-allowlist"
+    : > "$S395/profiles/$p/proxy.allowlist"
+    : > "$S395/profiles/$p/direct.allowlist"
+}
+mk395prof s395 150
+printf 'keep.example.test\nshare.example.test:8443\nold.example.test:8443\n' > "$S395/profiles/s395/proxy.allowlist"
+mk395prof s395u 151
+printf 'safe.example.test:8443\nother.example.test:8443\n' > "$S395/profiles/s395u/proxy.allowlist"
+mk395prof s395l 152
+printf 'layout.example.test\n' > "$S395/profiles/s395l/proxy.allowlist"
 : > "$STATE/images/localhost_egresslock-gateway_latest"
 mkdir -p "$TESTROOT/bin-nosleep395"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TESTROOT/bin-nosleep395/sleep"
 chmod +x "$TESTROOT/bin-nosleep395/sleep"
 E395PATH="$TESTROOT/bin-nosleep395:$PATH"
-run395() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395.conf")" \
+run395() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-run395u() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395u.conf")" \
+run395u() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395u/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-run395l() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395l.conf")" \
+run395l() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395l/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-cat > "$S395/s395x.conf" <<'EOF'
-profile s395x 10.199.153.0/24
-    gateway 10.199.153.2 3128 s395x-allowlist
-EOF
-printf 'keepx.example.test\n' > "$S395/s395x-allowlist"
-cat > "$S395/s395y.conf" <<'EOF'
-profile s395y 10.199.154.0/24
-    gateway 10.199.154.2 3128 s395y-allowlist
-EOF
-printf 'ready.example.test\n' > "$S395/s395y-allowlist"
-cat > "$S395/s395z.conf" <<'EOF'
-profile s395z 10.199.155.0/24
-    gateway 10.199.155.2 3128 s395z-allowlist
-EOF
-printf 'zkeep.example.test\nzgone.example.test\nzvanish.example.test\n' > "$S395/s395z-allowlist"
-cat > "$S395/s395r.conf" <<'EOF'
-profile s395r 10.199.156.0/24
-    gateway 10.199.156.2 3128 s395r-allowlist
-EOF
-printf 'rkeep.example.test\nrremove.example.test\n' > "$S395/s395r-allowlist"
-run395x() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395x.conf")" \
+mk395prof s395x 153
+printf 'keepx.example.test\n' > "$S395/profiles/s395x/proxy.allowlist"
+mk395prof s395y 154
+printf 'ready.example.test\n' > "$S395/profiles/s395y/proxy.allowlist"
+mk395prof s395z 155
+printf 'zkeep.example.test\nzgone.example.test\nzvanish.example.test\n' > "$S395/profiles/s395z/proxy.allowlist"
+mk395prof s395r 156
+printf 'rkeep.example.test\nrremove.example.test\n' > "$S395/profiles/s395r/proxy.allowlist"
+run395x() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395x/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-run395y() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395y.conf")" \
+run395y() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395y/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-run395z() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395z.conf")" \
+run395z() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395z/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
-run395r() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/s395r.conf")" \
+run395r() { env PATH="$E395PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S395/profiles/s395r/profile.conf")" \
     HOME="$S395" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 GW395=egresslock-gateway-s395
 cfg395="$STATE/containers-$GW395.cfg"
@@ -23280,16 +24399,16 @@ GW395Z=egresslock-gateway-s395z
 cfg395Z="$STATE/containers-$GW395Z.cfg"
 GW395R=egresslock-gateway-s395r
 cfg395R="$STATE/containers-$GW395R.cfg"
-H395U="$(conf_home "$S395/s395u.conf")"
-SRC395U="$H395U/.config/egresslock/s395u-allowlist"
-H395X="$(conf_home "$S395/s395x.conf")"
-SRC395X="$H395X/.config/egresslock/s395x-allowlist"
-H395Y="$(conf_home "$S395/s395y.conf")"
-SRC395Y="$H395Y/.config/egresslock/s395y-allowlist"
-H395Z="$(conf_home "$S395/s395z.conf")"
-SRC395Z="$H395Z/.config/egresslock/s395z-allowlist"
-H395R="$(conf_home "$S395/s395r.conf")"
-SRC395R="$H395R/.config/egresslock/s395r-allowlist"
+H395U="$(conf_home "$S395/profiles/s395u/profile.conf")"
+SRC395U="$H395U/.config/egresslock/profiles/s395u/proxy.allowlist"
+H395X="$(conf_home "$S395/profiles/s395x/profile.conf")"
+SRC395X="$H395X/.config/egresslock/profiles/s395x/proxy.allowlist"
+H395Y="$(conf_home "$S395/profiles/s395y/profile.conf")"
+SRC395Y="$H395Y/.config/egresslock/profiles/s395y/proxy.allowlist"
+H395Z="$(conf_home "$S395/profiles/s395z/profile.conf")"
+SRC395Z="$H395Z/.config/egresslock/profiles/s395z/proxy.allowlist"
+H395R="$(conf_home "$S395/profiles/s395r/profile.conf")"
+SRC395R="$H395R/.config/egresslock/profiles/s395r/proxy.allowlist"
 
 sq_hash() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 sp4_395() { # <profile> <src> <entries> -> running/indeterminate S-P4 line
@@ -23391,7 +24510,7 @@ fi
 # no-clobber link, and only that new name appears.
 dom395_name="$(basename "$dom395")"
 dom395_ino="$(stat -c %i "$dom395")"
-printf 'newport.example.test:9444\n' >> "$S395/s395-allowlist"
+printf 'newport.example.test:9444\n' >> "$S395/profiles/s395/proxy.allowlist"
 : > "$STATE/opslog"
 o="$(run395 ensure s395 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* \
@@ -23419,7 +24538,7 @@ fi
 # created).
 # (a) a resolving symlink; (b) a dangling symlink; (c) a directory;
 # (d) wrong bytes.
-printf 'danger.example.test\n' >> "$S395/s395u-allowlist"
+printf 'danger.example.test\n' >> "$S395/profiles/s395u/proxy.allowlist"
 o="$(run395u ensure s395u 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]]; then
     e395 pass
@@ -23434,7 +24553,7 @@ u_p_before="$(sq_hash "$u_p")"
 # yet: the already-deployed danger group must stay untouched (it is a
 # real old reference, not a shape fixture).
 printf 'safe.example.test:8443\nother.example.test:8443\nshape.example.test\n' \
-    > "$S395/s395u-allowlist"
+    > "$S395/profiles/s395u/proxy.allowlist"
 exp_dom_u="$(mock_group_name domains $'shape.example.test\n')"
 for u_shape in symlink dangling dir wrongbytes; do
     rm -rf "$cfg395U/$exp_dom_u"
@@ -23493,12 +24612,12 @@ for u_shape in symlink dangling dir wrongbytes; do
 done
 rm -rf "$cfg395U/$exp_dom_u"
 printf 'safe.example.test:8443\nother.example.test:8443\ndanger.example.test\n' \
-    > "$S395/s395u-allowlist"
+    > "$S395/profiles/s395u/proxy.allowlist"
 
 # L5: a staging/parse failure after group publication removes only this
 # run's new names/stage and leaves the old config and refs untouched; the
 # next ensure publishes (identical names are reused) and reloads.
-printf 'new.example.test:9443\n' >> "$S395/s395u-allowlist"
+printf 'new.example.test:9443\n' >> "$S395/profiles/s395u/proxy.allowlist"
 exp_p_u="$(mock_group_name p9443 $'new.example.test\n')"
 for l5_knob in "cp-stage-fails-$exp_p_u" allowlist-invalid; do
     : > "$STATE/$l5_knob"
@@ -23514,7 +24633,7 @@ for l5_knob in "cp-stage-fails-$exp_p_u" allowlist-invalid; do
         e395 fail "L5 $l5_knob pre-publication failure keeps old set (rc=$rc, sq=$(sq_hash "$u_sq")/$u_sq_before p=$(sq_hash "$u_p")/$u_p_before new=$([ -e "$cfg395U/$exp_p_u" ] && echo present || echo absent) stage=$(compgen -G "$cfg395U/.egresslock-stage.*" | tr '\n' ',') w=$([ -f "$cfg395U/.egresslock-activated" ] && echo yes || echo no) out: $o)"
     fi
 done
-printf 'safe.example.test:8443\nother.example.test:8443\ndanger.example.test\n' > "$S395/s395u-allowlist"
+printf 'safe.example.test:8443\nother.example.test:8443\ndanger.example.test\n' > "$S395/profiles/s395u/proxy.allowlist"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run395u ensure s395u 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied, health verified"* && "$(restart_count)" == 0 ]] \
@@ -23529,7 +24648,7 @@ fi
 # probe, never "not a symlink": the apply aborts before publication and
 # the old config remains. The next ensure applies the kept source entry
 # normally.
-printf 'probe.example.test:9452\n' >> "$S395/s395u-allowlist"
+printf 'probe.example.test:9452\n' >> "$S395/profiles/s395u/proxy.allowlist"
 u_sq_before="$(sq_hash "$u_sq")"
 : > "$STATE/exec-test-L-fails-deployed"
 o="$(run395u ensure s395u 2>&1)"; rc=$?
@@ -23560,7 +24679,7 @@ rm -f "$STATE/mv-lost-result-landed"
 sq_after6="$(sq_hash "$sq395")"
 if [[ "$rc" == 0 && "$o" == *"gateway: note: podman reported an error while publishing the configuration, but the deployed configuration matches the new bytes"* \
       && "$o" != *"nothing was revoked"* && "$o" == *"removed: old.example.test:8443"* ]] \
-      && ! grep -qxF 'old.example.test:8443' "$S395/s395-allowlist"; then
+      && ! grep -qxF 'old.example.test:8443' "$S395/profiles/s395/proxy.allowlist"; then
     e395 pass
 else
     e395 fail "L6 lost-result-landed continues + source not restored (rc=$rc, out: $o)"
@@ -23583,12 +24702,12 @@ o="$(run395u disallow s395u safe.example.test:8443 2>&1)"; rc=$?
 rm -f "$STATE/mv-lost-result-not-landed"
 if [[ "$rc" == 1 && "$o" == *"nothing was revoked — the reinstall failed before the new allowlist was applied and the allowlist was put back"* \
       && "$o" != *"removed:"* ]] \
-      && grep -qxF 'safe.example.test:8443' "$S395/s395u-allowlist" \
+      && grep -qxF 'safe.example.test:8443' "$S395/profiles/s395u/proxy.allowlist" \
       && [[ "$(sq_hash "$u_sq")" == "$u_sq_before" ]] \
       && [[ "$(sq_hash "$u_p")" == "$u_p_before" ]]; then
     e395 pass
 else
-    e395 fail "L7 not-landed proves pre-publication + restores source (rc=$rc, src=$(grep -cxF 'safe.example.test:8443' "$S395/s395u-allowlist") sq=$(sq_hash "$u_sq")/$u_sq_before p=$(sq_hash "$u_p")/$u_p_before out: $o)"
+    e395 fail "L7 not-landed proves pre-publication + restores source (rc=$rc, src=$(grep -cxF 'safe.example.test:8443' "$S395/profiles/s395u/proxy.allowlist") sq=$(sq_hash "$u_sq")/$u_sq_before p=$(sq_hash "$u_p")/$u_p_before out: $o)"
 fi
 [[ ! -e "$cfg395U/.egresslock-activated" ]] \
     && e395 pass || e395 fail "L7 invalidated witness is not re-recorded on a failed publish"
@@ -23618,18 +24737,18 @@ if [[ "$rc" == 1 ]] \
       && "$o" != *"this attempt did not restart"* \
       && "$o" != *"started by this attempt"* \
       && "$o" != *"not the entries this reinstall removed"* ]] \
-      && ! grep -qxF 'safe.example.test:8443' "$S395/s395u-allowlist" \
+      && ! grep -qxF 'safe.example.test:8443' "$S395/profiles/s395u/proxy.allowlist" \
       && [[ -f "$STATE/running/$GW395U" ]] \
       && [[ "$(sq_hash "$u_sq")" == "$u_sq_before" ]]; then
     e395 pass
 else
-    e395 fail "L8 sweep failure -> S-P4, source untouched, no revocation claim (rc=$rc, src=$(grep -cxF 'safe.example.test:8443' "$S395/s395u-allowlist") sq=$(sq_hash "$u_sq")/$u_sq_before running=$([ -f "$STATE/running/$GW395U" ] && echo yes || echo no) w=$([ -e "$cfg395U/.egresslock-activated" ] && echo yes || echo no) out: $o)"
+    e395 fail "L8 sweep failure -> S-P4, source untouched, no revocation claim (rc=$rc, src=$(grep -cxF 'safe.example.test:8443' "$S395/profiles/s395u/proxy.allowlist") sq=$(sq_hash "$u_sq")/$u_sq_before running=$([ -f "$STATE/running/$GW395U" ] && echo yes || echo no) w=$([ -e "$cfg395U/.egresslock-activated" ] && echo yes || echo no) out: $o)"
 fi
 [[ ! -e "$cfg395U/.egresslock-activated" ]] \
     && e395 pass || e395 fail "L8 no witness after unknown publication"
 o="$(run395u ensure s395u 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
-      && ! grep -qxF 'safe.example.test:8443' "$S395/s395u-allowlist"; then
+      && ! grep -qxF 'safe.example.test:8443' "$S395/profiles/s395u/proxy.allowlist"; then
     e395 pass
 else
     e395 fail "L8 next ensure converges the kept removal (rc=$rc, out: $o)"
@@ -23657,13 +24776,13 @@ if [[ "$rc" == 1 ]] \
       && "$o" != *"nothing was revoked"* && "$o" != *"removed:"* \
       && "$o" != *"started by this attempt"* \
       && "$o" != *"not the entries this reinstall removed"* ]] \
-      && ! grep -qxF 'keepx.example.test' "$S395/s395x-allowlist" \
+      && ! grep -qxF 'keepx.example.test' "$S395/profiles/s395x/proxy.allowlist" \
       && [[ "$(sq_hash "$sqX")" == "$sqX_before" ]] \
       && [[ ! -e "$cfg395X/.egresslock-activated" ]] \
       && [[ -f "$STATE/running/$GW395X" ]]; then
     e395 pass
 else
-    e395 fail "L8b rc0 + old read-back -> S-P4, source untouched (rc=$rc, src=$(grep -cxF 'keepx.example.test' "$S395/s395x-allowlist") sq=$(sq_hash "$sqX")/$sqX_before out: $o)"
+    e395 fail "L8b rc0 + old read-back -> S-P4, source untouched (rc=$rc, src=$(grep -cxF 'keepx.example.test' "$S395/profiles/s395x/proxy.allowlist") sq=$(sq_hash "$sqX")/$sqX_before out: $o)"
 fi
 o="$(run395x ensure s395x 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
@@ -23676,7 +24795,7 @@ fi
 # L8c: `mv -T` rc 0 with a read-back that is absent is Unknown (S-P4),
 # never proven pre-publication, even though the candidate was expected at
 # a path that existed before the rename.
-printf 'second.example.test\n' > "$S395/s395x-allowlist"
+printf 'second.example.test\n' > "$S395/profiles/s395x/proxy.allowlist"
 o="$(run395x ensure s395x 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]]; then
     e395 pass
@@ -23692,13 +24811,13 @@ if [[ "$rc" == 1 ]] \
       && [[ "$o" == *"gateway config publication could not be confirmed"* \
       && "$o" != *"nothing was revoked"* && "$o" != *"removed:"* \
       && "$o" != *"started by this attempt"* ]] \
-      && ! grep -qxF 'second.example.test' "$S395/s395x-allowlist" \
+      && ! grep -qxF 'second.example.test' "$S395/profiles/s395x/proxy.allowlist" \
       && [[ ! -e "$sqX" && -n "$sqX_before" ]] \
       && [[ ! -e "$cfg395X/.egresslock-activated" ]] \
       && [[ -f "$STATE/running/$GW395X" ]]; then
     e395 pass
 else
-    e395 fail "L8c rc0 + absent read-back -> S-P4, source untouched (rc=$rc, src=$(grep -cxF 'second.example.test' "$S395/s395x-allowlist") sq=$([ -e "$sqX" ] && sq_hash "$sqX" || echo absent) out: $o)"
+    e395 fail "L8c rc0 + absent read-back -> S-P4, source untouched (rc=$rc, src=$(grep -cxF 'second.example.test' "$S395/profiles/s395x/proxy.allowlist") sq=$([ -e "$sqX" ] && sq_hash "$sqX" || echo absent) out: $o)"
 fi
 o="$(run395x ensure s395x 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
@@ -23710,7 +24829,7 @@ fi
 
 # L8d: `mv -T` rc 0 with different bytes at the deployed path is Unknown
 # (S-P4); no "another writer" diagnosis and no source restore.
-printf 'third.example.test:9443\n' > "$S395/s395x-allowlist"
+printf 'third.example.test:9443\n' > "$S395/profiles/s395x/proxy.allowlist"
 o="$(run395x ensure s395x 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]]; then
     e395 pass
@@ -23727,13 +24846,13 @@ if [[ "$rc" == 1 ]] \
       && [[ "$o" == *"gateway config publication could not be confirmed"* \
       && "$o" != *"nothing was revoked"* && "$o" != *"removed:"* \
       && "$o" != *"another writer"* && "$o" != *"started by this attempt"* ]] \
-      && ! grep -qxF 'third.example.test:9443' "$S395/s395x-allowlist" \
+      && ! grep -qxF 'third.example.test:9443' "$S395/profiles/s395x/proxy.allowlist" \
       && [[ "$(sq_hash "$sqX")" == "$tampered_hash" && "$tampered_hash" != "$sqX_before" ]] \
       && [[ ! -e "$cfg395X/.egresslock-activated" ]] \
       && [[ -f "$STATE/running/$GW395X" ]]; then
     e395 pass
 else
-    e395 fail "L8d rc0 + different bytes -> S-P4, source untouched (rc=$rc, src=$(grep -cxF 'third.example.test:9443' "$S395/s395x-allowlist") sq=$(sq_hash "$sqX")/$tampered_hash out: $o)"
+    e395 fail "L8d rc0 + different bytes -> S-P4, source untouched (rc=$rc, src=$(grep -cxF 'third.example.test:9443' "$S395/profiles/s395x/proxy.allowlist") sq=$(sq_hash "$sqX")/$tampered_hash out: $o)"
 fi
 o="$(run395x ensure s395x 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
@@ -23756,13 +24875,13 @@ if [[ "$rc" == 1 ]] \
       && [[ "$o" == *"gateway config publication could not be confirmed"* \
       && "$o" != *"nothing was revoked"* && "$o" != *"removed:"* \
       && "$o" != *"started by this attempt"* ]] \
-      && ! grep -qxF 'other.example.test:8443' "$S395/s395u-allowlist" \
+      && ! grep -qxF 'other.example.test:8443' "$S395/profiles/s395u/proxy.allowlist" \
       && [[ "$(sq_hash "$u_sq")" == "$sqU_before" ]] \
       && [[ ! -e "$cfg395U/.egresslock-activated" ]] \
       && [[ -f "$STATE/running/$GW395U" ]]; then
     e395 pass
 else
-    e395 fail "L8e sweep absence-probe error -> S-P4, source/old config kept (rc=$rc, src=$(grep -cxF 'other.example.test:8443' "$S395/s395u-allowlist") sq=$(sq_hash "$u_sq")/$sqU_before out: $o)"
+    e395 fail "L8e sweep absence-probe error -> S-P4, source/old config kept (rc=$rc, src=$(grep -cxF 'other.example.test:8443' "$S395/profiles/s395u/proxy.allowlist") sq=$(sq_hash "$u_sq")/$sqU_before out: $o)"
 fi
 o="$(run395u ensure s395u 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
@@ -23784,13 +24903,13 @@ if [[ "$rc" == 1 ]] \
       && [[ "$o" == *"gateway config publication could not be confirmed"* \
       && "$o" != *"nothing was revoked"* && "$o" != *"removed:"* \
       && "$o" != *"started by this attempt"* ]] \
-      && ! grep -qxF 'probe.example.test:9452' "$S395/s395u-allowlist" \
+      && ! grep -qxF 'probe.example.test:9452' "$S395/profiles/s395u/proxy.allowlist" \
       && [[ "$(sq_hash "$u_sq")" == "$sqU_before" ]] \
       && [[ ! -e "$cfg395U/.egresslock-activated" ]] \
       && [[ -f "$STATE/running/$GW395U" ]]; then
     e395 pass
 else
-    e395 fail "L8f deployed read error -> S-P4, source/old config kept (rc=$rc, src=$(grep -cxF 'probe.example.test:9452' "$S395/s395u-allowlist") sq=$(sq_hash "$u_sq")/$sqU_before out: $o)"
+    e395 fail "L8f deployed read error -> S-P4, source/old config kept (rc=$rc, src=$(grep -cxF 'probe.example.test:9452' "$S395/profiles/s395u/proxy.allowlist") sq=$(sq_hash "$u_sq")/$sqU_before out: $o)"
 fi
 o="$(run395u ensure s395u 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
@@ -23817,13 +24936,13 @@ if [[ "$rc" == 1 ]] \
       && "$o" != *"nothing was revoked"* && "$o" != *"removed:"* \
       && "$o" != *"started by this attempt"* \
       && "$o" != *"not the entries this reinstall removed"* ]] \
-      && ! grep -qxF 'ready.example.test' "$S395/s395y-allowlist" \
+      && ! grep -qxF 'ready.example.test' "$S395/profiles/s395y/proxy.allowlist" \
       && [[ -f "$STATE/running/$GW395Y" ]] \
       && [[ ! -e "$cfg395Y/squid.conf" ]] \
       && [[ ! -e "$cfg395Y/.egresslock-activated" ]]; then
     e395 pass
 else
-    e395 fail "L8g ENSURE_OWNED does not change S-P4 (rc=$rc, src=$(grep -cxF 'ready.example.test' "$S395/s395y-allowlist") running=$([ -f "$STATE/running/$GW395Y" ] && echo yes || echo no) sq=$([ -e "$cfg395Y/squid.conf" ] && echo present || echo absent) out: $o)"
+    e395 fail "L8g ENSURE_OWNED does not change S-P4 (rc=$rc, src=$(grep -cxF 'ready.example.test' "$S395/profiles/s395y/proxy.allowlist") running=$([ -f "$STATE/running/$GW395Y" ] && echo yes || echo no) sq=$([ -e "$cfg395Y/squid.conf" ] && echo present || echo absent) out: $o)"
 fi
 o="$(run395y ensure s395y 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]] \
@@ -23870,7 +24989,7 @@ fi
 # L8i: a leftover 395 activation witness is never read (its shape is not
 # probed) and never blocks or changes an apply. `disallow` still forces
 # the restart, publishes the removal and removes the leftover.
-printf 'third.example.test:9443\n' > "$S395/s395x-allowlist"
+printf 'third.example.test:9443\n' > "$S395/profiles/s395x/proxy.allowlist"
 o="$(run395x ensure s395x 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"allowlist applied"* ]]; then
     e395 pass
@@ -23887,11 +25006,11 @@ rm -f "$STATE/exec-test-e-fails-witness" "$STATE/exec-test-L-fails-witness"
 if [[ "$rc" == 0 && "$o" == *"removed: third.example.test:9443"* \
       && "$(restart_count)" == 1 \
       && ! -e "$cfg395X/.egresslock-activated" ]] \
-      && ! grep -qxF 'third.example.test:9443' "$S395/s395x-allowlist" \
+      && ! grep -qxF 'third.example.test:9443' "$S395/profiles/s395x/proxy.allowlist" \
       && w395_ok "$cfg395X" "$GW395X" "$(sq_hash "$sqX")"; then
     e395 pass
 else
-    e395 fail "L8i leftover witness ignored/removed on disallow (rc=$rc, restarts=$(restart_count), src=$(grep -cxF 'third.example.test:9443' "$S395/s395x-allowlist") w=$([ -e "$cfg395X/.egresslock-activated" ] && echo yes || echo no) out: $o)"
+    e395 fail "L8i leftover witness ignored/removed on disallow (rc=$rc, restarts=$(restart_count), src=$(grep -cxF 'third.example.test:9443' "$S395/profiles/s395x/proxy.allowlist") w=$([ -e "$cfg395X/.egresslock-activated" ] && echo yes || echo no) out: $o)"
 fi
 
 # L8m: the same leftover witness on a plain ensure is ignored (no probe,
@@ -24002,7 +25121,7 @@ fi
 # confirm and the fallback restart comes up sick) -> no witness is
 # written; the next ensure applies again, never a byte-only skip. The
 # failed run's cleanup is blocked so the deployed bytes can be inspected.
-printf 'later.example.test:9443\n' >> "$S395/s395u-allowlist"
+printf 'later.example.test:9443\n' >> "$S395/profiles/s395u/proxy.allowlist"
 : > "$STATE/reload-probe-fails-$GW395U"
 : > "$STATE/probe-fails-$GW395U"
 : > "$STATE/rm-container-fails"
@@ -24033,7 +25152,7 @@ fi
 
 # L10: a delayed container-side rename that lands before the sweep is
 # caught by the re-read: same published outcome, S-P6, no S-P4.
-printf 'late.example.test:9444\n' >> "$S395/s395u-allowlist"
+printf 'late.example.test:9444\n' >> "$S395/profiles/s395u/proxy.allowlist"
 : > "$STATE/mv-delayed-lands"
 o="$(run395u ensure s395u 2>&1)"; rc=$?
 rm -f "$STATE/mv-delayed-lands"
@@ -24198,7 +25317,7 @@ mkdir -p "$cfg395l/.egresslock-stage.oldlay"; touch -d '3 hours ago' "$cfg395l/.
 o="$(run395l ensure s395l 2>&1)"; rc=$?
 [[ "$rc" == 0 && ! -e "$cfg395l/.egresslock-stage.oldlay" ]] \
     && e395 pass || e395 fail "L14 old-layout cleanup uses the detected cfgdir (rc=$rc, out: $o)"
-printf 'argv.example.test:9443\n' >> "$S395/s395l-allowlist"
+printf 'argv.example.test:9443\n' >> "$S395/profiles/s395l/proxy.allowlist"
 : > "$STATE/argv-bad-$GW395l"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run395l ensure s395l 2>&1)"; rc=$?
@@ -24262,18 +25381,24 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$TESTROOT/bin-nosleep394/sleep"
 chmod +x "$TESTROOT/bin-nosleep394/sleep"
 E394PATH="$TESTROOT/bin-nosleep394:$PATH"
 
-cat > "$S394/s394.conf" <<'EOF'
-profile s394 10.199.194.0/24
-    gateway 10.199.194.2 3128 s394-allowlist
+mkdir -p "$S394/profiles/s394"
+cat > "$S394/profiles/s394/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.194.0/24
+gateway_ip = 10.199.194.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test\n' > "$S394/s394-allowlist"
+printf 'git.example.test\n' > "$S394/profiles/s394/proxy.allowlist"
+: > "$S394/profiles/s394/direct.allowlist"
 GW394=egresslock-gateway-s394
 cfg394="$STATE/containers-$GW394.cfg"
-run394() { env PATH="$E394PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S394/s394.conf")" \
+run394() { env PATH="$E394PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S394/profiles/s394/profile.conf")" \
     HOME="$S394" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 run394p() { # <profile> <verb...> — a per-fallback-profile invocation
     local p="$1"; shift
-    env PATH="$E394PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S394/$p.conf")" \
+    env PATH="$E394PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S394/profiles/$p/profile.conf")" \
         HOME="$S394" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
 }
 count394() { # <regex> <file>
@@ -24284,11 +25409,17 @@ count394() { # <regex> <file>
 started394() { cat "$STATE/containers-$1.started" 2>/dev/null; }
 mk394prof() { # <profile> <third-octet> — one gateway profile + source
     local p="$1" third="$2"
-    cat > "$S394/$p.conf" <<EOF
-profile $p 10.199.$third.0/24
-    gateway 10.199.$third.2 3128 $p-allowlist
+    mkdir -p "$S394/profiles/$p"
+    cat > "$S394/profiles/$p/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = 10.199.$third.0/24
+gateway_ip = 10.199.$third.2
+gateway_port = 3128
+[policy]
 EOF
-    printf 'seed.example.test\n' > "$S394/$p-allowlist"
+    printf 'seed.example.test\n' > "$S394/profiles/$p/proxy.allowlist"
+    : > "$S394/profiles/$p/direct.allowlist"
 }
 
 # L1: first apply — the running Squid booted on the bootstrap config, so
@@ -24329,7 +25460,7 @@ fi
 
 # L3: warm allowlist change — the same reload path; the published
 # allowlist.* and squid.conf are the candidate, and no restart happens.
-printf 'git.example.test\ncache.example.test\n' >> "$S394/s394-allowlist"
+printf 'git.example.test\ncache.example.test\n' >> "$S394/profiles/s394/proxy.allowlist"
 started_before="$(started394 "$GW394")"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run394 ensure s394 2>&1)"; rc=$?
@@ -24584,7 +25715,7 @@ fi
 mk394prof s394m 209
 run394p s394m ensure s394m >/dev/null 2>&1
 gw="egresslock-gateway-s394m"
-printf 'seed.example.test\nlate.example.test\n' >> "$S394/s394m-allowlist"
+printf 'seed.example.test\nlate.example.test\n' >> "$S394/profiles/s394m/proxy.allowlist"
 : > "$STATE/conf-restored-after-reload-$gw"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run394p s394m ensure s394m 2>&1)"; rc=$?
@@ -24607,7 +25738,7 @@ fi
 mk394prof s394y 210
 run394p s394y ensure s394y >/dev/null 2>&1
 gw="egresslock-gateway-s394y"
-printf 'seed.example.test\nlate.example.test\n' >> "$S394/s394y-allowlist"
+printf 'seed.example.test\nlate.example.test\n' >> "$S394/profiles/s394y/proxy.allowlist"
 : > "$STATE/deployed-conf-restored-at-verify-$gw"
 o="$(run394p s394y ensure s394y 2>&1)"; rc=$?
 rm -f "$STATE/deployed-conf-restored-at-verify-$gw"
@@ -24628,7 +25759,7 @@ fi
 mk394prof s394h 211
 run394p s394h ensure s394h >/dev/null 2>&1
 gw="egresslock-gateway-s394h"
-printf 'seed.example.test\nlate.example.test\n' >> "$S394/s394h-allowlist"
+printf 'seed.example.test\nlate.example.test\n' >> "$S394/profiles/s394h/proxy.allowlist"
 : > "$STATE/reload-log-replaced-at-tail-once-$gw"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run394p s394h ensure s394h 2>&1)"; rc=$?
@@ -24685,10 +25816,10 @@ done
 # state. Without the ident capture this run would publish and activate
 # without proving which bytes the gateway loaded.
 mk394prof s394l 215
-printf 'revoke.example.test\n' >> "$S394/s394l-allowlist"
+printf 'revoke.example.test\n' >> "$S394/profiles/s394l/proxy.allowlist"
 run394p s394l ensure s394l >/dev/null 2>&1
 gw="egresslock-gateway-s394l"
-src394l="$S394/s394l-allowlist"
+src394l="$S394/profiles/s394l/proxy.allowlist"
 : > "$STATE/conf-ident-fails-$gw"
 : > "$STATE/opslog"; : > "$STATE/execlog"
 o="$(run394p s394l disallow s394l revoke.example.test 2>&1)"; rc=$?
@@ -24784,20 +25915,26 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$TESTROOT/bin-nosleep393/sleep"
 chmod +x "$TESTROOT/bin-nosleep393/sleep"
 E393PATH="$TESTROOT/bin-nosleep393:$PATH"
 
-cat > "$S393/s393.conf" <<'EOF'
-profile s393 10.199.193.0/24
-    gateway 10.199.193.2 3128 s393-allowlist
+mkdir -p "$S393/profiles/s393"
+cat > "$S393/profiles/s393/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.193.0/24
+gateway_ip = 10.199.193.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'keep.example.test\nport.example.test:8443\n' > "$S393/s393-allowlist"
+printf 'keep.example.test\nport.example.test:8443\n' > "$S393/profiles/s393/proxy.allowlist"
+: > "$S393/profiles/s393/direct.allowlist"
 GW393=egresslock-gateway-s393
 cfg393="$STATE/containers-$GW393.cfg"
 sq393="$cfg393/squid.conf"
-run393() { env PATH="$E393PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S393/s393.conf")" \
+run393() { env PATH="$E393PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S393/profiles/s393/profile.conf")" \
     HOME="$S393" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 # The mutation-red control in L2 runs an engine copy with the
 # deployed-vs-live block deleted (the rest of verify is unchanged).
 MUT393="$S393/egresslock-no-live-check"
-run393_mut() { env PATH="$E393PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S393/s393.conf")" \
+run393_mut() { env PATH="$E393PATH" ARCMOCK_PASSWD_HOME="$(conf_home "$S393/profiles/s393/profile.conf")" \
     HOME="$S393" EGRESSLOCK_SKIP_NETNS_PROBE=1 "$MUT393" "$@"; }
 scope393='as the account: '
 [[ "$(id -u)" != 0 ]] && scope393="as $ENSURE_ACCT: "
@@ -24899,7 +26036,7 @@ fi
 # mutation-red copy (check block deleted) returns rc 0 on the same state,
 # proving this leg is pinned by the new check, not by another verifier.
 old_live393="$(cat "$STATE/containers-$GW393.live-token" 2>/dev/null)"
-printf 'added.example.test\n' >> "$S393/s393-allowlist"
+printf 'added.example.test\n' >> "$S393/profiles/s393/proxy.allowlist"
 o="$(run393 ensure s393 2>&1)"; rc=$?
 new_live393="$(cat "$STATE/containers-$GW393.live-token" 2>/dev/null)"
 if [[ "$rc" == 0 && "$o" == *"allowlist applied, health verified"* \
@@ -24980,8 +26117,8 @@ awk '
     /^# EGL-393-LIVE-PROBE BEGIN v1$/ { skip = 1; next }
     /^# EGL-393-LIVE-PROBE END$/ { skip = 0; next }
     !skip { print }
-' "$sq393" > "$S393/pre393.conf"
-cp "$S393/pre393.conf" "$sq393"
+' "$sq393" > "$S393/pre393.body"
+cp "$S393/pre393.body" "$sq393"
 v_out="$(run393 verify s393 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 1 \
       && "$v_out" == *"verify: the deployed gateway configuration has no live configuration check (it was generated by an older egresslock); re-run ${scope393}egresslock ensure s393"* ]]; then
@@ -25099,12 +26236,18 @@ section_begin egl515 "EGL-515 batched gateway reads"
 e515() { assert "$@"; }
 
 S515="$TESTROOT/s515"; rm -rf "$S515"; mkdir -p "$S515"
-cat > "$S515/s515.conf" <<'EOF'
-profile s515 10.199.250.0/24
-    gateway 10.199.250.2 3128 s515-allowlist
+mkdir -p "$S515/profiles/s515"
+cat > "$S515/profiles/s515/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.250.0/24
+gateway_ip = 10.199.250.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'a.example.test\nb.example.test:8443\n' > "$S515/s515-allowlist"
-H515="$(conf_home "$S515/s515.conf")"
+printf 'a.example.test\nb.example.test:8443\n' > "$S515/profiles/s515/proxy.allowlist"
+: > "$S515/profiles/s515/direct.allowlist"
+H515="$(conf_home "$S515/profiles/s515/profile.conf")"
 # Section-scoped mock state. The measured call count must not depend on
 # how many foreign Podman networks earlier windows left in the shared
 # mock: ensure_no_overlap inspects each one, so a full-battery run would
@@ -25251,13 +26394,19 @@ if shard_section_run egl392; then
 section_begin egl392 "EGL-392 proxy allow atomic source transaction"
 e392() { assert "$@"; }
 
-S392="$TESTROOT/s392"; rm -rf "$S392"; mkdir -p "$S392"
-cat > "$S392/e392.conf" <<'EOF'
-profile e392 10.199.192.0/24
-    gateway 10.199.192.2 3128 e392-allowlist
+S392="$TESTROOT/s392"; rm -rf "$S392"; mkdir -p "$S392/profiles/e392"
+cat > "$S392/profiles/e392/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.192.0/24
+gateway_ip = 10.199.192.2
+gateway_port = 3128
+[policy]
 EOF
-H392="$(conf_home "$S392/e392.conf")"
-SRC392="$H392/.config/egresslock/e392-allowlist"
+: > "$S392/profiles/e392/proxy.allowlist"
+: > "$S392/profiles/e392/direct.allowlist"
+H392="$(conf_home "$S392/profiles/e392/profile.conf")"
+SRC392="$H392/.config/egresslock/profiles/e392/proxy.allowlist"
 GW392="egresslock-gateway-e392"
 mkdir -p "$STATE/ips" "$STATE/containers"
 : > "$STATE/running/$GW392"
@@ -25270,8 +26419,8 @@ seed392() {
     chmod 600 "$SRC392"
 }
 reset392() {
-    chmod 700 "$S392" 2>/dev/null || true
-    rm -rf "$S392"/e392-allowlist.egresslock-stage.* "$S392"/mark "$S392"/release \
+    chmod 700 "$S392" "$S392/profiles/e392" 2>/dev/null || true
+    rm -rf "$S392"/profiles/e392/proxy.allowlist.egresslock-stage.* "$S392"/mark "$S392"/release \
           "$S392"/bg.out "$S392"/targetdir "$S392"/aclprobe "$S392"/e392-peer
     if [[ -d "$S392/state-pristine" ]]; then
         rm -rf "$STATE"; cp -a "$S392/state-pristine" "$STATE"; : > "$STATE/opslog"
@@ -25473,7 +26622,7 @@ cmp -s -n "$pre_size" "$S392/a.expected" "$SRC392" \
 reset392
 printf '# keep\nkeep.example.test\n' > "$SRC392"; chmod 600 "$SRC392"
 rm -f "$S392/e392-peer"
-ln "$S392/e392-allowlist" "$S392/e392-peer"
+ln "$SRC392" "$S392/e392-peer"
 peer_inode="$(stat -c %i "$S392/e392-peer")"
 peer_sha="$(e392_sha "$S392/e392-peer")"
 o="$(run392 allow e392 hardlink.example 2>&1)"; rc=$?
@@ -25527,18 +26676,22 @@ else
     e392 fail "B symlink clean no-op (rc=$rc, out: $o)"
 fi
 
-# C. newline repair is part of the same transaction: heal-only, heal+add,
-#    and a byte-safe final-NUL probe (Bash command substitution would drop
-#    the NUL). A read/tail probe error fails before any entry line.
+# C. v1 no-op leaves an unterminated source unchanged (no heal-on-no-op,
+#    EGL-794 F2); heal+add repairs the final newline, and a byte-safe
+#    final-NUL probe (Bash command substitution would drop the NUL). A
+#    read/tail probe error fails before any entry line.
 reset392
 printf '# alpha\nkeep.example.test' > "$SRC392"; chmod 600 "$SRC392"
+c_before="$(e392_sha "$SRC392")"; c_inode="$(stat -c %i "$SRC392")"
 o="$(run392 allow e392 keep.example.test 2>&1)"; rc=$?
-printf '# alpha\nkeep.example.test\n' > "$S392/c.expected"
 if [[ "$rc" == 0 && "$o" == *"entry already present: keep.example.test"* ]] \
-   && [[ "$o" != *"added:"* ]] && cmp -s "$S392/c.expected" "$SRC392"; then
+   && [[ "$o" != *"added:"* ]] \
+   && [[ "$(e392_sha "$SRC392")" == "$c_before" ]] \
+   && [[ "$(stat -c %i "$SRC392")" == "$c_inode" ]] \
+   && [[ "$(tail -c 1 "$SRC392" | od -An -tx1 | tr -d ' \n')" != "0a" ]]; then
     e392 pass
 else
-    e392 fail "C heal-only repair (rc=$rc, out: $o)"
+    e392 fail "C no-op leaves unterminated source unchanged (rc=$rc, out: $o)"
 fi
 reset392
 printf 'keep.example.test' > "$SRC392"; chmod 600 "$SRC392"
@@ -25580,16 +26733,11 @@ fi
 
 # D. non-0600 / symlink rewrites refuse before commit, leave every byte
 #    and mode alone, print no entry line and do not apply.
-for d_case in "0644 add" "0640 heal" "0444 add" "4600 add"; do
+for d_case in "0644 add" "0640 add" "0444 add" "4600 add"; do
     reset392
-    d_mode="${d_case% *}"; d_kind="${d_case#* }"
-    if [[ "$d_kind" == heal ]]; then
-        printf '# keep\nkeep.example.test' > "$SRC392"
-        d_out_arg=keep.example.test
-    else
-        printf '# keep\nkeep.example.test\n' > "$SRC392"
-        d_out_arg=new.example.test
-    fi
+    d_mode="${d_case% *}"
+    printf '# keep\nkeep.example.test\n' > "$SRC392"
+    d_out_arg=new.example.test
     d_oct="$d_mode"; [[ "$d_oct" == 0644 ]] && d_oct=644
     [[ "$d_oct" == 0640 ]] && d_oct=640
     [[ "$d_oct" == 0444 ]] && d_oct=444
@@ -25656,9 +26804,9 @@ o="$(run392 allow e392 missing.example 2>&1)"; rc=$?
 reset392
 printf '# keep\nkeep.example.test\n' > "$SRC392"; chmod 600 "$SRC392"
 p_sha="$(e392_sha "$SRC392")"
-chmod 500 "$S392"
+chmod 500 "$S392/profiles/e392"
 o="$(run392 allow e392 parent-add.example 2>&1)"; rc=$?
-chmod 700 "$S392"
+chmod 700 "$S392/profiles/e392"
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     p_msg="cannot create temp staging"
 else
@@ -25905,22 +27053,24 @@ if [[ "$rc" == 1 && "$(e392_sha "$SRC392")" == "$g_sha" ]] && e392_no_result "$o
 else
     e392 fail "G added line crossing RLIMIT (rc=$rc, out: $o)"
 fi
-# Copy fits at 1023B with no final newline; the one-byte heal reaches the
-# 1024B limit and lands (a shell-builtin write at the limit succeeds), so
-# the process must not die. A heal followed by an added line that crosses
-# the limit must fail through the checked path instead.
+# Copy fits at 1023B with no final newline; a clean no-op performs no
+# rewrite under v1 (no heal-on-no-op), so the process survives the limit
+# and leaves the source byte-identical. A heal followed by an added line
+# that crosses the limit must fail through the checked path instead.
 reset392
 { printf 'keep.example.test\n'; head -c 1005 /dev/zero | tr '\0' '#' ; } > "$SRC392"
 g_size="$(stat -c %s "$SRC392")"
 [[ "$g_size" == 1023 ]] || e392 fail "G heal fixture size expected 1023, got $g_size"
 chmod 600 "$SRC392"
+g_sha="$(e392_sha "$SRC392")"
 o="$(E392_MODE=podman-fail run392lim 1 allow e392 keep.example.test 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$rc" != 153 \
-   && "$(tail -c 1 "$SRC392" | od -An -tx1 | tr -d ' \n')" == "0a" ]] \
+   && "$(e392_sha "$SRC392")" == "$g_sha" \
+   && "$(tail -c 1 "$SRC392" | od -An -tx1 | tr -d ' \n')" != "0a" ]] \
    && [[ "$o" == *"entry already present: keep.example.test"* ]]; then
     e392 pass
 else
-    e392 fail "G heal-only at RLIMIT boundary survives (rc=$rc, out: $o)"
+    e392 fail "G no-op at RLIMIT boundary leaves source unchanged (rc=$rc, out: $o)"
 fi
 reset392
 { printf 'keep.example.test\n'; head -c 1005 /dev/zero | tr '\0' '#' ; } > "$SRC392"
@@ -26056,7 +27206,7 @@ else
             skip "egl392-acl-fixture-unavailable" "default ACL did not inherit on this host; run the ACL pins in the VM"
         else
             # ACL-bearing 0600 source + parent default ACL granting uid 12345.
-            e392_acl_py set-default "$S392" 12345 6 2>/dev/null || true
+            e392_acl_py set-default "$S392/profiles/e392" 12345 6 2>/dev/null || true
             printf '# keep\nkeep.example.test\n' > "$SRC392"
             e392_acl_py set-access "$SRC392" 12345 6 2>/dev/null || true
             chmod 600 "$SRC392"
@@ -26112,7 +27262,7 @@ else
             else
                 skip "egl392-acl-dormant" "no inherited dormant ACL entry on this host; documented warning still required"
             fi
-            e392_acl_py rm-default "$S392" 2>/dev/null || true
+            e392_acl_py rm-default "$S392/profiles/e392" 2>/dev/null || true
             # A non-0600 ACL-bearing source still refuses on mode alone.
             reset392
             printf '# keep\nkeep.example.test\n' > "$SRC392"
@@ -26139,13 +27289,22 @@ if shard_section_run egl402; then
 section_begin egl402 "EGL-402 proxy disallow access-safe rewrite"
 e402() { assert "$@"; }
 
-S402="$TESTROOT/s402"; rm -rf "$S402"; mkdir -p "$S402"
-cat > "$S402/e402.conf" <<'EOF'
-profile e402 10.199.202.0/24
-    gateway 10.199.202.2 3128 e402-allowlist
+S402="$TESTROOT/s402"; rm -rf "$S402"; mkdir -p "$S402/profiles/e402"
+cat > "$S402/profiles/e402/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.202.0/24
+gateway_ip = 10.199.202.2
+gateway_port = 3128
+[policy]
 EOF
-H402="$(conf_home "$S402/e402.conf")"
-SRC402="$H402/.config/egresslock/e402-allowlist"
+: > "$S402/profiles/e402/proxy.allowlist"
+: > "$S402/profiles/e402/direct.allowlist"
+chmod 700 "$S402" "$S402/profiles" "$S402/profiles/e402"
+chmod 600 "$S402/profiles/e402/profile.conf" "$S402/profiles/e402/proxy.allowlist" "$S402/profiles/e402/direct.allowlist"
+H402="$(conf_home "$S402/profiles/e402/profile.conf")"
+PROFILE_DIR402="$S402/profiles/e402"
+SRC402="$H402/.config/egresslock/profiles/e402/proxy.allowlist"
 GW402="egresslock-gateway-e402"
 mkdir -p "$STATE/ips" "$STATE/containers"
 : > "$STATE/running/$GW402"
@@ -26158,9 +27317,9 @@ seed402() {
     chmod 600 "$SRC402"
 }
 reset402() {
-    chmod 700 "$S402" 2>/dev/null || true
-    rm -rf "$S402"/e402-allowlist.egresslock-stage.* \
-          "$S402"/e402-allowlist.egresslock-disallow-backup.* \
+    chmod 700 "$S402" "$PROFILE_DIR402" 2>/dev/null || true
+    rm -rf "$SRC402".egresslock-stage.* \
+          "$SRC402".egresslock-disallow-backup.* \
           "$S402"/mark "$S402"/release "$S402"/bg.out "$S402"/targetdir \
           "$S402"/aclprobe "$S402"/e402-target "$S402"/e402-peer "$S402"/e402-old
     if [[ -d "$S402/state-pristine" ]]; then
@@ -26639,9 +27798,9 @@ fi
 # C3: an unwritable parent refuses named before the rename.
 reset402
 c_sha="$(e402_sha "$SRC402")"
-chmod 500 "$S402"
+chmod 500 "$PROFILE_DIR402"
 o="$(run402 disallow e402 revoke.example.test:8443 2>&1)"; rc=$?
-chmod 700 "$S402"
+chmod 700 "$PROFILE_DIR402" "$S402"
 if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     c3_msg="cannot create temp staging directory next to $SRC402"
 else
@@ -26721,7 +27880,7 @@ if [[ "$rc" == 0 ]] && [[ -n "$d_stage" ]] \
 else
     e402 fail "D3 post-commit S3 keeps the commit and rc (rc=$rc, stage=$d_stage, out: $o)"
 fi
-rm -rf "$S402"/e402-allowlist.egresslock-stage.*
+rm -rf "$SRC402".egresslock-stage.*
 # D4: the same S3 on a pre-commit failure keeps rc 1 and the named cause.
 reset402
 chmod 644 "$SRC402"
@@ -26734,7 +27893,7 @@ if [[ "$rc" == 1 ]] && [[ "$o" == *"cannot set the mode of $SRC402 on the staged
 else
     e402 fail "D4 pre-commit S3 keeps rc 1 and the cause (rc=$rc, out: $o)"
 fi
-rm -rf "$S402"/e402-allowlist.egresslock-stage.*
+rm -rf "$SRC402".egresslock-stage.*
 else
     skip "static-engine-no-bash-shim" "EGL-402 stage/rename injection legs use PATH/Bash shims; the static engine's stage-cleanup warning and ambiguous-rename cleanup are pinned by egl-sys fs::tests::commit_staged_allowlist_reports_a_stage_cleanup_failure_as_a_warning and fs::tests::commit_staged_allowlist_reports_an_ambiguous_cleanup_warning_on_a_rename_failure"
 fi
@@ -26785,7 +27944,7 @@ if [[ "$rc" == 1 && -n "$e_bak" && "$o" == *"Error: $S4_402"* ]] \
 else
     e402 fail "E1 failed rename retains the named pre-image (rc=$rc, backup=$e_bak, out: $o)"
 fi
-rm -f "$S402"/e402-allowlist.egresslock-disallow-backup.*
+rm -f "$SRC402".egresslock-disallow-backup.*
 # E1b (F1): a rename that lands and then returns nonzero is still S4 —
 #      the backup is retained, the entry is gone from the source, and
 #      this run does not apply or print `removed:`. Per S4, a plain
@@ -26835,7 +27994,7 @@ if [[ "$rc" == 0 && "$o" == *"--replace-gateway — replacing the running contai
 else
     e402 fail "E1b S4 --replace-gateway replaces the gateway instance (rc=$rc, gen=$gen_before/$(cat "$STATE/containers-$GW402.gen" 2>/dev/null), ops: $(tr '\n' '|' < "$STATE/opslog" 2>/dev/null), out: $o)"
 fi
-rm -f "$S402"/e402-allowlist.egresslock-disallow-backup.*
+rm -f "$SRC402".egresslock-disallow-backup.*
 else
     skip "static-engine-no-bash-shim" "EGL-402 mv/ln injection legs use PATH shims; the static engine's backup-create failure is pinned by egl-sys fs::tests::hard_link_backup_names_a_create_failure"
 fi
@@ -26878,7 +28037,7 @@ for k_case in mv-term-pre mv-int-pre mv-term-post mv-int-post; do
             e402 fail "E1c killed run $k_case retains the exact pre-image and a landed source"
         fi
     fi
-    rm -f "$S402"/e402-allowlist.egresslock-disallow-backup.*
+    rm -f "$SRC402".egresslock-disallow-backup.*
 done
 else
     skip "static-engine-no-bash-shim" "EGL-402 signal-through-mv legs inject through the mv shim, inert for the static engine"
@@ -27029,7 +28188,7 @@ else
             # E1: no-source-ACL 0644: the inherited named entry is capped by
             # the group class (read only), and the stage stays inert.
             reset402
-            e402_acl_py set-default "$S402" 12345 6 2>/dev/null || true
+            e402_acl_py set-default "$PROFILE_DIR402" 12345 6 2>/dev/null || true
             printf '# keep\nkeep.example.test:443\nrevoke.example.test:8443\n' > "$SRC402"
             chmod 600 "$SRC402"
             [[ "$(e402_acl_py has "$SRC402")" == 0 ]] \
@@ -27066,7 +28225,7 @@ else
                 : > "$S402/release"; wait "$e_pid" 2>/dev/null || true
                 e402 fail "E ACL staging pause marker did not appear"
             fi
-            e402_acl_py rm-default "$S402" 2>/dev/null || true
+            e402_acl_py rm-default "$PROFILE_DIR402" 2>/dev/null || true
             else
                 skip "static-engine-no-bash-shim" "EGL-402 ACL staging-pause leg injects through the cat shim, inert for the static engine"
             fi
@@ -27088,7 +28247,7 @@ else
             fi
             # E3: a 0640 source under the default ACL refuses before staging.
             reset402
-            e402_acl_py set-default "$S402" 12345 6 2>/dev/null || true
+            e402_acl_py set-default "$PROFILE_DIR402" 12345 6 2>/dev/null || true
             chmod 640 "$SRC402"
             e_sha="$(e402_sha "$SRC402")"
             o="$(run402 disallow e402 revoke.example.test:8443 2>&1)"; rc=$?
@@ -27099,12 +28258,12 @@ else
             else
                 e402 fail "E3 0640 under a default ACL refuses S2 before staging (rc=$rc, out: $o)"
             fi
-            e402_acl_py rm-default "$S402" 2>/dev/null || true
+            e402_acl_py rm-default "$PROFILE_DIR402" 2>/dev/null || true
             # E4: the old same-directory mktemp + chmod widens: the inherited
             # named entry goes from dormant (mask 0) to effective read.
             reset402
             chmod 640 "$SRC402"
-            e402_acl_py set-default "$S402" 12345 6 2>/dev/null || true
+            e402_acl_py set-default "$PROFILE_DIR402" 12345 6 2>/dev/null || true
             old_tmp="$(mktemp "$SRC402.XXXXXX")"
             printf '# keep\nkeep.example.test:443\n' > "$old_tmp"
             chmod "$(stat -c %a "$SRC402")" "$old_tmp" 2>/dev/null || true
@@ -27115,7 +28274,7 @@ else
                 skip "egl402-acl-widen" "old mktemp/chmod did not activate the inherited entry on this host"
             fi
             rm -f "$old_tmp"
-            e402_acl_py rm-default "$S402" 2>/dev/null || true
+            e402_acl_py rm-default "$PROFILE_DIR402" 2>/dev/null || true
             # E5 (F3): a 0644 source whose access ACL denies a named uid
             # still rewrites; effective access after the rewrite is the
             # mode's other-read. The named denial is not preserved — that
@@ -27132,7 +28291,7 @@ else
             else
                 e402 fail "E5 named-denial fixture (has=$(e402_acl_py has "$SRC402" 2>/dev/null), eff=$(e402_acl_py eff "$SRC402" 12345 2>/dev/null))"
             fi
-            e402_acl_py set-default "$S402" 12345 6 2>/dev/null || true
+            e402_acl_py set-default "$PROFILE_DIR402" 12345 6 2>/dev/null || true
             o="$(run402 disallow e402 revoke.example.test:8443 2>&1)"; rc=$?
             if [[ "$rc" == 0 && "$(stat -c %a "$SRC402")" == 644 ]] \
                && [[ "$(e402_acl_py eff "$SRC402" 12345)" == 4 ]] \
@@ -27142,7 +28301,7 @@ else
             else
                 e402 fail "E5 0644 named-denial rewrites with other-read access only (rc=$rc, eff=$(e402_acl_py eff "$SRC402" 12345 2>/dev/null), out: $o)"
             fi
-            e402_acl_py rm-default "$S402" 2>/dev/null || true
+            e402_acl_py rm-default "$PROFILE_DIR402" 2>/dev/null || true
         fi
     fi
 fi
@@ -27160,15 +28319,24 @@ e391() { assert "$@"; }
 # engine reads only ordinary environment/PATH (no test hook); the shims
 # below fail a named write point, and the real-filesystem legs use a
 # private `unshare -rm` tmpfs. No `/dev/full` target is used anywhere.
-S391="$TESTROOT/s391"; rm -rf "$S391"; mkdir -p "$S391"
-cat > "$S391/e391.conf" <<'EOF'
-profile e391 10.199.191.0/24
-    rule allow-host keep.example.test:443
-    rule allow-host keep2.example.test:8443
-    gateway 10.199.191.2 3128 e391-allowlist
+S391="$TESTROOT/s391"; rm -rf "$S391"; mkdir -p "$S391/profiles/e391"
+cat > "$S391/profiles/e391/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.191.0/24
+gateway_ip = 10.199.191.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S391/e391-allowlist"; chmod 600 "$S391/e391-allowlist"
-H391="$(conf_home "$S391/e391.conf")"
+cat > "$S391/profiles/e391/direct.allowlist" <<'EOF'
+keep.example.test:443
+keep2.example.test:8443
+EOF
+: > "$S391/profiles/e391/proxy.allowlist"
+chmod 700 "$S391" "$S391/profiles" "$S391/profiles/e391"
+chmod 600 "$S391/profiles/e391/profile.conf" "$S391/profiles/e391/direct.allowlist" "$S391/profiles/e391/proxy.allowlist"
+H391="$(conf_home "$S391/profiles/e391/profile.conf")"
+PIN391="$H391/.local/state/egresslock/profiles/e391/pins"
 export ARCMOCK_DNS_BASE="${ARCMOCK_DNS_BASE},keep.example.test=192.0.2.10,keep2.example.test=192.0.2.12,other.example.test=192.0.2.20,new391.example.test=192.0.2.30"
 export TESTROOT
 
@@ -27176,13 +28344,13 @@ run391() { env ARCMOCK_PASSWD_HOME="$H391" HOME="$S391" EGRESSLOCK_SKIP_NETNS_PR
 run391i() { # <fail-mode> <cmd...> — BASH_ENV one-shot write failure on the engine's builtin printf
     local fail="$1"; shift
     env BASH_ENV="$S391/inject.sh" E391_FAIL="$fail" E391_COUNT="$S391/inject-count" \
-        E391_CONF="$S391/e391.conf" E391_TMPLOG="$S391/tmplog" PATH="$E391SH:$PATH" \
+        E391_CONF="$S391/profiles/e391/direct.allowlist" E391_TMPLOG="$S391/tmplog" PATH="$E391SH:$PATH" \
         ARCMOCK_PASSWD_HOME="$H391" HOME="$S391" \
         EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
 }
 run391p() { # <comma-modes> <cmd...> — PATH shims fail only the named leg
     local modes="$1"; shift
-    env PATH="$E391SH:$PATH" E391_MODE="$modes" E391_REC="$H391/.config/egresslock/e391.pins" \
+    env PATH="$E391SH:$PATH" E391_MODE="$modes" E391_REC="$PIN391" \
         E391_LOCK="$H391/.local/state/egresslock/engine.lock" E391_MARK="$S391/mark" \
         E391_RM_MARK="$S391/l7-rm" E391_ARM="$S391/l18-arm" E391_RACE_MARK="$S391/l12-race" \
         E391_TMPLOG="$S391/tmplog" \
@@ -27299,7 +28467,7 @@ esac
 case ",${E391_MODE:-}," in
     *,pin-mktemp,*)
         for a in "$@"; do
-            [[ "$a" == *"/e391.pins."?????? ]] || continue
+            [[ "$a" == *"/e391.pins."?????? || "$a" == *"/profiles/e391/.pins.egl-tmp."* ]] || continue
             # Arm the section-local holder-probe shim only after the pin
             # write has failed (L18) — never during the ensure itself.
             [[ -n "${E391_ARM:-}" ]] && : > "$E391_ARM"
@@ -27333,7 +28501,7 @@ if [[ ",${E391_MODE:-}," == *",mv-race,"* ]]; then
     # directory immediately before the real rename; `-T` then refuses,
     # while a plain mv moves the temp INTO the directory.
     for a in "$@"; do
-        if [[ "$a" == *"/e391.pins" ]]; then
+        if [[ "$a" == *"/e391.pins" || "$a" == *"/profiles/e391/pins" ]]; then
             rm -f "$a"; mkdir -p "$a"; : > "$a/sentinel"
             [[ -n "${E391_RACE_MARK:-}" ]] && : > "$E391_RACE_MARK"
             break
@@ -27418,15 +28586,17 @@ e391_tmp_leaks() { # <policy|verify> — this run's logged temp paths (and deriv
 e391_wait_mark() { local i; for i in {1..500}; do [[ -e "$S391/mark" ]] && return 0; sleep 0.01; done; return 1; }
 e391_chain_same() { cmp -s "$S391/chain-pristine" "$STATE/nft/egresslock.p_e391"; }
 e391_no_s3() { [[ "$1" != *"this run applied new firewall rules"* ]]; }
-e391_conf_same() { cmp -s "$S391/conf-pristine" "$S391/e391.conf"; }
+e391_conf_same() { cmp -s "$S391/conf-pristine" "$S391/profiles/e391/profile.conf"; }
 
 reset391() {
     rm -rf "$STATE"; cp -a "$S391/state-pristine" "$STATE"
     : > "$STATE/callorder.log"
-    rm -rf "$S391/e391.pins" "$S391/real-pins"
-    cp "$S391/pins-pristine" "$S391/e391.pins"; chmod 600 "$S391/e391.pins"
-    cp "$S391/conf-pristine" "$S391/e391.conf"
-    : > "$S391/e391-allowlist"; chmod 600 "$S391/e391-allowlist"
+    rm -rf "$PIN391" "$S391/real-pins"
+    mkdir -p "${PIN391%/*}"
+    cp "$S391/pins-pristine" "$PIN391"; chmod 600 "$PIN391"
+    cp "$S391/conf-pristine" "$S391/profiles/e391/profile.conf"
+    cp "$S391/direct-pristine" "$S391/profiles/e391/direct.allowlist"
+    : > "$S391/profiles/e391/proxy.allowlist"; chmod 600 "$S391/profiles/e391/proxy.allowlist"
     rm -f "$S391/inject-count" "$S391/mark" "$S391/release" "$S391/l7-rm" \
           "$S391/l18-arm" "$S391/l12-race"
     rm -rf "$H391/.local/state/egresslock/engine.lock"
@@ -27470,13 +28640,14 @@ rm -rf "$e391_self"
 
 # Seed the pristine image: one green ensure, then freeze conf/pins/state.
 run391 ensure e391 >/dev/null 2>&1; e391_rc=$?
-if [[ "$e391_rc" == 0 && -f "$S391/e391.pins" && -f "$STATE/nft/egresslock.p_e391" ]]; then
+if [[ "$e391_rc" == 0 && -f "$PIN391" && -f "$STATE/nft/egresslock.p_e391" ]]; then
     e391 pass
 else
     e391 fail "setup: green ensure seeds the pin record and chain (rc=$e391_rc)"
 fi
-cp "$S391/e391.conf" "$S391/conf-pristine"
-cp "$S391/e391.pins" "$S391/pins-pristine"
+cp "$S391/profiles/e391/profile.conf" "$S391/conf-pristine"
+cp "$S391/profiles/e391/direct.allowlist" "$S391/direct-pristine"
+cp "$PIN391" "$S391/pins-pristine"
 cp "$STATE/nft/egresslock.p_e391" "$S391/chain-pristine"
 rm -rf "$S391/state-pristine"; cp -a "$STATE" "$S391/state-pristine"
 reset391
@@ -27567,7 +28738,7 @@ o="$(run391p policy-mktemp ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"Error: cannot create a temporary policy file in /tmp: the firewall is unchanged"* \
       && "$(e391_nft_f)" == 0 && e391_chain_same ]] \
-   && cmp -s "$S391/pins-pristine" "$S391/e391.pins" && e391_no_s3 "$o"; then
+   && cmp -s "$S391/pins-pristine" "$PIN391" && e391_no_s3 "$o"; then
     e391 pass
 else
     e391 fail "L4: policy mktemp S4/no-apply (rc=$rc, nft=$(e391_nft_f), out: $o)"
@@ -27589,7 +28760,7 @@ if [[ "$rc" == 1 \
       && "$o" == *"Error: cannot write the temporary policy file for profile 'e391' in /tmp: the firewall is unchanged"* \
       && "$(e391_nft_f)" == 0 && e391_chain_same \
       && "$(cat "$S391/inject-count" 2>/dev/null)" == 2 ]] \
-   && cmp -s "$S391/pins-pristine" "$S391/e391.pins" && e391_no_s3 "$o"; then
+   && cmp -s "$S391/pins-pristine" "$PIN391" && e391_no_s3 "$o"; then
     e391 pass
 else
     e391 fail "L5: middle-emission failure aborts before nft -f (rc=$rc, nft=$(e391_nft_f), count=$(cat "$S391/inject-count" 2>/dev/null), chain=$(sha256sum "$STATE/nft/egresslock.p_e391" 2>/dev/null | cut -d' ' -f1)/$(sha256sum "$S391/chain-pristine" | cut -d' ' -f1), out: $o)"
@@ -27698,7 +28869,7 @@ else
     skip "static-engine-bash-injection" "EGL-391 verify temp-write injections use PATH/Bash seams inert for the static engine"
 fi
 
-rm -f "$S391/e391.pins"
+rm -f "$PIN391"
 o="$(run391p verify-mv verify e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"verify: pin record missing for profile 'e391'"* \
       && "$o" != *"cannot write the temporary expected-ruleset file"* \
@@ -27753,7 +28924,7 @@ if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 # --- L9: changed pin + pin-record mktemp failure -> S2 + S3 (chain new,
 # record old, verify rc 1). The S3 state is the probed running holder.
 reset391
-sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/e391.conf"
+sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/profiles/e391/direct.allowlist"
 o="$(run391p pin-mktemp ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"Error: cannot write the pin record "* \
@@ -27764,7 +28935,7 @@ if [[ "$rc" == 1 \
       && "$(e391_nft_f)" == 1 ]] \
    && grep -q '192.0.2.20' "$STATE/nft/egresslock.p_e391" \
    && ! grep -q '192.0.2.10' "$STATE/nft/egresslock.p_e391" \
-   && cmp -s "$S391/pins-pristine" "$S391/e391.pins"; then
+   && cmp -s "$S391/pins-pristine" "$PIN391"; then
     e391 pass
 else
     e391 fail "L9: changed-pin S2+S3 chain-new/record-old (rc=$rc, nft=$(e391_nft_f), out: $o)"
@@ -27785,7 +28956,7 @@ if [[ "$rc" == 1 && "$o" == *"cannot write the pin record"* \
       && "$o" == *"ensure: this run applied new firewall rules"* \
       && "$o" == *"state: firewall rules are present (holder container running)"* \
       && "$(e391_nft_f)" == 1 ]] \
-   && cmp -s "$S391/pins-pristine" "$S391/e391.pins"; then
+   && cmp -s "$S391/pins-pristine" "$PIN391"; then
     e391 pass
 else
     e391 fail "L10: unchanged-pin S2+S3 (rc=$rc, nft=$(e391_nft_f), out: $o)"
@@ -27806,34 +28977,34 @@ fi
 # succeeds. A direct disallow post-swap pin failure keeps the path's
 # recovery line and suppresses the unconditional ensure next-action.
 reset391
-sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/e391.conf"
-rm -rf "$S391/e391.pins"; mkdir "$S391/e391.pins"
+sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/profiles/e391/direct.allowlist"
+rm -rf "$PIN391"; mkdir "$PIN391"
 o="$(run391 ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$(grep -cxF "Error: the pin record path $H391/.config/egresslock/e391.pins is not a regular file; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)" <<<"$o")" == 1 \
+      && "$(grep -cxF "Error: the pin record path $PIN391 is not a regular file; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)" <<<"$o")" == 1 \
       && "$(e391_nft_f)" == 0 && e391_chain_same ]]; then
     e391 pass
 else
     e391 fail "L11: directory pin target refused pre-swap (rc=$rc, nft=$(e391_nft_f), out: $o)"
 fi
 reset391
-sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/e391.conf"
-rm -rf "$S391/e391.pins"; printf 'x\n' > "$S391/real-pins"; ln -s "$S391/real-pins" "$S391/e391.pins"
+sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/profiles/e391/direct.allowlist"
+rm -rf "$PIN391"; printf 'x\n' > "$S391/real-pins"; ln -s "$S391/real-pins" "$PIN391"
 o="$(run391 ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$(grep -cxF "Error: the pin record path $H391/.config/egresslock/e391.pins is a symbolic link; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)" <<<"$o")" == 1 \
+      && "$(grep -cxF "Error: the pin record path $PIN391 is a symbolic link; refusing to replace it (the firewall was not changed; move it aside and re-run as $ENSURE_ACCT: egresslock ensure e391)" <<<"$o")" == 1 \
       && "$(e391_nft_f)" == 0 && e391_chain_same ]]; then
     e391 pass
 else
     e391 fail "L11: symlink pin target refused pre-swap (rc=$rc, nft=$(e391_nft_f), out: $o)"
 fi
 reset391
-sed -i '/rule allow-host/d' "$S391/e391.conf"
-rm -rf "$S391/e391.pins"; mkdir "$S391/e391.pins"
+: > "$S391/profiles/e391/direct.allowlist"; chmod 600 "$S391/profiles/e391/direct.allowlist"
+rm -rf "$PIN391"; mkdir "$PIN391"
 o="$(run391 ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 0 && "$o" == *"warning: could not remove the stale pin record "* \
       && "$o" == *"verify does not use the pin record for a profile with no allow-hosts"* \
-      && "$o" != *"cannot write the pin record"* && -d "$S391/e391.pins" ]]; then
+      && "$o" != *"cannot write the pin record"* && -d "$PIN391" ]]; then
     e391 pass
 else
     e391 fail "L11: zero-pin S7 warning keeps ensure rc 0 (rc=$rc, out: $o)"
@@ -27867,12 +29038,12 @@ if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
 reset391
 o="$(run391p mv-race ensure e391 2>&1)"; rc=$?
 if [[ "$rc" == 1 && -e "$S391/l12-race" && "$o" == *"cannot write the pin record"* \
-      && -d "$S391/e391.pins" \
-      && "$(ls -A "$S391/e391.pins" 2>/dev/null)" == "sentinel" \
-      && -z "$(find "$S391" -maxdepth 1 -name 'e391.pins.*' -print -quit)" ]]; then
+      && -d "$PIN391" \
+      && "$(ls -A "$PIN391" 2>/dev/null)" == "sentinel" \
+      && -z "$(find "$S391" "$H391/.local/state/egresslock/profiles/e391" -maxdepth 1 \( -name 'e391.pins.*' -o -name '.pins.egl-tmp.*' \) -print -quit)" ]]; then
     e391 pass
 else
-    e391 fail "L12: mv -T does not absorb the temp into a directory target (rc=$rc, race=$([[ -e $S391/l12-race ]] && echo fired || echo missed), type=$(stat -c %F "$S391/e391.pins" 2>/dev/null), dir=[$(ls -A "$S391/e391.pins" 2>/dev/null | tr '\n' ' ')], out: $o)"
+    e391 fail "L12: mv -T does not absorb the temp into a directory target (rc=$rc, race=$([[ -e $S391/l12-race ]] && echo fired || echo missed), type=$(stat -c %F "$PIN391" 2>/dev/null), dir=[$(ls -A "$PIN391" 2>/dev/null | tr '\n' ' ')], out: $o)"
 fi
 
 else
@@ -27892,7 +29063,7 @@ if [[ "$rc" == 1 \
       && "$o" != *"invalid config"* && "$o" != *"already present"* \
       && "$o" != *"added:"* && "$o" != *"re-ensuring profile"* \
       && "$(e391_nft_f)" == 0 ]] && e391_conf_same \
-   && [[ -z "$(find "$S391" -maxdepth 1 -name 'e391.conf.*' -print -quit)" ]]; then
+   && [[ -z "$(find "$S391/profiles/e391" -maxdepth 1 -name 'direct.allowlist.*' -print -quit)" ]]; then
     e391 pass
 else
     e391 fail "L13: direct allow write failure S6/no-fallthrough (rc=$rc, nft=$(e391_nft_f), out: $o)"
@@ -27918,7 +29089,7 @@ fi
 # the next action; a plain `ensure` there would contradict it.
 reset391
 cp "$S391/pins-pristine" "$S391/real-pins"
-rm -f "$S391/e391.pins"; ln -s "$S391/real-pins" "$S391/e391.pins"
+rm -f "$PIN391"; ln -s "$S391/real-pins" "$PIN391"
 o="$(run391 disallow e391 --direct keep.example.test:443 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"Error: the pin record path "*" is a symbolic link; refusing to replace it (the firewall was not changed)"* \
@@ -27932,9 +29103,9 @@ else
     e391 fail "L16: direct-disallow S8 suppresses the ensure next action, keeps lane restore advice (rc=$rc, nft=$(e391_nft_f), out: $o)"
 fi
 reset391
-printf 'keep.example.test:443\n' > "$S391/e391-allowlist"
+printf 'keep.example.test:443\n' > "$S391/profiles/e391/proxy.allowlist"
 cp "$S391/pins-pristine" "$S391/real-pins"
-rm -f "$S391/e391.pins"; ln -s "$S391/real-pins" "$S391/e391.pins"
+rm -f "$PIN391"; ln -s "$S391/real-pins" "$PIN391"
 o="$(run391 disallow e391 keep.example.test:443 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
       && "$o" == *"Error: the pin record path "*" is a symbolic link; refusing to replace it (the firewall was not changed)"* \
@@ -28042,10 +29213,16 @@ else
     unshare -rm bash -c '
 set -u
 H="$1"; S="$2"
-mount -t tmpfs -o size=64k tmpfs "$H/.local/state/egresslock" || exit 90
-: > "$H/.local/state/egresslock/engine.lock"
-dd if=/dev/zero of="$H/.local/state/egresslock/fill" bs=4096 2>/dev/null || true
-if ( echo x > "$H/.local/state/egresslock/probe" ) 2>/dev/null; then echo NOTFULL; exit 91; fi
+ST="$H/.local/state/egresslock"
+mount -t tmpfs -o size=64k tmpfs "$ST" || exit 90
+chmod 700 "$ST"
+mkdir -p "$ST/profiles/e391" || exit 92
+chmod 700 "$ST/profiles" "$ST/profiles/e391"
+cp "$S/pins-pristine" "$ST/profiles/e391/pins" || exit 92
+chmod 600 "$ST/profiles/e391/pins"
+: > "$ST/engine.lock"
+dd if=/dev/zero of="$ST/fill" bs=4096 2>/dev/null || true
+if ( echo x > "$ST/probe" ) 2>/dev/null; then echo NOTFULL; exit 91; fi
 env '"$E391NS_ENV"' ARCMOCK_PASSWD_HOME="$H" HOME="$S" egresslock verify e391
 echo "verify-rc=$?"
 ' _ "$H391" "$S391" >"$S391/l15a.out" 2>&1; e391_ns=$?
@@ -28057,25 +29234,32 @@ else
     e391 fail "L15a: real full lock fs -> S1 + verify green (ns=$e391_ns, out: $o)"
 fi
 
-    # L15b: conf directory full, changed pin -> policy applies, pin mktemp
-    # fails with real ENOSPC: S2 + S3, chain new, record old, verify rc 1.
+    # L15b: state profile directory full, changed pin -> policy applies,
+    # pin write fails with real ENOSPC: S2 + S3, chain new, record old,
+    # verify rc 1.
     reset391
-    sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/e391.conf"
+    sed -i 's/keep\.example\.test:443/other.example.test:443/' "$S391/profiles/e391/direct.allowlist"
     W="$(mktemp -d /var/tmp/e391b.XXXXXX)"
-    mkdir -p "$W/home/.config/egresslock" "$W/home/.local/state/egresslock"
+    mkdir -p "$W/home/.config/egresslock/profiles/e391" "$W/home/.local/state/egresslock/profiles/e391"
     unshare -rm bash -c '
 set -u
 W="$1"; SRC="$2"
-mount -t tmpfs -o size=64k tmpfs "$W/home/.config/egresslock" || exit 90
-cp "$SRC/e391.conf" "$W/home/.config/egresslock/e391.conf"
-cp "$SRC/e391-allowlist" "$W/home/.config/egresslock/e391-allowlist"
-cp "$SRC/e391.pins" "$W/home/.config/egresslock/e391.pins"
-chmod 600 "$W/home/.config/egresslock/e391.conf" "$W/home/.config/egresslock/e391-allowlist" "$W/home/.config/egresslock/e391.pins"
-dd if=/dev/zero of="$W/home/.config/egresslock/fill" bs=4096 2>/dev/null || true
-if ( echo x > "$W/home/.config/egresslock/probe" ) 2>/dev/null; then echo NOTFULL; exit 91; fi
+ST="$W/home/.local/state/egresslock/profiles/e391"
+mkdir -p "$W/home/.config/egresslock/profiles/e391"
+chmod 700 "$W/home/.config/egresslock" "$W/home/.config/egresslock/profiles" "$W/home/.config/egresslock/profiles/e391"
+cp "$SRC/profiles/e391/profile.conf" "$W/home/.config/egresslock/profiles/e391/profile.conf"
+cp "$SRC/profiles/e391/proxy.allowlist" "$W/home/.config/egresslock/profiles/e391/proxy.allowlist"
+cp "$SRC/profiles/e391/direct.allowlist" "$W/home/.config/egresslock/profiles/e391/direct.allowlist"
+chmod 600 "$W/home/.config/egresslock/profiles/e391/profile.conf" "$W/home/.config/egresslock/profiles/e391/proxy.allowlist" "$W/home/.config/egresslock/profiles/e391/direct.allowlist"
+mount -t tmpfs -o size=64k tmpfs "$ST" || exit 90
+chmod 700 "$ST"
+cp "$SRC/pins-pristine" "$ST/pins"
+chmod 600 "$ST/pins"
+dd if=/dev/zero of="$ST/fill" bs=4096 2>/dev/null || true
+if ( echo x > "$ST/probe" ) 2>/dev/null; then echo NOTFULL; exit 91; fi
 env '"$E391NS_ENV"' ARCMOCK_PASSWD_HOME="$W/home" HOME="$W" egresslock ensure e391 >"$W/ensure.out" 2>&1
 echo $? >"$W/ensure.rc"
-cp "$W/home/.config/egresslock/e391.pins" "$W/pins.after" 2>/dev/null || true
+cp "$ST/pins" "$W/pins.after" 2>/dev/null || true
 env '"$E391NS_ENV"' ARCMOCK_PASSWD_HOME="$W/home" HOME="$W" egresslock verify e391 >"$W/verify.out" 2>&1
 echo $? >"$W/verify.rc"
 ' _ "$W" "$S391" >"$S391/l15b.ns" 2>&1; e391_ns=$?
@@ -28109,8 +29293,11 @@ fi
     if [[ "${EGRESSLOCK_USE_FROZEN_BASH:-0}" == "1" ]]; then
     reset391
     W="$(mktemp -d /var/tmp/e391c.XXXXXX)"
-    mkdir -p "$W/home/.config/egresslock" "$W/bin" "$W/bashtmp" "$W/tree"
-    cp "$S391/e391.conf" "$S391/e391-allowlist" "$S391/e391.pins" "$W/home/.config/egresslock/"
+    mkdir -p "$W/home/.config/egresslock/profiles/e391" \
+             "$W/home/.local/state/egresslock/profiles/e391" "$W/bin" "$W/bashtmp" "$W/tree"
+    cp "$S391/profiles/e391/profile.conf" "$S391/profiles/e391/proxy.allowlist" \
+       "$S391/profiles/e391/direct.allowlist" "$W/home/.config/egresslock/profiles/e391/"
+    cp "$PIN391" "$W/home/.local/state/egresslock/profiles/e391/pins"
     cp -a "$STATE" "$W/state"; cp -a "$TESTROOT/bin/." "$W/bin/"
     cp -pL "$KIT_BIN_DIR/egresslock" "$W/tree/egresslock"
     unshare -rm bash -c '
@@ -28154,8 +29341,13 @@ fi
     # target bytes (the write is atomic; no partial file at the target).
     reset391
     W="$(mktemp -d /var/tmp/e391d.XXXXXX)"
-    mkdir -p "$W/home/.config/egresslock" "$W/proxy"
-    cp "$S391/e391.conf" "$S391/e391-allowlist" "$S391/e391.pins" "$W/home/.config/egresslock/"
+    mkdir -p "$W/home/.config/egresslock/profiles/e391" "$W/home/.local/state/egresslock/profiles/e391" "$W/proxy"
+    cp "$S391/profiles/e391/profile.conf" "$S391/profiles/e391/proxy.allowlist" \
+       "$S391/profiles/e391/direct.allowlist" "$W/home/.config/egresslock/profiles/e391/"
+    cp "$PIN391" "$W/home/.local/state/egresslock/profiles/e391/pins"
+    chmod 700 "$W/home/.config/egresslock" "$W/home/.config/egresslock/profiles" "$W/home/.config/egresslock/profiles/e391"
+    chmod 600 "$W/home/.config/egresslock/profiles/e391/profile.conf" "$W/home/.config/egresslock/profiles/e391/proxy.allowlist" \
+        "$W/home/.config/egresslock/profiles/e391/direct.allowlist" "$W/home/.local/state/egresslock/profiles/e391/pins"
     unshare -rm bash -c '
 set -u
 W="$1"
@@ -28196,13 +29388,20 @@ if shard_section_run egl491; then
 section_begin egl491 "EGL-491 ignored test-hook warnings"
 e491() { assert "$@"; }
 
-S491="$TESTROOT/s491"; rm -rf "$S491"; mkdir -p "$S491"
-cat > "$S491/s491.conf" <<'EOF'
-profile s491 10.199.99.0/24
-    gateway 10.199.99.2 3128 s491-allowlist
+S491="$TESTROOT/s491"; rm -rf "$S491"; mkdir -p "$S491/profiles/s491"
+cat > "$S491/profiles/s491/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.99.0/24
+gateway_ip = 10.199.99.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$S491/s491-allowlist"
-E491_HOME="$(conf_home "$S491/s491.conf")"
+: > "$S491/profiles/s491/proxy.allowlist"
+: > "$S491/profiles/s491/direct.allowlist"
+chmod 700 "$S491" "$S491/profiles" "$S491/profiles/s491"
+chmod 600 "$S491/profiles/s491/profile.conf" "$S491/profiles/s491/proxy.allowlist" "$S491/profiles/s491/direct.allowlist"
+E491_HOME="$(conf_home "$S491/profiles/s491/profile.conf")"
 # The ignored hooks must resolve to the production defaults, so the mock
 # store needs the default gateway tag and the digest-pinned anchor fallback.
 : > "$STATE/images/localhost_egresslock-gateway_latest"
@@ -28282,7 +29481,7 @@ fi
 # 3. Flag off + EGRESSLOCK_USERNS_SYSCTL: the doctor warns, and its rc and
 #    stdout equal the hook-unset control (ignored == unset).
 seed_doctor_stub
-e491_ctl="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_USERNS_SYSCTL \
+e491_ctl="$(e491_prod env -u EGRESSLOCK_USERNS_SYSCTL \
     PATH="$stub45:$PATH" egresslock doctor 2>"$S491/userns-ctl.err")"; e491_ctl_rc=$?
 e491_out="$(e491_prod EGRESSLOCK_USERNS_SYSCTL="$TESTROOT/userns-off" \
     PATH="$stub45:$PATH" egresslock doctor 2>"$S491/userns.err")"; e491_rc=$?
@@ -28412,16 +29611,22 @@ if shard_section_run egl707; then
 section_begin egl707 "EGL-707 signal-time ensure disclosure + next-ensure recovery"
 e707() { assert "$@"; }
 
-S707="$TESTROOT/s707"; rm -rf "$S707"; mkdir -p "$S707"
-cat > "$S707/s707.conf" <<'EOF'
-profile s707 10.199.170.0/24
-    rule allow-host git.example.test:443
-    gateway 10.199.170.2 3128 s707-allowlist
+S707="$TESTROOT/s707"; rm -rf "$S707"; mkdir -p "$S707/profiles/s707"
+cat > "$S707/profiles/s707/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.170.0/24
+gateway_ip = 10.199.170.2
+gateway_port = 3128
+[policy]
 EOF
-printf 'git.example.test\n' > "$S707/s707-allowlist"
-e707_home="$(conf_home "$S707/s707.conf")"
+printf 'git.example.test\n' > "$S707/profiles/s707/proxy.allowlist"
+printf 'git.example.test:443\n' > "$S707/profiles/s707/direct.allowlist"
+chmod 700 "$S707" "$S707/profiles" "$S707/profiles/s707"
+chmod 600 "$S707/profiles/s707/profile.conf" "$S707/profiles/s707/proxy.allowlist" "$S707/profiles/s707/direct.allowlist"
+e707_home="$(conf_home "$S707/profiles/s707/profile.conf")"
 e707_anchor="egresslock-anchor-s707"
-e707_pin="$S707/s707.pins"
+e707_pin="$e707_home/.local/state/egresslock/profiles/s707/pins"
 e707_run() { env ARCMOCK_PASSWD_HOME="$e707_home" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"; }
 
 # Seed: one converged ensure writes the pin record.
@@ -28433,14 +29638,10 @@ else
     e707 fail "setup: converged ensure wrote the seed pin record (rc=$e707_rc, pin: $(cat "$e707_pin" 2>/dev/null), out: $e707_out)"
 fi
 
-# Add a second rule AFTER the seed: the interrupted run must not reach
-# the pin commit, so the record still lacks the new pin.
-cat > "$S707/s707.conf" <<'EOF'
-profile s707 10.199.170.0/24
-    rule allow-host git.example.test:443
-    rule allow-host cache.example.test:8443
-    gateway 10.199.170.2 3128 s707-allowlist
-EOF
+# Add a second direct rule AFTER the seed: the interrupted run must not
+# reach the pin commit, so the record still lacks the new pin.
+printf 'git.example.test:443\ncache.example.test:8443\n' > "$S707/profiles/s707/direct.allowlist"
+chmod 600 "$S707/profiles/s707/direct.allowlist"
 
 # Run one ensure and block it inside the owned-anchor `podman run`
 # window; send <signal>, then return the engine's wait status.
@@ -28618,7 +29819,918 @@ unset -f e352
 section_end egl352
 fi # EGL-451: shard gate for egl352
 
+# --- EGL-795: v1 profile cutover failure matrix (D1-D10 / R1-R3) ---------
+# R1: an unmigrated top-level legacy *.conf fails closed rc 2 on every
+# config-reading verb and teardown all/--orphans, naming both regular
+# and dangling legacy entries plus the migration hint, with zero
+# backend removals; explicit teardown <name> stays available.
+# R2: teardown --orphans keeps objects and the shared table for damaged,
+# dangling, unreadable, or missing-profile.conf profile entries and
+# refuses unsearchable profiles/.
+# R3: direct.allowlist preimage restore/unwind, profile.conf never
+# rewritten by allow/disallow --direct, and a surviving pending record
+# keeps verify failing closed until ensure drains it.
+if shard_section_run egl795; then
+section_begin egl795 "EGL-795 v1 profile cutover failure matrix"
+e795() { assert "$@"; }
+
+E795="$TESTROOT/e795"; rm -rf "$E795"; mkdir -p "$E795"
+e795_mk_profile() { # <confdir> <name> <subnet> <gwip> <proxy> <direct>
+    local root="$1" name="$2" subnet="$3" gwip="$4" proxy="$5" direct="$6"
+    rm -rf "$root"; mkdir -p "$root/profiles/$name"
+    cat > "$root/profiles/$name/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gwip
+gateway_port = 3128
+[policy]
+EOF
+    printf '%s' "$proxy" > "$root/profiles/$name/proxy.allowlist"
+    printf '%s' "$direct" > "$root/profiles/$name/direct.allowlist"
+    chmod 700 "$root" "$root/profiles" "$root/profiles/$name"
+    chmod 600 "$root/profiles/$name/profile.conf" \
+        "$root/profiles/$name/proxy.allowlist" \
+        "$root/profiles/$name/direct.allowlist"
+}
+
+# --- R1: legacy top-level *.conf guard + explicit teardown escape hatch ---
+E795_R1="$E795/r1"; rm -rf "$E795_R1"; mkdir -p "$E795_R1/home/.config/egresslock"
+E795_R1_CD="$E795_R1/home/.config/egresslock"
+printf 'profile main 10.99.0.0/24\n' > "$E795_R1_CD/main.conf"
+ln -s "$E795_R1/absent.conf" "$E795_R1_CD/dangling.conf"
+mk_a60_runtime
+printf 'chain p_main {\n}\n' > "$STATE/nft/egresslock.p_main"
+printf 'chain p_v6deny {\n}\n' > "$STATE/nft/egresslock.p_v6deny"
+e795_r1_run() {
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E795_R1/home" \
+        HOME="$E795_R1/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+E795_R1_GUARD="Error: unmigrated v0.15 profile config(s) in '$E795_R1_CD': dangling.conf, main.conf"
+e795_r1_cmds=(
+    "teardown --orphans"
+    "teardown all"
+    "ensure main"
+    "verify main"
+    "verify --ensured"
+    "list"
+    "init fresh"
+    "network main"
+    "proxy-env main"
+    "rules main"
+    "allowlist main"
+    "denied main"
+    "allow main example.test:443"
+    "disallow main example.test:443"
+)
+for e795_r1_cmd in "${e795_r1_cmds[@]}"; do
+    read -r -a e795_r1_argv <<<"$e795_r1_cmd"
+    e795_r1_out="$(e795_r1_run "${e795_r1_argv[@]}" 2>"$E795_R1/err")"; e795_r1_rc=$?
+    e795_r1_err="$(cat "$E795_R1/err")"
+    if [[ "$e795_r1_rc" == 2 && -z "$e795_r1_out" \
+          && "$e795_r1_err" == *"$E795_R1_GUARD"* \
+          && "$e795_r1_err" == *"v0.16 stores profiles in '$E795_R1_CD/profiles/<name>/{profile.conf, proxy.allowlist, direct.allowlist}'"* \
+          && "$e795_r1_err" == *"Run the migration script: scripts/migrate-v015-to-v016.sh (see $KIT_BIN_DIR/docs/setup/upgrade.md)"* \
+          && "$e795_r1_err" == *"Nothing was changed (fail closed)."* ]]; then
+        e795 pass
+    else
+        e795 fail "R1 legacy guard on '$e795_r1_cmd' (rc=$e795_r1_rc, out: $e795_r1_out, err: $e795_r1_err)"
+    fi
+done
+if [[ -f "$STATE/running/egresslock-anchor-main" \
+      && -f "$STATE/networks/egresslock-main" \
+      && -f "$STATE/nft/egresslock.p_main" \
+      && -f "$E795_R1_CD/main.conf" && -L "$E795_R1_CD/dangling.conf" \
+      && ! -e "$E795_R1_CD/profiles" ]]; then
+    e795 pass
+else
+    e795 fail "R1 legacy guard left backend objects/config untouched and wrote no profiles dir"
+fi
+# Engine doctor runs the legacy guard BEFORE its host-env tool rows
+# (F8): stdout stays empty and the guard is the first stderr output.
+e795_r1_out="$(e795_r1_run doctor 2>"$E795_R1/doctor.err")"; e795_r1_rc=$?
+e795_r1_err="$(cat "$E795_R1/doctor.err")"
+if [[ "$e795_r1_rc" == 2 && -z "$e795_r1_out" \
+      && "$e795_r1_err" == *"$E795_R1_GUARD"* \
+      && "$e795_r1_err" != *"rootless_network_helpers:"* \
+      && "$e795_r1_err" != *"podman:"* && "$e795_r1_err" != *"netavark:"* \
+      && "$e795_r1_err" != *"userns:"* && "$e795_r1_err" != *"conf:"* ]]; then
+    e795 pass
+else
+    e795 fail "R1 engine doctor guard precedes tool rows (rc=$e795_r1_rc, out: $e795_r1_out, err: $e795_r1_err)"
+fi
+# D4 installed-path resolution: a test-mode EGRESSLOCK_SHARE carrying the
+# regular script + upgrade doc emits both absolute paths; the default
+# kit-bin above (no scripts/) pins the relative fallback.
+E795_R1_SHARE="$E795_R1/share"
+mkdir -p "$E795_R1_SHARE/scripts" "$E795_R1_SHARE/docs/setup"
+printf '#!/bin/sh\n' > "$E795_R1_SHARE/scripts/migrate-v015-to-v016.sh"
+printf '# upgrade\n' > "$E795_R1_SHARE/docs/setup/upgrade.md"
+e795_r1_err="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_SHARE="$E795_R1_SHARE" \
+    ARCMOCK_PASSWD_HOME="$E795_R1/home" HOME="$E795_R1/home" \
+    EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock list 2>&1)"; e795_r1_rc=$?
+if [[ "$e795_r1_rc" == 2 \
+      && "$e795_r1_err" == *"Run the migration script: $E795_R1_SHARE/scripts/migrate-v015-to-v016.sh (see $E795_R1_SHARE/docs/setup/upgrade.md)"* ]]; then
+    e795 pass
+else
+    e795 fail "R1 legacy guard resolves installed absolute hint paths (rc=$e795_r1_rc, err: $e795_r1_err)"
+fi
+# The explicit single-profile teardown escape hatch bypasses the guard.
+e795_r1_out="$(e795_r1_run teardown main 2>"$E795_R1/esc.err")"; e795_r1_rc=$?
+e795_r1_err="$(cat "$E795_R1/esc.err")"
+if [[ "$e795_r1_rc" == 0 \
+      && "$e795_r1_out" == *"removed anchor egresslock-anchor-main"* \
+      && "$e795_r1_out" == *"removed egresslock-main"* \
+      && "$e795_r1_out" != *"unmigrated v0.15"* \
+      && "$e795_r1_err" != *"unmigrated v0.15"* \
+      && ! -e "$STATE/running/egresslock-anchor-main" \
+      && ! -e "$STATE/networks/egresslock-main" ]]; then
+    e795 pass
+else
+    e795 fail "R1 explicit teardown <name> escape hatch (rc=$e795_r1_rc, out: $e795_r1_out, err: $e795_r1_err)"
+fi
+
+# --- R2: teardown --orphans ownership on damaged profile entries ----------
+e795_r2_store() { # <store> <profile> <shape: missing-conf|dangling|unreadable-dir>
+    local store="$1" prof="$2" shape="$3"
+    rm -rf "$store"
+    mkdir -p "$store/nft" "$store/networks" "$store/running" "$store/containers" \
+        "$store/.config/egresslock/profiles"
+    : > "$store/running/egresslock-anchor-$prof"
+    echo "egresslock-$prof" > "$store/containers/egresslock-anchor-$prof.net"
+    printf 'driver=bridge\nsubnet=10.199.240.0/24\n' > "$store/networks/egresslock-$prof"
+    printf 'chain p_%s {\n}\n' "$prof" > "$store/nft/egresslock.p_$prof"
+    printf 'chain p_v6deny {\n}\n' > "$store/nft/egresslock.p_v6deny"
+    case "$shape" in
+        missing-conf)
+            mkdir -p "$store/.config/egresslock/profiles/$prof"
+            ;;
+        dangling)
+            ln -s "$store/.config/egresslock/absent" \
+                "$store/.config/egresslock/profiles/$prof"
+            ;;
+        unreadable-dir)
+            mkdir -p "$store/.config/egresslock/profiles/$prof"
+            printf 'schema = 1\n' > "$store/.config/egresslock/profiles/$prof/profile.conf"
+            chmod 000 "$store/.config/egresslock/profiles/$prof"
+            ;;
+    esac
+}
+e795_r2_run() { # <store> <engine args...>
+    local store="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_STATE="$store" \
+        ARCMOCK_PASSWD_HOME="$store" HOME="$store" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+e795_r2_store_ok() { # <store> <profile> <label>
+    local store="$1" prof="$2" label="$3"
+    if [[ -f "$store/running/egresslock-anchor-$prof" \
+          && -f "$store/networks/egresslock-$prof" \
+          && -f "$store/nft/egresslock.p_$prof" \
+          && -f "$store/nft/egresslock.p_v6deny" ]]; then
+        e795 pass
+    else
+        e795 fail "R2 $label: objects/table kept"
+    fi
+}
+E795_R2="$E795/r2"
+# 1. dir exists but profile.conf is missing: owned with the unreadable note.
+E795_R2_A="$E795_R2/missing-conf"
+e795_r2_store "$E795_R2_A" p missing-conf
+E795_R2_A_PDIR="$E795_R2_A/.config/egresslock/profiles/p"
+e795_r2_out="$(e795_r2_run "$E795_R2_A" teardown --orphans 2>"$E795_R2_A/err")"; e795_r2_rc=$?
+e795_r2_err="$(cat "$E795_R2_A/err")"
+if [[ "$e795_r2_rc" == 0 \
+      && "$e795_r2_out" == *"kept container egresslock-anchor-p (profile directory '$E795_R2_A_PDIR' exists but its profile.conf is missing or not readable)"* \
+      && "$e795_r2_out" == *"kept nft chain inet egresslock p_p (profile directory '$E795_R2_A_PDIR' exists but its profile.conf is missing or not readable)"* \
+      && "$e795_r2_out" != *"removed "* && -z "$e795_r2_err" ]]; then
+    e795 pass
+else
+    e795 fail "R2 missing profile.conf kept with unreadable shape (rc=$e795_r2_rc, out: $e795_r2_out, err: $e795_r2_err)"
+fi
+e795_r2_store_ok "$E795_R2_A" p "missing profile.conf"
+# 2. dangling symlink profile dir: still owns its objects/table.
+E795_R2_B="$E795_R2/dangling"
+e795_r2_store "$E795_R2_B" p dangling
+e795_r2_out="$(e795_r2_run "$E795_R2_B" teardown --orphans 2>"$E795_R2_B/err")"; e795_r2_rc=$?
+e795_r2_err="$(cat "$E795_R2_B/err")"
+if [[ "$e795_r2_rc" == 0 \
+      && "$e795_r2_out" == *"kept container egresslock-anchor-p"* \
+      && "$e795_r2_out" == *"profile.conf is missing or not readable"* \
+      && "$e795_r2_out" != *"removed "* && -z "$e795_r2_err" ]]; then
+    e795 pass
+else
+    e795 fail "R2 dangling profile symlink kept as owner (rc=$e795_r2_rc, out: $e795_r2_out, err: $e795_r2_err)"
+fi
+e795_r2_store_ok "$E795_R2_B" p "dangling symlink"
+# 3. unreadable profile dir (0000) is Owner::Unknown: fail closed rc 1.
+E795_R2_C="$E795_R2/unreadable"
+e795_r2_store "$E795_R2_C" p unreadable-dir
+e795_r2_out="$(e795_r2_run "$E795_R2_C" teardown --orphans 2>"$E795_R2_C/err")"; e795_r2_rc=$?
+chmod 700 "$E795_R2_C/.config/egresslock/profiles/p"
+e795_r2_err="$(cat "$E795_R2_C/err")"
+if [[ "$e795_r2_rc" == 1 \
+      && "$e795_r2_out" == *"kept container egresslock-anchor-p (cannot verify ownership of profile directory"* \
+      && "$e795_r2_out" == *"incomplete sweep:"* \
+      && "$e795_r2_out" != *"removed "* && -z "$e795_r2_err" ]]; then
+    e795 pass
+else
+    e795 fail "R2 unreadable profile dir kept, fail closed rc 1 (rc=$e795_r2_rc, out: $e795_r2_out, err: $e795_r2_err)"
+fi
+e795_r2_store_ok "$E795_R2_C" p "unreadable profile dir"
+# 4. unreadable profiles/ dir: confdir preflight refuses before listing.
+E795_R2_D="$E795_R2/unsearchable"
+e795_r2_store "$E795_R2_D" p missing-conf
+chmod 000 "$E795_R2_D/.config/egresslock/profiles"
+e795_r2_out="$(e795_r2_run "$E795_R2_D" teardown --orphans 2>"$E795_R2_D/err")"; e795_r2_rc=$?
+chmod 700 "$E795_R2_D/.config/egresslock/profiles"
+e795_r2_err="$(cat "$E795_R2_D/err")"
+if [[ "$e795_r2_rc" == 1 && -z "$e795_r2_out" \
+      && "$e795_r2_err" == *"Error: cannot list the config directory '$E795_R2_D/.config/egresslock'; cannot tell which profiles still own kit objects, so nothing was removed."* \
+      && "$e795_r2_err" == *"Fix the directory permissions and re-run: egresslock teardown --orphans"* ]]; then
+    e795 pass
+else
+    e795 fail "R2 unreadable profiles/ preflight refused (rc=$e795_r2_rc, out: $e795_r2_out, err: $e795_r2_err)"
+fi
+e795_r2_store_ok "$E795_R2_D" p "unreadable profiles/"
+
+# --- R3: direct lane preimage restore, profile.conf immutability, pending --
+E795_R3="$E795/r3"
+e795_mk_profile "$E795_R3" p 10.199.241.0/24 10.199.241.2 "" \
+$'git.example.test:2222\ncache.example.test:8080\n'
+E795_R3_HOME="$(conf_home "$E795_R3")"
+E795_R3_CONF="$E795_R3/profiles/p/profile.conf"
+E795_R3_DIRECT="$E795_R3/profiles/p/direct.allowlist"
+E795_R3_DIRECT_DISPLAY="$E795_R3_HOME/.config/egresslock/profiles/p/direct.allowlist"
+E795_R3_STATE="$E795_R3_HOME/.local/state/egresslock/profiles/p"
+e795_r3_run() {
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E795_R3_HOME" \
+        HOME="$E795_R3_HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+: > "$STATE/nft/conntrack-table"; : > "$STATE/conntrack.log"
+rm -f "$STATE/nft/conntrack-list-fails" "$STATE/nft/conntrack-delete-fails"
+cp -p "$E795_R3_CONF" "$E795/r3-profile.pre"
+e795_r3_out="$(e795_r3_run ensure p 2>&1)"; e795_r3_rc=$?
+if [[ "$e795_r3_rc" == 0 && -f "$E795_R3_STATE/pins" \
+      && "$(cat "$E795_R3_STATE/pins")" == *"git.example.test|2222 192.0.2.10"* \
+      && "$(cat "$E795_R3_STATE/pins")" == *"cache.example.test|8080 192.0.2.11"* ]]; then
+    e795 pass
+else
+    e795 fail "R3 seed ensure wrote both direct pins (rc=$e795_r3_rc, out: $e795_r3_out)"
+fi
+# allow --direct changes only direct.allowlist; profile.conf stays byte-identical.
+e795_r3_out="$(e795_r3_run allow p git.example.test:443 --direct 2>&1)"; e795_r3_rc=$?
+if [[ "$e795_r3_rc" == 0 \
+      && "$e795_r3_out" == *"added: git.example.test:443 to $E795_R3_DIRECT_DISPLAY"* ]] \
+   && grep -qxF 'git.example.test:443' "$E795_R3_DIRECT" \
+   && cmp -s "$E795_R3_CONF" "$E795/r3-profile.pre"; then
+    e795 pass
+else
+    e795 fail "R3 allow --direct updates direct.allowlist, profile.conf byte-identical (rc=$e795_r3_rc, out: $e795_r3_out)"
+fi
+e795_r3_out="$(e795_r3_run disallow p git.example.test:443 --direct 2>&1)"; e795_r3_rc=$?
+if [[ "$e795_r3_rc" == 0 \
+      && "$e795_r3_out" == *"removed: git.example.test:443 from $E795_R3_DIRECT_DISPLAY"* ]] \
+   && ! grep -qxF 'git.example.test:443' "$E795_R3_DIRECT" \
+   && cmp -s "$E795_R3_CONF" "$E795/r3-profile.pre"; then
+    e795 pass
+else
+    e795 fail "R3 disallow --direct updates direct.allowlist, profile.conf byte-identical (rc=$e795_r3_rc, out: $e795_r3_out)"
+fi
+# Pre-swap ensure failure (sibling DNS unresolvable): S1 restores the
+# direct.allowlist preimage byte-for-byte, no pending record, no removed:.
+cp -p "$E795_R3_DIRECT" "$E795/r3-direct.pre"
+e795_r3_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E795_R3_HOME" \
+    HOME="$E795_R3_HOME" EGRESSLOCK_SKIP_NETNS_PROBE=1 \
+    EGRESSLOCK_MOCK_DNS='cache.example.test=' \
+    egresslock disallow p git.example.test:2222 --direct 2>&1)"; e795_r3_rc=$?
+if [[ "$e795_r3_rc" == 1 \
+      && "$e795_r3_out" == *"disallow --direct: nothing was revoked"* \
+      && "$e795_r3_out" == *"the rule was put back"* \
+      && "$e795_r3_out" != *"removed:"* ]] \
+   && cmp -s "$E795_R3_DIRECT" "$E795/r3-direct.pre" \
+   && cmp -s "$E795_R3_CONF" "$E795/r3-profile.pre" \
+   && [[ ! -e "$E795_R3_STATE/revoke-pending" ]]; then
+    e795 pass
+else
+    e795 fail "R3 pre-swap disallow failure restores direct.allowlist preimage (rc=$e795_r3_rc, out: $e795_r3_out)"
+fi
+# Post-swap conntrack failure: rule removed, pending record preserved,
+# verify refuses until a plain ensure drains the revocation.
+: > "$STATE/nft/conntrack-table"
+touch "$STATE/nft/conntrack-list-fails"
+e795_r3_out="$(e795_r3_run disallow p git.example.test:2222 --direct 2>&1)"; e795_r3_rc=$?
+rm -f "$STATE/nft/conntrack-list-fails"
+if [[ "$e795_r3_rc" == 1 \
+      && "$e795_r3_out" == *"cannot read the rootless netns conntrack table"* \
+      && "$e795_r3_out" != *"removed:"* ]] \
+   && ! grep -qxF 'git.example.test:2222' "$E795_R3_DIRECT" \
+   && [[ "$(cat "$E795_R3_STATE/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]] \
+   && cmp -s "$E795_R3_CONF" "$E795/r3-profile.pre"; then
+    e795 pass
+else
+    e795 fail "R3 post-swap failure keeps pending record and removal (rc=$e795_r3_rc, record: $(cat "$E795_R3_STATE/revoke-pending" 2>/dev/null || echo missing), out: $e795_r3_out)"
+fi
+e795_r3_vout="$(e795_r3_run verify p 2>&1)"; e795_r3_vrc=$?
+if [[ "$e795_r3_vrc" == 1 \
+      && "$e795_r3_vout" == *"verify: unfinished revocation for profile 'p'"* \
+      && "$e795_r3_vout" == *"git.example.test:2222"* ]] \
+   && [[ "$(cat "$E795_R3_STATE/revoke-pending" 2>/dev/null)" == 'git.example.test|2222 192.0.2.10' ]]; then
+    e795 pass
+else
+    e795 fail "R3 verify refuses until pending revocation drained (rc=$e795_r3_vrc, out: $e795_r3_vout)"
+fi
+e795_r3_hout="$(e795_r3_run ensure p 2>&1)"; e795_r3_hrc=$?
+e795_r3_vout="$(e795_r3_run verify p 2>&1)"; e795_r3_vrc=$?
+if [[ "$e795_r3_hrc" == 0 && "$e795_r3_vrc" == 0 ]] \
+   && [[ ! -e "$E795_R3_STATE/revoke-pending" ]] \
+   && cmp -s "$E795_R3_CONF" "$E795/r3-profile.pre"; then
+    e795 pass
+else
+    e795 fail "R3 ensure drains pending record and verify green (ensure=$e795_r3_hrc verify=$e795_r3_vrc, out: $e795_r3_hout)"
+fi
+
+# --- R7: unreadable sibling profile fails expected-chain discovery closed ---
+E795_R7="$E795/r7"; rm -rf "$E795_R7"
+E795_R7_CD="$E795_R7/.config/egresslock"
+e795_mk_profile "$E795_R7_CD" p 10.199.242.0/24 10.199.242.2 "" ""
+mkdir -p "$E795_R7_CD/profiles/other"
+cat > "$E795_R7_CD/profiles/other/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.242.128/25
+gateway_ip = 10.199.242.130
+gateway_port = 3128
+[policy]
+EOF
+: > "$E795_R7_CD/profiles/other/proxy.allowlist"
+: > "$E795_R7_CD/profiles/other/direct.allowlist"
+chmod 700 "$E795_R7_CD" "$E795_R7_CD/profiles" \
+    "$E795_R7_CD/profiles/p" "$E795_R7_CD/profiles/other"
+chmod 600 "$E795_R7_CD/profiles/other/profile.conf" \
+    "$E795_R7_CD/profiles/other/proxy.allowlist" \
+    "$E795_R7_CD/profiles/other/direct.allowlist"
+mkdir -p "$E795_R7/nft/sets/egresslock"
+printf 'chain p_other {\n}\n' > "$E795_R7/nft/egresslock.p_other"
+printf 'type ipv4_addr . inet_service\n' > "$E795_R7/nft/sets/egresslock/d_other.def"
+: > "$E795_R7/nft/sets/egresslock/d_other.elements"
+cp -p "$E795_R7/nft/egresslock.p_other" "$E795/r7-chain.pre"
+cp -p "$E795_R7/nft/sets/egresslock/d_other.def" "$E795/r7-set.pre"
+chmod 000 "$E795_R7_CD/profiles/other"
+e795_r7_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_STATE="$E795_R7" \
+    ARCMOCK_PASSWD_HOME="$E795_R7" HOME="$E795_R7" \
+    EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock ensure p 2>"$E795_R7/err")"; e795_r7_rc=$?
+chmod 700 "$E795_R7_CD/profiles/other"
+e795_r7_err="$(cat "$E795_R7/err")"
+if [[ "$e795_r7_rc" == 1 && -z "$e795_r7_out" \
+      && "$e795_r7_err" == *"Error: cannot inspect the profile config '$E795_R7_CD/profiles/other/profile.conf':"* \
+      && "$e795_r7_err" == *"fail closed"* \
+      && "$e795_r7_err" != *"removed unexpected chain"* \
+      && -f "$E795_R7/nft/egresslock.p_other" \
+      && -f "$E795_R7/nft/sets/egresslock/d_other.def" \
+      && -f "$E795_R7/nft/sets/egresslock/d_other.elements" \
+      && ! -e "$E795_R7/nft/egresslock.p_p" \
+      && ! -e "$E795_R7/running/egresslock-anchor-p" \
+      && ! -e "$E795_R7/networks/egresslock-p" ]] \
+   && cmp -s "$E795_R7/nft/egresslock.p_other" "$E795/r7-chain.pre" \
+   && cmp -s "$E795_R7/nft/sets/egresslock/d_other.def" "$E795/r7-set.pre" \
+   && [[ ! -s "$E795_R7/callorder.log" ]]; then
+    e795 pass
+else
+    e795 fail "R7 unreadable sibling fails expected-chain discovery closed (rc=$e795_r7_rc, out: $e795_r7_out, err: $e795_r7_err)"
+fi
+
+# --- R8: direct verbs validate proxy.allowlist before any mutation ----------
+E795_R8="$E795/r8"; rm -rf "$E795_R8"
+E795_R8_CD="$E795_R8/.config/egresslock"
+e795_mk_profile "$E795_R8_CD" p 10.199.243.0/24 10.199.243.2 "" \
+    $'git.example.test:2222\ncache.example.test:8080\n'
+E795_R8_PROXY="$E795_R8_CD/profiles/p/proxy.allowlist"
+E795_R8_DIRECT="$E795_R8_CD/profiles/p/direct.allowlist"
+mkdir -p "$E795_R8/nft"
+printf 'chain p_p {\n}\n' > "$E795_R8/nft/egresslock.p_p"
+printf 'chain p_v6deny {\n}\n' > "$E795_R8/nft/egresslock.p_v6deny"
+cp -p "$E795_R8_DIRECT" "$E795/r8-direct.pre"
+cp -p "$E795_R8/nft/egresslock.p_p" "$E795/r8-chain.pre"
+e795_r8_run() {
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_STATE="$E795_R8" \
+        ARCMOCK_PASSWD_HOME="$E795_R8" HOME="$E795_R8" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+e795_r8_direct_ok() { # <label>
+    local label="$1"
+    if cmp -s "$E795_R8_DIRECT" "$E795/r8-direct.pre" \
+       && cmp -s "$E795_R8/nft/egresslock.p_p" "$E795/r8-chain.pre" \
+       && ! grep -q 'nft -f' "$E795_R8/callorder.log" 2>/dev/null; then
+        e795 pass
+    else
+        e795 fail "R8 $label: direct.allowlist/chain unchanged and no nft swap"
+    fi
+}
+rm -f "$E795_R8_PROXY"
+for e795_r8_verb in allow disallow; do
+    if [[ "$e795_r8_verb" == allow ]]; then
+        e795_r8_arg='git.example.test:443'
+    else
+        e795_r8_arg='cache.example.test:8080'
+    fi
+    cp -p "$E795/r8-direct.pre" "$E795_R8_DIRECT"
+    cp -p "$E795/r8-chain.pre" "$E795_R8/nft/egresslock.p_p"
+    e795_r8_out="$(e795_r8_run "$e795_r8_verb" p "$e795_r8_arg" --direct 2>"$E795_R8/err")"; e795_r8_rc=$?
+    e795_r8_err="$(cat "$E795_R8/err")"
+    if [[ "$e795_r8_rc" == 1 && -z "$e795_r8_out" \
+          && "$e795_r8_err" == *"Error: allowlist file missing: $E795_R8_PROXY (expected profiles/p/proxy.allowlist)"* \
+          && ! -e "$E795_R8/.local/state/egresslock/profiles/p/revoke-pending" ]]; then
+        e795 pass
+    else
+        e795 fail "R8 missing proxy.allowlist $e795_r8_verb refusal (rc=$e795_r8_rc, out: $e795_r8_out, err: $e795_r8_err)"
+    fi
+    e795_r8_direct_ok "missing proxy $e795_r8_verb"
+done
+printf 'foo;bar\n' > "$E795_R8_PROXY"
+chmod 600 "$E795_R8_PROXY"
+for e795_r8_verb in allow disallow; do
+    if [[ "$e795_r8_verb" == allow ]]; then
+        e795_r8_arg='git.example.test:443'
+    else
+        e795_r8_arg='cache.example.test:8080'
+    fi
+    cp -p "$E795/r8-direct.pre" "$E795_R8_DIRECT"
+    cp -p "$E795/r8-chain.pre" "$E795_R8/nft/egresslock.p_p"
+    e795_r8_out="$(e795_r8_run "$e795_r8_verb" p "$e795_r8_arg" --direct 2>"$E795_R8/err")"; e795_r8_rc=$?
+    e795_r8_err="$(cat "$E795_R8/err")"
+    if [[ "$e795_r8_rc" == 1 && -z "$e795_r8_out" \
+          && "$e795_r8_err" == *"Error: $E795_R8_PROXY:1:"* \
+          && ! -e "$E795_R8/.local/state/egresslock/profiles/p/revoke-pending" ]]; then
+        e795 pass
+    else
+        e795 fail "R8 malformed proxy.allowlist $e795_r8_verb refusal (rc=$e795_r8_rc, out: $e795_r8_out, err: $e795_r8_err)"
+    fi
+    e795_r8_direct_ok "malformed proxy $e795_r8_verb"
+done
+
+section_end egl795
+fi # EGL-451: shard gate for egl795
+
+# --- EGL-811: 63-character profile-name cap -------------------------------
+if shard_section_run egl811; then
+section_begin egl811 "EGL-811 profile-name 63-char cap"
+a811() { assert "$@"; }
+
+S811="$TESTROOT/s811"; rm -rf "$S811"; mkdir -p "$S811"
+n811_63="$(printf '%063s' '' | tr ' ' p)"
+n811_64="$(printf '%064s' '' | tr ' ' p)"
+n811_250="$(printf '%0250s' '' | tr ' ' p)"
+n811_256="$(printf '%0256s' '' | tr ' ' p)"
+
+mk811_profile() { # <home> <name> <subnet> <gateway_ip>
+    local home="$1" name="$2" subnet="$3" gw="$4"
+    local root="$home/.config/egresslock"
+    mkdir -p "$root/profiles/$name"
+    cat > "$root/profiles/$name/profile.conf" <<EOF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gw
+gateway_port = 3128
+[policy]
+EOF
+    : > "$root/profiles/$name/proxy.allowlist"
+    : > "$root/profiles/$name/direct.allowlist"
+}
+run811() { # <home> <args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 HOME="$home" ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+
+# 1. init: 63 bytes accepted; 64 and 256 refused rc 2 with the canonical
+#    parenthetical before any write.
+h811="$S811/init63"; mkdir -p "$h811"
+o="$(run811 "$h811" init "$n811_63" --subnet 10.199.230.0/24 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && -f "$h811/.config/egresslock/profiles/$n811_63/profile.conf" \
+      && -f "$h811/.config/egresslock/profiles/$n811_63/proxy.allowlist" \
+      && -f "$h811/.config/egresslock/profiles/$n811_63/direct.allowlist" ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 init accepts a 63-byte profile name (rc=$rc, out: $o)"
+fi
+for bad in "$n811_64" "$n811_256"; do
+    h811="$S811/init-bad-${#bad}"; mkdir -p "$h811"
+    o="$(run811 "$h811" init "$bad" --subnet 10.199.231.0/24 2>&1)"; rc=$?
+    if [[ "$rc" == 2 \
+          && "$o" == *"Error: invalid profile name '$bad' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')."* \
+          && ! -e "$h811/.config/egresslock/profiles" ]]; then
+        a811 pass
+    else
+        a811 fail "EGL-811 init refuses a ${#bad}-byte profile name rc 2 (rc=$rc, out: $o)"
+    fi
+done
+
+# 2. Named preflight: 63 bytes loads; 64 and 256 refused before the conf
+#    join with the canonical wording.
+h811="$S811/named63"
+mk811_profile "$h811" "$n811_63" 10.199.232.0/24 10.199.232.2
+o="$(run811 "$h811" network "$n811_63" 2>&1)"; rc=$?
+if [[ "$rc" == 0 && "$o" == *"egresslock-$n811_63"* \
+      && "$o" == *"using config "*"$n811_63/profile.conf"* ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 named preflight accepts a 63-byte profile name (rc=$rc, out: $o)"
+fi
+for bad in "$n811_64" "$n811_256"; do
+    h811="$S811/named-bad-${#bad}"; mkdir -p "$h811"
+    o="$(run811 "$h811" network "$bad" 2>&1)"; rc=$?
+    if [[ "$rc" == 2 \
+          && "$o" == *"Error: invalid profile name '$bad' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')."* \
+          && "$o" != *"using config"* ]]; then
+        a811 pass
+    else
+        a811 fail "EGL-811 named preflight refuses a ${#bad}-byte profile name (rc=$rc, out: $o)"
+    fi
+done
+
+# 3. Aggregate preflight: 63-byte basename loads; a 64-byte directory
+#    basename falls back to the count disclosure and fails closed with
+#    the canonical wording (256 cannot exist as a Linux directory entry;
+#    the named leg above pins the token refusal).
+h811="$S811/agg63"
+mk811_profile "$h811" "$n811_63" 10.199.233.0/24 10.199.233.2
+o="$(run811 "$h811" list 2>&1)"; rc=$?
+if [[ "$rc" == 0 && "$o" == *"$n811_63"* && "$o" == *"egresslock-$n811_63"* ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 aggregate preflight accepts a 63-byte basename (rc=$rc, out: $o)"
+fi
+mk811_profile "$h811" "$n811_64" 10.199.234.0/24 10.199.234.2
+o="$(run811 "$h811" list 2>&1)"; rc=$?
+if [[ "$rc" == 2 \
+      && "$o" == *"using configs in"*"(2 profiles)"* \
+      && "$o" == *"Error: invalid profile name '$n811_64' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')."* ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 aggregate preflight refuses a 64-byte basename (rc=$rc, out: $o)"
+fi
+
+# 4. Explicit teardown keeps the 1..=255 pre-cap cleanup escape hatch:
+#    a seeded 64-byte profile's objects are removed, a 250-byte token is
+#    accepted, and 256 bytes / v6deny stay rc 2.
+td811="$S811/td64"
+mkdir -p "$td811/home" "$td811/state/nft" "$td811/state/networks" \
+    "$td811/state/running" "$td811/state/containers" "$td811/state/ips"
+: > "$td811/state/running/egresslock-anchor-$n811_64"
+echo "egresslock-$n811_64" > "$td811/state/containers/egresslock-anchor-$n811_64.net"
+printf 'driver=bridge\nsubnet=10.199.0.0/24\n' > "$td811/state/networks/egresslock-$n811_64"
+printf 'chain p_%s {\n}\n' "$n811_64" > "$td811/state/nft/egresslock.p_$n811_64"
+printf 'chain p_v6deny {\n}\n' > "$td811/state/nft/egresslock.p_v6deny"
+run811_td() {
+    env ARCMOCK_STATE="$td811/state" ARCMOCK_PASSWD_HOME="$td811/home" \
+        HOME="$td811/home" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+o="$(run811_td teardown "$n811_64" 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && "$o" == *"removed anchor egresslock-anchor-$n811_64"* \
+      && "$o" == *"removed nft chain inet egresslock p_$n811_64"* \
+      && ! -e "$td811/state/running/egresslock-anchor-$n811_64" \
+      && ! -e "$td811/state/networks/egresslock-$n811_64" ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 teardown removes a 64-byte pre-cap profile (rc=$rc, out: $o)"
+fi
+o="$(run811_td teardown "$n811_250" 2>&1)"; rc=$?
+if [[ "$rc" != 2 && "$o" != *"invalid profile name"* ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 teardown accepts a 250-byte pre-cap token (rc=$rc, out: $o)"
+fi
+o="$(run811_td teardown "$n811_256" 2>&1)"; rc=$?
+if [[ "$rc" == 2 \
+      && "$o" == *"Error: invalid profile name '$n811_256' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')."* ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 teardown refuses a 256-byte token rc 2 (rc=$rc, out: $o)"
+fi
+o="$(run811_td teardown v6deny 2>&1)"; rc=$?
+if [[ "$rc" == 2 && "$o" == *"v6deny"*"reserved"* ]]; then
+    a811 pass
+else
+    a811 fail "EGL-811 teardown v6deny stays rc 2 reserved (rc=$rc, out: $o)"
+fi
+
+section_end egl811
+fi # EGL-451: shard gate for egl811
+
+# --- EGL-824: v1 policy schema contract hardening -------------------------
+# Pin fail-closed rejection of future profile.conf/allowlist syntax across
+# the reading verbs plus the positive advisory review_by metadata leg.
+if shard_section_run egl824; then
+section_begin egl824 "EGL-824 v1 schema contract hardening"
+e824() { assert "$@"; }
+
+E824="$TESTROOT/e824"; rm -rf "$E824"; mkdir -p "$E824"
+e824_mk_profile() { # <home> <conf> <proxy> <direct>
+    local home="$1" conf="$2" proxy="$3" direct="$4"
+    local cd="$home/.config/egresslock"
+    rm -rf "$home"
+    mkdir -p "$cd/profiles/main"
+    printf '%s' "$conf" > "$cd/profiles/main/profile.conf"
+    printf '%s' "$proxy" > "$cd/profiles/main/proxy.allowlist"
+    printf '%s' "$direct" > "$cd/profiles/main/direct.allowlist"
+    chmod 700 "$home" "$home/.config" "$cd" "$cd/profiles" "$cd/profiles/main"
+    chmod 600 "$cd/profiles/main/profile.conf" \
+        "$cd/profiles/main/proxy.allowlist" \
+        "$cd/profiles/main/direct.allowlist"
+}
+e824_run() { # <home> <args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 HOME="$home" ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+e824_base_conf() { # <schema> [extra [policy] lines]
+    printf 'schema = %s\n[network]\nsubnet = 10.199.245.0/24\ngateway_ip = 10.199.245.2\ngateway_port = 3128\n[policy]\n%s' \
+        "$1" "${2:-}"
+}
+e824_expect_refused() { # <label> <home> <want_rc> <needle> <args...>
+    local label="$1" home="$2" want_rc="$3" needle="$4"; shift 4
+    local out rc=0 err
+    out="$(e824_run "$home" "$@" 2>"$E824/err")" || rc=$?
+    err="$(cat "$E824/err")"
+    if [[ "$rc" == "$want_rc" && -z "$out" && "$err" == *"$needle"* ]]; then
+        e824 pass
+    else
+        e824 fail "EGL-824 $label refused (want rc=$want_rc + '$needle', rc=$rc, out: $out, err: $err)"
+    fi
+}
+e824_expect_ok() { # <label> <home> <needle> <args...>
+    local label="$1" home="$2" needle="$3"; shift 3
+    local out rc=0 err
+    out="$(e824_run "$home" "$@" 2>"$E824/err")" || rc=$?
+    err="$(cat "$E824/err")"
+    if [[ "$rc" == 0 && "$out" == *"$needle"* && "$err" != *"Error:"* ]]; then
+        e824 pass
+    else
+        e824 fail "EGL-824 $label accepted (want rc=0 + '$needle', rc=$rc, out: $out, err: $err)"
+    fi
+}
+
+# profile.conf: newer schema and unknown future [policy] keys refuse rc 2 on
+# both a read-only config verb and verify.
+e824_mk_profile "$E824/conf-schema2" \
+    "$(e824_base_conf 2 $'private_destinations = deny\n')" "" ""
+e824_expect_refused "profile.conf schema = 2 on network" "$E824/conf-schema2" 2 \
+    "unsupported profile.conf schema '2' (expected schema = 1)" network main
+e824_expect_refused "profile.conf schema = 2 on verify" "$E824/conf-schema2" 2 \
+    "unsupported profile.conf schema '2' (expected schema = 1)" verify main
+e824_mk_profile "$E824/conf-policy" \
+    "$(e824_base_conf 1 $'private_destinations = deny\n')" "" ""
+e824_expect_refused "profile.conf future [policy] private_destinations" "$E824/conf-policy" 2 \
+    "unknown key 'private_destinations' in section [policy]" network main
+e824_mk_profile "$E824/conf-dns" \
+    "$(e824_base_conf 1 $'dns = restricted\n')" "" ""
+e824_expect_refused "profile.conf future [policy] dns" "$E824/conf-dns" 2 \
+    "unknown key 'dns' in section [policy]" network main
+
+# proxy.allowlist: until= and future enforcement attributes refuse fail-closed.
+# EGL-795 D3 maps proxy.allowlist parse errors from the allowlist read verb to
+# rc 1; profile.conf/direct.allowlist preflight parse errors are rc 2.
+e824_mk_profile "$E824/proxy-until" "$(e824_base_conf 1)" \
+    $'api.example.com until=2027-01-15\n' ""
+e824_expect_refused "proxy.allowlist until=" "$E824/proxy-until" 1 \
+    "unknown allowlist attribute 'until'" allowlist main
+e824_mk_profile "$E824/proxy-future" "$(e824_base_conf 1)" \
+    $'api.example.com methods=GET upload=deny\n' ""
+e824_expect_refused "proxy.allowlist methods/upload" "$E824/proxy-future" 1 \
+    "unknown allowlist attribute 'methods'" allowlist main
+
+# direct.allowlist: trust= and until= refuse rc 2 on the direct read view and
+# on any preflight-reading verb (verify here).
+e824_mk_profile "$E824/direct-trust" "$(e824_base_conf 1)" "" \
+    $'db.internal:5432 trust=private\n'
+e824_expect_refused "direct.allowlist trust=" "$E824/direct-trust" 2 \
+    "unknown allowlist attribute 'trust'" allowlist main --direct
+e824_mk_profile "$E824/direct-until" "$(e824_base_conf 1)" "" \
+    $'db.internal:5432 until=2027-01-15\n'
+e824_expect_refused "direct.allowlist until=" "$E824/direct-until" 2 \
+    "unknown allowlist attribute 'until'" allowlist main --direct
+e824_expect_refused "direct.allowlist trust= on verify" "$E824/direct-trust" 2 \
+    "unknown allowlist attribute 'trust'" verify main
+
+# Positive: advisory review_by metadata is accepted on both allowlist lanes.
+e824_mk_profile "$E824/positive" "$(e824_base_conf 1)" \
+    $'api.example.com added=2026-01-01 review_by=2027-01-15 project=alpha why="quarterly review"\n' \
+    $'db.internal:5432 added=2026-01-01 review_by=2027-01-15 project=alpha why="quarterly review"\n'
+e824_expect_ok "proxy review_by metadata" "$E824/positive" "api.example.com" allowlist main
+e824_expect_ok "direct review_by metadata" "$E824/positive" "db.internal:5432" allowlist main --direct
+
+# EGL-826: verify (PROFILE, all, --ensured) validates on-disk
+# proxy.allowlist upfront and fails closed rc 1 with the shared Error:
+# attribution before any Podman work.
+E826="$TESTROOT/e826"; rm -rf "$E826"; mkdir -p "$E826"
+e826_expect_refusal() { # <label> <home> <expected-stderr> <args...>
+    local label="$1" home="$2" expected="$3"; shift 3
+    local out rc=0 err
+    out="$(e824_run "$home" "$@" 2>"$E824/err")" || rc=$?
+    err="$(cat "$E824/err")"
+    if [[ "$rc" == 1 && -z "$out" && "$err" == "$expected" ]]; then
+        e824 pass
+    else
+        e824 fail "EGL-826 $label (want rc=1 exact stderr, rc=$rc, out: $out, err: $err)"
+    fi
+}
+e826_check_proxy_failure() { # <case> <body|MISSING> <unknown-attr>
+    local case="$1" body="$2" attr="$3"
+    local home="$E826/$case"
+    e824_mk_profile "$home" "$(e824_base_conf 1)" "" ""
+    local cd="$home/.config/egresslock"
+    local proxy="$cd/profiles/main/proxy.allowlist"
+    local error
+    if [[ "$body" == MISSING ]]; then
+        rm -f "$proxy"
+        error="Error: allowlist file missing: $proxy (expected profiles/main/proxy.allowlist)"
+    else
+        printf '%s' "$body" > "$proxy"
+        error="Error: $proxy:1: unknown allowlist attribute '$attr'"$'\n  offending line: '"${body%$'\n'}"
+    fi
+    e826_expect_refusal "$case verify main" "$home" \
+        "using config $cd/profiles/main/profile.conf"$'\n'"$error" verify main
+    e826_expect_refusal "$case verify all" "$home" \
+        "using configs in $cd/profiles (1 profile: main)"$'\n'"$error" verify all
+    e826_expect_refusal "$case verify --ensured" "$home" \
+        "using configs in $cd/profiles (1 profiles)"$'\n'"$error" verify --ensured
+}
+e826_check_proxy_failure "proxy-missing" MISSING ""
+e826_check_proxy_failure "proxy-until" $'api.example.com until=2027-01-15\n' until
+e826_check_proxy_failure "proxy-methods" $'api.example.com methods=GET upload=deny\n' methods
+
+# Live-ensured profile: baseline verify main/--ensured green, then a
+# future-syntax proxy.allowlist flips both to fail closed rc 1.
+E826L="$E826/live"; rm -rf "$E826L"
+mkdir -p "$E826L/.config/egresslock/profiles/e826"
+cat > "$E826L/.config/egresslock/profiles/e826/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.199.246.0/24
+gateway_ip = 10.199.246.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$E826L/.config/egresslock/profiles/e826/proxy.allowlist"
+: > "$E826L/.config/egresslock/profiles/e826/direct.allowlist"
+chmod 700 "$E826L" "$E826L/.config" "$E826L/.config/egresslock" \
+    "$E826L/.config/egresslock/profiles" "$E826L/.config/egresslock/profiles/e826"
+chmod 600 "$E826L/.config/egresslock/profiles/e826/profile.conf" \
+    "$E826L/.config/egresslock/profiles/e826/proxy.allowlist" \
+    "$E826L/.config/egresslock/profiles/e826/direct.allowlist"
+: > "$STATE/images/localhost_egresslock-gateway_latest"
+if e824_run "$E826L" ensure e826 >/dev/null 2>&1; then
+    e824 pass
+else
+    e824 fail "EGL-826 live fixture ensure e826"
+fi
+out="$(e824_run "$E826L" verify e826 2>"$E824/err")"; rc=$?
+if [[ "$rc" == 0 && "$out" == *"profile 'e826' policy and gateway verified"* ]]; then
+    e824 pass
+else
+    e824 fail "EGL-826 live named verify green before corruption (rc=$rc, out: $out, err: $(cat "$E824/err"))"
+fi
+out="$(e824_run "$E826L" verify --ensured 2>"$E824/err")"; rc=$?
+if [[ "$rc" == 0 && "$out" == *"profile 'e826' verified (ensured)"* ]]; then
+    e824 pass
+else
+    e824 fail "EGL-826 live --ensured verify green before corruption (rc=$rc, out: $out, err: $(cat "$E824/err"))"
+fi
+printf 'api.example.com trust=private\n' > "$E826L/.config/egresslock/profiles/e826/proxy.allowlist"
+e826_live_proxy="$E826L/.config/egresslock/profiles/e826/proxy.allowlist"
+e826_live_error="Error: $e826_live_proxy:1: unknown allowlist attribute 'trust'"$'\n  offending line: api.example.com trust=private'
+e826_expect_refusal "live proxy trust= verify e826" "$E826L" \
+    "using config $E826L/.config/egresslock/profiles/e826/profile.conf"$'\n'"$e826_live_error" \
+    verify e826
+e826_expect_refusal "live proxy trust= verify --ensured" "$E826L" \
+    "using configs in $E826L/.config/egresslock/profiles (1 profiles)"$'\n'"$e826_live_error" \
+    verify --ensured
+e824_run "$E826L" teardown all --yes >/dev/null 2>&1 || true
+
+section_end egl824
+fi # EGL-451: shard gate for egl824
+
+# --- EGL-825: profile-recreation runtime-state guards (engine init) --------
+if shard_section_run egl825; then
+section_begin egl825 "EGL-825 init profile-recreation runtime-state guards"
+e825() { assert "$@"; }
+
+E825="$TESTROOT/e825"; rm -rf "$E825"; mkdir -p "$E825"
+e825_run() { # <home> <args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        HOME="$home" EGRESSLOCK_SKIP_NETNS_PROBE=1 egresslock "$@"
+}
+
+# R1(a)(b)(c): init refuses a deleted-and-recreated profile name over
+# surviving revoke-pending, stale pins, or both; zero profile dir/files
+# created and the state bytes stay untouched.
+for e825_case in pending pins both; do
+    e825_home="$E825/home/$e825_case"
+    e825_state="$e825_home/.local/state/egresslock/profiles/p"
+    rm -rf "$e825_home"; mkdir -p "$e825_state"
+    e825_pending="$e825_state/revoke-pending"
+    e825_pins="$e825_state/pins"
+    if [[ "$e825_case" == pending || "$e825_case" == both ]]; then
+        printf 'git.example.test|2222 192.0.2.10\n' > "$e825_pending"
+        cp -p "$e825_pending" "$E825/pending.pre"
+    fi
+    if [[ "$e825_case" == pins || "$e825_case" == both ]]; then
+        printf 'git.example.test|2222 192.0.2.10\n' > "$e825_pins"
+        cp -p "$e825_pins" "$E825/pins.pre"
+    fi
+    o="$(e825_run "$e825_home" init p 2>"$E825/err")"; rc=$?
+    err="$(cat "$E825/err")"
+    e825_ok=1
+    [[ "$rc" == 1 && -z "$o" ]] || e825_ok=0
+    [[ "$err" == *"Error: refusing to create profile 'p': existing runtime state found for profile 'p'"* ]] || e825_ok=0
+    [[ "$err" == *"Nothing was changed (fail closed)."* ]] || e825_ok=0
+    if [[ "$e825_case" == pending || "$e825_case" == both ]]; then
+        [[ "$err" == *"$e825_pending"* ]] || e825_ok=0
+        [[ "$err" == *"unfinished revocation obligations remain from a previous 'p' profile (confirm previous workloads/flows are gone via as testuser: egresslock teardown p and archive/remove the pending record '$e825_pending' before recreating 'p')"* ]] || e825_ok=0
+        cmp -s "$e825_pending" "$E825/pending.pre" || e825_ok=0
+    fi
+    if [[ "$e825_case" == pins || "$e825_case" == both ]]; then
+        [[ "$err" == *"$e825_pins"* ]] || e825_ok=0
+        [[ "$err" == *"run as testuser: egresslock teardown p to sweep leftover runtime objects and remove stale pins ('$e825_pins')"* ]] || e825_ok=0
+        cmp -s "$e825_pins" "$E825/pins.pre" || e825_ok=0
+    fi
+    [[ ! -e "$e825_home/.config/egresslock/profiles/p" ]] || e825_ok=0
+    if (( e825_ok )); then
+        e825 pass
+    else
+        e825 fail "EGL-825 init $e825_case refused over existing runtime state (rc=$rc, out: $o, err: $err)"
+    fi
+done
+
+# R5: symlinked state path fails closed without following the link.
+e825_link_home="$E825/home/state-link"
+rm -rf "$e825_link_home"
+mkdir -p "$e825_link_home/.local/state/egresslock" "$E825/victim"
+printf 'git.example.test|2222 192.0.2.10\n' > "$E825/victim/revoke-pending"
+ln -s "$E825/victim" "$e825_link_home/.local/state/egresslock/profiles"
+o="$(e825_run "$e825_link_home" init p 2>"$E825/err")"; rc=$?
+err="$(cat "$E825/err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"Error: refusing to create profile 'p': cannot verify runtime state for profile 'p':"* \
+      && "$err" == *"symlink"* \
+      && "$err" == *"move the symlink or non-directory aside (only that path moves) or fix its permissions, then re-run: as testuser: egresslock init p"* \
+      && "$err" == *"Nothing was changed (fail closed)."* \
+      && ! -e "$e825_link_home/.config/egresslock/profiles/p" \
+      && "$(cat "$E825/victim/revoke-pending")" == "git.example.test|2222 192.0.2.10" ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 init symlinked state path refused fail-closed (rc=$rc, out: $o, err: $err)"
+fi
+
+# Unreadable profile state dir (non-root) fails closed as Unreadable.
+if [[ "$(id -u)" != 0 ]]; then
+    e825_unread_home="$E825/home/state-unreadable"
+    e825_unread_state="$e825_unread_home/.local/state/egresslock/profiles/p"
+    rm -rf "$e825_unread_home"; mkdir -p "$e825_unread_state"
+    chmod 000 "$e825_unread_state"
+    o="$(e825_run "$e825_unread_home" init p 2>"$E825/err")"; rc=$?
+    chmod 700 "$e825_unread_state"
+    err="$(cat "$E825/err")"
+    if [[ "$rc" == 1 && -z "$o" \
+          && "$err" == *"Error: refusing to create profile 'p': cannot inspect runtime state '$e825_unread_state/revoke-pending' for profile 'p':"* \
+          && "$err" == *"Nothing was changed (fail closed)."* \
+          && ! -e "$e825_unread_home/.config/egresslock/profiles/p" ]]; then
+        e825 pass
+    else
+        e825 fail "EGL-825 init unreadable state dir refused fail-closed (rc=$rc, out: $o, err: $err)"
+    fi
+fi
+
+# Positive control: an empty profile state directory does not block init.
+e825_ok_home="$E825/home/state-empty"
+rm -rf "$e825_ok_home"
+mkdir -p "$e825_ok_home/.local/state/egresslock/profiles/p"
+o="$(e825_run "$e825_ok_home" init p 2>"$E825/err")"; rc=$?
+err="$(cat "$E825/err")"
+if [[ "$rc" == 0 && -z "$err" \
+      && "$o" == *"init: wrote $e825_ok_home/.config/egresslock/profiles/p/profile.conf"* \
+      && -f "$e825_ok_home/.config/egresslock/profiles/p/profile.conf" \
+      && ! -e "$e825_ok_home/.local/state/egresslock/profiles/p/pins" \
+      && ! -e "$e825_ok_home/.local/state/egresslock/profiles/p/revoke-pending" ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 init allows recreation over an empty state dir (rc=$rc, out: $o, err: $err)"
+fi
+
+section_end egl825
+fi # EGL-451: shard gate for egl825
+
+
 results_emit extra
+results_emit egl795
+results_emit egl811
+results_emit egl824
+results_emit egl825
 results_emit arc11
 results_emit arc12
 if shard_section_run arc12; then

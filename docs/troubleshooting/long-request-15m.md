@@ -4,17 +4,17 @@
 
 Long requests can time out. A slow, non-streaming request through the
 proxy is cut when the origin sends no response bytes for longer than
-the profile's `read-timeout` (default 900 s, i.e. 15 minutes): the
+the profile's `[gateway] read_timeout` (default 900 s, i.e. 15 minutes): the
 client sees a dead connection or an aborted transfer, while the origin
 may still log a completed 2xx. Slow local inference is the classic
 case; requests shorter than the timeout to the same host succeed.
 
 ## Cause
 
-The gateway closes the server connection after `read-timeout` seconds
+The gateway closes the server connection after `read_timeout` seconds
 of idle — no bytes from the origin — and a non-streaming request sends
 zero bytes while the origin works. The value comes from the profile's
-`read-timeout` knob (default 900 s); the generated config always
+`[gateway] read_timeout` key (default 900 s); the generated config always
 carries an explicit `read_timeout <N> seconds` line. Streaming
 responses keep bytes flowing, so they never trip the timer — which is
 why short requests and streamed calls never show this signature.
@@ -32,12 +32,18 @@ Two things this is NOT:
 
 ## Fix
 
-Set a per-profile timeout in that profile's conf block, then re-ensure:
+Set a per-profile timeout in that profile's `profile.conf`, then re-ensure:
 
-```text
-profile main 10.199.3.0/24
-    gateway 10.199.3.2 3128 main-allowlist
-    read-timeout 3600
+```ini
+schema = 1
+
+[network]
+subnet = 10.199.3.0/24
+gateway_ip = 10.199.3.2
+gateway_port = 3128
+
+[gateway]
+read_timeout = 3600
 ```
 
 ```sh
@@ -47,9 +53,9 @@ egresslock ensure PROFILE
 - Units are seconds: a positive integer. The default is **900**
   (Squid's stock 15 minutes); omitted means the default.
 - LLM/completion profiles that need long silent non-streaming waits
-  opt in with a larger integer (`read-timeout 3600`). CI-class
+  opt in with a larger integer (`read_timeout = 3600`). CI-class
   profiles that want tight failure timing can go the other way
-  (`read-timeout 60`).
+  (`read_timeout = 60`).
 - Confirm the live value — the generated gateway config always
   carries an explicit `read_timeout <N> seconds` line:
 

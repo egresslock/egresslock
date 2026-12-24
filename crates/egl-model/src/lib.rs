@@ -13,12 +13,13 @@
 //!   ranges, TCP ports, gateway MACs.
 //! - [`policy`] — profile names, host/allowlist grammar, profile
 //!   configuration seed types, BL-2 generation types.
-//! - [`conf`] — lossless byte-safe `<profile>.conf` parsing, the
-//!   confdir aggregate check, and the byte-preserving surgical
-//!   editor (EGL-677 P1/D1).
-//! - [`allowlist`] — proxy `-allowlist` scanning (stored + folded
-//!   views) and surgical byte-preserving add/remove plans
-//!   (EGL-677 P2/D2).
+//! - [`profile_conf`] — additive v1 INI `profile.conf` parser
+//!   (`schema = 1`, `[network]`/`[gateway]`/`[policy]`) and
+//!   canonical starter renderer (EGL-794; `EGL-795` cuts over).
+//! - [`allowlist_v1`] — additive v1 unified same-line `key=value`
+//!   proxy/direct allowlist parser, typed attributes, and
+//!   byte-preserving surgical editors (EGL-794; `EGL-795` cuts
+//!   over).
 //! - [`pins`] — `.pins` and `.revoke-pending` wire codecs: pin
 //!   records with bidirectional conf coverage, and the
 //!   order-preserving union / byte-exact unwind / clear state
@@ -45,9 +46,8 @@
 #![forbid(unsafe_code)]
 
 pub mod advisory;
-pub mod allowlist;
+pub mod allowlist_v1;
 pub mod compiler;
-pub mod conf;
 pub mod diag;
 pub mod diff;
 pub mod env;
@@ -55,4 +55,5 @@ pub mod net;
 pub mod nft;
 pub mod pins;
 pub mod policy;
+pub mod profile_conf;
 pub mod sha256;

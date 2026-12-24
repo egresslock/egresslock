@@ -169,26 +169,56 @@ fi
 export KIT_BIN_DIR EGRESSLOCK_PROFILES
 export -n EGRESSLOCK_BIN EGRESSLOCK_EXPECTED_VERSION 2>/dev/null || true
 
-# EGL-325: fixed-confdir helper. The engine no longer accepts --config or
-# EGRESSLOCK_CONF; a profile's conf is always
-# <passwd-home>/.config/egresslock/<profile>.conf. conf_home builds a
-# synthetic home whose confdir symlinks the fixture directory (not
-# per-file copies), so conf RMW and .pins records land in the fixture.
+# EGL-325 / EGL-795: fixed-confdir helper. The engine no longer accepts
+# --config or EGRESSLOCK_CONF; a profile's conf is always
+# <passwd-home>/.config/egresslock/profiles/<profile>/profile.conf.
+# conf_home builds a synthetic home whose confdir symlinks the fixture
+# root (not per-file copies), so conf RMW and engine state land in the
+# fixture. The accepted argument is the fixture confdir root (the
+# directory holding `profiles/`), or `profiles/<name>/profile.conf` —
+# the file-path form lets the many "isolate one profile" calls keep a
+# short spelling.
 #
-# The home path is DETERMINISTIC per fixture directory (not mktemp): the
+# The home path is DETERMINISTIC per fixture root (not mktemp): the
 # engine embeds the path in generated configs and tests call this in
 # `$(...)` subshells, so a cache would not survive. Stability lets a
 # second ensure converge (EGL-114 byte-identity).
 __conf_home_key() { # <path> -> stable short digest
     printf '%s' "$1" | sha256sum | cut -c1-16
 }
-conf_home() { # conf_home <conf-file-or-dir> -> synthetic home for the passwd mock
-    local src="$1" dir home key
+
+# Resolve the confdir root (the directory that holds profiles/) from
+# either a directory argument or a profiles/<name>/profile.conf file
+# path. Prints the absolute root on stdout; rc 1 when the shape is not a
+# v1 fixture.
+__conf_root_of() { # <path> -> confdir root
+    local src="$1" dir
     if [[ -d "$src" ]]; then
         dir="$(cd "$src" && pwd)" || return 1
-    else
-        dir="$(cd "$(dirname "$src")" && pwd)" || return 1
+        if [[ "$(basename "$dir")" == "profiles" && -d "$dir" ]]; then
+            dir="$(cd "$dir/.." && pwd)" || return 1
+        elif [[ -f "$dir/profile.conf" && "$(basename "$(dirname "$dir")")" == "profiles" ]]; then
+            dir="$(cd "$dir/../.." && pwd)" || return 1
+        fi
+        printf '%s\n' "$dir"
+        return 0
     fi
+    if [[ -f "$src" ]]; then
+        dir="$(cd "$(dirname "$src")" && pwd)" || return 1
+        if [[ "$(basename "$src")" == "profile.conf" \
+              && "$(basename "$(dirname "$dir")")" == "profiles" ]]; then
+            dir="$(cd "$dir/../.." && pwd)" || return 1
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    fi
+    echo "FAIL: not a v1 profile fixture (expected <confdir> or <confdir>/profiles/<name>/profile.conf): $src" >&2
+    return 1
+}
+
+conf_home() { # conf_home <confdir-or-profile.conf> -> synthetic home for the passwd mock
+    local src="$1" dir home key
+    dir="$(__conf_root_of "$src")" || return 1
     key="$(__conf_home_key "$dir")" || return 1
     home="$TESTROOT/confhome.$key"
     if [[ ! -L "$home/.config/egresslock" ]]; then
@@ -198,26 +228,37 @@ conf_home() { # conf_home <conf-file-or-dir> -> synthetic home for the passwd mo
     printf '%s\n' "$home"
 }
 
-# EGL-325: read-only fixture isolation. Reads that used `--config` need a
-# confdir holding only the named profile (the fixed-confdir rule).
-# conf_home_ro copies the fixture per call (picks up source edits) and
-# links non-conf siblings. Never use for mutating commands — rewrites
-# would land on the copy.
-conf_home_ro() { # conf_home_ro <conf-file> -> synthetic home, isolated confdir
-    local src="$1" prof home key
-    src="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")" || return 1
-    key="$(__conf_home_key "$src")" || return 1
+# EGL-325 / EGL-795: read-only fixture isolation. Copy one
+# profiles/<name>/ directory into an isolated synthetic home so a
+# mutating command cannot touch the shared fixture, and reads of one
+# profile cannot see a sibling. Never use for mutating commands whose
+# effect the caller asserts against the source fixture.
+conf_home_ro() { # conf_home_ro <profile.conf-or-profile-dir> -> synthetic home, isolated confdir
+    local src="$1" dir root prof home key
+    if [[ -d "$src" && -f "$src/profile.conf" ]]; then
+        dir="$(cd "$src" && pwd)" || return 1
+    else
+        dir="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")" || return 1
+        dir="$(dirname "$dir")" || return 1
+        dir="$(cd "$dir" && pwd)" || return 1
+    fi
+    root="$(cd "$dir/../.." && pwd)" || return 1
+    prof="$(basename "$dir")"
+    if [[ "$(basename "$(dirname "$dir")")" != "profiles" || ! -f "$dir/profile.conf" ]]; then
+        echo "FAIL: conf_home_ro expects <confdir>/profiles/<name>/profile.conf: $src" >&2
+        return 1
+    fi
+    key="$(__conf_home_key "$root/$prof")" || return 1
     home="$TESTROOT/confhome-ro.$key"
-    mkdir -p "$home/.config/egresslock" || return 1
-    prof="$(sed -n 's/^[[:space:]]*profile[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' "$src" 2>/dev/null | head -n1)"
-    [[ -n "$prof" ]] || prof="$(basename "$src" .conf)"
-    rm -f -- "$home/.config/egresslock/"*.conf
-    cp -- "$src" "$home/.config/egresslock/$prof.conf" || return 1
+    rm -rf "$home/.config/egresslock" || return 1
+    mkdir -p "$home/.config/egresslock/profiles/$prof" || return 1
     local f
-    for f in "$(dirname "$src")"/*; do
-        [[ -f "$f" && "$f" != *.conf ]] || continue
-        ln -sfn -- "$f" "$home/.config/egresslock/$(basename "$f")"
+    shopt -s dotglob nullglob
+    for f in "$dir"/*; do
+        [[ -f "$f" ]] || continue
+        cp -p -- "$f" "$home/.config/egresslock/profiles/$prof/$(basename "$f")" || return 1
     done
+    shopt -u dotglob nullglob
     printf '%s\n' "$home"
 }
 

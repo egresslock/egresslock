@@ -4,8 +4,9 @@
 //! output byte-for-byte (`egresslock:105-118`): the same visible
 //! command set (hidden aliases excluded) and the same greedy 78-column
 //! wrap. [`full_usage`] reproduces the full `usage()` summary
-//! (`egresslock:77-97`), built from [`CMD_INDEX`] exactly like the
-//! Bash associative array. The per-command help pages live in
+//! (`egresslock:77-97`), built from [`CMD_INDEX`] like the Bash
+//! associative array; its `init` row intentionally names the v1
+//! profile directory (EGL-795 D9/D10). The per-command help pages live in
 //! [`crate::help`], and the setup pages live in [`crate::setup::help`]
 //! (Chunk 1.7); the verify synopsis stays a skeleton until its port.
 
@@ -115,7 +116,7 @@ pub const CMD_INDEX: &[(&str, &str)] = &[
     ),
     (
         "init",
-        "egresslock init NAME [--subnet CIDR]              write a starter conf + allowlist",
+        "egresslock init NAME [--subnet CIDR]              write a starter profile directory",
     ),
     (
         "list",

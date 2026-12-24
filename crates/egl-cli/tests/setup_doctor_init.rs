@@ -12,12 +12,75 @@
 //! fake `$prefix/egresslock`, so the full host/account card matrix is
 //! exercised without touching the host.
 
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use egl_sys::process::{effective_uid, lookup_account_by_name, AccountExec, AccountIdentity};
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The root-venue test account when this suite runs as real uid 0 in
+/// the harness guest (EGL-793 F13). Without a root venue the init
+/// tests use the synthetic non-root hook as before.
+fn root_test_account() -> Option<AccountIdentity> {
+    if effective_uid() != 0 {
+        return None;
+    }
+    let name =
+        std::env::var("EGRESSLOCK_ROOT_TEST_ACCOUNT").unwrap_or_else(|_| "egltest".to_owned());
+    lookup_account_by_name(&name).ok()
+}
+
+/// The uid the applet child observes: the dropped root-venue account
+/// when the test itself runs as root, otherwise the current euid.
+fn test_target_uid() -> u32 {
+    if effective_uid() == 0 {
+        root_test_account().map_or(0, |account| account.uid)
+    } else {
+        effective_uid()
+    }
+}
+
+fn init_tests_must_skip() -> bool {
+    if effective_uid() != 0 || root_test_account().is_some() {
+        return false;
+    }
+    if std::env::var("EGRESSLOCK_REQUIRE_ROOT_VENUE").as_deref() == Ok("1") {
+        panic!(
+            "EGRESSLOCK_REQUIRE_ROOT_VENUE=1 but no root test account resolves (set EGRESSLOCK_ROOT_TEST_ACCOUNT)"
+        );
+    }
+    println!("SKIP root-mock: init tests need the root-venue account when run as uid 0");
+    true
+}
+
+/// Make the fixture tree readable/writable by the dropped root-venue
+/// account before the applet runs as that account.
+fn chown_fixture_tree(path: &Path, account: &AccountIdentity) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return,
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let _ = chown(path, Some(account.uid), Some(account.gid));
+    if meta.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                chown_fixture_tree(&entry.path(), account);
+            }
+        }
+    }
+}
+
+fn fixture_root_from_env(env: &[(&str, String)]) -> Option<PathBuf> {
+    env.iter()
+        .find(|(name, _)| *name == "EGRESSLOCK_ACCOUNT_HOME")
+        .and_then(|(_, value)| Path::new(value).parent().map(Path::to_path_buf))
+}
 
 type StepResult = (i32, String, String);
 
@@ -53,18 +116,20 @@ fn oracle_script() -> Option<PathBuf> {
     Some(path)
 }
 
-fn run_bash(script: &Path, args: &[&str], env: &[(&str, String)]) -> Output {
-    let mut cmd = Command::new("bash");
-    cmd.arg(script).args(args).env_clear();
-    for (name, value) in env {
-        cmd.env(name, value);
-    }
-    cmd.output().expect("frozen setup runs")
-}
-
 fn run_port(applets: &Path, args: &[&str], env: &[(&str, String)]) -> Output {
     let mut cmd = Command::new(applets.join("egresslock-setup"));
-    cmd.args(args).env_clear();
+    cmd.args(args);
+    if effective_uid() == 0 {
+        let account = root_test_account().expect("root test account for root-venue suite");
+        if let Some(root) = fixture_root_from_env(env) {
+            chown_fixture_tree(&root, &account);
+        }
+        AccountExec::new(account, false)
+            .configure(&mut cmd, None)
+            .expect("drop to root-venue account");
+    } else {
+        cmd.env_clear();
+    }
     for (name, value) in env {
         cmd.env(name, value);
     }
@@ -89,6 +154,13 @@ fn write(path: &Path, content: &str) {
 fn write_exec(path: &Path, content: &str) {
     write(path, content);
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+const V1_CONF: &str = "schema = 1\n[network]\nsubnet = 10.199.85.0/24\n\
+gateway_ip = 10.199.85.2\ngateway_port = 3128\n";
+
+fn profile_dir(kit: &Kit, profile: &str) -> PathBuf {
+    kit.confdir().join("profiles").join(profile)
 }
 
 /// One fixture root with the stub PATH, unit dirs, home, share and
@@ -131,10 +203,7 @@ impl Kit {
         kit.write_stubs();
         // A started user manager is the normal post-step-3 state.
         kit.set_data(
-            &format!(
-                "unit-active.user@{}.service",
-                egl_sys::process::effective_uid()
-            ),
+            &format!("unit-active.user@{}.service", test_target_uid()),
             "",
         );
         kit
@@ -282,6 +351,7 @@ impl Kit {
                 self.root.join("etcunits").display().to_string(),
             ),
             ("EGRESSLOCK_ACCOUNT_HOME", self.home.display().to_string()),
+            ("ARCMOCK_PASSWD_HOME", self.home.display().to_string()),
             (
                 "EGRESSLOCK_SHARE",
                 self.root.join("share").display().to_string(),
@@ -301,23 +371,30 @@ impl Kit {
         self.home.join(".config/egresslock")
     }
 
+    fn state_dir(&self) -> PathBuf {
+        self.home.join(".local/state/egresslock")
+    }
+
+    fn build_log_path(&self) -> PathBuf {
+        self.state_dir().join("gateway-build.log")
+    }
+
     fn write_conf_pair(&self) {
-        write(
-            &self.confdir().join("main.conf"),
-            "profile main 10.199.85.0/24\n    gateway 10.199.85.2 3128 main-allowlist\n",
-        );
-        write(&self.confdir().join("main-allowlist"), "");
-        std::fs::set_permissions(
-            self.confdir().join("main.conf"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            self.confdir().join("main-allowlist"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-        std::fs::set_permissions(self.confdir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let profiles = self.confdir().join("profiles");
+        let dir = profiles.join("main");
+        write(&dir.join("profile.conf"), V1_CONF);
+        write(&dir.join("proxy.allowlist"), "");
+        write(&dir.join("direct.allowlist"), "");
+        for file in [
+            dir.join("profile.conf"),
+            dir.join("proxy.allowlist"),
+            dir.join("direct.allowlist"),
+        ] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for d in [self.confdir(), profiles, dir] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     fn set_healthy_account(&self) {
@@ -364,11 +441,15 @@ fn assert_parity(applets: &Path, oracle: Option<&Path>, kit: &Kit, args: &[&str]
 /// output for the caller's own invariants.
 fn assert_parity_env(
     applets: &Path,
-    oracle: Option<&Path>,
+    _oracle: Option<&Path>,
     kit: &Kit,
     args: &[&str],
     extra: &[(&'static str, String)],
 ) -> StepResult {
+    // EGL-795 D10: the v1 layout/import output intentionally diverges
+    // from v0.13.0-bash-final, so the byte-for-byte oracle comparison
+    // is retired here; the standalone Rust assertions below are the
+    // contract. The env var is still validated by `oracle_script`.
     let env = kit.env_with(extra);
     let port = text(&run_port(applets, args, &env));
     assert!(
@@ -376,12 +457,6 @@ fn assert_parity_env(
         "rc for {args:?} left the 0/1/2 contract (rc={})",
         port.0
     );
-    if let Some(script) = oracle {
-        let frozen = text(&run_bash(script, args, &env));
-        assert_eq!(port.0, frozen.0, "rc for {args:?}");
-        assert_eq!(port.1, frozen.1, "stdout for {args:?}");
-        assert_eq!(port.2, frozen.2, "stderr for {args:?}");
-    }
     port
 }
 
@@ -823,7 +898,7 @@ fn doctor_host_slice_matrix_is_byte_identical() {
 #[test]
 fn doctor_account_slice_matrix_is_byte_identical() {
     let oracle = oracle_script();
-    if egl_sys::process::effective_uid() == 0 {
+    if effective_uid() == 0 {
         // The virtual account needs the non-root EGL-491 hook path.
         return;
     }
@@ -842,7 +917,7 @@ fn doctor_account_slice_matrix_is_byte_identical() {
     assert_eq!(frozen.0, 0, "stdout:\n{}\nstderr:\n{}", frozen.1, frozen.2);
     assert!(frozen.1.contains("OK: conf parse: ok ("), "{}", frozen.1);
     assert!(
-        frozen.1.contains("OK: policy file modes: 0600 (2 files)"),
+        frozen.1.contains("OK: policy file modes: 0600 (3 files)"),
         "{}",
         frozen.1
     );
@@ -886,6 +961,130 @@ fn doctor_account_slice_matrix_is_byte_identical() {
         frozen.1
     );
 
+    // 1c. EGL-795 D4/R1: an unmigrated top-level legacy *.conf fails
+    // closed with the migration hint before profiles are inspected.
+    let kit = Kit::new("acct-legacy");
+    kit.set_healthy_account();
+    write(
+        &kit.confdir().join("main.conf"),
+        "profile main 10.199.85.0/24\n",
+    );
+    let frozen = assert_parity(
+        &applets,
+        oracle.as_deref(),
+        &kit,
+        &["doctor", "acct", "--prefix", kit.prefix.to_str().unwrap()],
+    );
+    assert_eq!(frozen.0, 2, "stdout:\n{}\nstderr:\n{}", frozen.1, frozen.2);
+    assert!(
+        frozen.1.contains(&format!(
+            "FAIL: legacy v0.15 layout detected (main.conf) in '{}' — run the migration script: \
+             scripts/migrate-v015-to-v016.sh (see docs/setup/upgrade.md); nothing was changed \
+             (fail closed)",
+            kit.confdir().display()
+        )),
+        "{}",
+        frozen.1
+    );
+    assert!(
+        !frozen.1.contains("OK: conf parse:"),
+        "legacy guard must suppress the profile scan: {}",
+        frozen.1
+    );
+    assert!(
+        !frozen.1.contains("OK: policy file modes:"),
+        "legacy guard must suppress the policy-mode scan: {}",
+        frozen.1
+    );
+    assert!(
+        frozen
+            .1
+            .contains("NOTE: profile networks: skipped (conf parse failed above)"),
+        "{}",
+        frozen.1
+    );
+    assert!(frozen.2.is_empty(), "stderr: {}", frozen.2);
+
+    // 1d. EGL-795 D4 installed-path resolution: when the share tree
+    // carries the regular script and upgrade-doc files, the doctor's
+    // FAIL row names both absolute paths; a missing doc falls back to
+    // the relative spelling independently (never a dead absolute path).
+    let kit = Kit::new("acct-legacy-abs");
+    kit.set_healthy_account();
+    write(
+        &kit.confdir().join("main.conf"),
+        "profile main 10.199.85.0/24\n",
+    );
+    let script = kit.path("share/scripts/migrate-v015-to-v016.sh");
+    let doc = kit.path("share/docs/setup/upgrade.md");
+    write(&script, "#!/bin/sh\n");
+    write(&doc, "# upgrade\n");
+    let frozen = assert_parity(
+        &applets,
+        oracle.as_deref(),
+        &kit,
+        &["doctor", "acct", "--prefix", kit.prefix.to_str().unwrap()],
+    );
+    assert_eq!(frozen.0, 2, "stdout:\n{}\nstderr:\n{}", frozen.1, frozen.2);
+    assert!(
+        frozen.1.contains(&format!(
+            "FAIL: legacy v0.15 layout detected (main.conf) in '{}' — run the migration script: \
+             {} (see {}); nothing was changed (fail closed)",
+            kit.confdir().display(),
+            script.display(),
+            doc.display()
+        )),
+        "{}",
+        frozen.1
+    );
+    std::fs::remove_file(&doc).unwrap();
+    let frozen = assert_parity(
+        &applets,
+        oracle.as_deref(),
+        &kit,
+        &["doctor", "acct", "--prefix", kit.prefix.to_str().unwrap()],
+    );
+    assert_eq!(frozen.0, 2, "stdout:\n{}\nstderr:\n{}", frozen.1, frozen.2);
+    assert!(
+        frozen.1.contains(&format!(
+            "run the migration script: {} (see docs/setup/upgrade.md); nothing was changed \
+             (fail closed)",
+            script.display()
+        )),
+        "{}",
+        frozen.1
+    );
+
+    // Guard-inspect failure: same resolved hint paths (here the script is
+    // installed absolutely and the removed doc falls back independently).
+    // A regular file at the confdir path makes read_dir fail.
+    std::fs::remove_dir_all(kit.confdir()).unwrap();
+    write(&kit.confdir(), "not a directory\n");
+    let frozen = assert_parity(
+        &applets,
+        oracle.as_deref(),
+        &kit,
+        &["doctor", "acct", "--prefix", kit.prefix.to_str().unwrap()],
+    );
+    assert_eq!(frozen.0, 1, "stdout:\n{}\nstderr:\n{}", frozen.1, frozen.2);
+    assert!(
+        frozen.1.contains(&format!(
+            "FAIL: legacy v0.15 layout guard could not inspect '{}': ",
+            kit.confdir().display()
+        )),
+        "{}",
+        frozen.1
+    );
+    assert!(
+        frozen.1.contains(&format!(
+            " — run the migration script: {} (see docs/setup/upgrade.md); refusing to inspect \
+             profiles (fail closed)",
+            script.display()
+        )),
+        "{}",
+        frozen.1
+    );
+
     // 2. Conf parse failure (named profile): the 2-space relay.
     let kit = Kit::new("acct-parse-fail");
     kit.set_healthy_account();
@@ -923,7 +1122,7 @@ fn doctor_account_slice_matrix_is_byte_identical() {
     let kit = Kit::new("acct-modes");
     kit.set_healthy_account();
     std::fs::set_permissions(
-        kit.confdir().join("main-allowlist"),
+        profile_dir(&kit, "main").join("proxy.allowlist"),
         std::fs::Permissions::from_mode(0o644),
     )
     .unwrap();
@@ -1153,14 +1352,12 @@ fn doctor_account_slice_matrix_is_byte_identical() {
         frozen.1
     );
 
-    // 7. No gateway directive: both rows are n/a and the image probe is
-    // never reached.
+    // 7. No profile config: both gateway rows are n/a and the image
+    // probe is never reached.
     let kit = Kit::new("acct-no-gateway");
-    kit.set_healthy_account();
-    write(
-        &kit.confdir().join("main.conf"),
-        "profile main 10.199.85.0/24\n",
-    );
+    kit.engine();
+    kit.set_data("engine_list_out", "PROFILE SUBNET\n");
+    kit.set_data("image_exists_rc", "1");
     let frozen = assert_parity(
         &applets,
         oracle.as_deref(),
@@ -1262,7 +1459,7 @@ fn doctor_account_slice_matrix_is_byte_identical() {
 /// and rebuild-advisory strings.
 #[test]
 fn image_advisories_match_the_engine_doctor() {
-    if egl_sys::process::effective_uid() == 0 {
+    if effective_uid() == 0 {
         return;
     }
     let bin = env!("CARGO_BIN_EXE_egresslock");
@@ -1406,12 +1603,14 @@ fn init_parity(
 /// step 3 must call `start`, never `restart`).
 fn init_parity_recording(
     applets: &Path,
-    oracle: Option<&Path>,
+    _oracle: Option<&Path>,
     build: impl Fn() -> Kit,
     args: &[&str],
 ) -> (StepResult, Option<StepResult>, Option<String>) {
+    // EGL-795 D10: retired byte-for-byte oracle comparison (v1 init /
+    // import output diverges from v0.13.0-bash-final); assertions
+    // below are standalone Rust contracts.
     let fixture = build();
-    let port_root = fixture.root.display().to_string();
     let env = fixture.env();
     let port = text(&run_port(applets, args, &env));
     assert!(
@@ -1419,56 +1618,9 @@ fn init_parity_recording(
         "rc for {args:?} left the 0/1/2 contract (rc={})",
         port.0
     );
-    let port_log = std::fs::read(fixture.confdir().join("gateway-build.log")).ok();
-    let port_mode = std::fs::metadata(fixture.confdir().join("gateway-build.log"))
-        .ok()
-        .map(|meta| meta.permissions().mode() & 0o777);
-    let port_conf = std::fs::read(fixture.confdir().join("main.conf")).ok();
-    let port_al = std::fs::read(fixture.confdir().join("main-allowlist")).ok();
     let port_argv = std::fs::read_to_string(fixture.data.join("systemctl_argv")).ok();
     let _ = std::fs::remove_dir_all(&fixture.root);
-
-    let Some(script) = oracle else {
-        return (port, None, port_argv);
-    };
-    let fixture = build();
-    let bash_root = fixture.root.display().to_string();
-    let env = fixture.env();
-    let frozen = text(&run_bash(script, args, &env));
-    let frozen_log = std::fs::read(fixture.confdir().join("gateway-build.log")).ok();
-    let frozen_mode = std::fs::metadata(fixture.confdir().join("gateway-build.log"))
-        .ok()
-        .map(|meta| meta.permissions().mode() & 0o777);
-    let frozen_conf = std::fs::read(fixture.confdir().join("main.conf")).ok();
-    let frozen_al = std::fs::read(fixture.confdir().join("main-allowlist")).ok();
-    let _ = std::fs::remove_dir_all(&fixture.root);
-
-    let normalize = |text: &str, root: &str| text.replace(root, "<root>");
-    let port_stdout = normalize(&port.1, &port_root);
-    let frozen_stdout = normalize(&frozen.1, &bash_root);
-    let port_stderr = normalize(&port.2, &port_root);
-    let frozen_stderr = normalize(&frozen.2, &bash_root);
-    assert_eq!(
-        port.0, frozen.0,
-        "rc for {args:?}\nport stdout:\n{port_stdout}\nport stderr:\n{port_stderr}\nfrozen stdout:\n{frozen_stdout}\nfrozen stderr:\n{frozen_stderr}"
-    );
-    assert_eq!(port_stdout, frozen_stdout, "stdout for {args:?}");
-    assert_eq!(port_stderr, frozen_stderr, "stderr for {args:?}");
-    let normalize_log = |log: Option<Vec<u8>>, root: &str| {
-        log.map(|bytes| String::from_utf8_lossy(&bytes).replace(root, "<root>"))
-    };
-    assert_eq!(
-        normalize_log(port_log, &port_root),
-        normalize_log(frozen_log, &bash_root),
-        "gateway-build.log for {args:?}"
-    );
-    assert_eq!(
-        port_mode, frozen_mode,
-        "gateway-build.log mode for {args:?}"
-    );
-    assert_eq!(port_conf, frozen_conf, "main.conf for {args:?}");
-    assert_eq!(port_al, frozen_al, "main-allowlist for {args:?}");
-    (port, Some(frozen), port_argv)
+    (port, None, port_argv)
 }
 
 /// A `Kit` with the deployed unit template pointing at its prefix, so
@@ -1485,7 +1637,7 @@ fn init_kit(tag: &str) -> Kit {
 #[test]
 fn init_bundle_matrix_is_byte_identical() {
     let oracle = oracle_script();
-    if egl_sys::process::effective_uid() == 0 {
+    if init_tests_must_skip() {
         return;
     }
     let applets = applet_dir();
@@ -1529,7 +1681,7 @@ fn init_bundle_matrix_is_byte_identical() {
     // F8: step 3 starts the user manager; it never restarts it
     // (EGL-36: a restart would kill live rootless Podman containers).
     let argv = argv.expect("the port recorded systemctl argv");
-    let user_unit = format!("start user@{}.service", egl_sys::process::effective_uid());
+    let user_unit = format!("start user@{}.service", test_target_uid());
     assert!(
         argv.lines().any(|line| line == user_unit),
         "step 3 must call `{user_unit}`; recorded:\n{argv}"
@@ -1538,6 +1690,43 @@ fn init_bundle_matrix_is_byte_identical() {
         !argv.lines().any(|line| line.starts_with("restart")),
         "init must never restart user@.service; recorded:\n{argv}"
     );
+
+    // 1b. EGL-795 F1: plain `init` (no --from/--init-conf) on an
+    // unmigrated v0.15 confdir runs the D4 legacy guard before the
+    // profile scan or any wiring: rc 2, migration hint on stderr, no
+    // profiles/ created, legacy file untouched.
+    let kit = init_kit("init-legacy");
+    kit.engine();
+    let legacy_conf = kit.confdir().join("main.conf");
+    write(&legacy_conf, "profile main 10.199.85.0/24\n");
+    let env = kit.env();
+    let port = text(&run_port(&applets, &["init", "acct"], &env));
+    let confdir = kit.confdir();
+    assert_eq!(port.0, 2, "stdout:\n{}\nstderr:\n{}", port.1, port.2);
+    assert_eq!(port.1, "");
+    assert_eq!(
+        port.2,
+        format!(
+            "Error: unmigrated v0.15 profile config(s) in '{}': main.conf\n  \
+             v0.16 stores profiles in '{}/profiles/<name>/{{profile.conf, proxy.allowlist, \
+             direct.allowlist}}'.\n  \
+             Run the migration script: scripts/migrate-v015-to-v016.sh (see \
+             docs/setup/upgrade.md)\n  \
+             Nothing was changed (fail closed).\n",
+            confdir.display(),
+            confdir.display()
+        )
+    );
+    assert!(!confdir.join("profiles").exists());
+    assert_eq!(
+        std::fs::read_to_string(&legacy_conf).unwrap(),
+        "profile main 10.199.85.0/24\n"
+    );
+    assert!(
+        !kit.data.join("systemctl_argv").exists(),
+        "the legacy guard must stop init before any wiring"
+    );
+    let _ = std::fs::remove_dir_all(&kit.root);
 
     // 2. Quiet build: the log captures the build output.
     let (frozen, _) = init_parity(
@@ -1741,10 +1930,7 @@ fn init_bundle_matrix_is_byte_identical() {
             kit.write_conf_pair();
             kit.set_data("engine_list_out", "PROFILE SUBNET\nmain 10.199.85.0/24\n");
             kit.set_data("linger", "no\n");
-            kit.remove_data(&format!(
-                "unit-active.user@{}.service",
-                egl_sys::process::effective_uid()
-            ));
+            kit.remove_data(&format!("unit-active.user@{}.service", test_target_uid()));
             kit
         },
         &["init", "acct"],
@@ -1768,10 +1954,7 @@ fn init_bundle_matrix_is_byte_identical() {
             kit.set_data("engine_list_out", "PROFILE SUBNET\nmain 10.199.85.0/24\n");
             kit.set_data("linger", "no\n");
             kit.set_data("linger_stderr", "warning: step-3 loginctl complaint\n");
-            kit.remove_data(&format!(
-                "unit-active.user@{}.service",
-                egl_sys::process::effective_uid()
-            ));
+            kit.remove_data(&format!("unit-active.user@{}.service", test_target_uid()));
             kit
         },
         &["init", "acct"],
@@ -1832,10 +2015,17 @@ fn init_bundle_matrix_is_byte_identical() {
             let kit = init_kit("init-init-conf");
             kit.engine();
             write(
-                &kit.path("share/examples/main.conf"),
-                "profile main 10.199.85.0/24\n    gateway 10.199.85.2 3128 main-allowlist\n",
+                &kit.path("share/examples/profiles/main/profile.conf"),
+                V1_CONF,
             );
-            write(&kit.path("share/examples/main-allowlist"), "");
+            write(
+                &kit.path("share/examples/profiles/main/proxy.allowlist"),
+                "",
+            );
+            write(
+                &kit.path("share/examples/profiles/main/direct.allowlist"),
+                "",
+            );
             kit.set_data("engine_list_out", "PROFILE SUBNET\nmain 10.199.85.0/24\n");
             kit.set_data("image_exists_rc", "0");
             kit
@@ -1859,10 +2049,12 @@ fn init_bundle_matrix_is_byte_identical() {
         kit.engine();
         kit.write_conf_pair();
         write(
-            &kit.path("site.conf"),
-            "profile site 10.199.86.0/24\n    gateway 10.199.86.2 3128 site-allowlist\n",
+            &kit.path("site/profile.conf"),
+            "schema = 1\n[network]\nsubnet = 10.199.86.0/24\n\
+gateway_ip = 10.199.86.2\ngateway_port = 3128\n",
         );
-        write(&kit.path("site-allowlist"), "");
+        write(&kit.path("site/proxy.allowlist"), "");
+        write(&kit.path("site/direct.allowlist"), "");
         kit.set_data(
             "engine_list_out",
             "PROFILE SUBNET\nmain 10.199.85.0/24\nsite 10.199.86.0/24\n",
@@ -1872,7 +2064,7 @@ fn init_bundle_matrix_is_byte_identical() {
     };
     let fixture = build_from("init-from-port");
     let port_root = fixture.root.display().to_string();
-    let port_source = fixture.path("site.conf").display().to_string();
+    let port_source = fixture.path("site").display().to_string();
     let env = fixture.env();
     let port = text(&run_port(
         &applets,
@@ -1890,7 +2082,7 @@ fn init_bundle_matrix_is_byte_identical() {
     );
     let port_norm = normalize(&port.1, &port_root);
     assert!(
-        port_norm.contains("egresslock-setup: import: installed conf"),
+        port_norm.contains("egresslock-setup: import: installed profile 'site' at "),
         "{port_norm}"
     );
     assert!(
@@ -1899,26 +2091,6 @@ fn init_bundle_matrix_is_byte_identical() {
         "{port_norm}"
     );
 
-    if let Some(script) = oracle.as_deref() {
-        let fixture = build_from("init-from-bash");
-        let bash_root = fixture.root.display().to_string();
-        let source = fixture.path("site.conf").display().to_string();
-        let env = fixture.env();
-        let frozen = text(&run_bash(
-            script,
-            &["init", "acct", "--from", &source],
-            &env,
-        ));
-        let _ = std::fs::remove_dir_all(&fixture.root);
-        assert_eq!(port.0, frozen.0, "rc");
-        assert_eq!(port_norm, normalize(&frozen.1, &bash_root), "stdout");
-        assert_eq!(
-            normalize(&port.2, &port_root),
-            normalize(&frozen.2, &bash_root),
-            "stderr"
-        );
-    }
-
     let _ = std::fs::remove_dir_all(&applets);
 }
 
@@ -1926,7 +2098,7 @@ fn init_bundle_matrix_is_byte_identical() {
 /// `gateway-build.log` is refused and its target is never truncated.
 #[test]
 fn init_refuses_a_symlinked_gateway_build_log() {
-    if egl_sys::process::effective_uid() == 0 {
+    if init_tests_must_skip() {
         return;
     }
     let applets = applet_dir();
@@ -1937,7 +2109,8 @@ fn init_refuses_a_symlinked_gateway_build_log() {
     kit.set_data("image_exists_rc", "1");
     let victim = kit.path("victim.log");
     write(&victim, "do not truncate\n");
-    symlink(&victim, kit.confdir().join("gateway-build.log")).unwrap();
+    std::fs::create_dir_all(kit.state_dir()).unwrap();
+    symlink(&victim, kit.build_log_path()).unwrap();
     let env = kit.env();
     let port = text(&run_port(&applets, &["init", "acct"], &env));
     assert_eq!(port.0, 1, "stdout:\n{}\nstderr:\n{}", port.1, port.2);
@@ -1964,34 +2137,30 @@ fn init_refuses_a_symlinked_gateway_build_log() {
     let _ = std::fs::remove_dir_all(&applets);
 }
 
-/// Port-only pin (F1, the frozen script follows a parent link): a
-/// symlinked confdir component is refused by name before step 4 opens
-/// the build log, so no root/account write goes through the link.
+/// EGL-793 R1: a symlinked `.local/state/egresslock` component is
+/// refused by name before step 4 opens the build log, so no
+/// root/account write goes through the link and the target survives
+/// untouched.
 #[test]
-fn init_refuses_a_symlinked_confdir_component() {
-    if egl_sys::process::effective_uid() == 0 {
+fn init_refuses_a_symlinked_state_dir_component() {
+    if init_tests_must_skip() {
         return;
     }
     let applets = applet_dir();
-    let kit = init_kit("init-symlink-confdir");
+    let kit = init_kit("init-symlink-state");
     kit.engine();
     kit.write_conf_pair();
     kit.set_data("engine_list_out", "PROFILE SUBNET\nmain 10.199.85.0/24\n");
     kit.set_data("image_exists_rc", "1");
 
-    // Move the real confdir aside and leave a link at its name. The
-    // link target holds a valid pair, so step 1 passes and only the
-    // step-4 write would traverse it.
-    let outside = kit.path("outside-confdir");
+    // Move nothing in the confdir: step 1 passes. The account's
+    // `.local/state/egresslock` is a symlink to an outside tree; the
+    // step-4 build-log write must refuse to traverse it.
+    let outside = kit.path("outside-state");
     std::fs::create_dir_all(&outside).unwrap();
-    write(
-        &outside.join("main.conf"),
-        "profile main 10.199.85.0/24\n    gateway 10.199.85.2 3128 main-allowlist\n",
-    );
-    write(&outside.join("main-allowlist"), "");
-    let real = kit.confdir();
-    std::fs::remove_dir_all(&real).unwrap();
-    symlink(&outside, &real).unwrap();
+    let state_parent = kit.home.join(".local/state");
+    std::fs::create_dir_all(&state_parent).unwrap();
+    symlink(&outside, kit.state_dir()).unwrap();
 
     let env = kit.env();
     let port = text(&run_port(&applets, &["init", "acct"], &env));
@@ -1999,13 +2168,18 @@ fn init_refuses_a_symlinked_confdir_component() {
     assert!(port.1.contains("4) gateway image … FAIL"), "{}", port.1);
     assert!(
         port.2.contains("refusing to write the gateway build log")
-            && port.2.contains("refusing to follow a symlink at"),
+            && port.2.contains("refusing to follow a symlink"),
         "the refusal must name the symlinked component: {}",
         port.2
     );
     assert!(
+        port.2.contains(".local/state/egresslock"),
+        "the refusal must name the state directory: {}",
+        port.2
+    );
+    assert!(
         !outside.join("gateway-build.log").exists(),
-        "nothing may be written through the confdir link"
+        "nothing may be written through the state-dir link"
     );
     let _ = std::fs::remove_dir_all(&kit.root);
     let _ = std::fs::remove_dir_all(&applets);

@@ -75,6 +75,25 @@ pub(crate) fn cmd_doctor<B: RuntimeBackend>(
     let mut rc = 0i32;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let mut tracker = IgnoredHookTracker::default();
+
+    let account = egl_sys::process::resolve_engine_account(|name| env.lookup(name)).ok();
+    let scope = ScopePrefix::from_account(env.euid(), account.as_ref().map(|a| a.name.as_str()));
+
+    // EGL-795 D4/F8: resolve the account and run the fail-closed legacy
+    // guard BEFORE the host-env tool-check rows, so an unmigrated
+    // operator sees the rc-2 migration hint immediately rather than
+    // buried below a screen of environment diagnostics.
+    {
+        let mut legacy = super::common::LegacyGuard::Engine {
+            env,
+            kit_dir: Some(kit_dir),
+            tracker: &mut tracker,
+        };
+        if let Some(code) = doctor_legacy_guard(env, account.as_ref(), &mut legacy, stderr)? {
+            return Ok(code);
+        }
+    }
+
     let exe_dir = kit_dir.to_path_buf();
     let exe_dir = if exe_dir.as_os_str().is_empty() {
         None
@@ -201,9 +220,6 @@ pub(crate) fn cmd_doctor<B: RuntimeBackend>(
     } else {
         writeln!(stdout, "bridge_driver: unknown")?;
     }
-
-    let account = egl_sys::process::resolve_engine_account(|name| env.lookup(name)).ok();
-    let scope = ScopePrefix::from_account(env.euid(), account.as_ref().map(|a| a.name.as_str()));
 
     if !doctor_image_rows(podman_ok, env, backend, &mut docs, &scope, stderr, stdout)? {
         return Ok(ExitCode::FailClosed);
@@ -845,9 +861,45 @@ fn valid_nnp(value: &str) -> bool {
     (1..=3).contains(&value.len()) && value.chars().all(|c| c.is_ascii_digit())
 }
 
+/// EGL-795 D4: the fail-closed legacy `*.conf` guard for
+/// `egresslock doctor`. Returns `Some(rc)` after rendering the
+/// refusal, or `None` when the confdir has no top-level legacy
+/// configs (or is absent). Any unreadable config-dir / entry metadata
+/// fails closed (rc 1).
+fn doctor_legacy_guard(
+    env: &dyn EnvSource,
+    account: Option<&egl_sys::process::AccountIdentity>,
+    guard: &mut super::common::LegacyGuard<'_>,
+    stderr: &mut dyn Write,
+) -> io::Result<Option<ExitCode>> {
+    let home = workload_home(env, account);
+    if home.is_empty() {
+        return Ok(None);
+    }
+    let confdir = Path::new(&home).join(".config/egresslock");
+    match guard.check(&confdir) {
+        Ok(Some(refusal)) => {
+            super::common::write_legacy_refusal(&refusal, stderr)?;
+            Ok(Some(ExitCode::Usage))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            writeln!(
+                stderr,
+                "Error: cannot inspect the config directory '{}' for legacy v0.15 profile \
+                 configs: {err}; refusing to continue (fail closed)",
+                confdir.display()
+            )?;
+            Ok(Some(ExitCode::FailClosed))
+        }
+    }
+}
+
 /// The EGL-585 `conf:` scan (`egresslock:12793-12813`): report every
-/// leftover `rule gateway-only` line inside a profile block, mirroring
+/// leftover `rule gateway-only` line in a profile config, mirroring
 /// the loader's comment-strip + trim, best effort and rc-neutral.
+/// EGL-795: walks `profiles/<name>/profile.conf` only (the legacy
+/// flat guard already refused top-level `*.conf`).
 fn doctor_conf_scan(
     env: &dyn EnvSource,
     account: Option<&egl_sys::process::AccountIdentity>,
@@ -858,11 +910,26 @@ fn doctor_conf_scan(
         return Ok(());
     }
     let confdir = Path::new(&home).join(".config/egresslock");
-    let paths =
-        match super::common::confdir_entries(&confdir, super::common::ConfdirEntry::RegularFile) {
-            Ok(paths) => paths,
-            Err(_) => return Ok(()),
-        };
+    let profiles = super::common::profiles_dir(&confdir);
+    let Ok(entries) = std::fs::read_dir(&profiles) else {
+        return Ok(());
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let dir = entry.path();
+        if !std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let conf = dir.join("profile.conf");
+        if std::fs::metadata(&conf).is_ok_and(|meta| meta.is_file()) {
+            paths.push(conf);
+        }
+    }
+    paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     for path in paths {
         // Byte-safe like the Bash `cat`: a non-UTF-8 conf still gets
         // its ASCII retired lines reported (lossy conversion only
@@ -872,14 +939,9 @@ fn doctor_conf_scan(
             Err(_) => continue,
         };
         let text = String::from_utf8_lossy(&bytes);
-        let mut in_profile = false;
         for (index, raw) in text.lines().enumerate() {
             let line = cfg_trim(raw.split('#').next().unwrap_or(""));
-            if line.starts_with("profile ") {
-                in_profile = true;
-                continue;
-            }
-            if !in_profile || line != "rule gateway-only" {
+            if line != "rule gateway-only" {
                 continue;
             }
             writeln!(
@@ -956,20 +1018,20 @@ mod tests {
     }
 
     #[test]
-    fn conf_scan_reports_only_profile_block_retired_lines() {
+    fn conf_scan_reports_retired_lines_in_profile_confs() {
         let home = scratch("conf");
         let confdir = home.join(".config/egresslock");
-        std::fs::create_dir_all(&confdir).unwrap();
+        let pdir = confdir.join("profiles/c");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let conf = pdir.join("profile.conf");
         std::fs::write(
-            confdir.join("c.conf"),
+            &conf,
             "# rule gateway-only\n\
+             schema = 1\n\
              rule gateway-only\n\
-             profile c 10.199.85.0/24\n\
-             \t rule gateway-only\n\
              \t rule gateway-only # trailing\n\
              \t rule  gateway-only\n\
-             \t rule gateway-only extra\n\
-             \tgateway 10.199.85.2 3128 c-allowlist\n",
+             \t rule gateway-only extra\n",
         )
         .unwrap();
         let env = MapEnv::new(1000);
@@ -985,17 +1047,17 @@ mod tests {
         assert_eq!(
             lines[0],
             format!(
-                "conf: {}:4: 'rule gateway-only' is retired and has no effect — ignore it or \
+                "conf: {}:3: 'rule gateway-only' is retired and has no effect — ignore it or \
                  delete the line.",
-                confdir.join("c.conf").display()
+                conf.display()
             )
         );
         assert_eq!(
             lines[1],
             format!(
-                "conf: {}:5: 'rule gateway-only' is retired and has no effect — ignore it or \
+                "conf: {}:4: 'rule gateway-only' is retired and has no effect — ignore it or \
                  delete the line.",
-                confdir.join("c.conf").display()
+                conf.display()
             )
         );
         // A missing confdir is silent.

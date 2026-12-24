@@ -723,7 +723,6 @@ mod tests {
             GatewayConfig {
                 ip: StrictIpv4::from_str("10.20.0.2").unwrap(),
                 port: Port::from_str("3128").unwrap(),
-                allowlist_filename: "ci-runner-allowlist".to_owned(),
             },
         );
         conf.direct_rules

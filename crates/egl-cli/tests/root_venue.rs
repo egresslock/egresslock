@@ -5,7 +5,7 @@
 //! synthetic-uid fixtures (`EGL-691 F20`) deliberately skip under real
 //! root. This integration target runs the shipped writers as real `uid 0`
 //! against a real `/etc/passwd` account (`egltest` by default) inside the
-//! harness QEMU guest. The five legs are the EGL-673/674/691/693 root
+//! harness QEMU guest. The seven legs are the EGL-673/674/691/693 root
 //! rows consolidated by the ticket:
 //!
 //! 1. `ensure_state_dir_for_account` + exclusive lock `fchown`/`fchmod`
@@ -20,6 +20,12 @@
 //!    `egresslock-setup` confdir traverse guard (EGL-693 F5).
 //! 5. `ensure_state_dir_for_account`'s live `uid 0` traverse guard
 //!    (EGL-691 F8/F12).
+//! 6. EGL-793 D2/R1: `ensure_profile_state_dir` root-for-account
+//!    ownership of `profiles/<p>` and symlink refusal in the state path.
+//! 7. EGL-793 F13/R1: the real init bundle/applet run as root against
+//!    a symlinked `.local/state/egresslock` refuses before writing the
+//!    build log, then succeeds against the real state directory with an
+//!    account-owned `gateway-build.log`.
 //!
 //! Invoked as a static musl test binary by the private root-venue VM
 //! harness:
@@ -43,12 +49,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use egl_cli::preflight::EnvSource;
+use egl_cli::setup::env::SetupEnv;
+use egl_cli::setup::init_bundle::run_init_bundle;
 use egl_cli::setup::{ensure_account_confdir_0700, SetupContext};
+use egl_model::diag::ExitCode;
 use egl_sys::fs::{
     create_dir_0700_for_account, create_dir_0755_for_account, open_gateway_build_log_for_account,
     pin_dir_0700_for_account, publish_no_clobber_for_account,
 };
-use egl_sys::lock::{acquire_exclusive_lock_for_account, ExclusiveLockOutcome, LockError};
+use egl_sys::lock::{
+    acquire_exclusive_lock_for_account, ensure_profile_state_dir, ensure_state_dir_for_account,
+    ExclusiveLockOutcome, LockError,
+};
 use egl_sys::process::{
     account_can_read, effective_uid, lookup_account_by_name, AccountExec, AccountIdentity,
     MountOverlay,
@@ -338,6 +351,306 @@ fn leg1_state_dir_and_lock_fchown() {
     assert!(
         out.status.success(),
         "account cannot lock the root-created state dir: {out:?}"
+    );
+}
+
+// --- Leg 6: per-profile state dir ownership + symlink refusal (EGL-793) --
+
+#[test]
+fn leg6_profile_state_dir_ownership_and_symlink_refusal() {
+    let Some(venue) = Venue::discover() else {
+        return;
+    };
+    let scratch = Scratch::new(&venue, "leg6");
+    let account = venue.account_in(&scratch.path);
+
+    // A symlinked `<state_dir>` component is refused before any write,
+    // and nothing is created through the link.
+    let outside = scratch.join("outside-state");
+    create_dir_0700_for_account(&outside, account.uid, account.gid).expect("outside dir");
+    let state_parent = scratch.join(".local/state");
+    create_dir_0755_for_account(&scratch.join(".local"), account.uid, account.gid)
+        .expect("local dir");
+    create_dir_0755_for_account(&state_parent, account.uid, account.gid).expect("state dir");
+    std::os::unix::fs::symlink(&outside, state_parent.join("egresslock")).expect("state symlink");
+    match ensure_state_dir_for_account(&account) {
+        Err(LockError::StateDirCreate { path, reason }) => {
+            assert_eq!(path, state_parent.join("egresslock"));
+            assert!(
+                reason.contains("refusing to follow a symlink"),
+                "unexpected refusal reason: {reason}"
+            );
+        }
+        other => panic!("expected StateDirCreate for symlinked state dir, got {other:?}"),
+    }
+    assert!(
+        !outside.join("gateway-build.log").exists() && !outside.join("profiles").exists(),
+        "nothing may be created through the state symlink"
+    );
+    fs::remove_file(state_parent.join("egresslock")).expect("remove state symlink");
+
+    // Root creates `profiles/<p>` for the account: every component is
+    // account-owned 0700 and the account can write the records inside.
+    let profile_dir = ensure_profile_state_dir(&account, "main").expect("root profile state dir");
+    assert_eq!(
+        profile_dir,
+        scratch.path.join(".local/state/egresslock/profiles/main")
+    );
+    for (path, expected_mode) in [
+        (scratch.join(".local/state/egresslock"), 0o700),
+        (scratch.path.join(".local/state/egresslock/profiles"), 0o700),
+        (profile_dir.clone(), 0o700),
+    ] {
+        assert_owner(&path, &account, expected_mode);
+    }
+    let out = run_as(
+        &venue,
+        &account,
+        "printf 'record' > \"$HOME/.local/state/egresslock/profiles/main/pins\" \
+         && test \"$(cat \"$HOME/.local/state/egresslock/profiles/main/pins\")\" = record",
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "account cannot write its profile state dir: {out:?}"
+    );
+
+    // A symlinked `profiles/<p>` leaf is refused the same way.
+    let outside_profile = scratch.join("outside-profile");
+    create_dir_0700_for_account(&outside_profile, account.uid, account.gid)
+        .expect("outside profile dir");
+    std::os::unix::fs::symlink(&outside_profile, profile_dir.parent().unwrap().join("evil"))
+        .expect("profile symlink");
+    match ensure_profile_state_dir(&account, "evil") {
+        Err(LockError::StateDirCreate { reason, .. }) => {
+            assert!(
+                reason.contains("refusing to follow a symlink"),
+                "unexpected refusal reason: {reason}"
+            );
+        }
+        other => panic!("expected StateDirCreate for symlinked profile dir, got {other:?}"),
+    }
+    assert!(
+        !outside_profile.join("pins").exists(),
+        "nothing may be written through the profile-state link"
+    );
+}
+
+// --- Leg 7: real root init bundle/applet against state symlink (EGL-793 F13) ---
+
+/// Minimal `EnvSource` for the root-venue init fixture (production
+/// euid, fixed PATH for the stub tool lookup).
+struct VenueEnv {
+    vars: std::collections::BTreeMap<String, String>,
+}
+
+impl EnvSource for VenueEnv {
+    fn euid(&self) -> u32 {
+        effective_uid()
+    }
+
+    fn lookup(&self, name: &str) -> Option<std::ffi::OsString> {
+        self.vars.get(name).map(std::ffi::OsString::from)
+    }
+
+    fn pairs(&self) -> Vec<(String, String)> {
+        self.vars
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+}
+
+fn write_account_file(path: &Path, content: &str, mode: u32, account: &AccountIdentity) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("fixture parent");
+    }
+    fs::write(path, content).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    chown(path, Some(account.uid), Some(account.gid)).expect("chown fixture file");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
+}
+
+#[test]
+fn leg7_init_bundle_refuses_symlinked_state_and_writes_account_owned_log() {
+    let Some(venue) = Venue::discover() else {
+        return;
+    };
+    let scratch = Scratch::new(&venue, "leg7");
+    let account = venue.account_in(&scratch.path);
+    let uid = account.uid;
+    let gid = account.gid;
+
+    // Fixture home: v1 profile directory, stub engine/systemctl/
+    // loginctl/podman, and PATH pointing at the stubs plus the system
+    // shell dirs.
+    let confdir = scratch.path.join(".config/egresslock");
+    create_dir_0755_for_account(&scratch.path.join(".config"), uid, gid).expect("config dir");
+    create_dir_0755_for_account(&confdir, uid, gid).expect("confdir");
+    let profiles = confdir.join("profiles");
+    let profile_dir = profiles.join("main");
+    create_dir_0700_for_account(&profiles, uid, gid).expect("profiles dir");
+    create_dir_0700_for_account(&profile_dir, uid, gid).expect("profile dir");
+    write_account_file(
+        &profile_dir.join("profile.conf"),
+        "schema = 1\n\n[network]\nsubnet = 10.100.0.0/24\ngateway_ip = 10.100.0.2\ngateway_port = 3128\n\n[policy]\n",
+        0o600,
+        &account,
+    );
+    write_account_file(&profile_dir.join("proxy.allowlist"), "", 0o600, &account);
+    write_account_file(&profile_dir.join("direct.allowlist"), "", 0o600, &account);
+
+    let prefix = scratch.join("prefix");
+    create_dir_0755_for_account(&prefix, uid, gid).expect("prefix");
+    write_account_file(
+        &prefix.join("egresslock"),
+        "#!/bin/sh\ncase \"$1\" in\n list) printf 'PROFILE SUBNET\\nmain 10.100.0.0/24\\n' ;;\n allowlist) exit 0 ;;\nesac\nexit 0\n",
+        0o755,
+        &account,
+    );
+    let bin = scratch.join("bin");
+    create_dir_0755_for_account(&bin, uid, gid).expect("bin");
+    write_account_file(
+        &bin.join("systemctl"),
+        "#!/bin/sh\nexit 0\n",
+        0o755,
+        &account,
+    );
+    write_account_file(
+        &bin.join("loginctl"),
+        "#!/bin/sh\nexit 0\n",
+        0o755,
+        &account,
+    );
+    write_account_file(
+        &bin.join("podman"),
+        "#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = exists ]; then exit 1; fi\nif [ \"$1\" = build ]; then echo simulated-build; exit 0; fi\nexit 0\n",
+        0o755,
+        &account,
+    );
+    let share = scratch.join("share");
+    create_dir_0755_for_account(&share, uid, gid).expect("share");
+
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert(
+        "PATH".to_owned(),
+        format!("{}:/usr/bin:/bin", bin.display()),
+    );
+    let env_source = VenueEnv { vars };
+    let mut resolve_err = Vec::new();
+    let setup_env = SetupEnv::resolve(&env_source, &mut resolve_err)
+        .expect("resolve setup env")
+        .expect("setup env accepted");
+    let ctx = SetupContext::new(account.clone(), prefix.clone(), share.clone(), false, 30);
+
+    // Stage a symlinked `.local/state/egresslock`: the real init bundle
+    // must fail closed at step 4 and write nothing through the link.
+    let local = scratch.path.join(".local");
+    create_dir_0755_for_account(&local, uid, gid).expect("local");
+    create_dir_0755_for_account(&local.join("state"), uid, gid).expect("state");
+    let outside = scratch.join("outside-state");
+    create_dir_0700_for_account(&outside, uid, gid).expect("outside state");
+    let state_link = local.join("state/egresslock");
+    std::os::unix::fs::symlink(&outside, &state_link).expect("state symlink");
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_init_bundle(
+        &ctx,
+        &setup_env,
+        None,
+        false,
+        &env_source,
+        &scratch.path,
+        &mut stdout,
+        &mut stderr,
+    )
+    .expect("init bundle runs");
+    let stdout_text = String::from_utf8_lossy(&stdout);
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    assert_eq!(
+        code,
+        ExitCode::FailClosed,
+        "stdout:\n{stdout_text}\nstderr:\n{stderr_text}"
+    );
+    assert!(
+        stdout_text.contains("4) gateway image … FAIL"),
+        "{stdout_text}"
+    );
+    assert!(
+        stderr_text.contains("refusing to write the gateway build log")
+            && stderr_text.contains("refusing to follow a symlink"),
+        "{stderr_text}"
+    );
+    assert!(
+        stderr_text.contains(&state_link.display().to_string()),
+        "the refusal names the symlinked state component: {stderr_text}"
+    );
+    assert!(
+        fs::symlink_metadata(&state_link)
+            .expect("state link still present")
+            .file_type()
+            .is_symlink(),
+        "the symlink itself is left in place"
+    );
+    assert!(
+        !outside.join("gateway-build.log").exists() && !outside.join("profiles").exists(),
+        "nothing may be written through the state symlink"
+    );
+
+    // Remove the link and run the full bundle: the root open creates an
+    // account-owned regular `gateway-build.log` under the real state dir.
+    fs::remove_file(&state_link).expect("remove state link");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_init_bundle(
+        &ctx,
+        &setup_env,
+        None,
+        false,
+        &env_source,
+        &scratch.path,
+        &mut stdout,
+        &mut stderr,
+    )
+    .expect("init bundle runs");
+    let stdout_text = String::from_utf8_lossy(&stdout);
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    assert_eq!(
+        code,
+        ExitCode::Ok,
+        "stdout:\n{stdout_text}\nstderr:\n{stderr_text}"
+    );
+    assert!(
+        stdout_text.contains("4) gateway image … OK")
+            && stdout_text.contains(&format!(
+                "account '{}' is ready — it can ensure profiles now",
+                account.name
+            )),
+        "stdout:\n{stdout_text}"
+    );
+    let log_path = scratch
+        .path
+        .join(".local/state/egresslock/gateway-build.log");
+    let meta = fs::symlink_metadata(&log_path).expect("build log exists");
+    assert!(meta.file_type().is_file(), "build log is a regular file");
+    assert_eq!(
+        owner(&log_path),
+        (uid, gid),
+        "root-created build log must be account-owned"
+    );
+    assert_eq!(meta.permissions().mode() & 0o600, 0o600);
+    assert_eq!(meta.permissions().mode() & 0o022, 0);
+    assert!(
+        fs::read_to_string(&log_path)
+            .expect("read build log")
+            .contains("simulated-build"),
+        "the podman build stream landed in the account log"
+    );
+    assert_owner(
+        &scratch.path.join(".local/state/egresslock"),
+        &account,
+        0o700,
     );
 }
 

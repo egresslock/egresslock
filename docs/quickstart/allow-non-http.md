@@ -101,9 +101,9 @@ any other destination that uses a rotating list of IPs, see
 
    <pre>
    egl-runner@host:~$ egresslock allow main self-hosted-git.example:22 --direct
-   using config /home/egl-runner/.config/egresslock/main.conf
-   path: direct — firewall rule in /home/egl-runner/.config/egresslock/main.conf (does not change client proxy settings)
-   added: rule allow-host self-hosted-git.example:22 to /home/egl-runner/.config/egresslock/main.conf
+   using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
+   path: direct — firewall rule in /home/egl-runner/.config/egresslock/profiles/main/direct.allowlist (does not change client proxy settings)
+   added: self-hosted-git.example:22 to /home/egl-runner/.config/egresslock/profiles/main/direct.allowlist
    re-ensuring profile 'main' ...
    gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
    profile 'main' ready (network egresslock-main, policy verified)
@@ -250,12 +250,12 @@ teardown:
 
 <pre>
 egl-runner@host:~$ egresslock disallow main self-hosted-git.example:22 --direct
-using config /home/egl-runner/.config/egresslock/main.conf
-path: direct — firewall rule in /home/egl-runner/.config/egresslock/main.conf (does not change client proxy settings)
+using config /home/egl-runner/.config/egresslock/profiles/main/profile.conf
+path: direct — firewall rule in /home/egl-runner/.config/egresslock/profiles/main/direct.allowlist (does not change client proxy settings)
 re-ensuring profile 'main' ...
 gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
-removed: rule allow-host self-hosted-git.example:22 from /home/egl-runner/.config/egresslock/main.conf
+removed: self-hosted-git.example:22 from /home/egl-runner/.config/egresslock/profiles/main/direct.allowlist
 </pre>
 
 Troubleshooting: rule not present? It fails closed — exit 1, nothing

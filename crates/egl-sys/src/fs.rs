@@ -88,6 +88,11 @@ const ENOTDIR: i32 = 20;
 /// `EOPNOTSUPP` — the filesystem does not support hard links (95 on
 /// every Linux arch; the divergent-number errno family is not involved).
 const EOPNOTSUPP: i32 = 95;
+/// `O_NONBLOCK` — `00004000` on both x86_64 and asm-generic Linux
+/// (`/usr/include/*/asm/fcntl.h`); paired with the leaf open so a FIFO
+/// cannot block root's build-log open, and rejected by the fstat
+/// regular-file check (EGL-793 F14).
+const O_NONBLOCK: i32 = 0o4000;
 /// `EFBIG` — the write crossed `RLIMIT_FSIZE` (27 on every Linux
 /// arch); pinned by the SIGXFSZ/rlimit test.
 #[cfg(test)]
@@ -2359,15 +2364,18 @@ pub fn write_new_file_0600_for_account(
 }
 
 /// Open the account's `gateway-build.log` for the `egresslock-setup
-/// init` step-4 build: `O_NOFOLLOW | O_CREAT | O_TRUNC | O_WRONLY`,
-/// mode `0644` (masked by the caller's umask, exactly like the frozen
-/// shell redirection), and chowned to the target account when root
-/// acts for another account. A symlink at `path` is refused (`ELOOP`)
-/// instead of followed, so a root/account build can never truncate an
-/// attacker-chosen target (EGL-693 D2).
+/// init` step-4 build: `O_NOFOLLOW | O_NONBLOCK | O_CREAT | O_TRUNC |
+/// O_WRONLY`, mode `0644` (masked by the caller's umask, exactly like
+/// the frozen shell redirection), and chowned to the target account
+/// when root acts for another account. A symlink at `path` is refused
+/// (`ELOOP`) instead of followed, so a root/account build can never
+/// truncate an attacker-chosen target (EGL-693 D2). `O_NONBLOCK`
+/// keeps a FIFO from blocking the open, and the descriptor is fstat'ed
+/// to require a regular file before any write/chown (EGL-793 F14).
 ///
 /// # Errors
-/// The underlying `open(2)`/`fchown(2)` errno.
+/// The underlying `open(2)`/`fstat(2)`/`fchown(2)` errno, or
+/// `InvalidInput` when the opened object is not a regular file.
 pub fn open_gateway_build_log_for_account(
     path: &Path,
     account_uid: u32,
@@ -2378,8 +2386,21 @@ pub fn open_gateway_build_log_for_account(
         .create(true)
         .truncate(true)
         .mode(0o644)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;
+    // fstat on the open descriptor: a FIFO/device/directory is refused
+    // (a FIFO with no reader already failed ENXIO at the non-blocking
+    // open; one with a reader lands here).
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the gateway build log target {} is not a regular file (refusing)",
+                path.display()
+            ),
+        ));
+    }
     if effective_uid() == 0 && account_uid != 0 {
         // SAFETY: `file` owns a live descriptor; `fchown` acts on that
         // descriptor, never through a path.
@@ -4606,5 +4627,71 @@ mod tests {
             sync_parent_dir(&file).unwrap_err(),
             FsError::DirSync { errno: ENOTDIR, .. }
         ));
+    }
+
+    #[test]
+    fn open_gateway_build_log_refuses_a_fifo_without_blocking() {
+        // EGL-793 F14: a FIFO at the build-log path must not block
+        // root's open; the non-blocking open and fstat regular-file
+        // check both refuse it promptly.
+        use std::sync::mpsc;
+        use std::time::Duration;
+        #[cfg(test)]
+        extern "C" {
+            fn mkfifo(path: *const c_char, mode: c_uint) -> c_int;
+        }
+        let dir = scratch("buildlog-fifo");
+        let fifo = dir.join("gateway-build.log");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path");
+        // SAFETY: `cpath` is a live NUL-terminated path; mkfifo creates
+        // the named FIFO with the requested mode.
+        assert_eq!(
+            unsafe { mkfifo(cpath.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed: {}",
+            io::Error::last_os_error()
+        );
+
+        // No reader: O_WRONLY|O_NONBLOCK must fail immediately (ENXIO)
+        // instead of waiting for a peer.
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let result = open_gateway_build_log_for_account(&fifo_clone, 0, 0);
+            let _ = tx.send(result.map(|_| ()));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Err(err)) => {
+                assert_ne!(
+                    err.kind(),
+                    ErrorKind::InvalidInput,
+                    "open should fail first"
+                );
+            }
+            Ok(Ok(())) => panic!("a FIFO must never open as a regular build log"),
+            Err(_) => panic!("open blocked on a FIFO past 2 s (F14 regression)"),
+        }
+        handle.join().expect("thread");
+
+        // With a reader attached the non-blocking open succeeds, so
+        // the fstat regular-file check owns the refusal.
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&fifo)
+            .expect("open FIFO read end");
+        let err = open_gateway_build_log_for_account(&fifo, 0, 0)
+            .expect_err("a FIFO with a reader must still be refused");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "the refusal names the non-regular target: {err}"
+        );
+
+        // A real regular file still opens normally.
+        let regular = dir.join("regular.log");
+        let file = open_gateway_build_log_for_account(&regular, 0, 0).expect("regular log");
+        assert!(file.metadata().expect("metadata").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

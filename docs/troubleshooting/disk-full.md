@@ -40,7 +40,8 @@ and a partial candidate is never installed.
 
 ### The pin record: what is known after a successful apply
 
-The pin record (`<confdir>/<p>.pins`) stores the allowed addresses.
+The pin record (`~/.local/state/egresslock/profiles/<p>/pins`) stores the
+allowed addresses.
 `ensure` checks the target before swapping the firewall; a directory or
 symbolic link is refused before the apply:
 
@@ -78,12 +79,12 @@ A later `verify` may pass or fail — it is not guaranteed to fail. Fix the
 failure, free space, then inspect with `egresslock verify PROFILE` and re-run
 `egresslock ensure PROFILE` as the account.
 
-If the profile changed to **no allow-hosts**, `ensure` removes the stale
+If the profile changed to **no direct rules**, `ensure` removes the stale
 pin record and still exits 0 if that fails:
 
     warning: could not remove the stale pin record <rec> after the policy changed to no allow-hosts; the policy and gateway are as installed, and verify does not use the pin record for a profile with no allow-hosts
 
-`verify` ignores the record for a profile with no allow-hosts; the policy
+`verify` ignores the record for a profile with no direct rules; the policy
 and gateway are as installed.
 
 ### `verify`'s temporary expected ruleset
@@ -97,22 +98,30 @@ that file cannot be created, written, rewritten, or read:
 signal, and no `policy chain … does not match` line follows. A named
 pin-record failure keeps its own line.
 
-### Direct conf writes: the config is not replaced
+### Direct allowlist writes: `direct.allowlist` is not replaced
 
-A direct `allow` / `disallow` writes the new conf beside the old one and
-renames it into place. If the temporary file cannot be written:
+A direct `allow` / `disallow` updates
+`profiles/<name>/direct.allowlist` with a co-located atomic write: a
+`.direct.allowlist.egl-tmp.<rand>` temp beside it, then rename. If the
+temp cannot be created or written, the command fails closed with a
+named line such as:
 
-    Error: cannot write the new config next to <conf>: the temporary file could not be written; the config was not replaced by this run
+    Error: cannot create the staged temp at '<profile_dir>/.direct.allowlist.egl-tmp.<rand>' (error <n>; nothing was changed)
 
-It exits 1, the conf is byte-identical, and no `added:`, `removed:`,
-`already present:`, or `ensure` follows. Re-run after freeing space.
+or:
+
+    Error: cannot write the staged temp '<path>' (error <n>; nothing was changed)
+
+It exits 1, `direct.allowlist` is byte-identical, and no `added:`,
+`removed:`, `already present:`, or `ensure` follows the failure. Re-run
+after freeing space.
 
 ## Fix
 
 1. **Free space on the right filesystem.** The account home holds the
-   lock and the pin record (`~/.config/egresslock/<p>.pins`); `/tmp`
-   holds the policy candidate and verify's temp. Check both space and
-   inodes: `df -h /tmp ~` and `df -i /tmp ~`.
+   lock and the pin record (`~/.local/state/egresslock/profiles/<p>/pins`);
+   `/tmp` holds the policy candidate and verify's temp. Check both space
+   and inodes: `df -h /tmp ~` and `df -i /tmp ~`.
 2. **Re-run the command that failed.** A lock-record warning needs no
    action; a policy-generation or conf-write failure changed nothing.
 3. **After a post-apply pin failure**, free space, then

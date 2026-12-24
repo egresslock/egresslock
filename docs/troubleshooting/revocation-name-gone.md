@@ -13,15 +13,15 @@ recommends then fails with `cannot resolve <host>`, and retrying
 `disallow --direct` refuses while the live firewall rules disagree with the
 profile's pin record (a tampered or drifted profile): it cannot prove which
 installed rule belongs to the one you are revoking. The healing step,
-`egresslock ensure PROFILE`, rebuilds the rules from the profile conf and
-resolves every `allow-host` name in it; when the name being revoked no
-longer resolves, the rebuild cannot complete and the automatic recovery
-cannot run.
+`egresslock ensure PROFILE`, rebuilds the direct rules from
+`profiles/<profile>/direct.allowlist` and resolves every direct-rule
+hostname in it; when the name being revoked no longer resolves, the
+rebuild cannot complete and the automatic recovery cannot run.
 
 ## Fix — manual recovery (the account shell)
 
 Run as the account (`sudo -iu ACCOUNT`; `egresslock` and `podman` from
-there). You remove the rule from the conf by hand, then end its
+there). You remove the rule from `direct.allowlist` by hand, then end its
 connections with the engine's `drop-unauthorized` recovery command (the
 per-address `conntrack -D` fallback is in step 5 if that command cannot
 run). The procedure is **disruptive** — the profile's workloads stop,
@@ -47,20 +47,21 @@ again before step 5 passes.
 
    Run the first command again and confirm only the anchor remains.
 
-2. **Save the revoked rule's pinned addresses** from the pin record beside
-   the conf (`~/.config/egresslock/<profile>.pins` by default):
+2. **Save the revoked rule's pinned addresses** from the pin record
+   (`~/.local/state/egresslock/profiles/<profile>/pins`):
 
    ```sh
-   grep '^<host>|<port> ' ~/.config/egresslock/PROFILE.pins
+   grep '^<host>|<port> ' ~/.local/state/egresslock/profiles/PROFILE/pins
    ```
 
    The output is the rule's address set (for example
    `git.example.test|2222 192.0.2.10 192.0.2.11`). Keep it for step 5's
    fallback.
 
-3. **Remove the rule from the conf** — edit
-   `~/.config/egresslock/<profile>.conf` and delete that rule's
-   `rule allow-host <host>:<port>` line. This is what makes the removal
+3. **Remove the rule from the direct allowlist** — edit
+   `~/.config/egresslock/profiles/<profile>/direct.allowlist` and delete
+   the `<host>:<port>` line for the revoked rule (including any same-line
+   `key=value` attributes or `#` comment). This is what makes the removal
    persistent: without it, the next `ensure` would re-install the rule.
 
 4. **Rebuild and verify the rest of the profile.**
@@ -72,7 +73,7 @@ again before step 5 passes.
 
    `ensure` now resolves only the remaining rules and rebuilds the firewall
    without the revoked rule; `verify` must exit 0. If `ensure` fails,
-   another `allow-host` name in the profile no longer resolves: fix that
+   another direct-rule hostname in the profile no longer resolves: fix that
    name, then re-run both commands (or remove that rule too). Until step 5
    passes, do not run `ensure` again beyond step 4's own run: the rule's
    conf line is already gone (step 4 rebuilt the firewall without it), and
@@ -130,9 +131,9 @@ check itself failed and is **not** proof that no connections remain.
   this page's steps removed the rule from the conf by hand and ended its
   connections with `drop-unauthorized` (or the checked per-address
   fallback).
-- It removes the direct `allow-host` rule only. A `gateway` allowlist entry
-  for the same host is separate policy (`egresslock disallow PROFILE
-  HOST[:PORT]`) and is unchanged.
+- It removes the direct `<host>:<port>` rule from `direct.allowlist`
+  only. A `proxy.allowlist` entry for the same host is separate policy
+  (`egresslock disallow PROFILE HOST[:PORT]`) and is unchanged.
 
 ## Links
 

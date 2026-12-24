@@ -38,15 +38,28 @@ egress](../../docs/quickstart/allow-non-http.md).
 ## Slow requests time out
 
 The gateway cuts a non-streaming request whose origin stays silent for
-the profile's `read-timeout` (default 900 s) — a slow local model that
-thinks for longer will be cut. Add it to the profile's conf block —
-use your profile's existing subnet and gateway lines — then re-ensure:
+the profile's `[gateway] read_timeout` (default 900 s) — a slow local
+model that thinks for longer will be cut. Set it in `profile.conf` —
+use your profile's existing `[network]` values — then re-ensure:
+
+```ini
+# ~/.config/egresslock/profiles/main/profile.conf
+schema = 1
+
+[network]
+subnet = 10.199.0.0/24
+gateway_ip = 10.199.0.2
+gateway_port = 3128
+
+[gateway]
+read_timeout = 3600
+```
+
+The LAN server's direct rule lives beside it in `direct.allowlist`:
 
 ```text
-profile main 10.199.0.0/24
-    gateway 10.199.0.2 3128 main-allowlist
-    rule allow-host 192.0.2.24:11434
-    read-timeout 3600
+# ~/.config/egresslock/profiles/main/direct.allowlist
+192.0.2.24:11434
 ```
 
 ```sh

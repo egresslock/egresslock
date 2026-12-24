@@ -995,7 +995,8 @@ pub fn account_home() -> Result<PathBuf, SysError> {
 }
 
 /// `<account_home>/.local/state/egresslock` — the per-account state
-/// directory that holds the engine lock files.
+/// directory that holds the engine lock files, the gateway build log,
+/// and the per-profile engine state records.
 #[must_use]
 pub fn engine_state_dir(account_home: &Path) -> PathBuf {
     account_home.join(".local/state/egresslock")
@@ -1013,6 +1014,37 @@ pub fn engine_lock_path(account_home: &Path) -> PathBuf {
 #[must_use]
 pub fn log_cap_lock_path(account_home: &Path) -> PathBuf {
     engine_state_dir(account_home).join("log-cap.lock")
+}
+
+/// `<account_home>/.local/state/egresslock/profiles/<profile>` — the
+/// per-profile state directory holding `pins` and `revoke-pending`.
+#[must_use]
+pub fn profile_state_dir(account_home: &Path, profile: &str) -> PathBuf {
+    engine_state_dir(account_home)
+        .join("profiles")
+        .join(profile)
+}
+
+/// `<account_home>/.local/state/egresslock/profiles/<profile>/pins` —
+/// the committed pin-record witness for a profile's `allow-host` rules.
+#[must_use]
+pub fn pin_record_path(account_home: &Path, profile: &str) -> PathBuf {
+    profile_state_dir(account_home, profile).join("pins")
+}
+
+/// `<account_home>/.local/state/egresslock/profiles/<profile>/revoke-pending`
+/// — the durable pending-revocation record for an unfinished
+/// `disallow --direct` run.
+#[must_use]
+pub fn revoke_pending_path(account_home: &Path, profile: &str) -> PathBuf {
+    profile_state_dir(account_home, profile).join("revoke-pending")
+}
+
+/// `<account_home>/.local/state/egresslock/gateway-build.log` — the
+/// output of the last `egresslock-setup init` gateway image build.
+#[must_use]
+pub fn gateway_build_log_path(account_home: &Path) -> PathBuf {
+    engine_state_dir(account_home).join("gateway-build.log")
 }
 
 /// Format `unix_secs` as a local-time ISO-8601 stamp
@@ -1251,6 +1283,22 @@ mod tests {
         assert_eq!(
             engine_lock_path(home).parent(),
             Some(Path::new("/home/egl-user/.local/state/egresslock"))
+        );
+        assert_eq!(
+            profile_state_dir(home, "main"),
+            Path::new("/home/egl-user/.local/state/egresslock/profiles/main")
+        );
+        assert_eq!(
+            pin_record_path(home, "main"),
+            Path::new("/home/egl-user/.local/state/egresslock/profiles/main/pins")
+        );
+        assert_eq!(
+            revoke_pending_path(home, "main"),
+            Path::new("/home/egl-user/.local/state/egresslock/profiles/main/revoke-pending")
+        );
+        assert_eq!(
+            gateway_build_log_path(home),
+            Path::new("/home/egl-user/.local/state/egresslock/gateway-build.log")
         );
     }
 

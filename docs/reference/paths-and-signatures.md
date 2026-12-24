@@ -13,12 +13,12 @@ environment baked in at container start:
 - **Proxy path** (HTTP(S)_PROXY set, destination not in NO_PROXY):
   the only wire destination is the gateway's port — which the policy
   always allows. Squid decides, and Squid speaks **names** (dstdomain
-  allowlist). Your nft allow-host rule is never consulted here.
+  allowlist). Rules in `direct.allowlist` are never consulted here.
 - **Direct path** (destination in NO_PROXY, or the container has no
   proxy vars at all): a real socket to the destination. nft decides —
-  this is the path `allow-host` guards.
+  this is the path `direct.allowlist` rules guard.
 
-| Workload env at container start | Domain destination | `allow-host` IP:port destination |
+| Workload env at container start | Domain destination | `direct.allowlist` IP:port destination |
 |---|---|---|
 | proxy env injected (default recipe) | via Squid allowlist — works | **403 from Squid** unless the IP is in NO_PROXY |
 | no proxy env (bare `podman run`) | **hang** on the nft drop | works (direct) |
@@ -40,9 +40,9 @@ hostname: put it on the direct path (`allow main 192.0.2.24:11434
 absent from access.log was never proxied.
 
 Not every failure is one of these three: a request cut at exactly 15m00
-is the profile's `read-timeout`
+is the profile's `[gateway] read_timeout`
 ([long-request-15m](../troubleshooting/long-request-15m.md)); a torn
-conf pair is the missing allowlist half
+profile directory is missing `proxy.allowlist` or `profile.conf`
 ([torn-conf-pair](../troubleshooting/torn-conf-pair.md)); a lock
 timeout is
 [concurrent-commands](../troubleshooting/concurrent-commands.md); a
@@ -187,13 +187,27 @@ Do not edit rules or reset counters for this check. For a profile
 other than `main`, use its chain name: `p_` followed by the profile
 name with hyphens replaced by underscores.
 
+## Policy vs runtime state ownership
+
+Two trees have different authority and loss consequences: operator
+intent lives in `~/.config/egresslock/profiles/<name>/` (`profile.conf`,
+`proxy.allowlist`, `direct.allowlist`), while enforcement records
+(`pins`), recovery obligations (`revoke-pending`), and disposable
+diagnostics live in `~/.local/state/egresslock/`. In particular,
+`revoke-pending` is a security-critical unfinished direct-revocation
+obligation, and recreating a deleted profile name fails closed while
+leftover runtime state exists. The four state categories, the lifecycle
+ownership matrix, and the same-name recreation rule are in
+[Policy and runtime state ownership](policy-reference.md#policy-and-runtime-state-ownership).
+
 ## Scope notes
 
-- Every profile has a gateway (the directive is required), so the proxy
-  path exists for every profile — the 403 row of the matrix can arise on
-  any of them, and direct pins are additional to it.
+- Every profile has a gateway (built into `profile.conf`'s `[network]`
+  section), so the proxy path exists for every profile — the 403 row of
+  the matrix can arise on any of them, and direct pins are additional to
+  it.
 - IPv4-literal pins never emit `drift:` (there is no DNS to move);
   hostname pins do on a set change (T13) — re-run `ensure` on a
   `drift:` warning.
-- Rule order is safe by construction: allow-host accepts compile
+- Rule order is safe by construction: direct-rule accepts compile
   before the terminal drop.

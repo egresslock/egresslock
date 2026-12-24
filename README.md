@@ -70,6 +70,8 @@ normative security claims and their limits).
 
 ## Install and first run
 
+> **Upgrading from v0.15 or earlier?** `v0.16` replaces the flat profile layout and requires a one-shot migration per account after upgrading the kit — see [Migrating from v0.15 to v0.16](docs/setup/migrate-v015-to-v016.md).
+
 ### Requirements
 
 1. **A Linux host or VM** 
@@ -125,9 +127,9 @@ sudo dpkg -i ./packaging/egresslock_*_"${ARCH}".deb
 sudo egresslock-setup apparmor check | grep Summary
 sudo egresslock-setup apparmor check | grep -q "CHECK FAILED" && sudo egresslock-setup apparmor add
 
-# --- set up the account: starter conf + drift timer + linger (root) ------
+# --- set up the account: starter profile + drift timer + linger (root) ---
 # the run is quiet: the five-step map is what matters; the gateway image
-# build stream goes to the account's ~/.config/egresslock/gateway-build.log
+# build stream goes to the account's ~/.local/state/egresslock/gateway-build.log
 sudo egresslock-setup init "$ACCOUNT" --init-conf --enable
 
 # --- build the policy and the shared example image (as the account) -----
@@ -146,12 +148,12 @@ tarball/prefix alternative collapsed where it differs.
 
 <pre>
 $ sudo egresslock-setup init egl-runner --init-conf --enable
-egresslock-setup: --init-conf: wrote starter /home/egl-runner/.config/egresslock/main.conf (+ /home/egl-runner/.config/egresslock/main-allowlist)
+egresslock-setup: --init-conf: wrote starter /home/egl-runner/.config/egresslock/profiles/main/profile.conf (+ /home/egl-runner/.config/egresslock/profiles/main/proxy.allowlist and /home/egl-runner/.config/egresslock/profiles/main/direct.allowlist)
 1) validate conf … OK
 enabling linger for egl-runner
 2) linger … OK
 3) user manager … OK
-egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: /home/egl-runner/.config/egresslock/gateway-build.log
+egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: /home/egl-runner/.local/state/egresslock/gateway-build.log
 4) gateway image … OK
 enabling verify timer for egl-runner (egresslock-verify@egl-runner.timer)
 5) timer … OK
@@ -169,22 +171,23 @@ gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)
 profile 'main' ready (network egresslock-main, policy verified)
 note: egresslock protects the policy, not the workload's launch settings — before starting a workload, review the operator obligations checklist: /usr/share/egresslock/docs/reference/operator-obligations.md
 $ sudo -iu egl-runner -- /usr/share/egresslock/examples/egl-base/build-egl-base
-Building localhost/egl-base:latest FROM 8aa5a7bf5a19
+Building localhost/egl-base:latest FROM 353279db7fe2
 Done: localhost/egl-base:latest
 </pre>
 </details>
 
 What you now have:
 
-- on a fresh account, a starter policy (`profile main`, empty
-  allowlist) that denies application connections; DNS queries to the
-  bridge resolver are still allowed and can carry data out
+- on a fresh account, a starter policy (`profiles/main/` with
+  `profile.conf` and empty proxy/direct allowlists) that denies
+  application connections; DNS queries to the bridge resolver are still
+  allowed and can carry data out
 - the anchor and gateway containers running
 - the 15-minute drift check timer enabled
 - the `egl-base` example image, ready for the quickstarts
 
-Re-running preserves existing confs and allowlists — it does not reset
-your policy to deny-all. The [threat model](docs/reference/threat-model.md)
+Re-running preserves existing profile directories and allowlists — it
+does not reset your policy to deny-all. The [threat model](docs/reference/threat-model.md)
 explains the DNS exception and other limits.
 
 ### (Optional) Launch a container on the locked network
@@ -260,7 +263,7 @@ exceptions stated, never silent):
 - [Supply-chain-safe build (compilation lockdown)](examples/recipes/supply-chain-safe-build.md) — constrain compilers/builders to a tiny allowlist.
 - [Malware analysis](examples/recipes/malware-analysis.md) — detonate samples in an isolated container with a deny-all profile, allow only the C2/sinkhole hosts you choose.
 - [CI runner (forgejo-runner)](examples/recipes/ci-runner.md) — restricted runner profile; job containers attached to the profile network with the generated gateway proxy, and no container runtime mounted into a job.
-- [Fleet deploy (one pair, many hosts)](examples/recipes/fleet-deploy.md) — push one conf+allowlist pair to N matching hosts with `egresslock-setup import` + `init`; the account-side `ensure` that makes a re-pin take effect.
+- [Fleet deploy (one profile directory, many hosts)](examples/recipes/fleet-deploy.md) — push one `profiles/<name>/` profile directory to N matching hosts with `egresslock-setup import` + `init`; the account-side `ensure` that makes a re-pin take effect.
 
 ### Specific program or configuration
 
@@ -277,8 +280,9 @@ exceptions stated, never silent):
   setting, both install methods (`.deb` and tarball prefix), AppArmor
   prerequisite, verify, files installed. The quick start above is the
   condensed `.deb` version.
-- **[Upgrade the kit](docs/setup/upgrade.md)** — re-running install-kit.sh
-  with the same prefix, the VERSION stamp, and the post-upgrade checks.
+- **[Upgrade the kit](docs/setup/upgrade.md)** — upgrading either install
+  channel (`.deb` package or prefix `install-kit.sh`), the `VERSION`
+  stamp, and the post-upgrade checks.
 - **[Uninstall the kit](docs/setup/uninstall.md)** — account teardown first,
   kit removal, the AppArmor revert, and the verify-it's-fully-gone
   checklist.
@@ -308,7 +312,7 @@ exceptions stated, never silent):
   problem it addresses, the enforcement architecture, fail-closed
   behavior, and the security model summary.
 - **[Policy reference](docs/reference/policy-reference.md)** — the full
-  profile-conf grammar, the allowlist format, the destination →
+  `profile.conf` grammar, the allowlist format, the destination →
   mechanism decision table, direct-path details, and the profile
   lifecycle (create / verify / teardown / delete).
 - **[Paths and signatures](docs/reference/paths-and-signatures.md)** —
@@ -325,8 +329,9 @@ exceptions stated, never silent):
 - **[Engine, scripts, and environment](docs/reference/scripts-and-environment.md)**
   — engine env overrides, config resolution, and script defaults.
 - **[File locations](docs/reference/file-locations.md)** — where
-  egresslock keeps the account's files: profile confs and allowlists,
-  `<profile>.pins`, the engine lock, the proxy env file, and the temp
+  egresslock keeps the account's files: profile directories and allowlists,
+  `~/.local/state/egresslock/profiles/<profile>/{pins,revoke-pending}`,
+  `gateway-build.log`, the engine lock, the proxy env file, and the temp
   files a killed run can leave behind (mode, lifecycle, backup/cleanup).
 
 ### Troubleshooting

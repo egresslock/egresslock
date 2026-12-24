@@ -19,20 +19,21 @@
 //!    config-directory wording.
 //!
 //! Reconciliations (frozen engine vs ticket wording):
-//! - An unreadable conf is rc **2** (`egresslock:4111-4114`, EGL-310),
-//!   not the rc 1 the ticket's R2 row guessed.
-//! - `aggregate_configs` performs no cross-file subnet-overlap check
-//!   at load time (`egresslock:11715-11764`); overlap is the ensure-time
-//!   Podman scan (`egl_runtime::network`). The cross-file duplicate
-//!   profile-name check is here (via [`aggregate_parsed_confs`]).
+//! - EGL-795 cuts over to per-profile directories
+//!   `~/.config/egresslock/profiles/<name>/{profile.conf,
+//!   proxy.allowlist, direct.allowlist}` with a fail-closed top-level
+//!   legacy `*.conf` guard before every named/aggregate load.
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
-use egl_model::conf::{aggregate_parsed_confs, parse_conf_bytes, ConfParseError, ParsedConf};
+use egl_model::allowlist_v1::parse_direct_allowlist;
 use egl_model::diag::ExitCode;
+use egl_model::policy::{DirectRule, ProfileConfig, ProfileName, ProfileNameError};
+use egl_model::profile_conf::parse_profile_conf_bytes;
 use egl_sys::error::SysError;
 use egl_sys::lock::{
     acquire_exclusive_lock_for_account, acquire_verify_lock_for_account, parse_lock_wait_secs,
@@ -125,6 +126,15 @@ impl EnvSource for MapEnv {
     }
 }
 
+/// One loaded profile (the CLI-side wrapper around [`ProfileConfig`],
+/// replacing the retired legacy `conf::ParsedConf`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ParsedConf {
+    /// The parsed profile configuration (profile name from the
+    /// directory name; direct rules from `direct.allowlist`).
+    pub profile: ProfileConfig,
+}
+
 /// A preflight failure: the exact stderr lines plus the exit class.
 /// Nothing has run when this is returned (fail closed).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -152,24 +162,32 @@ pub enum PreflightError {
     AllReserved,
     /// The profile token is `v6deny` (rc 2, EGL-573).
     V6DenyReserved,
-    /// The named conf does not exist (rc 2, the two-line
-    /// missing-config message).
+    /// An unmigrated top-level legacy `*.conf` was found (rc 2, D4).
+    LegacyFlatConf(Vec<String>),
+    /// The legacy `*.conf` guard could not inspect the confdir (rc 1,
+    /// fail closed — cannot prove no legacy configs exist).
+    LegacyGuardRead { path: String, reason: String },
+    /// The named `profile.conf` does not exist (rc 2).
     NamedConfMissing {
         /// The candidate path as displayed to the operator.
         candidate: String,
         /// The account confdir as displayed.
         confdir: String,
     },
-    /// No `*.conf` in the confdir (rc 2, the two-line aggregate
-    /// variant).
+    /// No profile directories exist under `<confdir>/profiles` (rc 2).
     NoConfs(String),
-    /// The conf exists but cannot be read (rc 2, EGL-310).
-    UnreadableConf(String),
-    /// The conf could not be read for a non-permission reason (rc 1,
-    /// honest fail-closed; Bash had no named cause for this class).
-    ConfRead { path: String, reason: String },
-    /// The conf failed to parse or failed a load-time rule (rc 2) —
-    /// rendered by [`ConfParseError::render`].
+    /// A non-`NotFound` error reading `<confdir>/profiles` (rc 1).
+    ProfilesRead { path: String, reason: String },
+    /// A non-directory entry inside `<confdir>/profiles` (rc 2).
+    ProfileEntryNotDir { path: String, profiles: String },
+    /// The policy file exists but cannot be read due to permissions (rc 2).
+    UnreadablePolicyFile(String),
+    /// A policy file read failed for a non-permission reason (rc 1).
+    PolicyRead { path: String, reason: String },
+    /// `direct.allowlist` is a symlink/directory/special file (rc 2).
+    DirectAllowlistKind { path: String, kind: String },
+    /// The config failed to parse or failed a load-time rule (rc 2) —
+    /// rendered without adding a frame.
     ConfParse(String),
 }
 
@@ -191,11 +209,9 @@ impl PreflightError {
             Self::AccountLookup(reason) => vec![format!(
                 "Error: cannot resolve the account for this command: {reason}"
             )],
-            // `DiagError`/`LockError` renderings already carry the
-            // `Error: ` prefix (and optional `  fix:` lines).
             Self::LockWait(msg) | Self::Lock(msg) => msg.split('\n').map(str::to_string).collect(),
             Self::InvalidProfileToken(token) => vec![format!(
-                "Error: invalid profile name '{token}' (expected [a-z0-9][a-z0-9-]*, must not start with '-')."
+                "Error: invalid profile name '{token}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')."
             )],
             Self::AllReserved => vec![
                 "Error: profile name 'all' is reserved (the word is used by 'egresslock teardown all'); rename this profile and its conf file."
@@ -205,26 +221,39 @@ impl PreflightError {
                 "Error: profile name 'v6deny' is reserved (the name derives the shared IPv6-deny chain 'p_v6deny'); rename this profile and its conf file."
                     .to_string(),
             ],
+            Self::LegacyFlatConf(lines) => lines.clone(),
+            Self::LegacyGuardRead { path, reason } => vec![format!(
+                "Error: cannot inspect the config directory '{path}' for legacy v0.15 profile configs: {reason}; refusing to continue (fail closed)"
+            )],
             Self::NamedConfMissing { candidate, confdir } => vec![
                 format!("Error: no profile config: '{candidate}' not found"),
                 format!(
-                    "Each profile lives in the account config directory as PROFILE.conf (this account's config directory is '{confdir}'). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile file is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them."
+                    "Each profile lives in the account config directory as profiles/<name>/profile.conf (this account's config directory is '{confdir}'). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile directory is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them."
                 ),
             ],
-            Self::NoConfs(confdir) => vec![
-                format!("Error: no profile config: no *.conf in '{confdir}'"),
+            Self::NoConfs(profiles) => vec![
+                format!("Error: no profile config: no profiles in '{profiles}'"),
                 format!(
-                    "Checked '{confdir}' for *.conf (this account's config directory). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile file is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them."
+                    "Checked '{profiles}' for profile directories (profiles/<name>/profile.conf). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile directory is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them."
                 ),
             ],
-            Self::UnreadableConf(path) => vec![format!(
-                "Error: config file cannot be read: {path} (check the file's permissions)"
+            Self::ProfilesRead { path, reason } => vec![format!(
+                "Error: cannot read the profiles directory '{path}': {reason}; refusing to continue (fail closed)"
             )],
-            Self::ConfRead { path, reason } => vec![format!(
-                "Error: cannot read the profile config '{path}': {reason}"
+            Self::ProfileEntryNotDir { path, profiles } => vec![
+                format!("Error: profile entry '{path}' in '{profiles}' is not a directory"),
+                "Each profile lives in '<confdir>/profiles/<name>/'; remove or fix the stray entry (fail closed)."
+                    .to_string(),
+            ],
+            Self::UnreadablePolicyFile(path) => vec![format!(
+                "Error: policy file cannot be read: {path} (check the file's permissions)"
             )],
-            // `ConfParseError::render` is already the exact frozen
-            // stderr text; split it back into lines for the emitter.
+            Self::PolicyRead { path, reason } => vec![format!(
+                "Error: cannot read the policy file '{path}': {reason}"
+            )],
+            Self::DirectAllowlistKind { path, kind } => vec![format!(
+                "Error: direct allowlist '{path}' is a {kind}, not a regular file; refusing (fail closed)"
+            )],
             Self::ConfParse(rendered) => rendered.split('\n').map(str::to_string).collect(),
         }
     }
@@ -240,13 +269,18 @@ impl PreflightError {
             | Self::AccountLookup(_)
             | Self::LockWait(_)
             | Self::Lock(_)
-            | Self::ConfRead { .. } => ExitCode::FailClosed,
+            | Self::LegacyGuardRead { .. }
+            | Self::ProfilesRead { .. }
+            | Self::PolicyRead { .. } => ExitCode::FailClosed,
             Self::InvalidProfileToken(_)
             | Self::AllReserved
             | Self::V6DenyReserved
+            | Self::LegacyFlatConf(_)
             | Self::NamedConfMissing { .. }
             | Self::NoConfs(_)
-            | Self::UnreadableConf(_)
+            | Self::ProfileEntryNotDir { .. }
+            | Self::UnreadablePolicyFile(_)
+            | Self::DirectAllowlistKind { .. }
             | Self::ConfParse(_) => ExitCode::Usage,
         }
     }
@@ -425,9 +459,142 @@ impl NamesMode {
     }
 }
 
-/// `probe_named_conf` (`egresslock:11670-11704`): grammar + reserved
-/// refusals pre-join, the `using config` disclosure, then a
-/// fail-closed load with the basename rule.
+/// Run the D4 legacy flat `*.conf` guard before any profile scan/load.
+fn legacy_guard(
+    confdir: &Path,
+    guard: &mut crate::cmds::common::LegacyGuard<'_>,
+) -> Result<(), PreflightError> {
+    match guard.check(confdir) {
+        Ok(Some(refusal)) => {
+            let mut lines = Vec::new();
+            if let Some(warning) = refusal.warning {
+                lines.push(warning);
+            }
+            lines.extend(refusal.lines);
+            Err(PreflightError::LegacyFlatConf(lines))
+        }
+        Ok(None) => Ok(()),
+        Err(err) => Err(PreflightError::LegacyGuardRead {
+            path: confdir.display().to_string(),
+            reason: err.to_string(),
+        }),
+    }
+}
+
+/// Map the existing profile-token refusal classes (shared by named and
+/// aggregate scans).
+fn profile_name_for(profile: &str) -> Result<ProfileName, PreflightError> {
+    if !crate::argv::profile_token_ok(profile) {
+        return Err(PreflightError::InvalidProfileToken(profile.to_string()));
+    }
+    if profile == "all" {
+        return Err(PreflightError::AllReserved);
+    }
+    if profile == "v6deny" {
+        return Err(PreflightError::V6DenyReserved);
+    }
+    ProfileName::from_str(profile).map_err(|err| match err {
+        ProfileNameError::Reserved => PreflightError::InvalidProfileToken(profile.to_string()),
+        ProfileNameError::Syntax => PreflightError::InvalidProfileToken(profile.to_string()),
+    })
+}
+
+/// Read one `direct.allowlist` if present (EGL-795 D2): genuine
+/// `NotFound` means zero direct rules; a symlink, directory, special
+/// file, permission refusal, read error, or malformed syntax is
+/// refused fail-closed.
+fn load_direct_allowlist(
+    confdir: &Path,
+    profile: &ProfileName,
+) -> Result<Vec<DirectRule>, PreflightError> {
+    let path = crate::cmds::common::direct_allowlist_path(confdir, profile.as_str());
+    let display = path.display().to_string();
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(PreflightError::UnreadablePolicyFile(display));
+        }
+        Err(err) => {
+            return Err(PreflightError::PolicyRead {
+                path: display,
+                reason: err.to_string(),
+            });
+        }
+    };
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        return Err(PreflightError::DirectAllowlistKind {
+            path: display,
+            kind: "symbolic link".to_owned(),
+        });
+    }
+    if !file_type.is_file() {
+        let kind = if file_type.is_dir() {
+            "directory".to_owned()
+        } else {
+            "special file".to_owned()
+        };
+        return Err(PreflightError::DirectAllowlistKind {
+            path: display,
+            kind,
+        });
+    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(PreflightError::UnreadablePolicyFile(display));
+        }
+        Err(err) => {
+            return Err(PreflightError::PolicyRead {
+                path: display,
+                reason: err.to_string(),
+            });
+        }
+    };
+    parse_direct_allowlist(&bytes, &display)
+        .map(|entries| entries.into_iter().map(|entry| entry.rule).collect())
+        .map_err(|err| PreflightError::ConfParse(err.render()))
+}
+
+/// Load one named profile's `profile.conf` + optional `direct.allowlist`.
+fn load_named_profile(confdir: &Path, profile: &ProfileName) -> Result<ParsedConf, PreflightError> {
+    let candidate = crate::cmds::common::profile_conf_path(confdir, profile.as_str());
+    let display = candidate.display().to_string();
+    let confdir_display = confdir.display().to_string();
+    let present = fs::metadata(&candidate)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false);
+    if !present {
+        return Err(PreflightError::NamedConfMissing {
+            candidate: display,
+            confdir: confdir_display,
+        });
+    }
+    let bytes = read_conf_bytes(&candidate, &display)?;
+    let parsed = parse_profile_conf_bytes(&bytes, profile.clone(), &display)
+        .map_err(|err| PreflightError::ConfParse(err.render()))?;
+    let direct_rules = load_direct_allowlist(confdir, profile)?;
+    Ok(ParsedConf {
+        profile: parsed.into_profile_config(direct_rules),
+    })
+}
+
+/// Reload one profile after a direct-allowlist mutation (the allow/
+/// disallow re-ensure tail, EGL-795 D6): reads `profile.conf` plus the
+/// fresh `direct.allowlist` with no disclosure line. Errors render as
+/// their stderr lines joined with newlines (already `Error: `-prefixed
+/// where applicable).
+pub(crate) fn reload_named_profile(
+    confdir: &Path,
+    profile: &ProfileName,
+) -> Result<ParsedConf, String> {
+    load_named_profile(confdir, profile).map_err(|err| err.lines().join("\n"))
+}
+
+/// `probe_named_conf` (EGL-795 D3): grammar + reserved refusals
+/// pre-join, D4 legacy guard, the `using config` disclosure, then a
+/// fail-closed load of `profile.conf` + optional `direct.allowlist`.
 ///
 /// # Errors
 /// rc 2 for every config/usage refusal, rc 1 for an honest read
@@ -435,27 +602,31 @@ impl NamesMode {
 pub fn probe_named_conf(
     confdir: &Path,
     profile: &str,
-    scope_prefix: &str,
+    _scope_prefix: &str,
+    stderr: &mut dyn Write,
+) -> Result<ParsedConf, PreflightError> {
+    let mut guard = crate::cmds::common::LegacyGuard::Relative;
+    probe_named_conf_with_guard(confdir, profile, _scope_prefix, &mut guard, stderr)
+}
+
+/// [`probe_named_conf`] with an explicit D4 legacy-guard context (the
+/// engine threads its EGL-556 share-root chain here).
+pub(crate) fn probe_named_conf_with_guard(
+    confdir: &Path,
+    profile: &str,
+    _scope_prefix: &str,
+    guard: &mut crate::cmds::common::LegacyGuard<'_>,
     stderr: &mut dyn Write,
 ) -> Result<ParsedConf, PreflightError> {
     // EGL-325 n4: validate BEFORE the confdir join.
-    if !crate::argv::profile_token_ok(profile) {
-        return Err(PreflightError::InvalidProfileToken(profile.to_string()));
-    }
-    // EGL-380: 'all' is the teardown keyword, never a profile.
-    if profile == "all" {
-        return Err(PreflightError::AllReserved);
-    }
-    // EGL-573: 'v6deny' derives the shared chain.
-    if profile == "v6deny" {
-        return Err(PreflightError::V6DenyReserved);
-    }
-    let candidate = confdir.join(format!("{profile}.conf"));
+    let profile_name = profile_name_for(profile)?;
+    legacy_guard(confdir, guard)?;
+    let candidate = crate::cmds::common::profile_conf_path(confdir, profile_name.as_str());
     let display = candidate.display().to_string();
     let confdir_display = confdir.display().to_string();
     // `[[ -f "$candidate" ]]` parity: any stat failure is "missing".
     let present = fs::metadata(&candidate)
-        .map(|m| m.is_file())
+        .map(|meta| meta.is_file())
         .unwrap_or(false);
     if !present {
         return Err(PreflightError::NamedConfMissing {
@@ -464,92 +635,139 @@ pub fn probe_named_conf(
         });
     }
     // EGL-117-D1: exactly one disclosure line, stderr, every time.
-    writeln!(stderr, "using config {display}").map_err(|e| PreflightError::ConfRead {
+    writeln!(stderr, "using config {display}").map_err(|e| PreflightError::PolicyRead {
         path: display.clone(),
         reason: e.to_string(),
     })?;
     let bytes = read_conf_bytes(&candidate, &display)?;
-    parse_conf_bytes(
-        &bytes,
-        &display,
-        &confdir_display,
-        Some(profile),
-        scope_prefix,
-    )
-    .map_err(|err| PreflightError::ConfParse(err.render()))
+    let parsed = parse_profile_conf_bytes(&bytes, profile_name.clone(), &display)
+        .map_err(|err| PreflightError::ConfParse(err.render()))?;
+    let direct_rules = load_direct_allowlist(confdir, &profile_name)?;
+    Ok(ParsedConf {
+        profile: parsed.into_profile_config(direct_rules),
+    })
 }
 
-/// Read a conf's bytes with the EGL-310 unreadable mapping.
+/// Read a policy file's bytes with the unreadable-permission mapping.
 fn read_conf_bytes(path: &Path, display: &str) -> Result<Vec<u8>, PreflightError> {
     match fs::File::open(path) {
         Ok(mut file) => {
             let mut bytes = Vec::new();
             match std::io::Read::read_to_end(&mut file, &mut bytes) {
                 Ok(_) => Ok(bytes),
-                // A read that fails after passing the open is not the
-                // EGL-310 permissions class; fail closed with the
-                // real reason.
-                Err(e) => Err(PreflightError::ConfRead {
+                Err(e) => Err(PreflightError::PolicyRead {
                     path: display.to_string(),
                     reason: e.to_string(),
                 }),
             }
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            Err(PreflightError::UnreadableConf(display.to_string()))
+            Err(PreflightError::UnreadablePolicyFile(display.to_string()))
         }
-        Err(e) => Err(PreflightError::ConfRead {
+        Err(e) => Err(PreflightError::PolicyRead {
             path: display.to_string(),
             reason: e.to_string(),
         }),
     }
 }
 
-/// `aggregate_configs` (`egresslock:11715-11764`, ARC-37-D3/D4):
-/// every `*.conf` in the confdir (non-recursive, no dotfiles — the
-/// Bash `*` glob), LC_ALL=C order, one `using configs in` disclosure,
-/// fail-closed loads with the per-file basename rule and the
-/// cross-file duplicate rule.
+/// `aggregate_configs` (EGL-795 D3): D4 legacy guard, scan
+/// `<confdir>/profiles/` for non-dotfile directories in LC_ALL=C byte
+/// order, one disclosure line, then fail-closed loads of each
+/// directory's `profile.conf` + optional `direct.allowlist`.
 ///
 /// # Errors
-/// rc 2 when the confdir yields no conf or any load fails; rc 1 for
-/// an honest read failure.
+/// rc 2 when no profiles exist or any load/name fails; rc 1 for an
+/// honest directory/read failure.
 pub fn aggregate_configs(
     confdir: &Path,
     mode: NamesMode,
-    scope_prefix: &str,
+    _scope_prefix: &str,
     stderr: &mut dyn Write,
 ) -> Result<Vec<ParsedConf>, PreflightError> {
-    // Bash glob parity: no match (or an unreadable dir) yields the
-    // literal pattern, which `-f` rejects — every read_dir failure is
-    // the empty set.
-    let paths = crate::cmds::common::confdir_entries(
-        confdir,
-        crate::cmds::common::ConfdirEntry::RegularFile,
-    )
-    .unwrap_or_default();
+    let mut guard = crate::cmds::common::LegacyGuard::Relative;
+    aggregate_configs_with_guard(confdir, mode, _scope_prefix, &mut guard, stderr)
+}
 
-    let confdir_display = confdir.display().to_string();
-    if paths.is_empty() {
-        return Err(PreflightError::NoConfs(confdir_display));
+/// [`aggregate_configs`] with an explicit D4 legacy-guard context.
+pub(crate) fn aggregate_configs_with_guard(
+    confdir: &Path,
+    mode: NamesMode,
+    _scope_prefix: &str,
+    guard: &mut crate::cmds::common::LegacyGuard<'_>,
+    stderr: &mut dyn Write,
+) -> Result<Vec<ParsedConf>, PreflightError> {
+    legacy_guard(confdir, guard)?;
+    let profiles = crate::cmds::common::profiles_dir(confdir);
+    let profiles_display = profiles.display().to_string();
+    let entries = match fs::read_dir(&profiles) {
+        Ok(read) => read,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(PreflightError::NoConfs(profiles_display));
+        }
+        Err(err) => {
+            return Err(PreflightError::ProfilesRead {
+                path: profiles_display,
+                reason: err.to_string(),
+            });
+        }
+    };
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| PreflightError::ProfilesRead {
+            path: profiles_display.clone(),
+            reason: err.to_string(),
+        })?;
+        let raw_name = entry.file_name();
+        if raw_name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(PreflightError::ProfileEntryNotDir {
+                    path: path.display().to_string(),
+                    profiles: profiles_display.clone(),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Dangling symlink inside profiles/.
+                return Err(PreflightError::ProfileEntryNotDir {
+                    path: path.display().to_string(),
+                    profiles: profiles_display.clone(),
+                });
+            }
+            Err(err) => {
+                return Err(PreflightError::ProfilesRead {
+                    path: path.display().to_string(),
+                    reason: err.to_string(),
+                });
+            }
+        }
+        let name = raw_name.to_string_lossy().into_owned();
+        dirs.push((name, path));
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    if dirs.is_empty() {
+        return Err(PreflightError::NoConfs(profiles_display));
     }
 
-    // EGL-563-D2: the names mode lists the resolved profiles, unless
-    // a basename is not a usable profile name (grammar or `all`).
+    // EGL-563-D2 / EGL-795: the names mode lists the resolved profiles,
+    // unless a basename is not a usable profile name (fallback to count).
     let disclosure = match mode {
         NamesMode::Count => {
             format!(
-                "using configs in {confdir_display} ({} profiles)",
-                paths.len()
+                "using configs in {profiles_display} ({} profiles)",
+                dirs.len()
             )
         }
         NamesMode::Names => {
             let mut names: Vec<String> = Vec::new();
             let mut usable = true;
-            for path in &paths {
-                let base = conf_base_name(path);
-                if crate::argv::profile_token_ok(&base) && base != "all" {
-                    names.push(base);
+            for (name, _) in &dirs {
+                if crate::argv::profile_token_ok(name) && name != "all" {
+                    names.push(name.clone());
                 } else {
                     usable = false;
                     break;
@@ -558,61 +776,35 @@ pub fn aggregate_configs(
             if usable {
                 if names.len() == 1 {
                     format!(
-                        "using configs in {confdir_display} (1 profile: {})",
+                        "using configs in {profiles_display} (1 profile: {})",
                         names[0]
                     )
                 } else {
                     format!(
-                        "using configs in {confdir_display} ({} profiles: {})",
+                        "using configs in {profiles_display} ({} profiles: {})",
                         names.len(),
                         names.join(", ")
                     )
                 }
             } else {
                 format!(
-                    "using configs in {confdir_display} ({} profiles)",
-                    paths.len()
+                    "using configs in {profiles_display} ({} profiles)",
+                    dirs.len()
                 )
             }
         }
     };
-    writeln!(stderr, "{disclosure}").map_err(|e| PreflightError::ConfRead {
-        path: confdir_display.clone(),
+    writeln!(stderr, "{disclosure}").map_err(|e| PreflightError::PolicyRead {
+        path: profiles_display.clone(),
         reason: e.to_string(),
     })?;
 
-    let mut parsed: Vec<(String, ParsedConf)> = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let display = path.display().to_string();
-        let base = conf_base_name(path);
-        let bytes = read_conf_bytes(path, &display)?;
-        // Frozen loader order, per file: the cross-file duplicate
-        // fires DURING this file's load (`egresslock:3941`) — before
-        // `conf_require_basename` runs for it — so parse without the
-        // basename rule, duplicate-check, then basename-check.
-        let one = parse_conf_bytes(&bytes, &display, &confdir_display, None, scope_prefix)
-            .map_err(|err| PreflightError::ConfParse(err.render()))?;
-        let mut so_far = parsed.clone();
-        so_far.push((display.clone(), one.clone()));
-        aggregate_parsed_confs(so_far).map_err(|err| PreflightError::ConfParse(err.render()))?;
-        if one.profile.name.as_str() != base {
-            return Err(PreflightError::ConfParse(
-                ConfParseError::basename_mismatch(&display, one.profile.name.as_str()).render(),
-            ));
-        }
-        parsed.push((display, one));
+    let mut parsed: Vec<ParsedConf> = Vec::with_capacity(dirs.len());
+    for (name, _) in &dirs {
+        let profile_name = profile_name_for(name)?;
+        parsed.push(load_named_profile(confdir, &profile_name)?);
     }
-    Ok(parsed.into_iter().map(|(_, conf)| conf).collect())
-}
-
-/// `conf_basename`: the file name without the `.conf` suffix (a file
-/// that does not end in `.conf` never reaches this point).
-fn conf_base_name(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    name.strip_suffix(".conf").unwrap_or(&name).to_string()
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -620,8 +812,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
-    /// A fixed injected environment (never mutates process state).
     #[derive(Clone, Debug, Default)]
     struct TestEnv {
         uid: u32,
@@ -676,16 +868,22 @@ mod tests {
         dir
     }
 
-    fn write_conf(dir: &Path, name: &str, body: &str) {
-        fs::write(dir.join(format!("{name}.conf")), body).unwrap();
-    }
-
     fn scope() -> String {
         "as the account: ".to_string()
     }
 
-    const MAIN_CONF: &str =
-        "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
+    const MAIN_CONF: &str = "schema = 1\n\n[network]\nsubnet = 10.100.0.0/24\ngateway_ip = 10.100.0.2\ngateway_port = 3128\n\n[gateway]\nread_timeout = 30\n\n[policy]\n";
+
+    fn write_profile(confdir: &Path, name: &str, conf: &str) -> PathBuf {
+        let dir = confdir.join("profiles").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("profile.conf"), conf).unwrap();
+        dir
+    }
+
+    fn write_conf(confdir: &Path, name: &str, conf: &str) {
+        let _ = write_profile(confdir, name, conf);
+    }
 
     // --- require_nonroot -----------------------------------------------
 
@@ -699,7 +897,6 @@ mod tests {
             require_nonroot(&TestEnv::new(0).set("EGRESSLOCK_ALLOW_ROOT", "1")).unwrap(),
             ()
         );
-        // Any other value keeps the refusal (the exact `== 1` gate).
         assert!(require_nonroot(&TestEnv::new(0).set("EGRESSLOCK_ALLOW_ROOT", "true")).is_err());
         assert!(require_nonroot(&TestEnv::new(1000)).is_ok());
     }
@@ -742,10 +939,6 @@ mod tests {
 
     #[test]
     fn an_unresolvable_account_dies_with_the_stage_wording() {
-        // Kit-test mode with an explicit missing marker: the mock
-        // produces AccountNotFound without touching /etc/passwd. The
-        // uid in the message is the REAL effective uid (the resolver
-        // reads it itself), so build the expectation from it.
         let uid = egl_sys::process::effective_uid();
         let home = tempdir("missing-home");
         let env = TestEnv::new(uid)
@@ -774,8 +967,6 @@ mod tests {
 
     #[test]
     fn the_lock_takes_kit_test_accounts_and_waits() {
-        // Kit-test mode with a synthetic account: an exclusive lock
-        // must actually be taken under the temp home.
         let home = tempdir("lock-home");
         let env = TestEnv::new(1000)
             .set("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
@@ -784,7 +975,6 @@ mod tests {
         assert!(held.is_none(), "network takes no lock");
         let held = acquire_engine_lock(&env, "ensure", &mut Vec::new()).unwrap();
         assert!(held.is_some(), "ensure takes the exclusive lock");
-        // An invalid wait fails before the account lookup.
         let env_bad_wait = TestEnv::new(1000)
             .set("EGRESSLOCK_KIT_ALLOW_NON_ROOT", "1")
             .set("ARCMOCK_PASSWD_HOME", home.to_str().unwrap())
@@ -804,12 +994,29 @@ mod tests {
         let dir = tempdir("probe");
         write_conf(&dir, "main", MAIN_CONF);
         let mut stderr = Vec::new();
-        // A traversal-shaped token never reaches the filesystem.
         let err = probe_named_conf(&dir, "../other/secret", &scope(), &mut stderr).unwrap_err();
         assert_eq!(
             render(&err),
-            "Error: invalid profile name '../other/secret' (expected [a-z0-9][a-z0-9-]*, must not start with '-').\n"
+            "Error: invalid profile name '../other/secret' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n"
         );
+        // EGL-811: 63-byte names pass the token boundary; 64 and 256 fail
+        // with the canonical refusal (before the conf lookup/join).
+        let max = "p".repeat(63);
+        let over = "p".repeat(64);
+        let huge = "p".repeat(256);
+        assert!(
+            !render(&probe_named_conf(&dir, &max, &scope(), &mut stderr).unwrap_err())
+                .contains("invalid profile name"),
+            "63-byte token passes syntax (lookup failure is not a syntax refusal)"
+        );
+        for bad in [&over, &huge] {
+            assert_eq!(
+                render(&probe_named_conf(&dir, bad, &scope(), &mut stderr).unwrap_err()),
+                format!(
+                    "Error: invalid profile name '{bad}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n"
+                )
+            );
+        }
         assert!(stderr.is_empty(), "no disclosure for a refused token");
         assert_eq!(
             render(&probe_named_conf(&dir, "all", &scope(), &mut stderr).unwrap_err()),
@@ -823,15 +1030,30 @@ mod tests {
     }
 
     #[test]
-    fn probe_named_conf_discloses_then_loads() {
+    fn probe_named_conf_discloses_then_loads_profile_and_optional_direct() {
         let dir = tempdir("probe-load");
-        write_conf(&dir, "main", MAIN_CONF);
+        let pdir = write_profile(&dir, "main", MAIN_CONF);
         let mut stderr = Vec::new();
         let parsed = probe_named_conf(&dir, "main", &scope(), &mut stderr).unwrap();
         assert_eq!(parsed.profile.name.as_str(), "main");
+        assert_eq!(parsed.profile.read_timeout_secs, 30);
+        assert!(parsed.profile.direct_rules.is_empty());
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            format!("using config {}\n", dir.join("main.conf").display())
+            format!("using config {}\n", pdir.join("profile.conf").display())
+        );
+
+        // direct.allowlist is optional on read; present -> loaded rules.
+        fs::write(
+            pdir.join("direct.allowlist"),
+            b"api.example.com:443 project=ci#comment\n10.0.0.5:8443\n",
+        )
+        .unwrap();
+        let parsed = probe_named_conf(&dir, "main", &scope(), &mut Vec::new()).unwrap();
+        assert_eq!(parsed.profile.direct_rules.len(), 2);
+        assert_eq!(
+            parsed.profile.direct_rules[0].to_string(),
+            "allow-host api.example.com:443"
         );
     }
 
@@ -842,8 +1064,8 @@ mod tests {
         let err = probe_named_conf(&dir, "main", &scope(), &mut stderr).unwrap_err();
         let out = render(&err);
         let want = format!(
-            "Error: no profile config: '{}' not found\nEach profile lives in the account config directory as PROFILE.conf (this account's config directory is '{}'). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile file is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them.\n",
-            dir.join("main.conf").display(),
+            "Error: no profile config: '{}' not found\nEach profile lives in the account config directory as profiles/<name>/profile.conf (this account's config directory is '{}'). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile directory is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them.\n",
+            dir.join("profiles/main/profile.conf").display(),
             dir.display()
         );
         assert_eq!(out, want);
@@ -854,20 +1076,16 @@ mod tests {
     #[test]
     fn an_unreadable_conf_is_rc_2_after_the_disclosure() {
         let dir = tempdir("probe-unreadable");
-        let conf = dir.join("main.conf");
-        fs::write(&conf, MAIN_CONF).unwrap();
-        use std::os::unix::fs::PermissionsExt;
+        let pdir = write_profile(&dir, "main", MAIN_CONF);
+        let conf = pdir.join("profile.conf");
         fs::set_permissions(&conf, fs::Permissions::from_mode(0o000)).unwrap();
         let mut stderr = Vec::new();
-        // The load runs with the real process permission model: the
-        // unreadable file is a permissions failure after the
-        // disclosure (EGL-310).
         if !nobody_can_read(&conf) {
             let err = probe_named_conf(&dir, "main", &scope(), &mut stderr).unwrap_err();
             assert_eq!(
                 render(&err),
                 format!(
-                    "Error: config file cannot be read: {} (check the file's permissions)\n",
+                    "Error: policy file cannot be read: {} (check the file's permissions)\n",
                     conf.display()
                 )
             );
@@ -879,38 +1097,91 @@ mod tests {
         }
     }
 
-    /// True when the current process can read a 0000 file anyway
-    /// (euid 0 / CAP_DAC_OVERRIDE) — such runs skip the class check.
     fn nobody_can_read(conf: &Path) -> bool {
         fs::File::open(conf).is_ok()
     }
 
     #[test]
-    fn a_malformed_conf_is_rc_2_with_the_bash_detail() {
+    fn a_malformed_conf_is_rc_2_with_the_line_attributed_detail() {
         let dir = tempdir("probe-bad");
-        let conf = dir.join("main.conf");
-        fs::write(
-            &conf,
-            "profile other 10.100.0.0/24\ngateway 10.100.0.2 3128 other-allowlist\n",
-        )
-        .unwrap();
+        let pdir = write_profile(&dir, "main", "schema = 2\n[network]\n");
+        let conf = pdir.join("profile.conf");
         let mut stderr = Vec::new();
         let err = probe_named_conf(&dir, "main", &scope(), &mut stderr).unwrap_err();
         let out = render(&err);
-        // The standalone basename mismatch (conf_require_basename).
         assert!(
-            out.starts_with(&format!(
-                "Error: config name/profile mismatch: '{}' defines profile 'other' but the file must be named 'other.conf'",
-                conf.display()
-            )),
-            "got: {out}"
+            out.starts_with(&format!("Error: {}:1: ", conf.display())),
+            "{out}"
         );
-        assert!(out.contains("one profile per file; basename = profile"));
+        assert!(out.contains("offending line: schema = 2"), "{out}");
         assert_eq!(err.exit_code(), ExitCode::Usage);
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
             format!("using config {}\n", conf.display())
         );
+    }
+
+    #[test]
+    fn direct_allowlist_special_files_fail_closed() {
+        let dir = tempdir("direct-kinds");
+        let pdir = write_profile(&dir, "main", MAIN_CONF);
+        let direct = pdir.join("direct.allowlist");
+        // Symlink (even to a regular file) is refused.
+        fs::write(dir.join("target"), b"example.com:443\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), &direct).unwrap();
+        let err = probe_named_conf(&dir, "main", &scope(), &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            render(&err),
+            format!(
+                "Error: direct allowlist '{}' is a symbolic link, not a regular file; refusing (fail closed)\n",
+                direct.display()
+            )
+        );
+        assert_eq!(err.exit_code(), ExitCode::Usage);
+        fs::remove_file(&direct).unwrap();
+        // Directory is refused.
+        fs::create_dir(&direct).unwrap();
+        let err = probe_named_conf(&dir, "main", &scope(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, PreflightError::DirectAllowlistKind { .. }));
+        assert_eq!(err.exit_code(), ExitCode::Usage);
+        fs::remove_dir(&direct).unwrap();
+        // Malformed direct.allowlist is rc2 with the line-attributed render.
+        fs::write(&direct, "example.com\n").unwrap();
+        let err = probe_named_conf(&dir, "main", &scope(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, PreflightError::ConfParse(_)));
+        assert!(render(&err).contains("HOST:PORT"), "{}", render(&err));
+        assert_eq!(err.exit_code(), ExitCode::Usage);
+    }
+
+    #[test]
+    fn legacy_top_level_conf_guard_fails_closed_before_scan() {
+        let dir = tempdir("legacy-guard");
+        write_conf(&dir, "main", MAIN_CONF);
+        fs::write(dir.join("main.conf"), b"legacy\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling.conf")).unwrap();
+        let mut stderr = Vec::new();
+        let err = probe_named_conf(&dir, "main", &scope(), &mut stderr).unwrap_err();
+        assert!(matches!(err, PreflightError::LegacyFlatConf(_)));
+        assert_eq!(err.exit_code(), ExitCode::Usage);
+        assert!(stderr.is_empty(), "no disclosure on guard refusal");
+        let out = render(&err);
+        assert!(
+            out.starts_with(&format!(
+                "Error: unmigrated v0.15 profile config(s) in '{}': dangling.conf, main.conf\n",
+                dir.display()
+            )),
+            "{out}"
+        );
+        assert!(out.contains("scripts/migrate-v015-to-v016.sh"), "{out}");
+        assert!(
+            out.ends_with("  Nothing was changed (fail closed).\n"),
+            "{out}"
+        );
+        // A directory ending .conf is not a legacy config.
+        let dir2 = tempdir("legacy-guard-dir");
+        write_conf(&dir2, "main", MAIN_CONF);
+        fs::create_dir(dir2.join("dir.conf")).unwrap();
+        assert!(probe_named_conf(&dir2, "main", &scope(), &mut Vec::new()).is_ok());
     }
 
     // --- aggregate_configs ---------------------------------------------------
@@ -921,13 +1192,18 @@ mod tests {
         let mut stderr = Vec::new();
         let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut stderr).unwrap_err();
         let out = render(&err);
+        let profiles = dir.join("profiles");
         let want = format!(
-            "Error: no profile config: no *.conf in '{}'\nChecked '{}' for *.conf (this account's config directory). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile file is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them.\n",
-            dir.display(),
-            dir.display()
+            "Error: no profile config: no profiles in '{}'\nChecked '{}' for profile directories (profiles/<name>/profile.conf). If you expected a config to be found, make sure you are running as the dedicated account (not root) and that the profile directory is in place — 'egresslock init NAME' or 'egresslock-setup init --init-conf' creates them.\n",
+            profiles.display(),
+            profiles.display()
         );
         assert_eq!(out, want);
         assert_eq!(err.exit_code(), ExitCode::Usage);
+        // An existing but empty profiles dir is the same NoConfs error.
+        fs::create_dir_all(&profiles).unwrap();
+        let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut stderr).unwrap_err();
+        assert!(matches!(err, PreflightError::NoConfs(_)));
     }
 
     #[test]
@@ -936,30 +1212,37 @@ mod tests {
         write_conf(
             &dir,
             "b",
-            "profile b 10.101.0.0/24\ngateway 10.101.0.2 3128 b-allowlist\n",
+            "schema = 1\n[network]\nsubnet = 10.101.0.0/24\ngateway_ip = 10.101.0.2\ngateway_port = 3128\n",
         );
         write_conf(
             &dir,
             "a",
-            "profile a 10.100.0.0/24\ngateway 10.100.0.2 3128 a-allowlist\n",
+            "schema = 1\n[network]\nsubnet = 10.100.0.0/24\ngateway_ip = 10.100.0.2\ngateway_port = 3128\n",
         );
-        // A dotfile and a directory must be invisible to the glob.
-        fs::write(dir.join(".hidden.conf"), "profile x 10.1.0.0/24\n").unwrap();
-        fs::create_dir(dir.join("z.conf")).unwrap();
+        // Dotfile dir is invisible; a directory named `z.conf` is a
+        // valid profile name? It contains a dot -> invalid profile token
+        // only if loaded, so use a dotfile instead here.
+        fs::create_dir(dir.join("profiles/.hidden")).unwrap();
 
         let mut stderr = Vec::new();
         let confs = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut stderr).unwrap();
         assert_eq!(confs.len(), 2);
+        assert_eq!(confs[0].profile.name.as_str(), "a");
+        assert_eq!(confs[1].profile.name.as_str(), "b");
+        let profiles = dir.join("profiles");
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            format!("using configs in {} (2 profiles)\n", dir.display())
+            format!("using configs in {} (2 profiles)\n", profiles.display())
         );
 
         let mut stderr = Vec::new();
         aggregate_configs(&dir, NamesMode::Names, &scope(), &mut stderr).unwrap();
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            format!("using configs in {} (2 profiles: a, b)\n", dir.display())
+            format!(
+                "using configs in {} (2 profiles: a, b)\n",
+                profiles.display()
+            )
         );
     }
 
@@ -971,65 +1254,100 @@ mod tests {
         aggregate_configs(&dir, NamesMode::Names, &scope(), &mut stderr).unwrap();
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            format!("using configs in {} (1 profile: main)\n", dir.display())
+            format!(
+                "using configs in {} (1 profile: main)\n",
+                dir.join("profiles").display()
+            )
         );
     }
 
     #[test]
-    fn an_unusable_basename_falls_back_to_the_count() {
+    fn an_unusable_dirname_falls_back_to_the_count() {
         let dir = tempdir("agg-fallback");
         write_conf(&dir, "main", MAIN_CONF);
-        // `Other.conf` cannot be a valid profile file (the grammar is
-        // lowercase): the names disclosure falls back to the count
-        // BEFORE the load fails closed on the basename rule.
-        write_conf(
-            &dir,
-            "Other",
-            "profile other 10.103.0.0/24\ngateway 10.103.0.2 3128 other-allowlist\n",
-        );
+        write_conf(&dir, "Other", MAIN_CONF);
         let mut stderr = Vec::new();
         let err = aggregate_configs(&dir, NamesMode::Names, &scope(), &mut stderr).unwrap_err();
         assert_eq!(err.exit_code(), ExitCode::Usage);
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            format!("using configs in {} (2 profiles)\n", dir.display())
+            format!(
+                "using configs in {} (2 profiles)\n",
+                dir.join("profiles").display()
+            )
         );
-        let out = render(&err);
-        assert!(
-            out.contains(&format!(
-                "config name/profile mismatch: '{}' defines profile 'other' but the file must be named 'other.conf'",
-                dir.join("Other.conf").display()
-            )),
-            "got: {out}"
-        );
+        assert!(matches!(err, PreflightError::InvalidProfileToken(_)));
     }
 
     #[test]
-    fn duplicate_profiles_across_confs_fail_closed() {
-        let dir = tempdir("agg-dup");
-        // Both files must parse cleanly on their own so the ONLY
-        // failure is the cross-file duplicate (which the frozen
-        // loader fires during the second file's load, before the
-        // basename rule would reject `zdup.conf` as a second `dup`
-        // file). Byte order loads the valid `dup.conf` first.
-        write_conf(
-            &dir,
-            "dup",
-            "profile dup 10.100.0.0/24\ngateway 10.100.0.2 3128 dup-allowlist\n",
-        );
-        write_conf(
-            &dir,
-            "zdup",
-            "profile dup 10.101.0.0/24\ngateway 10.101.0.2 3128 dup-allowlist\n",
-        );
+    fn aggregate_enforces_the_63_byte_profile_name_cap() {
+        let dir = tempdir("agg-cap");
+        let max = "p".repeat(63);
+        let over = "p".repeat(64);
+        // 255 is the largest single-component directory name Linux can
+        // create; the 256-byte token refusal is covered by the named
+        // probe test above (no filesystem entry can hold it).
+        let huge = "p".repeat(255);
+        write_conf(&dir, &max, MAIN_CONF);
         let mut stderr = Vec::new();
-        let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut stderr).unwrap_err();
-        let out = render(&err);
-        assert!(
-            out.contains("duplicate profile name 'dup' across configs (also in '"),
-            "got: {out}"
+        let confs = aggregate_configs(&dir, NamesMode::Names, &scope(), &mut stderr).unwrap();
+        assert_eq!(confs.len(), 1);
+        assert_eq!(confs[0].profile.name.as_str(), max);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            format!(
+                "using configs in {} (1 profile: {max})\n",
+                dir.join("profiles").display()
+            )
         );
-        assert!(out.contains("offending line: profile dup"));
+
+        for bad in [&over, &huge] {
+            let d = tempdir("agg-cap-bad");
+            write_conf(&d, bad, MAIN_CONF);
+            let mut stderr = Vec::new();
+            let err = aggregate_configs(&d, NamesMode::Names, &scope(), &mut stderr).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::Usage);
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!(
+                    "using configs in {} (1 profiles)\n",
+                    d.join("profiles").display()
+                ),
+                "a capped-out basename falls back to the count disclosure"
+            );
+            assert_eq!(
+                render(&err),
+                format!(
+                    "Error: invalid profile name '{bad}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n"
+                )
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_directory_entries_in_profiles_fail_closed() {
+        let dir = tempdir("agg-stray");
+        write_conf(&dir, "main", MAIN_CONF);
+        fs::create_dir_all(dir.join("profiles")).unwrap();
+        fs::write(dir.join("profiles/stray"), b"x").unwrap();
+        let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, PreflightError::ProfileEntryNotDir { .. }));
+        assert_eq!(err.exit_code(), ExitCode::Usage);
+        fs::remove_file(dir.join("profiles/stray")).unwrap();
+        std::os::unix::fs::symlink(dir.join("profiles/gone"), dir.join("profiles/dangling"))
+            .unwrap();
+        let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, PreflightError::ProfileEntryNotDir { .. }));
+    }
+
+    #[test]
+    fn a_directory_without_profile_conf_fails_named_missing() {
+        let dir = tempdir("agg-missing-conf");
+        write_conf(&dir, "good", MAIN_CONF);
+        fs::create_dir_all(dir.join("profiles/empty")).unwrap();
+        let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, PreflightError::NamedConfMissing { .. }));
         assert_eq!(err.exit_code(), ExitCode::Usage);
     }
 
@@ -1037,13 +1355,16 @@ mod tests {
     fn the_disclosure_precedes_any_load_failure() {
         let dir = tempdir("agg-badload");
         write_conf(&dir, "good", MAIN_CONF);
-        fs::write(dir.join("bad.conf"), "this is not a profile block\n").unwrap();
+        write_conf(&dir, "bad", "this is not a profile block\n");
         let mut stderr = Vec::new();
         let err = aggregate_configs(&dir, NamesMode::Count, &scope(), &mut stderr).unwrap_err();
         assert_eq!(err.exit_code(), ExitCode::Usage);
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
-            format!("using configs in {} (2 profiles)\n", dir.display())
+            format!(
+                "using configs in {} (2 profiles)\n",
+                dir.join("profiles").display()
+            )
         );
     }
 }

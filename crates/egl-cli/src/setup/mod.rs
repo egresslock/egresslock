@@ -245,6 +245,46 @@ fn ensure_account_confdir_0700_for_euid(ctx: &SetupContext, euid: u32) -> io::Re
     ensure_component(&ctx.confdir, &ctx.account, euid, 0o700)
 }
 
+/// Ensure `<confdir>/profiles` exists as a `0700` account-owned,
+/// symlink-refused directory (EGL-795 D7/D8).
+///
+/// # Errors
+/// Any refusal/failure creating or inspecting the component.
+pub(crate) fn ensure_account_profiles_dir(ctx: &SetupContext) -> io::Result<PathBuf> {
+    ensure_account_confdir_0700(ctx)?;
+    let profiles = ctx.confdir.join("profiles");
+    ensure_component(&profiles, &ctx.account, effective_uid(), 0o700)?;
+    Ok(profiles)
+}
+
+/// EGL-795 D4: run the fail-closed top-level legacy `*.conf` guard for
+/// the setup writers and doctor, printing the refusal lines on stdout
+/// (doctor) or stderr (writers) and mapping the exit class. The hint
+/// paths resolve against the already-computed `SetupContext::share_dir`
+/// (absolute only when the regular file exists, else relative).
+pub(crate) fn legacy_guard_confdir(
+    ctx: &SetupContext,
+    stderr: &mut dyn Write,
+) -> io::Result<Option<ExitCode>> {
+    let mut guard = crate::cmds::common::LegacyGuard::ShareDir(&ctx.share_dir);
+    match guard.check(&ctx.confdir) {
+        Ok(Some(refusal)) => {
+            crate::cmds::common::write_legacy_refusal(&refusal, stderr)?;
+            Ok(Some(ExitCode::Usage))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            writeln!(
+                stderr,
+                "Error: cannot inspect the config directory '{}' for legacy v0.15 profile configs: \
+                 {err}; refusing to continue (fail closed)",
+                ctx.confdir.display()
+            )?;
+            Ok(Some(ExitCode::FailClosed))
+        }
+    }
+}
+
 fn ensure_component(
     path: &Path,
     account: &AccountIdentity,
@@ -434,11 +474,11 @@ pub fn setup_exit(
             ),
         );
     }
-    if cli.profile_flag
-        && cli.verb != Some(argv::Verb::Doctor)
-        && cli.verb != Some(argv::Verb::Import)
-        && !cli.doctor
-    {
+    let profile_flag_allowed = cli.verb == Some(argv::Verb::Doctor)
+        || cli.verb == Some(argv::Verb::Import)
+        || cli.doctor
+        || (cli.verb == Some(argv::Verb::Init) && !cli.from_src.is_empty());
+    if cli.profile_flag && !profile_flag_allowed {
         return usage_error(
             stderr,
             "egresslock-setup: --profile is a doctor flag only (inspection narrowing); the verify timer checks every profile. Use: egresslock-setup doctor ACCOUNT --profile NAME",
@@ -491,23 +531,20 @@ pub fn setup_exit(
         if !cli.conf.is_empty() || cli.conf_flag {
             return usage_error(
                 stderr,
-                "egresslock-setup: import takes --from, not --conf (import ACCOUNT --from PATH)",
-            );
-        }
-        if cli.profile_flag {
-            return usage_error(
-                stderr,
-                "egresslock-setup: --profile is a doctor flag only (inspection narrowing); import names the dest from the source conf's profile line, and the verify timer checks every profile",
+                "egresslock-setup: import takes --from, not --conf (import ACCOUNT --from PROFILE_DIR)",
             );
         }
         if cli.init_conf || cli.enable {
             return usage_error(
                 stderr,
-                "egresslock-setup: --init-conf/--enable belong to init; import only copies the pair",
+                "egresslock-setup: --init-conf/--enable belong to init; import only copies the profile directory",
             );
         }
         if cli.from_src.is_empty() {
-            return usage_error(stderr, "egresslock-setup: import requires --from PATH");
+            return usage_error(
+                stderr,
+                "egresslock-setup: import requires --from PROFILE_DIR",
+            );
         }
     } else {
         if !cli.allowlist_src.is_empty() {
@@ -561,8 +598,8 @@ pub fn setup_exit(
     }
     if cli.account.is_empty() && !cli.apparmor && !cli.doctor && !cli.aa_check && !cli.buildgw {
         let line = match cli.verb {
-            Some(argv::Verb::Init) => "egresslock-setup: init requires an account: egresslock-setup init ACCOUNT [--from CONF or --init-conf]",
-            Some(argv::Verb::Import) => "egresslock-setup: import requires an account: egresslock-setup import ACCOUNT --from CONF",
+            Some(argv::Verb::Init) => "egresslock-setup: init requires an account: egresslock-setup init ACCOUNT [--from PROFILE_DIR or --init-conf]",
+            Some(argv::Verb::Import) => "egresslock-setup: import requires an account: egresslock-setup import ACCOUNT --from PROFILE_DIR",
             _ => "egresslock-setup: --account is required (or a verb: doctor, build-gateway, apparmor add, remove, or check)",
         };
         return usage_error(stderr, line);
@@ -698,7 +735,7 @@ pub fn setup_exit(
         return usage_error(
             stderr,
             &format!(
-                "egresslock-setup: invalid --profile '{}' (expected [a-z0-9][a-z0-9-]*)",
+                "egresslock-setup: invalid --profile '{}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')",
                 cli.profile_name
             ),
         );
@@ -759,7 +796,8 @@ pub fn setup_exit(
             );
             let request = import::ImportRequest {
                 ctx: &ctx,
-                source_conf: Path::new(&cli.from_src),
+                source_dir: Path::new(&cli.from_src),
+                profile_name: (!cli.profile_name.is_empty()).then_some(cli.profile_name.as_str()),
                 allowlist_source: (!cli.allowlist_src.is_empty())
                     .then(|| Path::new(&cli.allowlist_src)),
                 force: cli.import_force,
@@ -785,7 +823,9 @@ pub fn setup_exit(
             if !cli.from_src.is_empty() {
                 let request = import::ImportRequest {
                     ctx: &ctx,
-                    source_conf: Path::new(&cli.from_src),
+                    source_dir: Path::new(&cli.from_src),
+                    profile_name: (!cli.profile_name.is_empty())
+                        .then_some(cli.profile_name.as_str()),
                     allowlist_source: None,
                     force: false,
                 };
@@ -959,7 +999,9 @@ mod tests {
         );
         assert!(
             stderr.contains("ship the starter: sudo egresslock-setup init acct --init-conf")
-                && stderr.contains("or import an existing pair: sudo egresslock-setup import acct"),
+                && stderr.contains(
+                    "or import an existing profile: sudo egresslock-setup import acct --from PROFILE_DIR"
+                ),
             "{stderr}"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1135,7 +1177,7 @@ mod tests {
             ),
             (
                 &["import", "acct"],
-                "egresslock-setup: import requires --from PATH",
+                "egresslock-setup: import requires --from PROFILE_DIR",
             ),
             (
                 &["init", "acct", "--allowlist", "a"],
@@ -1206,6 +1248,24 @@ mod tests {
             assert_eq!(code, ExitCode::Usage, "{value}");
             assert!(stderr.starts_with(needle), "{value}: {stderr}");
         }
+        // EGL-811: 64 and 256 byte --profile values are usage refusals with
+        // the canonical parenthetical; 63 bytes passes the syntax gate.
+        for bad in ["p".repeat(64), "p".repeat(256)] {
+            let (code, _, stderr) = run_with(&env, &["doctor", "--profile", &bad]);
+            assert_eq!(code, ExitCode::Usage, "len {}", bad.len());
+            assert!(
+                stderr.starts_with(&format!(
+                    "egresslock-setup: invalid --profile '{bad}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
+                )),
+                "stderr: {stderr}"
+            );
+        }
+        let max = "p".repeat(63);
+        let (_, _, stderr) = run_with(&env, &["doctor", "--profile", &max]);
+        assert!(
+            !stderr.contains("invalid --profile"),
+            "63-byte profile passes syntax: {stderr}"
+        );
     }
 
     #[test]

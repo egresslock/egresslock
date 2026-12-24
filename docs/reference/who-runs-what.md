@@ -19,9 +19,9 @@ sudo egresslock-setup init ACCOUNT --init-conf --enable   # once per account
 
 `egresslock-setup` is real host root: run it with `sudo` from the host,
 not from inside a restricted container and not through container-mapped
-root. Root-mode `import` / `init --from` validates the staged pair in a
-private mount namespace, so root must be able to create one (`unshare -m`
-succeeds). A setup wrapper that blocks it
+root. Root-mode `import` / `init --from` validates the staged profile
+directory in a private mount namespace, so root must be able to create
+one (`unshare -m` succeeds). A setup wrapper that blocks it
 (`RestrictNamespaces=`/`PrivateMounts=`) or a container that cannot run
 `unshare -m` makes the import path refuse; the destination is untouched.
 Pathless `init`, `init --init-conf`, and `doctor` do not need a mount
@@ -65,7 +65,7 @@ are operator obligations, listed with the others in the
 For a one-off from your own shell, `sudo -iu` switches to the
 account's home. Profile commands take only a profile name — there is no
 conf path to `~`-expand, because the engine always reads
-`<account-home>/.config/egresslock/<profile>.conf`:
+`<account-home>/.config/egresslock/profiles/<profile>/profile.conf`:
 
 ```sh
 sudo -iu ACCOUNT -- egresslock ensure main
@@ -79,8 +79,7 @@ tools. Do **not** grant them passwordless sudo (`NOPASSWD` in
 sudoers): their arguments are deliberately free-form (`--prefix`, the
 account operand, `--from`), and `egresslock-setup` runs as the
 target account via `runuser` — so a `NOPASSWD` rule on any of these
-binaries
-without an exact-argv restriction is **equivalent to full root**.
+binaries without an exact-argv restriction is **equivalent to full root**.
 
 The engine itself never runs as root (the root guard) and does not
 need sudo at all; only distribution of the shared kit (install/

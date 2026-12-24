@@ -13,7 +13,7 @@
 #                                    -> egresslock), gateway/, VERSION
 #   /usr/share/egresslock/README.md, SECURITY.md, LICENSE
 #                                    the pages the shipped docs link to
-#   /usr/share/egresslock/examples/  starter conf + allowlist + recipes
+#   /usr/share/egresslock/examples/  starter profile + recipes
 #                                    (incl. agent-container-example) + egl-base
 #   /usr/share/egresslock/docs/      docs/ tree (EGL-28 structure,
 #                                    structure-preserving, checkout depth)
@@ -275,11 +275,17 @@ for f in egresslock-verify@.service egresslock-verify@.timer; do
 done
 
 [[ -f "$kit/gateway/Containerfile" ]] || { echo "build-deb: gateway context missing: $kit/gateway" >&2; exit 2; }
-[[ -f "$kit/examples/main.conf" && -f "$kit/examples/main-allowlist" ]] || {
-    echo "build-deb: examples missing under $kit/examples" >&2
+for _f in profile.conf proxy.allowlist direct.allowlist; do
+    [[ -f "$kit/examples/profiles/main/$_f" && ! -L "$kit/examples/profiles/main/$_f" ]] || {
+        echo "build-deb: examples missing under $kit/examples/profiles/main" >&2
+        exit 2
+    }
+done
+[[ -f "$kit/apparmor/usr.bin.pasta.local" ]] || { echo "build-deb: apparmor snippet missing" >&2; exit 2; }
+[[ -f "$kit/scripts/migrate-v015-to-v016.sh" && ! -L "$kit/scripts/migrate-v015-to-v016.sh" && -x "$kit/scripts/migrate-v015-to-v016.sh" ]] || {
+    echo "build-deb: migration script missing or not executable: $kit/scripts/migrate-v015-to-v016.sh" >&2
     exit 2
 }
-[[ -f "$kit/apparmor/usr.bin.pasta.local" ]] || { echo "build-deb: apparmor snippet missing" >&2; exit 2; }
 # EGL-232: the shared example base image ships in the deb (D4);
 # EGL-240: the build helper ships executable beside it.
 [[ -f "$kit/examples/egl-base/Containerfile" && -f "$kit/examples/egl-base/README.md" && -x "$kit/examples/egl-base/build-egl-base" ]] || {
@@ -296,7 +302,7 @@ share="$root/usr/share/egresslock"
 install -d -m 0755 "$root/DEBIAN" \
     "$root/usr/bin" "$root/usr/sbin" "$libdir" \
     "$root/usr/lib/systemd/system" \
-    "$share/examples" "$share/apparmor"
+    "$share/examples" "$share/apparmor" "$share/scripts"
 
 # Wrappers (staged tree ONLY — /opt/egresslock/egresslock stays a real
 # script; the wrapper exists so $0/VERSION/gateway resolve next to the
@@ -335,8 +341,11 @@ chmod -R go-w "$libdir/gateway"
 chmod 0644 "$libdir/VERSION"
 
 # Share data.
-install -m 0644 "$kit/examples/main.conf"       "$share/examples/main.conf"
-install -m 0644 "$kit/examples/main-allowlist"  "$share/examples/main-allowlist"
+install -m 0755 "$kit/scripts/migrate-v015-to-v016.sh" "$share/scripts/migrate-v015-to-v016.sh"
+install -d -m 0700 "$share/examples/profiles/main"
+for _f in profile.conf proxy.allowlist direct.allowlist; do
+    install -m 0600 "$kit/examples/profiles/main/$_f" "$share/examples/profiles/main/$_f"
+done
 install -d -m 0755 "$share/examples/recipes"
 # EGL-420: only regular recipe files ship, and the recipe input must be
 # real paths. [[ -f ]] follows a symlink and install(1) dereferences it,
@@ -613,6 +622,14 @@ echo "postinst: systemd daemon-reload"
 echo "egresslock installed. next step:"
 echo "  sudo egresslock-setup init ACCOUNT --init-conf --enable"
 echo "  sudo egresslock-setup apparmor check  # confirm pasta AppArmor compatibility on this host"
+if [ "$1" = configure ] && [ -n "${2:-}" ] \
+   && dpkg --compare-versions "$2" lt "0.16.0~" 2>/dev/null; then
+    echo ""
+    echo "NOTE: upgraded egresslock from $2 to v0.16+ (breaking profile layout change)."
+    echo "  Existing accounts must migrate before running egresslock (unmigrated accounts fail closed rc 2):"
+    echo "    sudo -iu ACCOUNT -- /usr/share/egresslock/scripts/migrate-v015-to-v016.sh"
+    echo "  See: /usr/share/egresslock/docs/setup/migrate-v015-to-v016.md"
+fi
 exit 0
 EOF
 

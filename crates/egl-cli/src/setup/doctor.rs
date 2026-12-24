@@ -30,6 +30,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egl_model::diag::ExitCode;
+use egl_model::policy::ProfileName;
 use egl_runtime::backend::{CommandOutput, RuntimeBackend, RuntimeError};
 use egl_runtime::bins::{is_executable_file, which_on_path};
 use egl_runtime::capabilities::{BackendCapability, REQUIRED_CAPABILITIES};
@@ -135,6 +136,8 @@ pub(crate) fn run_doctor(
         conf_profiles: Vec::new(),
         conf_files: Vec::new(),
         has_gateway: false,
+        legacy_blocked: false,
+        legacy_exit: None,
         verify_target_bad: false,
         probe: TimerProbe::default(),
     };
@@ -187,6 +190,8 @@ struct Doctor<'a> {
     conf_profiles: Vec<String>,
     conf_files: Vec<PathBuf>,
     has_gateway: bool,
+    legacy_blocked: bool,
+    legacy_exit: Option<ExitCode>,
     verify_target_bad: bool,
     probe: TimerProbe,
 }
@@ -213,7 +218,9 @@ impl Doctor<'_> {
     }
 
     fn exit(&self) -> ExitCode {
-        if self.rc == 0 {
+        if let Some(code) = self.legacy_exit {
+            code
+        } else if self.rc == 0 {
             ExitCode::Ok
         } else {
             ExitCode::FailClosed
@@ -731,7 +738,7 @@ impl Doctor<'_> {
         // account-scoped re-ensure ahead of the re-run.
         if status == "1" {
             if let Some(account) = &self.account {
-                if account.name == acct && profile_token_ok(&self.profile_name) {
+                if account.name == acct && ProfileName::is_valid_syntax(&self.profile_name) {
                     writeln!(
                         self.stdout,
                         "  fix: sudo -iu {acct} -- egresslock ensure {}",
@@ -1020,49 +1027,88 @@ impl Doctor<'_> {
 
     // --- account slice ----------------------------------------------
 
-    /// `doctor_resolve_account` (`egresslock-setup:3350-3375`).
+    /// `doctor_resolve_account` (EGL-795 D4/D8): run the fail-closed
+    /// legacy `*.conf` guard BEFORE scanning `profiles/`, then resolve
+    /// the profile.conf files to inspect.
     fn resolve_account(&mut self) -> io::Result<()> {
+        let hints = crate::cmds::common::LegacyHintPaths::from_share_dir(&self.share_dir);
+        match crate::cmds::common::legacy_flat_conf_refusal_with_paths(&self.confdir, &hints) {
+            Ok(Some(lines)) => {
+                let names = legacy_names(&lines);
+                writeln!(
+                    self.stdout,
+                    "FAIL: legacy v0.15 layout detected ({names}) in '{}' — run the migration script: {} (see {}); nothing was changed (fail closed)",
+                    self.confdir.display(),
+                    hints.script,
+                    hints.doc
+                )?;
+                self.rc = 1;
+                self.legacy_blocked = true;
+                self.legacy_exit = Some(ExitCode::Usage);
+                self.conf_ok = false;
+                self.conf_files.clear();
+                self.conf_profiles.clear();
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(err) => {
+                writeln!(
+                    self.stdout,
+                    "FAIL: legacy v0.15 layout guard could not inspect '{}': {err} — run the migration script: {} (see {}); refusing to inspect profiles (fail closed)",
+                    self.confdir.display(),
+                    hints.script,
+                    hints.doc
+                )?;
+                self.rc = 1;
+                self.legacy_blocked = true;
+                self.legacy_exit = Some(ExitCode::FailClosed);
+                self.conf_ok = false;
+                self.conf_files.clear();
+                self.conf_profiles.clear();
+                return Ok(());
+            }
+        }
         if !self.conf_hint.is_empty()
             && self.profile_name.is_empty()
             && Path::new(&self.conf_hint).is_file()
         {
             if let Some(hint) = first_profile_line(Path::new(&self.conf_hint)) {
-                if profile_token_ok(&hint) && hint != "all" {
+                if ProfileName::is_valid_syntax(&hint) && hint != "all" && hint != "v6deny" {
                     self.profile_name = hint;
                 }
             }
         }
         self.conf_files = if self.profile_name.is_empty() {
-            sorted_conf_glob(&self.confdir)
+            sorted_profile_conf_files(&self.confdir)
         } else {
-            vec![self.confdir.join(format!("{}.conf", self.profile_name))]
+            vec![self
+                .confdir
+                .join("profiles")
+                .join(&self.profile_name)
+                .join("profile.conf")]
         };
-        self.has_gateway = false;
-        for conf in &self.conf_files {
-            if !conf.is_file() {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(conf) {
-                let text = String::from_utf8_lossy(&bytes);
-                if text.lines().any(has_gateway_directive) {
-                    self.has_gateway = true;
-                    break;
-                }
-            }
-        }
+        self.has_gateway = self.conf_files.iter().any(|conf| conf.is_file());
         Ok(())
     }
 
-    /// `kit_check_conf_parse` (`egresslock-setup:3448-3498`).
+    /// `kit_check_conf_parse` (EGL-795 D4/D8): v1 profile.conf paths.
     fn check_conf_parse(&mut self) -> io::Result<()> {
+        if self.legacy_blocked {
+            return Ok(());
+        }
         if !self.profile_name.is_empty() {
             let profile = self.profile_name.clone();
+            let conf_path = self
+                .confdir
+                .join("profiles")
+                .join(&profile)
+                .join("profile.conf");
             let run = run_engine_capture(self.ctx(), &["network", &profile]);
             if run.success {
                 writeln!(
                     self.stdout,
                     "OK: conf parse: ok (profile '{profile}' in {}) — the account can read and parse the conf",
-                    self.confdir.join(format!("{profile}.conf")).display()
+                    conf_path.display()
                 )?;
                 self.conf_ok = true;
                 self.conf_profiles = vec![profile];
@@ -1073,7 +1119,7 @@ impl Doctor<'_> {
                 )?;
                 write_stdout_indented(self.stdout, &run.stdout)?;
                 write_stderr_indented(self.stdout, &run.stderr)?;
-                if self.confdir.join(format!("{profile}.conf")).is_file() {
+                if conf_path.is_file() {
                     writeln!(
                         self.stdout,
                         "  fix: correct the conf (see the engine output above)"
@@ -1081,7 +1127,7 @@ impl Doctor<'_> {
                 } else {
                     writeln!(
                         self.stdout,
-                        "  fix: install the pair with: sudo egresslock-setup import {} --from PATH",
+                        "  fix: install the profile directory with: sudo egresslock-setup import {} --from PROFILE_DIR",
                         self.account_name()
                     )?;
                     if profile == "main" {
@@ -1100,7 +1146,7 @@ impl Doctor<'_> {
                 writeln!(
                     self.stdout,
                     "OK: conf parse: ok ({}) — the account can read and parse the confs",
-                    self.confdir.display()
+                    self.confdir.join("profiles").display()
                 )?;
                 self.conf_ok = true;
                 self.conf_profiles = run
@@ -1114,7 +1160,7 @@ impl Doctor<'_> {
                 writeln!(
                     self.stdout,
                     "PROBLEM: conf parse: FAIL ({})",
-                    self.confdir.display()
+                    self.confdir.join("profiles").display()
                 )?;
                 write_stdout_indented(self.stdout, &run.stdout)?;
                 write_stderr_indented(self.stdout, &run.stderr)?;
@@ -1126,7 +1172,7 @@ impl Doctor<'_> {
                     )?;
                     writeln!(
                         self.stdout,
-                        "  or import an existing pair: sudo egresslock-setup import {} --from PATH",
+                        "  or import an existing profile: sudo egresslock-setup import {} --from PROFILE_DIR",
                         self.account_name()
                     )?;
                 } else {
@@ -1141,24 +1187,39 @@ impl Doctor<'_> {
         Ok(())
     }
 
-    /// `kit_check_policy_modes` (`egresslock-setup:3393-3446`).
+    /// `kit_check_policy_modes` (EGL-795 D8): check 0600 modes on
+    /// `profile.conf`, `proxy.allowlist`, and (if present)
+    /// `direct.allowlist`, plus 0700 on `profiles/` and each
+    /// `profiles/<name>/`.
     fn check_policy_modes(&mut self) -> io::Result<()> {
+        if self.legacy_blocked {
+            return Ok(());
+        }
         let mut rc = 0;
         let mut checked = 0u32;
         let mut bad = 0;
         let mut unknown = 0;
         let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+        let profiles_dir = self.confdir.join("profiles");
+        if profiles_dir.is_dir() {
+            dirs_to_check.push(profiles_dir.clone());
+        }
         for conf in &self.conf_files {
             if !conf.is_file() {
                 continue;
             }
             candidates.push(conf.clone());
-            let name = conf
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let allowlist = strip_suffix_or(&name, ".conf").to_owned() + "-allowlist";
-            candidates.push(conf.with_file_name(allowlist));
+            if let Some(dir) = conf.parent() {
+                candidates.push(dir.join("proxy.allowlist"));
+                let direct = dir.join("direct.allowlist");
+                if direct.is_file() {
+                    candidates.push(direct);
+                }
+                if dir.is_dir() {
+                    dirs_to_check.push(dir.to_path_buf());
+                }
+            }
         }
         for path in candidates {
             if !path.is_file() {
@@ -1190,6 +1251,35 @@ impl Doctor<'_> {
                     "  fix: sudo -u {} -- chmod 600 -- {}",
                     self.account_name(),
                     bash_printf_q(&path.to_string_lossy())
+                )?;
+                bad = 1;
+            }
+        }
+        for dir in dirs_to_check {
+            let meta = match fs::metadata(&dir) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    writeln!(
+                        self.stdout,
+                        "NOTE: policy file modes: unknown ({}) — the mode could not be read, so it was not checked",
+                        dir.display()
+                    )?;
+                    unknown = 1;
+                    continue;
+                }
+            };
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode != 0o700 {
+                writeln!(
+                    self.stdout,
+                    "PROBLEM: policy file modes: {} is {mode:o}, not 0700 — profile directories must be owner-only (0700)",
+                    dir.display()
+                )?;
+                writeln!(
+                    self.stdout,
+                    "  fix: sudo -u {} -- chmod 700 -- {}",
+                    self.account_name(),
+                    bash_printf_q(&dir.to_string_lossy())
                 )?;
                 bad = 1;
             }
@@ -1913,43 +2003,40 @@ fn first_profile_line(conf: &Path) -> Option<String> {
     None
 }
 
-/// `grep -qE '^[[:space:]]*gateway[[:space:]]'`.
-fn has_gateway_directive(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    match trimmed.strip_prefix("gateway") {
-        Some(rest) => rest.starts_with(|c: char| c.is_ascii_whitespace()),
-        None => false,
-    }
+/// Extract the legacy basenames shown in the D4 refusal's first line.
+fn legacy_names(lines: &[String]) -> String {
+    lines
+        .first()
+        .and_then(|line| line.rsplit_once(": ").map(|(_, tail)| tail.to_owned()))
+        .unwrap_or_else(|| "legacy *.conf".to_owned())
 }
 
-/// The CLI-edge profile grammar (`^[a-z0-9][a-z0-9-]*$`).
-fn profile_token_ok(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
-/// `doctor_conf_files=("$confdir"/*.conf)` (Bash glob order: bytewise).
-fn sorted_conf_glob(confdir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(confdir) else {
+/// The account's profile.conf paths under `profiles/<name>/` in
+/// LC_ALL=C byte order (non-dot directories containing a
+/// `profile.conf` regular file).
+fn sorted_profile_conf_files(confdir: &Path) -> Vec<PathBuf> {
+    let profiles = confdir.join("profiles");
+    let Ok(entries) = fs::read_dir(&profiles) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .map(|name| name.as_bytes())
-                .is_some_and(|name| !name.starts_with(b".") && name.ends_with(b".conf"))
+        .filter(|entry| {
+            !entry.file_name().as_encoded_bytes().starts_with(b".")
+                && entry.path().is_dir()
+                && entry.path().join("profile.conf").is_file()
         })
+        .map(|entry| entry.path().join("profile.conf"))
         .collect();
     paths.sort_by(|a, b| {
-        a.file_name()
+        a.parent()
+            .and_then(Path::file_name)
             .map(|name| name.as_bytes())
-            .cmp(&b.file_name().map(|name| name.as_bytes()))
+            .cmp(
+                &b.parent()
+                    .and_then(Path::file_name)
+                    .map(|name| name.as_bytes()),
+            )
     });
     paths
 }
@@ -2121,18 +2208,6 @@ mod tests {
     }
 
     #[test]
-    fn gateway_directive_matches_the_frozen_grep() {
-        assert!(has_gateway_directive(
-            "gateway 10.0.0.2 3128 main-allowlist"
-        ));
-        assert!(has_gateway_directive("\t gateway 10.0.0.2 3128 x"));
-        assert!(!has_gateway_directive("gateway"));
-        assert!(!has_gateway_directive("# gateway x"));
-        assert!(!has_gateway_directive("gatewayx y"));
-        assert!(!has_gateway_directive("  gateways x"));
-    }
-
-    #[test]
     fn profile_line_and_token_grammar() {
         let dir =
             std::env::temp_dir().join(format!("egl693-doctor-profile-{}", std::process::id()));
@@ -2143,12 +2218,15 @@ mod tests {
         assert_eq!(first_profile_line(&conf).as_deref(), Some("main"));
         fs::write(&conf, "profile all\n").unwrap();
         assert_eq!(first_profile_line(&conf).as_deref(), Some("all"));
-        assert!(profile_token_ok("main"));
-        assert!(profile_token_ok("a-1"));
-        assert!(!profile_token_ok(""));
-        assert!(!profile_token_ok("Main"));
-        assert!(!profile_token_ok("a_b"));
-        assert!(!profile_token_ok("-a"));
+        assert!(ProfileName::is_valid_syntax("main"));
+        assert!(ProfileName::is_valid_syntax("a-1"));
+        assert!(!ProfileName::is_valid_syntax(""));
+        assert!(!ProfileName::is_valid_syntax("Main"));
+        assert!(!ProfileName::is_valid_syntax("a_b"));
+        assert!(!ProfileName::is_valid_syntax("-a"));
+        assert!(ProfileName::is_valid_syntax(&"p".repeat(63)));
+        assert!(!ProfileName::is_valid_syntax(&"p".repeat(64)));
+        assert!(!ProfileName::is_valid_syntax(&"p".repeat(256)));
         let _ = fs::remove_dir_all(&dir);
     }
 

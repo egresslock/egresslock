@@ -29,14 +29,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::FromStr;
 
-use egl_model::allowlist::scan_allowlist_bytes;
+use egl_model::allowlist_v1::parse_proxy_allowlist;
 use egl_model::compiler::{
     compile_expected_profile_chain, compile_expected_v6deny_chain, compile_squid_bundle,
 };
 use egl_model::diag::ExitCode;
 use egl_model::net::{gw_mac, Port, StrictIpv4};
 use egl_model::pins::PinRecord;
-use egl_model::policy::{DirectHost, DirectRule, GatewayConfig, ProfileConfig, ProfileName};
+use egl_model::policy::{
+    AllowEntry, DirectHost, DirectRule, GatewayConfig, ProfileConfig, ProfileName,
+};
 use egl_model::sha256::sha256;
 use egl_runtime::backend::{CommandOutput, RuntimeError};
 use egl_runtime::gateway::GW_LIVE_PROBE_DOMAIN;
@@ -55,7 +57,7 @@ use crate::stdio::{ScriptedStdin, VerbBudgets};
 // --- the fixture ---------------------------------------------------
 
 const MAIN_CONF: &str =
-    "profile main 10.100.0.0/24\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
+    "schema = 1\n[network]\nsubnet = 10.100.0.0/24\ngateway_ip = 10.100.0.2\ngateway_port = 3128\n[gateway]\nread_timeout = 30\n";
 
 /// A fresh scratch home per test (the engine-lock isolation: every
 /// test flocks inside its own `<home>`, so the suite parallelizes).
@@ -91,13 +93,52 @@ fn confdir(home: &Path) -> PathBuf {
     home.join(".config/egresslock")
 }
 
+fn state_dir(home: &Path) -> PathBuf {
+    home.join(".local/state/egresslock")
+}
+
+fn state_profile_dir(home: &Path, profile: &str) -> PathBuf {
+    state_dir(home).join("profiles").join(profile)
+}
+
+fn pin_path(home: &Path, profile: &str) -> PathBuf {
+    state_profile_dir(home, profile).join("pins")
+}
+
+fn pending_path(home: &Path, profile: &str) -> PathBuf {
+    state_profile_dir(home, profile).join("revoke-pending")
+}
+
+/// Seed a per-profile engine state file, creating its `0700` parent
+/// directory as the writers do (a test fixture helper only).
+fn seed_state_file(_home: &Path, path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
 /// The EGL-117 single-conf disclosure every conf-loading verb
 /// prints on stderr first.
+fn profile_dir(home: &Path, profile: &str) -> PathBuf {
+    confdir(home).join("profiles").join(profile)
+}
+
+fn profile_conf(home: &Path, profile: &str) -> PathBuf {
+    profile_dir(home, profile).join("profile.conf")
+}
+
+fn proxy_allowlist(home: &Path, profile: &str) -> PathBuf {
+    profile_dir(home, profile).join("proxy.allowlist")
+}
+
+fn direct_allowlist(home: &Path, profile: &str) -> PathBuf {
+    profile_dir(home, profile).join("direct.allowlist")
+}
+
 fn using_config(home: &Path) -> String {
-    format!(
-        "using config {}\n",
-        confdir(home).join("main.conf").display()
-    )
+    format!("using config {}\n", profile_conf(home, "main").display())
 }
 
 /// The EGL-563-D2 aggregate Count-mode disclosure (`verify
@@ -105,14 +146,47 @@ fn using_config(home: &Path) -> String {
 fn using_configs(home: &Path, n: usize) -> String {
     format!(
         "using configs in {} ({n} profiles)\n",
-        confdir(home).display()
+        confdir(home).join("profiles").display()
     )
 }
 
 fn write_conf(home: &Path, profile: &str, body: &str) {
-    let dir = confdir(home);
+    let dir = profile_dir(home, profile);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join(format!("{profile}.conf")), body).unwrap();
+    let conf = dir.join("profile.conf");
+    fs::write(&conf, body).unwrap();
+    chmod_path(&conf, 0o600);
+}
+
+fn write_direct_allowlist(home: &Path, profile: &str, body: &str) {
+    let dir = profile_dir(home, profile);
+    fs::create_dir_all(&dir).unwrap();
+    let direct = dir.join("direct.allowlist");
+    fs::write(&direct, body).unwrap();
+    chmod_path(&direct, 0o600);
+}
+
+fn write_proxy_allowlist(home: &Path, profile: &str, body: &str) {
+    let dir = profile_dir(home, profile);
+    fs::create_dir_all(&dir).unwrap();
+    let proxy = dir.join("proxy.allowlist");
+    fs::write(&proxy, body).unwrap();
+    chmod_path(&proxy, 0o600);
+}
+
+fn write_pinned_conf(home: &Path) {
+    write_conf(home, "main", MAIN_CONF);
+    write_direct_allowlist(home, "main", "10.0.0.5:8443\n");
+}
+
+fn write_two_pin_conf(home: &Path) {
+    write_conf(home, "main", MAIN_CONF);
+    write_direct_allowlist(home, "main", "10.0.0.5:8443\n10.0.0.6:8443\n");
+}
+
+fn write_domain_conf(home: &Path, host: &str) {
+    write_conf(home, "main", MAIN_CONF);
+    write_direct_allowlist(home, "main", &format!("{host}:443\n"));
 }
 
 fn args(list: &[&str]) -> Vec<std::ffi::OsString> {
@@ -1469,15 +1543,11 @@ impl GreenGw {
     ) -> Self {
         let kit = KitObjectNames::for_profile(&profile.name);
         const CFGDIR: &str = "/etc/squid/egresslock";
-        let scanned = scan_allowlist_bytes(allowlist).unwrap();
-        let bundle = compile_squid_bundle(
-            profile,
-            allowlist_src_display,
-            CFGDIR,
-            &scanned.folded_entries,
-            &[],
-        )
-        .unwrap();
+        let parsed =
+            parse_proxy_allowlist(allowlist, &profile.name, allowlist_src_display).unwrap();
+        let folded: Vec<AllowEntry> = parsed.iter().map(|entry| entry.entry.clone()).collect();
+        let bundle =
+            compile_squid_bundle(profile, allowlist_src_display, CFGDIR, &folded, &[]).unwrap();
         let live_http = format!(
             "HTTP/1.1 302 Found\r\nLocation: http://{GW_LIVE_PROBE_DOMAIN}/live/{}\r\n\r\n",
             bundle.live_probe_token
@@ -1549,7 +1619,6 @@ fn main_profile() -> ProfileConfig {
         gateway: GatewayConfig {
             ip: "10.100.0.2".parse().unwrap(),
             port: egl_model::net::Port::try_from(3128u16).unwrap(),
-            allowlist_filename: "main-allowlist".to_owned(),
         },
         read_timeout_secs: 30,
         direct_rules: Vec::new(),
@@ -1579,6 +1648,135 @@ fn green_nft(
     Nft::table(&["p_v6deny", "p_main"], &[]).chain("p_main", chain)
 }
 
+/// EGL-795 D4 / R1: an unmigrated v0.15 confdir (a regular `*.conf`
+/// plus a broken symlink `dangling.conf`) refuses every profile-reading
+/// engine verb with rc 2, the exact migration hint, and zero backend
+/// work; explicit single-profile `teardown <name>` remains the escape
+/// hatch and leaves the legacy files untouched.
+#[test]
+fn legacy_flat_conf_guard_refuses_engine_verbs_and_named_teardown_still_works() {
+    let home = tempdir("legacy-guard-matrix");
+    let dir = confdir(&home);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.conf"), b"profile main 10.100.0.0/24\n").unwrap();
+    symlink(dir.join("missing-target"), dir.join("dangling.conf")).unwrap();
+    let env = kit_env(&home);
+    let expected_stderr = format!(
+        "Error: unmigrated v0.15 profile config(s) in '{}': dangling.conf, main.conf\n  \
+         v0.16 stores profiles in '{}/profiles/<name>/{{profile.conf, proxy.allowlist, \
+         direct.allowlist}}'.\n  \
+         Run the migration script: scripts/migrate-v015-to-v016.sh (see \
+         docs/setup/upgrade.md)\n  \
+         Nothing was changed (fail closed).\n",
+        dir.display(),
+        dir.display()
+    );
+    for verb in [
+        vec!["teardown", "--orphans"],
+        vec!["teardown", "all", "--yes"],
+        vec!["ensure", "main"],
+        vec!["verify", "main"],
+        vec!["list"],
+        vec!["init", "newone"],
+        vec!["network", "main"],
+        vec!["allowlist", "main"],
+        vec!["allow", "main", "example.test"],
+        vec!["disallow", "main", "example.test"],
+    ] {
+        let backend = MockBackend::new();
+        let (code, stdout, stderr) = run(&verb, &env, &backend);
+        assert_eq!(code, ExitCode::Usage, "rc for {verb:?}: {stderr}");
+        assert_eq!(stdout, "", "stdout for {verb:?}");
+        assert_eq!(stderr, expected_stderr, "stderr for {verb:?}");
+        assert!(
+            backend.calls().is_empty(),
+            "backend calls for {verb:?}: {:?}",
+            backend.calls()
+        );
+        assert!(
+            !dir.join("profiles").exists(),
+            "guard wrote profiles/ for {verb:?}"
+        );
+    }
+    // R1 escape hatch: explicit teardown <name> bypasses the guard.
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("nothing left for profile 'main'\n"),
+        "stdout: {stdout}"
+    );
+    assert_eq!(nft.ops(), ["list tables"]);
+    assert!(dir.join("main.conf").is_file());
+    assert!(fs::symlink_metadata(dir.join("dangling.conf")).is_ok());
+    assert!(!dir.join("profiles").exists());
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-795 D4/F8: the legacy guard resolves installed hint paths via
+/// the EGL-556 share-root chain (regular files only; relative
+/// fallback independently), and `egresslock doctor` runs the guard
+/// before printing any host-env tool-check rows.
+#[test]
+fn legacy_guard_hint_paths_resolve_and_doctor_guard_precedes_tool_rows() {
+    let home = tempdir("legacy-guard-paths");
+    let dir = confdir(&home);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("main.conf"), b"profile main 10.100.0.0/24\n").unwrap();
+    let share = home.join("share");
+    let script = share.join("scripts/migrate-v015-to-v016.sh");
+    let doc = share.join("docs/setup/upgrade.md");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    fs::write(&script, b"#!/bin/sh\n").unwrap();
+    fs::write(&doc, b"# upgrade\n").unwrap();
+    let env = kit_env(&home).set("EGRESSLOCK_SHARE", share.to_str().unwrap());
+
+    // F8: doctor resolves the account and guards before the tool rows.
+    let (code, stdout, stderr) = run(&["doctor"], &env, &MockBackend::new());
+    assert_eq!(code, ExitCode::Usage, "{stderr}");
+    assert_eq!(stdout, "", "tool rows must not print before the guard");
+    assert!(stderr.starts_with(&format!(
+        "Error: unmigrated v0.15 profile config(s) in '{}': main.conf\n",
+        dir.display()
+    )));
+    assert!(
+        stderr.contains(&format!(
+            "  Run the migration script: {} (see {})",
+            script.display(),
+            doc.display()
+        )),
+        "{stderr}"
+    );
+
+    // Removing the doc falls that half back independently; removing
+    // the script falls both back to the relative spellings.
+    fs::remove_file(&doc).unwrap();
+    let (code, stdout, stderr) = run(&["list"], &env, &MockBackend::new());
+    assert_eq!(code, ExitCode::Usage, "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "  Run the migration script: {} (see docs/setup/upgrade.md)",
+            script.display()
+        )),
+        "{stderr}"
+    );
+    fs::remove_file(&script).unwrap();
+    let (code, _, stderr) = run(&["list"], &env, &MockBackend::new());
+    assert_eq!(code, ExitCode::Usage, "{stderr}");
+    assert!(
+        stderr.contains(
+            "  Run the migration script: scripts/migrate-v015-to-v016.sh (see docs/setup/upgrade.md)"
+        ),
+        "{stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
 // --- teardown: the named form ---------------------------------------
 
 #[test]
@@ -1604,6 +1802,161 @@ fn teardown_named_is_an_idempotent_no_op_when_nothing_exists() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// EGL-793 D5 / R2: a clean named teardown removes the profile's
+/// `pins` record and removes the profile state directory only when
+/// it became empty — an unfinished `revoke-pending` record survives
+/// with a note, never a `remove_dir_all`.
+#[test]
+fn teardown_named_prunes_pins_and_keeps_an_unfinished_revocation_record() {
+    let home = tempdir("td-named-state");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    let pending = pending_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
+    seed_state_file(&home, &pending, b"203.0.113.7|443 192.0.2.10\n");
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!(
+            "not present gateway egresslock-gateway-main\n\
+             not present anchor egresslock-anchor-main\n\
+             not present egresslock-main\n\
+             not present nft chain inet egresslock p_main\n\
+             note: kept the pending-revocation record {} for profile 'main' (finish the \
+             revocation with: egresslock ensure main)\n\
+             nothing left for profile 'main'\n",
+            pending.display()
+        )
+    );
+    assert!(
+        !pin_path.exists(),
+        "teardown must remove the profile pin record"
+    );
+    assert_eq!(
+        fs::read(&pending).unwrap(),
+        b"203.0.113.7|443 192.0.2.10\n",
+        "teardown must preserve an unfinished revocation record"
+    );
+    assert!(
+        state_profile_dir(&home, "main").is_dir(),
+        "the non-empty profile state directory must survive"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 D5 / F3: a kept in-use network defers profile state
+/// cleanup when the nft table is already absent — the regenerable
+/// `pins` witness survives until the network is gone (R4).
+#[test]
+fn teardown_named_keeps_pins_when_a_kept_network_meets_an_absent_table() {
+    let home = tempdir("td-named-kept-absent-table");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .nets(&[&["egresslock-main"]])
+            .net_rm_err(&["egresslock-main"]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         kept egresslock-main (in use)\n\
+         not present nft chain inet egresslock p_main\n"
+    );
+    assert_eq!(
+        fs::read(&pin_path).unwrap(),
+        b"record",
+        "a kept network must defer pin-record cleanup"
+    );
+    assert_eq!(nft.ops(), ["list tables"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 D5 / F3: the same kept-network deferral holds on the
+/// table-present/chain-absent branch (R4).
+#[test]
+fn teardown_named_keeps_pins_when_a_kept_network_meets_an_absent_chain() {
+    let home = tempdir("td-named-kept-absent-chain");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .nets(&[&["egresslock-main"]])
+            .net_rm_err(&["egresslock-main"]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny"], &[]));
+    nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         kept egresslock-main (in use)\n\
+         not present nft chain inet egresslock p_main\n"
+    );
+    assert_eq!(
+        fs::read(&pin_path).unwrap(),
+        b"record",
+        "a kept network must defer pin-record cleanup"
+    );
+    assert_eq!(
+        nft.ops(),
+        [
+            "list tables",
+            "list table inet egresslock",
+            "delete set inet egresslock d_main",
+        ]
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 D5: with no pending revocation record, the same clean
+/// teardown removes `pins` and then the now-empty profile state dir;
+/// output stays byte-identical to the stateless no-op.
+#[test]
+fn teardown_named_removes_the_profile_state_dir_when_it_becomes_empty() {
+    let home = tempdir("td-named-state-empty");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "not present gateway egresslock-gateway-main\n\
+         not present anchor egresslock-anchor-main\n\
+         not present egresslock-main\n\
+         not present nft chain inet egresslock p_main\n\
+         nothing left for profile 'main'\n"
+    );
+    assert!(!pin_path.exists());
+    assert!(!state_profile_dir(&home, "main").exists());
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[test]
 fn teardown_named_sweeps_gateway_anchor_network_chain_then_the_shared_table() {
     let home = tempdir("td-named-full");
@@ -1617,6 +1970,8 @@ fn teardown_named_sweeps_gateway_anchor_network_chain_then_the_shared_table() {
     rt.install(&backend);
     let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
     nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
     let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
     assert_eq!(code, ExitCode::Ok);
     assert_eq!(stderr, "");
@@ -1641,6 +1996,10 @@ fn teardown_named_sweeps_gateway_anchor_network_chain_then_the_shared_table() {
             "delete set inet egresslock d_main",
             "delete table inet egresslock",
         ]
+    );
+    assert!(
+        !pin_path.exists(),
+        "a clean chain-present sweep prunes pins"
     );
     let _ = fs::remove_dir_all(&home);
 }
@@ -1706,6 +2065,8 @@ fn teardown_named_keeps_the_chain_of_a_network_still_in_use() {
     rt.install(&backend);
     let nft = Rc::new(Nft::table(&["p_main"], &["d_main"]));
     nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
     let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
     assert_eq!(code, ExitCode::Ok);
     assert_eq!(stderr, "");
@@ -1719,6 +2080,7 @@ fn teardown_named_keeps_the_chain_of_a_network_still_in_use() {
     );
     // The attachment oracle: no flush, no delete, no table action.
     assert_eq!(nft.ops(), ["list tables", "list table inet egresslock"]);
+    assert_eq!(fs::read(&pin_path).unwrap(), b"record");
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -1804,6 +2166,8 @@ fn teardown_named_a_blind_network_listing_never_touches_the_profile_chain() {
     rt.install(&backend);
     let nft = Rc::new(Nft::table(&["p_main"], &["d_main"]));
     nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
     let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(stderr, "");
@@ -1819,6 +2183,7 @@ fn teardown_named_a_blind_network_listing_never_touches_the_profile_chain() {
     );
     // No nft call at all: neither the read pair nor any flush/delete.
     assert!(nft.ops().is_empty());
+    assert_eq!(fs::read(&pin_path).unwrap(), b"record");
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -1912,6 +2277,8 @@ fn teardown_named_a_blind_nft_read_is_a_named_incomplete_refusal() {
     rt.install(&backend);
     let nft = Rc::new(Nft::absent().fail("list tables"));
     nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
     let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(stderr, "");
@@ -1927,6 +2294,7 @@ fn teardown_named_a_blind_nft_read_is_a_named_incomplete_refusal() {
     );
     // The failed read only: no `list table`, no flush/delete.
     assert_eq!(nft.ops(), ["list tables"]);
+    assert_eq!(fs::read(&pin_path).unwrap(), b"record");
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -1942,6 +2310,8 @@ fn teardown_named_a_blind_container_listing_claims_no_object_presence() {
     rt.install(&backend);
     let nft = Rc::new(Nft::absent());
     nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
     let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(stderr, "");
@@ -1955,6 +2325,7 @@ fn teardown_named_a_blind_container_listing_claims_no_object_presence() {
          some objects may remain (see the notes above)\n"
     );
     assert_eq!(nft.ops(), ["list tables"]);
+    assert_eq!(fs::read(&pin_path).unwrap(), b"record");
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -2347,11 +2718,11 @@ fn teardown_orphans_missing_nft_still_sweeps_and_is_incomplete() {
 }
 
 #[test]
-fn teardown_orphans_a_dangling_symlink_conf_still_owns_with_the_unreadable_shape() {
+fn teardown_orphans_a_dangling_symlink_profile_dir_still_owns_with_the_unreadable_shape() {
     let home = tempdir("td-orphans-dangling");
-    let dir = confdir(&home);
-    fs::create_dir_all(&dir).unwrap();
-    std::os::unix::fs::symlink(dir.join("nope"), dir.join("gone.conf")).unwrap();
+    fs::create_dir_all(confdir(&home).join("profiles")).unwrap();
+    let pdir = profile_dir(&home, "gone");
+    std::os::unix::fs::symlink(confdir(&home).join("nope"), &pdir).unwrap();
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new().ps(&[&["egresslock-anchor-gone"]]));
@@ -2361,30 +2732,28 @@ fn teardown_orphans_a_dangling_symlink_conf_still_owns_with_the_unreadable_shape
     let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
     assert_eq!(code, ExitCode::Ok);
     assert_eq!(stderr, "");
-    let conf = dir.join("gone.conf");
     assert_eq!(
         stdout,
         format!(
-            "kept container egresslock-anchor-gone (config '{}' exists but is not readable)\n\
-             note: fix the permissions on '{}' or remove it, then re-run: egresslock teardown \
-             --orphans\n",
-            conf.display(),
-            conf.display()
+            "kept container egresslock-anchor-gone (profile directory '{pdir}' exists but its \
+             profile.conf is missing or not readable)\n\
+             note: fix the profile directory '{pdir}' (or remove it), then re-run: egresslock \
+             teardown --orphans\n",
+            pdir = pdir.display()
         )
     );
     let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
-fn teardown_orphans_keeps_the_table_for_a_dangling_symlink_conf() {
-    // The two frozen predicates are load-bearing (EGL-519-D8): a
-    // BROKEN SYMLINK conf still owns the profile name, so the shared
-    // table is kept. Flipping `teardown_conf_paths` to `RegularFile`
-    // (M1) drops the conf from the list and removes the table.
+fn teardown_orphans_keeps_the_table_for_a_dangling_symlink_profile_dir() {
+    // D5: a BROKEN SYMLINK at profiles/<name> still owns the profile
+    // name, so the shared table is kept (the dangling entry is a
+    // present owner, never swept).
     let home = tempdir("td-orphans-dangling-table");
-    let dir = confdir(&home);
-    fs::create_dir_all(&dir).unwrap();
-    std::os::unix::fs::symlink(dir.join("nope"), dir.join("gone.conf")).unwrap();
+    fs::create_dir_all(confdir(&home).join("profiles")).unwrap();
+    let pdir = profile_dir(&home, "gone");
+    std::os::unix::fs::symlink(confdir(&home).join("nope"), &pdir).unwrap();
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new());
@@ -2395,16 +2764,160 @@ fn teardown_orphans_keeps_the_table_for_a_dangling_symlink_conf() {
     assert_eq!(code, ExitCode::Ok);
     assert_eq!(stderr, "");
     // The table is kept silently; the empty stdout is the pin (a
-    // `RegularFile` regression prints `removed nft table …`).
+    // regression that treats the dangling dir as absent removes it).
     assert_eq!(stdout, "");
     assert!(
         !nft.ops()
             .iter()
             .any(|op| op == "delete table inet egresslock"),
-        "the dangling conf still owns the table: {:?}",
+        "the dangling profile dir still owns the table: {:?}",
         nft.ops()
     );
     let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-795 D5 / R2: a profile directory that exists but has lost its
+/// `profile.conf` still owns its kit objects and the shared table; the
+/// orphan sweep keeps them with the unreadable-shape note and never
+/// treats the directory as absent.
+#[test]
+fn teardown_orphans_keeps_objects_for_a_profile_dir_missing_profile_conf() {
+    let home = tempdir("td-orphans-missing-conf");
+    let pdir = profile_dir(&home, "p");
+    fs::create_dir_all(&pdir).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().ps(&[&["egresslock-anchor-p"]]));
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_p"], &["d_p"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok);
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!(
+            "kept container egresslock-anchor-p (profile directory '{pdir}' exists but its \
+             profile.conf is missing or not readable)\n\
+             note: fix the profile directory '{pdir}' (or remove it), then re-run: egresslock \
+             teardown --orphans\n\
+             kept nft chain inet egresslock p_p (profile directory '{pdir}' exists but its \
+             profile.conf is missing or not readable)\n\
+             kept nft set inet egresslock d_p (profile directory '{pdir}' exists but its \
+             profile.conf is missing or not readable)\n",
+            pdir = pdir.display()
+        )
+    );
+    assert!(
+        !backend
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("rm_force") || call.starts_with("network_rm")),
+        "no destructive runtime call: {:?}",
+        backend.calls()
+    );
+    assert!(
+        !nft.ops()
+            .iter()
+            .any(|op| op == "delete table inet egresslock" || op.starts_with("flush chain")),
+        "the damaged profile dir still owns the shared table: {:?}",
+        nft.ops()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-795 D5 / R2: an unreadable (`0000`) `profiles/p` directory is
+/// `Owner::Unknown` (objects and shared table kept, fail closed rc 1),
+/// and an unreadable (`0000`) `profiles/` parent is refused by the
+/// confdir preflight before any listing or removal.
+#[test]
+fn teardown_orphans_preserves_objects_for_unreadable_profile_dirs() {
+    let probe = tempdir("td-orphans-perm-probe");
+    let probe_uid = fs::metadata(&probe).unwrap().uid();
+    let _ = fs::remove_dir_all(&probe);
+    if probe_uid == 0 {
+        return;
+    }
+    // Case 1: profiles/p itself is 0000 -> Owner::Unknown per object.
+    {
+        let home = tempdir("td-orphans-p0000");
+        write_conf(&home, "p", MAIN_CONF);
+        let pdir = profile_dir(&home, "p");
+        let env = kit_env(&home);
+        chmod_path(&pdir, 0o000);
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-gateway-p", "egresslock-anchor-p"]])
+                .nets(&[&["egresslock-p"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_p"], &["d_p"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        chmod_path(&pdir, 0o700);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stderr, "");
+        assert!(
+            stdout.contains(&format!(
+                "kept container egresslock-gateway-p (cannot verify ownership of profile \
+                 directory '{}')\n",
+                pdir.display()
+            )),
+            "stdout: {stdout}"
+        );
+        assert!(stdout.contains("incomplete sweep:"), "stdout: {stdout}");
+        assert!(
+            !backend
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("rm_force") || call.starts_with("network_rm")),
+            "no destructive runtime call: {:?}",
+            backend.calls()
+        );
+        assert!(
+            !nft.ops()
+                .iter()
+                .any(|op| op == "delete table inet egresslock" || op.starts_with("flush chain")),
+            "no destructive nft op: {:?}",
+            nft.ops()
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+    // Case 2: profiles/ itself is 0000 -> preflight refusal rc 1 before
+    // any listing/removal; objects and table stay untouched.
+    {
+        let home = tempdir("td-orphans-profiles0000");
+        write_conf(&home, "p", MAIN_CONF);
+        let profiles = confdir(&home).join("profiles");
+        let env = kit_env(&home);
+        chmod_path(&profiles, 0o000);
+        let backend = MockBackend::new();
+        let rt = Rc::new(
+            Rt::new()
+                .ps(&[&["egresslock-gateway-p"]])
+                .nets(&[&["egresslock-p"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(Nft::table(&["p_v6deny", "p_p"], &["d_p"]));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
+        chmod_path(&profiles, 0o700);
+        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "Error: cannot list the config directory '{}'; cannot tell which profiles still \
+                 own kit objects, so nothing was removed.\n\
+                 Fix the directory permissions and re-run: egresslock teardown --orphans\n",
+                confdir(&home).display()
+            )
+        );
+        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
+        assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
+        let _ = fs::remove_dir_all(&home);
+    }
 }
 
 /// EGL-784 R1: `profile_of_container` strips exactly one prefix, so
@@ -2456,8 +2969,9 @@ fn teardown_orphans_strips_one_container_prefix_for_anchor_named_profile() {
 fn teardown_orphans_owner_unknown_keeps_object_table_and_fails_closed() {
     let home = tempdir("td-orphans-owner-unknown");
     let dir = confdir(&home);
-    fs::create_dir_all(&dir).unwrap();
-    symlink(dir.join("loop.conf"), dir.join("loop.conf")).unwrap();
+    let profiles = dir.join("profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    symlink(profiles.join("loop"), profiles.join("loop")).unwrap();
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(
@@ -2471,23 +2985,23 @@ fn teardown_orphans_owner_unknown_keeps_object_table_and_fails_closed() {
     let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(stderr, "");
-    let conf = dir.join("loop.conf");
+    let pdir = profiles.join("loop");
     assert_eq!(
         stdout,
         format!(
-            "kept container egresslock-gateway-loop (cannot verify ownership of config '{conf}')\n\
-             note: cannot verify ownership of config '{conf}'; fix the permissions on '{dir}' / \
-             '{conf}' and re-run: egresslock teardown --orphans\n\
-             kept container egresslock-anchor-loop (cannot verify ownership of config '{conf}')\n\
-             kept network egresslock-loop (cannot verify ownership of config '{conf}')\n\
-             kept nft chain inet egresslock p_loop (cannot verify ownership of config '{conf}')\n\
-             kept nft set inet egresslock d_loop (cannot verify ownership of config '{conf}')\n\
+            "kept container egresslock-gateway-loop (cannot verify ownership of profile directory '{pdir}')\n\
+             note: cannot verify ownership of profile directory '{pdir}'; fix the permissions on '{dir}' / \
+             '{pdir}' and re-run: egresslock teardown --orphans\n\
+             kept container egresslock-anchor-loop (cannot verify ownership of profile directory '{pdir}')\n\
+             kept network egresslock-loop (cannot verify ownership of profile directory '{pdir}')\n\
+             kept nft chain inet egresslock p_loop (cannot verify ownership of profile directory '{pdir}')\n\
+             kept nft set inet egresslock d_loop (cannot verify ownership of profile directory '{pdir}')\n\
              kept nft table inet egresslock (cannot verify ownership of configs in '{dir}'; fix \
              the permissions on '{dir}' and re-run: egresslock teardown --orphans)\n\
              incomplete sweep: could not list every kit container, network, or firewall \
              table, or could not verify ownership of every profile config; some objects may \
              remain (see the notes above)\n",
-            conf = conf.display(),
+            pdir = pdir.display(),
             dir = dir.display(),
         )
     );
@@ -2554,10 +3068,11 @@ fn teardown_orphans_mid_run_0400_confdir_keeps_table_and_fails_closed() {
 // --- teardown: all --------------------------------------------------
 
 #[test]
-fn teardown_all_refuses_an_all_conf_with_rc2() {
+fn teardown_all_refuses_an_all_profile_dir_with_rc2() {
     let home = tempdir("td-all-conflict");
     write_conf(&home, "main", MAIN_CONF);
-    fs::write(confdir(&home).join("all.conf"), MAIN_CONF).unwrap();
+    let all_dir = confdir(&home).join("profiles/all");
+    fs::create_dir_all(&all_dir).unwrap();
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let nft = Rc::new(Nft::absent());
@@ -2565,15 +3080,14 @@ fn teardown_all_refuses_an_all_conf_with_rc2() {
     let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
     assert_eq!(code, ExitCode::Usage);
     assert_eq!(stdout, "");
-    let all_conf = confdir(&home).join("all.conf");
     assert_eq!(
         stderr,
         format!(
             "Error: refusing 'teardown all': '{}' exists, and 'all' is a reserved profile \
              name, so no profile can be selected from it.\n\
-             Rename the profile and its conf file (or remove all.conf), then remove the \
-             objects it left behind: egresslock teardown --orphans\n",
-            all_conf.display()
+             Rename the profile directory (or remove it), then remove the objects it left \
+             behind: egresslock teardown --orphans\n",
+            all_dir.display()
         )
     );
     // Refused before any listing.
@@ -2593,25 +3107,25 @@ fn teardown_all_with_zero_confs_refuses_rc2() {
     assert_eq!(
         stderr,
         format!(
-            "Error: teardown all found no profile configs in '{}'; nothing was torn down.\n\
-             To remove kit objects whose config is already gone, run: egresslock teardown \
+            "Error: teardown all found no profiles in '{}'; nothing was torn down.\n\
+             To remove kit objects whose profile is already gone, run: egresslock teardown \
              --orphans\n",
-            confdir(&home).display()
+            confdir(&home).join("profiles").display()
         )
     );
     let _ = fs::remove_dir_all(&home);
 }
 
 #[test]
-fn teardown_all_skips_invalid_conf_basenames_and_counts_the_valid_ones() {
+fn teardown_all_skips_invalid_profile_dirs_and_counts_the_valid_ones() {
     let home = tempdir("td-all-basenames");
-    let dir = confdir(&home);
+    let dir = confdir(&home).join("profiles");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("main.conf"), MAIN_CONF).unwrap();
-    // A directory ending .conf is not a conf (F1)…
+    write_conf(&home, "main", MAIN_CONF);
+    // A non-dotfile directory with a dot in its basename is invalid…
     fs::create_dir_all(dir.join("weird.conf")).unwrap();
-    // …and an invalid basename is named on stderr, not selected.
-    fs::write(dir.join("Not_A-Profile.conf"), MAIN_CONF).unwrap();
+    // …and an invalid basename directory is named on stderr, not selected.
+    fs::create_dir_all(dir.join("Not_A-Profile")).unwrap();
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let nft = Rc::new(Nft::absent());
@@ -2622,10 +3136,15 @@ fn teardown_all_skips_invalid_conf_basenames_and_counts_the_valid_ones() {
     assert_eq!(
         stderr,
         format!(
-            "note: skipping '{}': its file name is not a valid profile name, so teardown \
-             cannot derive object names from it; rename it to PROFILE.conf to include it\n\
+            "note: skipping '{}': its directory name is not a valid profile name, so teardown \
+             cannot derive object names from it; rename it to a valid profile name to include \
+             it\n\
+             note: skipping '{}': its directory name is not a valid profile name, so teardown \
+             cannot derive object names from it; rename it to a valid profile name to include \
+             it\n\
              teardown all: 1 profile: main\n",
-            dir.join("Not_A-Profile.conf").display()
+            dir.join("Not_A-Profile").display(),
+            dir.join("weird.conf").display()
         )
     );
     assert_eq!(
@@ -2784,36 +3303,20 @@ fn teardown_all_and_orphans_refuse_an_unlistable_confdir_with_their_own_rc() {
     fs::create_dir_all(&config).unwrap();
     fs::write(config.join("egresslock"), "").unwrap();
     let env = kit_env(&home);
-    let line1 = format!(
-        "Error: cannot list the config directory '{}'; cannot tell which profiles still own \
-         kit objects, so nothing was removed.\n",
+    // EGL-795 D4 runs the legacy *.conf guard first; it cannot inspect
+    // a non-directory confdir, so both forms fail closed rc 1.
+    let line = format!(
+        "Error: cannot inspect the config directory '{}' for legacy v0.15 profile configs: \
+         Not a directory (os error 20); refusing to continue (fail closed)\n",
         config.join("egresslock").display()
     );
-    // `all` refuses rc 2 and names the `all --yes` re-run.
-    {
+    for list in [vec!["teardown", "all"], vec!["teardown", "--orphans"]] {
         let backend = MockBackend::new();
-        let (code, stdout, stderr) = run(&["teardown", "all"], &env, &backend);
-        assert_eq!(code, ExitCode::Usage);
+        let (code, stdout, stderr) = run(&list, &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed, "rc for {list:?}");
         assert_eq!(stdout, "");
-        assert_eq!(
-            stderr,
-            format!(
-                "{line1}Fix the directory permissions and re-run: egresslock teardown all --yes\n"
-            )
-        );
-    }
-    // `--orphans` refuses rc 1 and names `--orphans`.
-    {
-        let backend = MockBackend::new();
-        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
-        assert_eq!(code, ExitCode::FailClosed);
-        assert_eq!(stdout, "");
-        assert_eq!(
-            stderr,
-            format!(
-                "{line1}Fix the directory permissions and re-run: egresslock teardown --orphans\n"
-            )
-        );
+        assert_eq!(stderr, line, "stderr for {list:?}");
+        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
     }
     let _ = fs::remove_dir_all(&home);
 }
@@ -2833,10 +3336,10 @@ fn teardown_all_with_absent_confdir_refuses_zero_confs_rc2() {
     assert_eq!(
         stderr,
         format!(
-            "Error: teardown all found no profile configs in '{}'; nothing was torn down.\n\
-             To remove kit objects whose config is already gone, run: egresslock teardown \
+            "Error: teardown all found no profiles in '{}'; nothing was torn down.\n\
+             To remove kit objects whose profile is already gone, run: egresslock teardown \
              --orphans\n",
-            confdir(&home).display()
+            confdir(&home).join("profiles").display()
         )
     );
     assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
@@ -2928,13 +3431,17 @@ fn teardown_refuses_unsearchable_parent_confdir_with_its_own_rc() {
         return;
     }
     chmod_path(&parent, 0o000);
-    let line1 = format!(
-        "Error: cannot list the config directory '{}'; cannot tell which profiles still own \
-         kit objects, so nothing was removed.\n",
+    // EGL-795 D4: the legacy *.conf guard cannot inspect the confdir
+    // through an unsearchable parent; both forms fail closed rc 1.
+    let line = format!(
+        "Error: cannot inspect the config directory '{}' for legacy v0.15 profile configs: \
+         Permission denied (os error 13); refusing to continue (fail closed)\n",
         dir.display()
     );
-    // `--orphans` refuses rc 1 before any listing/removal.
-    {
+    for list in [
+        vec!["teardown", "--orphans"],
+        vec!["teardown", "all", "--yes"],
+    ] {
         let backend = MockBackend::new();
         let rt = Rc::new(
             Rt::new()
@@ -2944,38 +3451,10 @@ fn teardown_refuses_unsearchable_parent_confdir_with_its_own_rc() {
         rt.install(&backend);
         let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
         nft.install(&backend);
-        let (code, stdout, stderr) = run(&["teardown", "--orphans"], &env, &backend);
-        assert_eq!(code, ExitCode::FailClosed);
+        let (code, stdout, stderr) = run(&list, &env, &backend);
+        assert_eq!(code, ExitCode::FailClosed, "rc for {list:?}");
         assert_eq!(stdout, "");
-        assert_eq!(
-            stderr,
-            format!(
-                "{line1}Fix the directory permissions and re-run: egresslock teardown --orphans\n"
-            )
-        );
-        assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
-        assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
-    }
-    // `all --yes` refuses rc 2 before any listing/removal.
-    {
-        let backend = MockBackend::new();
-        let rt = Rc::new(
-            Rt::new()
-                .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
-                .nets(&[&["egresslock-main"]]),
-        );
-        rt.install(&backend);
-        let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
-        nft.install(&backend);
-        let (code, stdout, stderr) = run(&["teardown", "all", "--yes"], &env, &backend);
-        assert_eq!(code, ExitCode::Usage);
-        assert_eq!(stdout, "");
-        assert_eq!(
-            stderr,
-            format!(
-                "{line1}Fix the directory permissions and re-run: egresslock teardown all --yes\n"
-            )
-        );
+        assert_eq!(stderr, line, "stderr for {list:?}");
         assert!(backend.calls().is_empty(), "calls: {:?}", backend.calls());
         assert!(nft.ops().is_empty(), "ops: {:?}", nft.ops());
     }
@@ -3025,6 +3504,7 @@ fn teardown_all_missing_nft_still_sweeps_and_is_incomplete() {
 fn verify_named_fails_when_the_network_object_is_missing() {
     let home = tempdir("vf-net-missing");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new().net_inspect_missing(&["egresslock-main"]));
@@ -3048,6 +3528,7 @@ fn verify_named_fails_when_the_network_object_is_missing() {
 fn verify_named_fails_when_the_stale_unpolicied_window_is_open() {
     let home = tempdir("vf-stale");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new());
@@ -3073,6 +3554,7 @@ fn verify_named_fails_when_the_stale_unpolicied_window_is_open() {
 fn verify_named_fails_when_the_anchor_is_not_running() {
     let home = tempdir("vf-anchor-down");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new().anchor_running(false));
@@ -3099,12 +3581,13 @@ fn verify_named_fails_when_the_anchor_is_not_running() {
 fn verify_named_fails_on_unfinished_revocation_work() {
     let home = tempdir("vf-unfinished");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     // The witness: one recorded revocation whose conf rule is gone.
-    fs::write(
-        confdir(&home).join("main.revoke-pending"),
-        "203.0.113.7|443 192.0.2.10\n",
-    )
-    .unwrap();
+    seed_state_file(
+        &home,
+        &pending_path(&home, "main"),
+        "203.0.113.7|443 192.0.2.10\n".as_bytes(),
+    );
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // Steps 1-3 pass: the anchor must show in the running listing
@@ -3136,11 +3619,12 @@ fn verify_named_fails_on_unfinished_revocation_work() {
 fn verify_named_fails_on_a_corrupt_pending_record() {
     let home = tempdir("vf-corrupt");
     write_conf(&home, "main", MAIN_CONF);
-    fs::write(
-        confdir(&home).join("main.revoke-pending"),
-        "not-a-wire-line\n",
-    )
-    .unwrap();
+    write_proxy_allowlist(&home, "main", "");
+    seed_state_file(
+        &home,
+        &pending_path(&home, "main"),
+        "not-a-wire-line\n".as_bytes(),
+    );
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // Steps 1-3 pass (EGL-702 step 3 is the `ps_names` walk).
@@ -3160,8 +3644,85 @@ fn verify_named_fails_on_a_corrupt_pending_record() {
              (egresslock drop-unauthorized main PORT), then fix or remove the record and \
              retry as testuser: egresslock ensure main\n",
             using_config(&home),
-            confdir(&home).join("main.revoke-pending").display()
+            pending_path(&home, "main").display()
         )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 D2 / R2: an unreadable per-profile state parent (EACCES)
+/// is fail-closed `Corrupt`, never `Absent` — verify cannot silently
+/// miss an unfinished revocation record.
+#[test]
+fn verify_named_fails_closed_when_the_state_parent_is_unreadable() {
+    let home = tempdir("vf-state-eacces");
+    write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
+    let pending = pending_path(&home, "main");
+    seed_state_file(&home, &pending, b"203.0.113.7|443 192.0.2.10\n");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(Rt::new().ps_running(&[&["egresslock-anchor-main"]]));
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    // Root bypasses the search-permission check; keep the leg honest
+    // under a root developer shell.
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    let state_profile = state_profile_dir(&home, "main");
+    fs::set_permissions(&state_profile, fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    fs::set_permissions(&state_profile, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "{}verify: the pending-revocation record ({}) for profile 'main' is unreadable or \
+             corrupt — refusing to continue (fail closed): a direct revocation may be \
+             unfinished; inspect the record, finish or rule out the listed revocations \
+             (egresslock drop-unauthorized main PORT), then fix or remove the record and \
+             retry as testuser: egresslock ensure main\n",
+            using_config(&home),
+            pending.display()
+        )
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 D2: read-only verify never creates a per-profile state
+/// directory (writers alone call `ensure_profile_state_dir`).
+#[test]
+fn verify_named_does_not_create_a_profile_state_dir() {
+    let home = tempdir("vf-no-create");
+    write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let profile = main_profile();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&profile)
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+    nft.install(&backend);
+    assert!(!state_profile_dir(&home, "main").exists());
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "stderr: {stderr}");
+    assert_eq!(stderr, using_config(&home));
+    assert_eq!(stdout, "profile 'main' policy and gateway verified\n");
+    assert!(
+        !state_profile_dir(&home, "main").exists(),
+        "verify must not create the per-profile state directory"
+    );
+    assert!(
+        !state_dir(&home).join("profiles").exists(),
+        "verify must not create the profiles state directory"
     );
     let _ = fs::remove_dir_all(&home);
 }
@@ -3170,6 +3731,7 @@ fn verify_named_fails_on_a_corrupt_pending_record() {
 fn verify_named_fails_on_bad_anchor_hardening() {
     let home = tempdir("vf-caps");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(
@@ -3201,6 +3763,7 @@ fn verify_named_fails_on_bad_anchor_hardening() {
 fn verify_named_fails_when_the_gateway_is_not_running() {
     let home = tempdir("vf-gw-down");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // The anchor is up (and hardened) but the gateway is not in the
@@ -3234,6 +3797,7 @@ fn verify_named_fails_when_the_gateway_is_not_running() {
 fn verify_named_rechecks_anchor_liveness_for_caps() {
     let home = tempdir("vf-caps-race");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let profile = main_profile();
@@ -3273,6 +3837,7 @@ fn verify_named_rechecks_anchor_liveness_for_caps() {
 fn verify_named_refuses_a_blind_caps_step_listing() {
     let home = tempdir("vf-caps-blind");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let profile = main_profile();
@@ -3309,6 +3874,7 @@ fn verify_named_refuses_a_blind_caps_step_listing() {
 fn verify_named_refuses_a_blind_container_listing() {
     let home = tempdir("vf-blind-ps");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new().blind_ps());
@@ -3334,6 +3900,7 @@ fn verify_named_refuses_a_blind_container_listing() {
 fn verify_named_green_reports_policy_and_gateway_verified() {
     let home = tempdir("vf-green");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let profile = main_profile();
@@ -3356,6 +3923,7 @@ fn verify_named_green_reports_policy_and_gateway_verified() {
 fn verify_named_fails_when_the_ruleset_listing_is_unreadable() {
     let home = tempdir("vf-ruleset");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // Steps 1-3 pass (network present, chain in place, anchor up in
@@ -3386,6 +3954,7 @@ fn verify_named_fails_when_the_ruleset_listing_is_unreadable() {
 fn verify_missing_nft_still_reports_the_rootless_netns_diagnosis_first() {
     let home = tempdir("vf-nft-missing-netns");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let missing = home.join("bin/nft-missing");
     let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
     let backend = MockBackend::new();
@@ -3412,10 +3981,8 @@ fn verify_missing_nft_still_reports_the_rootless_netns_diagnosis_first() {
 #[test]
 fn verify_green_with_dns_drift_warns_but_exits_zero() {
     let home = tempdir("vf-drift");
-    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
-                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
-                               30\n";
-    write_conf(&home, "main", DOMAIN_CONF);
+    write_domain_conf(&home, "example.com");
+    write_proxy_allowlist(&home, "main", "");
     let profile = domain_profile();
     // The pin record: the domain pinned to one address at ensure time.
     let mut resolved: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
@@ -3424,7 +3991,7 @@ fn verify_green_with_dns_drift_warns_but_exits_zero() {
         vec!["192.0.2.10".parse().unwrap()],
     );
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &resolved).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let record = PinRecord::parse_and_verify(&record_bytes, &profile.direct_rules).unwrap();
     let mut pins: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
     for (key, set) in record.entries() {
@@ -3462,6 +4029,7 @@ fn verify_green_with_dns_drift_warns_but_exits_zero() {
 fn verify_ensured_skips_silently_when_no_anchor_and_no_network() {
     let home = tempdir("ve-idle");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // The anchor is down and the network object is gone — the
@@ -3481,6 +4049,7 @@ fn verify_ensured_skips_silently_when_no_anchor_and_no_network() {
 fn verify_ensured_signals_the_post_reboot_stale_window() {
     let home = tempdir("ve-stale");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // The anchor is down, the network object survives, but the
@@ -3508,6 +4077,7 @@ fn verify_ensured_signals_the_post_reboot_stale_window() {
 fn verify_ensured_names_a_hard_probe_failure() {
     let home = tempdir("ve-hard-probe");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new());
@@ -3535,6 +4105,7 @@ fn verify_ensured_names_a_hard_probe_failure() {
 fn verify_ensured_green_reports_each_profile_verified() {
     let home = tempdir("ve-green");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let profile = main_profile();
@@ -3560,6 +4131,7 @@ fn verify_ensured_green_reports_each_profile_verified() {
 fn verify_ensured_refuses_a_blind_container_listing() {
     let home = tempdir("ve-blind-ps");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(Rt::new().blind_ps());
@@ -3584,13 +4156,15 @@ fn verify_ensured_refuses_a_blind_container_listing() {
 // --- verify: all ---------------------------------------------------
 
 const SECOND_CONF: &str =
-    "profile second 10.101.0.0/24\ngateway 10.101.0.2 3128 second-allowlist\nread-timeout 30\n";
+    "schema = 1\n[network]\nsubnet = 10.101.0.0/24\ngateway_ip = 10.101.0.2\ngateway_port = 3128\n[gateway]\nread_timeout = 30\n";
 
 #[test]
 fn verify_all_never_reaches_the_named_checks_on_a_blind_listing() {
     let home = tempdir("va-blind");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     write_conf(&home, "second", SECOND_CONF);
+    write_proxy_allowlist(&home, "second", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     // EGL-563-D5: the blindness guard runs before any named check —
@@ -3611,7 +4185,7 @@ fn verify_all_never_reaches_the_named_checks_on_a_blind_listing() {
     };
     let announce = format!(
         "using configs in {} (2 profiles: main, second)\n",
-        confdir(&home).display()
+        confdir(&home).join("profiles").display()
     );
     assert_eq!(
         stderr,
@@ -3628,7 +4202,9 @@ fn verify_all_never_reaches_the_named_checks_on_a_blind_listing() {
 fn verify_all_tallies_one_green_and_one_failed_profile() {
     let home = tempdir("va-mixed");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     write_conf(&home, "second", SECOND_CONF);
+    write_proxy_allowlist(&home, "second", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let profile = main_profile();
@@ -3646,7 +4222,7 @@ fn verify_all_tallies_one_green_and_one_failed_profile() {
     assert_eq!(stdout, "profile 'main' policy and gateway verified\n");
     let announce = format!(
         "using configs in {} (2 profiles: main, second)\n",
-        confdir(&home).display()
+        confdir(&home).join("profiles").display()
     );
     assert_eq!(
         stderr,
@@ -3662,6 +4238,7 @@ fn verify_all_tallies_one_green_and_one_failed_profile() {
 fn verify_all_green_tallies_verified() {
     let home = tempdir("va-green");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let profile = main_profile();
@@ -3679,7 +4256,7 @@ fn verify_all_green_tallies_verified() {
         stderr,
         format!(
             "using configs in {} (1 profile: main)\n",
-            confdir(&home).display()
+            confdir(&home).join("profiles").display()
         )
     );
     assert_eq!(
@@ -3695,6 +4272,7 @@ fn verify_all_green_tallies_verified() {
 fn verify_validates_the_log_cap_env_in_both_gate_states() {
     let home = tempdir("vl-logcap");
     write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
     let account = AccountIdentity {
         name: "testuser".to_owned(),
         uid: 1000,
@@ -3769,6 +4347,147 @@ fn verify_validates_the_log_cap_env_in_both_gate_states() {
     let _ = fs::remove_dir_all(&home);
 }
 
+// --- verify: EGL-826 proxy.allowlist validation ----------------------
+
+/// EGL-826 D1/D3: all three verify entry points refuse a missing or
+/// future-syntax on-disk `proxy.allowlist` fail closed (rc 1) with the
+/// shared `Error:` attribution, before any Podman call — even while a
+/// live anchor/gateway would otherwise verify green.
+#[test]
+fn verify_refuses_missing_or_invalid_proxy_allowlist_before_podman() {
+    let cases: &[(&str, Option<&str>, &str)] = &[
+        ("missing", None, "MISSING"),
+        (
+            "until",
+            Some("api.example.com until=2027-01-15\n"),
+            "unknown allowlist attribute 'until'",
+        ),
+        (
+            "trust",
+            Some("api.example.com trust=private\n"),
+            "unknown allowlist attribute 'trust'",
+        ),
+    ];
+    let verbs: &[(&str, &[&str])] = &[
+        ("named", &["verify", "main"]),
+        ("all", &["verify", "all"]),
+        ("ensured", &["verify", "--ensured"]),
+    ];
+    for (case, body, needle) in cases {
+        for (verb_name, verb_args) in verbs {
+            let home = tempdir(&format!("vf-proxy-{case}-{verb_name}"));
+            write_conf(&home, "main", MAIN_CONF);
+            if let Some(body) = body {
+                write_proxy_allowlist(&home, "main", body);
+            }
+            let env = kit_env(&home);
+            let backend = MockBackend::new();
+            let profile = main_profile();
+            let rt = Rc::new(
+                Rt::new()
+                    .with_green_gateway(&profile)
+                    .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+            );
+            rt.install(&backend);
+            let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+            nft.install(&backend);
+            let (code, stdout, stderr) = run(verb_args, &env, &backend);
+            let src = proxy_allowlist(&home, "main");
+            let expected_error = match *body {
+                None => format!(
+                    "Error: allowlist file missing: {} (expected profiles/main/proxy.allowlist)\n",
+                    src.display()
+                ),
+                Some(body) => format!(
+                    "Error: {}:1: {needle}\n  offending line: {}\n",
+                    src.display(),
+                    body.trim_end()
+                ),
+            };
+            let announce = match *verb_name {
+                "named" => using_config(&home),
+                "all" => format!(
+                    "using configs in {} (1 profile: main)\n",
+                    confdir(&home).join("profiles").display()
+                ),
+                _ => using_configs(&home, 1),
+            };
+            assert_eq!(
+                code,
+                ExitCode::FailClosed,
+                "case {case} verb {verb_name}: stderr: {stderr}"
+            );
+            assert_eq!(stdout, "", "case {case} verb {verb_name}");
+            assert_eq!(
+                stderr,
+                format!("{announce}{expected_error}"),
+                "case {case} verb {verb_name}"
+            );
+            assert!(
+                backend.calls().is_empty(),
+                "case {case} verb {verb_name}: no Podman call may run on refusal: {:?}",
+                backend.calls()
+            );
+            assert!(
+                nft.ops().is_empty(),
+                "case {case} verb {verb_name}: nft ops: {:?}",
+                nft.ops()
+            );
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+}
+
+/// EGL-826 D3: advisory `review_by` metadata remains valid on
+/// `proxy.allowlist` across all three verify entry points.
+#[test]
+fn verify_accepts_review_by_metadata_in_proxy_allowlist() {
+    let verbs: &[(&str, &[&str])] = &[
+        ("named", &["verify", "main"]),
+        ("all", &["verify", "all"]),
+        ("ensured", &["verify", "--ensured"]),
+    ];
+    for (verb_name, verb_args) in verbs {
+        let home = tempdir(&format!("vf-proxy-reviewby-{verb_name}"));
+        write_conf(&home, "main", MAIN_CONF);
+        write_proxy_allowlist(&home, "main", "api.example.com review_by=2027-01-15\n");
+        let env = kit_env(&home);
+        let backend = MockBackend::new();
+        let profile = main_profile();
+        let rt = Rc::new(
+            Rt::new()
+                .with_green_gateway(&profile)
+                .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+        );
+        rt.install(&backend);
+        let nft = Rc::new(green_nft(&profile, &BTreeMap::new()));
+        nft.install(&backend);
+        let (code, stdout, stderr) = run(verb_args, &env, &backend);
+        let (expected_stdout, expected_stderr) = match *verb_name {
+            "named" => (
+                "profile 'main' policy and gateway verified\n".to_owned(),
+                using_config(&home),
+            ),
+            "all" => (
+                "profile 'main' policy and gateway verified\nverify all: 1 profile verified\n"
+                    .to_owned(),
+                format!(
+                    "using configs in {} (1 profile: main)\n",
+                    confdir(&home).join("profiles").display()
+                ),
+            ),
+            _ => (
+                "profile 'main' verified (ensured)\n".to_owned(),
+                using_configs(&home, 1),
+            ),
+        };
+        assert_eq!(code, ExitCode::Ok, "verb {verb_name}: stderr: {stderr}");
+        assert_eq!(stdout, expected_stdout, "verb {verb_name}");
+        assert_eq!(stderr, expected_stderr, "verb {verb_name}");
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
 // --- ensure (EGL-685 R1: the EGL-91 order document) -------------------
 
 /// The resolved-pins map for one domain host.
@@ -3801,7 +4520,7 @@ fn green_ensure(
     pins: &BTreeMap<DirectHost, Vec<StrictIpv4>>,
     allowlist: &[u8],
 ) -> MockBackend {
-    let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
+    let allowlist_path = proxy_allowlist(home, "main");
     fs::write(&allowlist_path, allowlist).unwrap();
     let src_display = allowlist_path.display().to_string();
     let backend = MockBackend::new();
@@ -3833,7 +4552,7 @@ fn ensure_all_gates_the_multi_profile_run_behind_yes_or_a_tty() {
     let env = kit_env(&home);
     let announce = format!(
         "using configs in {} (2 profiles: main, second)\n",
-        confdir(&home).display()
+        confdir(&home).join("profiles").display()
     );
     let refusal = format!(
         "{announce}\
@@ -4106,11 +4825,9 @@ fn ensure_names_an_install_probe_refusal_with_the_scoped_hint() {
 /// is the surface that reads the chain here.
 #[test]
 fn ensure_resolve_hints_treat_an_empty_chain_read_as_unproved() {
-    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
-                               api.example.test:443\ngateway 10.100.0.2 3128 main-allowlist\n";
     let home = tempdir("es-resolve-empty");
-    write_conf(&home, "main", DOMAIN_CONF);
-    fs::write(confdir(&home).join("main-allowlist"), b"api.example.test\n").unwrap();
+    write_domain_conf(&home, "api.example.test");
+    fs::write(proxy_allowlist(&home, "main"), b"api.example.test\n").unwrap();
     let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "other.example.test=192.0.2.1");
     let backend = MockBackend::new();
     let rt = Rc::new(
@@ -4139,9 +4856,9 @@ fn ensure_resolve_hints_treat_an_empty_chain_read_as_unproved() {
              hint: the name did not resolve. Whether a firewall grant for this host:port is \
              live is not proved.\n\
              hint: inspect: egresslock verify main\n\
-             hint: do not delete the conf line and re-ensure — that can drop a live grant \
-             without ending its flows. Do not run disallow --direct unless verify shows a \
-             matching pin record.\n\
+             hint: do not delete the direct.allowlist line and re-ensure — that can drop a live \
+             grant without ending its flows. Do not run disallow --direct unless verify \
+             shows a matching pin record.\n\
              removed container 'egresslock-anchor-main' (rm -f)\n",
             using_config(&home)
         )
@@ -4177,11 +4894,11 @@ fn ensure_starts_anchor_then_policy_then_gateway_and_unwinds_on_a_later_failure(
         stderr,
         format!(
             "{}\
-             Error: allowlist file missing: {} (check the profile's 'gateway' directive)\n\
+             Error: allowlist file missing: {} (expected profiles/main/proxy.allowlist)\n\
              removed container 'egresslock-anchor-main' (rm -f)\n\
              removed container 'egresslock-gateway-main' (rm -f)\n",
             using_config(&home),
-            confdir(&home).join("main-allowlist").display()
+            proxy_allowlist(&home, "main").display()
         )
     );
     // EGL-91 G-06: the anchor holder starts BEFORE the combined nft
@@ -4227,9 +4944,9 @@ fn ensure_converged_reuses_every_object_and_owns_nothing() {
         stderr,
         format!(
             "{}\
-             Error: allowlist file missing: {} (check the profile's 'gateway' directive)\n",
+             Error: allowlist file missing: {} (expected profiles/main/proxy.allowlist)\n",
             using_config(&home),
-            confdir(&home).join("main-allowlist").display()
+            proxy_allowlist(&home, "main").display()
         )
     );
     // Converged reuse owns nothing: no create, no start, no removal.
@@ -4246,11 +4963,11 @@ fn ensure_refuses_a_corrupt_pending_record_before_any_mutation() {
     // The EGL-480-D2 refusal: a corrupt `.revoke-pending` record
     // stops the run at step 5 — after the converged network and
     // anchor (nothing owned), before the policy swap.
-    fs::write(
-        confdir(&home).join("main.revoke-pending"),
-        "not-a-wire-line\n",
-    )
-    .unwrap();
+    seed_state_file(
+        &home,
+        &pending_path(&home, "main"),
+        "not-a-wire-line\n".as_bytes(),
+    );
     let env = kit_env(&home);
     let backend = MockBackend::new();
     let rt = Rc::new(
@@ -4276,7 +4993,7 @@ fn ensure_refuses_a_corrupt_pending_record_before_any_mutation() {
              then fix or remove the record and retry:\n\
              run as testuser: egresslock ensure main\n",
             using_config(&home),
-            confdir(&home).join("main.revoke-pending").display()
+            pending_path(&home, "main").display()
         )
     );
     // The refusal precedes the atomic apply: no swap ran.
@@ -4287,10 +5004,7 @@ fn ensure_refuses_a_corrupt_pending_record_before_any_mutation() {
 #[test]
 fn ensure_discloses_the_uncommitted_pin_state_when_the_readback_fails() {
     let home = tempdir("es-disclose");
-    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
-                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
-                               30\n";
-    write_conf(&home, "main", DOMAIN_CONF);
+    write_domain_conf(&home, "example.com");
     // The post-swap readback answers an empty listing: the install
     // fails AFTER the ruleset swap (SwappedPinsUncommitted), the
     // unwind removes this run's anchor, and the EGL-391 disclosure
@@ -4415,10 +5129,7 @@ fn ensure_green_applies_the_allowlist_and_reports_ready() {
 /// old address while this run resolves the new one, so a `refreshed:`
 /// progress line lands on stdout after the two container lines.
 fn refreshed_pin_ensure(home: &Path) -> (MapEnv, MockBackend) {
-    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
-                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
-                               30\n";
-    write_conf(home, "main", DOMAIN_CONF);
+    write_domain_conf(home, "example.com");
     let profile = domain_profile();
     let mut resolved: BTreeMap<DirectHost, Vec<StrictIpv4>> = BTreeMap::new();
     resolved.insert(
@@ -4426,10 +5137,10 @@ fn refreshed_pin_ensure(home: &Path) -> (MapEnv, MockBackend) {
         vec!["192.0.2.10".parse().unwrap()],
     );
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &resolved).unwrap();
-    fs::write(confdir(home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(home, &pin_path(home, "main"), &record_bytes);
     let env = kit_env(home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.99");
     let allowlist: &[u8] = b"example.org\n";
-    let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
+    let allowlist_path = proxy_allowlist(home, "main");
     fs::write(&allowlist_path, allowlist).unwrap();
     let src_display = allowlist_path.display().to_string();
     let backend = MockBackend::new();
@@ -4727,7 +5438,7 @@ fn ensure_verify_failure_with_broken_stderr_still_unwinds_owned_containers() {
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
     let allowlist: &[u8] = b"example.org\n";
-    let allowlist_path = confdir(&home).join("main-allowlist");
+    let allowlist_path = proxy_allowlist(&home, "main");
     fs::write(&allowlist_path, allowlist).unwrap();
     let src_display = allowlist_path.display().to_string();
     let backend = MockBackend::new();
@@ -4783,7 +5494,7 @@ fn ensure_green_replace_gateway_notices_then_reaches_ready() {
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
     let allowlist: &[u8] = b"example.org\n";
-    let allowlist_path = confdir(&home).join("main-allowlist");
+    let allowlist_path = proxy_allowlist(&home, "main");
     fs::write(&allowlist_path, allowlist).unwrap();
     let src_display = allowlist_path.display().to_string();
     let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -4846,8 +5557,8 @@ fn ensure_green_heals_and_confirms_a_pending_revocation() {
     // EGL-480-D3: a recorded revocation whose rule is out of the
     // config is flushed on the LIVE basis mid-run and cleared only
     // after the canon confirmation (the record file is gone).
-    let pending = confdir(&home).join("main.revoke-pending");
-    fs::write(&pending, "203.0.113.7|443 192.0.2.10\n").unwrap();
+    let pending = pending_path(&home, "main");
+    seed_state_file(&home, &pending, "203.0.113.7|443 192.0.2.10\n".as_bytes());
     let env = kit_env(&home);
     let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
     let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
@@ -4880,8 +5591,8 @@ fn ensure_green_heals_and_confirms_a_pending_revocation() {
 fn ensure_names_a_pending_clear_refusal_with_the_scoped_hint() {
     let home = tempdir("es-pending-clear");
     write_conf(&home, "main", MAIN_CONF);
-    let pending = confdir(&home).join("main.revoke-pending");
-    fs::write(&pending, "203.0.113.7|443 192.0.2.10\n").unwrap();
+    let pending = pending_path(&home, "main");
+    seed_state_file(&home, &pending, "203.0.113.7|443 192.0.2.10\n".as_bytes());
     let env = kit_env(&home);
     let backend = green_ensure(&home, &main_profile(), &BTreeMap::new(), b"example.org\n");
     // Root bypasses the permission check; the suite runs non-root, but
@@ -4891,11 +5602,20 @@ fn ensure_names_a_pending_clear_refusal_with_the_scoped_hint() {
         return;
     }
     // The clear's `remove_file` must fail: the record is readable, but
-    // the directory no longer admits writes (the atomic-apply and pin
-    // targets are all earlier steps, and this profile writes no pins).
-    fs::set_permissions(confdir(&home), fs::Permissions::from_mode(0o500)).unwrap();
+    // the profile state directory no longer admits writes (the
+    // atomic-apply and pin targets are all earlier steps, and this
+    // profile writes no pins).
+    fs::set_permissions(
+        state_profile_dir(&home, "main"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
     let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
-    fs::set_permissions(confdir(&home), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        state_profile_dir(&home, "main"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(
         stdout,
@@ -4926,10 +5646,7 @@ fn ensure_names_a_pending_clear_refusal_with_the_scoped_hint() {
 #[test]
 fn ensure_green_announces_a_refreshed_dns_pin() {
     let home = tempdir("es-refresh");
-    const DOMAIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host \
-                               example.com:443\ngateway 10.100.0.2 3128 main-allowlist\nread-timeout \
-                               30\n";
-    write_conf(&home, "main", DOMAIN_CONF);
+    write_domain_conf(&home, "example.com");
     let profile = domain_profile();
     // The committed pin record still holds the old address; this
     // run's resolve answers the new one — the refreshed: line lands
@@ -4940,10 +5657,10 @@ fn ensure_green_announces_a_refreshed_dns_pin() {
         vec!["192.0.2.10".parse().unwrap()],
     );
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &resolved).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home).set("EGRESSLOCK_MOCK_DNS", "example.com=192.0.2.99");
     let allowlist: &[u8] = b"example.org\n";
-    let allowlist_path = confdir(&home).join(&profile.gateway.allowlist_filename);
+    let allowlist_path = proxy_allowlist(&home, "main");
     fs::write(&allowlist_path, allowlist).unwrap();
     let src_display = allowlist_path.display().to_string();
     let backend = MockBackend::new();
@@ -5005,7 +5722,7 @@ fn ensure_fails_rc1_when_an_unexpected_chain_cannot_be_removed_with_no_empty_blo
     let env = kit_env(&home);
     let profile = main_profile();
     let allowlist: &[u8] = b"example.org\n";
-    let allowlist_path = confdir(&home).join(&profile.gateway.allowlist_filename);
+    let allowlist_path = proxy_allowlist(&home, "main");
     fs::write(&allowlist_path, allowlist).unwrap();
     let src_display = allowlist_path.display().to_string();
     let backend = MockBackend::new();
@@ -5044,8 +5761,7 @@ fn ensure_fails_rc1_when_an_unexpected_chain_cannot_be_removed_with_no_empty_blo
 
 // --- the detect-and-allow lanes (Chunk 1.6c, EGL-686) -----------------
 /// One conf's IP-literal direct pin (the 1.6c lane fixture).
-const PIN_CONF: &str = "profile main 10.100.0.0/24\n    rule allow-host 10.0.0.5:8443\ngateway \
-                        10.100.0.2 3128 main-allowlist\nread-timeout 30\n";
+const PIN_CONF: &str = MAIN_CONF;
 
 /// The `main` profile with one IP-literal direct pin (the 1.6c
 /// lane fixture; kept in lockstep with [`PIN_CONF`]).
@@ -5069,17 +5785,9 @@ fn ip_pins() -> BTreeMap<DirectHost, Vec<StrictIpv4>> {
     pins
 }
 
-/// The two-rule direct conf (the post-swap install-failure fixture:
-/// deleting one rule must leave a live rule, otherwise the
-/// zero-rule install skips the readback; kept in lockstep with
-/// [`two_pin_profile`]).
-const TWO_PIN_CONF: &str =
-    "profile main 10.100.0.0/24\n    rule allow-host 10.0.0.5:8443\n    rule \
-                            allow-host 10.0.0.6:8443\ngateway 10.100.0.2 3128 main-allowlist\n\
-                            read-timeout 30\n";
-
-/// The `main` profile with two IP-literal direct pins (kept in
-/// lockstep with [`TWO_PIN_CONF`]).
+/// The `main` profile with two IP-literal direct pins (the
+/// post-swap install-failure fixture: deleting one rule must leave
+/// a live rule, otherwise the zero-rule install skips the readback).
 fn two_pin_profile() -> ProfileConfig {
     ProfileConfig {
         direct_rules: vec![
@@ -5141,7 +5849,7 @@ fn green_lane_with_rt(
     bundle: &[u8],
     rt: Rt,
 ) -> MockBackend {
-    let allowlist_path = confdir(home).join(&profile.gateway.allowlist_filename);
+    let allowlist_path = proxy_allowlist(home, "main");
     fs::write(&allowlist_path, disk).unwrap();
     chmod_path(&allowlist_path, 0o600);
     let src_display = allowlist_path.display().to_string();
@@ -5192,7 +5900,7 @@ fn allow_stages_the_bug002_heal_and_re_ensures_warm() {
         b"service.example:443\napi.example:8443\n",
     );
     let (code, stdout, stderr) = run(&["allow", "main", "api.example:8443"], &env, &backend);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
     assert_eq!(
         stdout,
@@ -5269,7 +5977,7 @@ fn allow_clean_noop_dedupes_and_keeps_the_hint_matrix() {
         &backend,
     );
     assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(
         stdout,
         format!(
@@ -5352,7 +6060,7 @@ fn disallow_proxy_filters_preserves_mode_and_re_ensures_cold() {
         b"api.example:8443\n",
     );
     let (code, stdout, stderr) = run(&["disallow", "main", "example.com"], &env, &backend);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
     assert_eq!(
         stdout,
@@ -5377,14 +6085,7 @@ fn disallow_proxy_filters_preserves_mode_and_re_ensures_cold() {
     assert_eq!(mode, 0o600);
     // EGL-389-D6: the pre-image backup is unlinked on success; no
     // stage directory is left behind either.
-    let leftovers: Vec<String> = fs::read_dir(confdir(&home))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| {
-            name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup")
-        })
-        .collect();
+    let leftovers = mutation_leftovers(&home);
     assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
     // EGL-351/R1: the revocation re-ensures COLD — the container
     // restart severs the established tunnels; no reload runs.
@@ -5412,7 +6113,7 @@ fn disallow_preflight_refusal_restores_the_pre_image_and_discloses() {
     let home = tempdir("dl-preflight-restore");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     fs::write(&src, b"example.com\napi.example:8443\n").unwrap();
     chmod_path(&src, 0o600);
     let pre_inode = fs::metadata(&src).unwrap().ino();
@@ -5467,7 +6168,7 @@ fn disallow_missing_nft_refusal_also_restores_the_pre_image() {
     // deterministically, before any netns spawn, on every host.
     let missing = home.join("bin/nft-missing");
     let env = kit_env(&home).set("NFT_BIN", missing.to_str().unwrap());
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     fs::write(&src, b"example.com\napi.example:8443\n").unwrap();
     chmod_path(&src, 0o600);
     let pre_inode = fs::metadata(&src).unwrap().ino();
@@ -5523,7 +6224,7 @@ fn disallow_proxy_pre_commit_apply_failure_restores_the_pre_image_and_discloses(
     let home = tempdir("dl-pre-commit");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let pre_bytes: &[u8] = b"example.com\napi.example:8443\n";
     let backend = green_lane_with_rt(
         &home,
@@ -5586,7 +6287,7 @@ fn disallow_proxy_publication_unknown_keeps_the_removal_and_discloses() {
     let home = tempdir("dl-pub-unknown");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let pre_bytes: &[u8] = b"example.com\napi.example:8443\n";
     let backend = green_lane_with_rt(
         &home,
@@ -5661,7 +6362,7 @@ fn disallow_proxy_committed_unactivated_keeps_the_removal_and_discloses() {
     let home = tempdir("dl-committed-unactivated");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let pre_bytes: &[u8] = b"example.com\napi.example:8443\n";
     let backend = green_lane_with_rt(
         &home,
@@ -5753,7 +6454,7 @@ fn disallow_proxy_activated_verify_failure_names_the_committed_state() {
     let home = tempdir("dl-activated-verify");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let pre_bytes: &[u8] = b"example.com\napi.example:8443\n";
     let backend = green_lane(
         &home,
@@ -5790,8 +6491,8 @@ fn disallow_proxy_activated_verify_failure_names_the_committed_state() {
     let leftovers = mutation_leftovers(&home);
     assert_eq!(leftovers.len(), 1, "leftovers: {leftovers:?}");
     assert_eq!(fs::read(&leftovers[0]).unwrap(), pre_bytes);
-    assert!(!confdir(&home).join("main.revoke-pending").exists());
-    assert!(!confdir(&home).join("main.pins").exists());
+    assert!(!pending_path(&home, "main").exists());
+    assert!(!pin_path(&home, "main").exists());
     // The verify failure key precedes the Activated cleanup-removed
     // sentence.
     let error_at = stderr
@@ -5822,13 +6523,14 @@ fn disallow_proxy_activated_verify_failure_names_the_committed_state() {
 #[test]
 fn direct_disallow_preflight_refusal_restores_the_rule_and_discloses() {
     let home = tempdir("dd-preflight-restore");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
+    fs::write(proxy_allowlist(&home, "main"), b"example.org\n").unwrap();
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     let backend = MockBackend::new();
     // Only the bare `true` probe refuses: the chain read before it
     // still answers the pinned set, so the revocation commits before
@@ -5858,11 +6560,15 @@ fn direct_disallow_preflight_refusal_restores_the_rule_and_discloses() {
         )
     );
     assert!(!stdout.contains("removed:"), "stdout: {stdout}");
-    // The pre-removal bytes are back on the conf (the direct S1
-    // restore is one atomic write, so the inode is not asserted);
+    // The pre-removal bytes are back in direct.allowlist (the direct
+    // S1 restore is one atomic write, so the inode is not asserted);
     // this run's fresh pending entry — the only one — was rewound to
     // empty and unlinked; no stage or backup is left behind.
-    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&conf).unwrap(), b"10.0.0.5:8443\n");
+    assert_eq!(
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes()
+    );
     assert!(!pending.exists(), "pending record left behind");
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     // The frozen ARC-26 refusal block precedes the S1 restore line.
@@ -5889,17 +6595,32 @@ fn direct_disallow_preflight_refusal_restores_the_rule_and_discloses() {
 }
 
 /// The `.egresslock-stage.*` / `.egresslock-disallow-backup.*`
-/// leftovers in the account confdir (EGL-699).
+/// leftovers anywhere under the account confdir (EGL-699 / EGL-795:
+/// v1 stages and backups live beside `profiles/<name>/*.allowlist`).
 fn mutation_leftovers(home: &Path) -> Vec<PathBuf> {
-    fs::read_dir(confdir(home))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup")
-        })
-        .collect()
+            if name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup") {
+                out.push(path);
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&confdir(home), &mut out, 0);
+    out.sort();
+    out
 }
 
 /// Clear both injected-failure flags even when an assertion panics,
@@ -5948,7 +6669,7 @@ fn allow_prints_the_replaced_stage_cleanup_warning() {
     );
     // The commit and the apply still ran.
     assert_eq!(
-        fs::read(confdir(&home).join("main-allowlist")).unwrap(),
+        fs::read(proxy_allowlist(&home, "main")).unwrap(),
         b"example.com\napi.example:8443\n"
     );
     assert!(
@@ -5971,7 +6692,7 @@ fn allow_pre_commit_refusal_surfaces_the_unchanged_stage_cleanup_warning() {
     let home = tempdir("al-precommit-stage-warn");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -6056,7 +6777,7 @@ fn disallow_prints_the_inspect_before_retrying_stage_cleanup_warning() {
         "stderr: {stderr}"
     );
     assert_eq!(
-        fs::read(confdir(&home).join("main-allowlist")).unwrap(),
+        fs::read(proxy_allowlist(&home, "main")).unwrap(),
         b"api.example:8443\n"
     );
     fs::remove_dir_all(&leftovers[0]).unwrap();
@@ -6074,7 +6795,7 @@ fn disallow_pre_commit_refusal_surfaces_the_unchanged_stage_cleanup_warning() {
     let home = tempdir("dl-precommit-stage-warn");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -6115,7 +6836,7 @@ fn disallow_rename_failure_prints_the_s25_backup_disclosure() {
     let home = tempdir("dl-rename-fail");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -6189,7 +6910,7 @@ fn disallow_refuses_a_foreign_unwritable_source_before_staging() {
     let home = tempdir("dl-foreign-unwritable");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     fs::write(&src, b"keep.example.test:443\nrevoke.example.test:8443\n").unwrap();
     chmod_path(&src, 0o644);
     let before = fs::read(&src).unwrap();
@@ -6234,7 +6955,7 @@ fn disallow_dirsync_failure_prints_the_durability_disclosure_and_retains_the_bac
     let home = tempdir("dl-dirsync-fail");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -6296,7 +7017,7 @@ fn allow_rename_failure_surfaces_the_ambiguous_stage_cleanup_warning() {
     let home = tempdir("al-rename-fail");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -6345,7 +7066,7 @@ fn disallow_proxy_refuses_a_missing_entry_before_any_backup() {
     let home = tempdir("dl-missing");
     write_conf(&home, "main", MAIN_CONF);
     let env = kit_env(&home);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     fs::write(&src, b"example.com\n").unwrap();
     let backend = MockBackend::new();
     let nft = Rc::new(Nft::absent());
@@ -6363,14 +7084,7 @@ fn disallow_proxy_refuses_a_missing_entry_before_any_backup() {
     // Read-only refusal: the source is untouched and no backup or
     // stage exists.
     assert_eq!(fs::read(&src).unwrap(), b"example.com\n");
-    let leftovers: Vec<String> = fs::read_dir(confdir(&home))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| {
-            name.contains("egresslock-stage") || name.contains("egresslock-disallow-backup")
-        })
-        .collect();
+    let leftovers = mutation_leftovers(&home);
     assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
     let _ = fs::remove_dir_all(&home);
 }
@@ -6438,18 +7152,19 @@ fn direct_allow_inserts_the_rule_hints_and_re_ensures() {
         &env,
         &backend,
     );
-    let conf = confdir(&home).join("main.conf");
+    let conf = profile_conf(&home, "main");
+    let direct = direct_allowlist(&home, "main");
     assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
     assert_eq!(
         stdout,
         format!(
-            "path: direct — firewall rule in {conf} (does not change client proxy settings)\n\
-             added: rule allow-host 10.0.0.5:8443 to {conf}\n\
+            "path: direct — firewall rule in {direct} (does not change client proxy settings)\n\
+             added: 10.0.0.5:8443 to {direct}\n\
              created network egresslock-main (10.100.0.0/24)\n\
              started anchor egresslock-anchor-main\n\
              gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
              profile 'main' ready (network egresslock-main, policy verified)\n",
-            conf = conf.display()
+            direct = direct.display()
         )
     );
     assert_eq!(
@@ -6462,13 +7177,15 @@ fn direct_allow_inserts_the_rule_hints_and_re_ensures() {
             using = using_config(&home)
         )
     );
-    // The rule landed as the last line of the block (ARC-38-D3), and
-    // the witness record carries the pin.
+    // The rule landed in direct.allowlist; profile.conf was never
+    // rewritten. The witness record carries the pin.
+    assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
+    assert_eq!(fs::read(&direct).unwrap(), b"10.0.0.5:8443\n");
     assert_eq!(
-        fs::read(&conf).unwrap(),
-        format!("{MAIN_CONF}    rule allow-host 10.0.0.5:8443\n").as_bytes()
+        fs::metadata(&direct).unwrap().permissions().mode() & 0o777,
+        0o600
     );
-    assert!(confdir(&home).join("main.pins").exists());
+    assert!(pin_path(&home, "main").exists());
     // The idempotent re-run: already present, still hinted
     // (EGL-18-D2), never re-inserted — and the converged world is
     // silent (no create or start announcements).
@@ -6477,11 +7194,11 @@ fn direct_allow_inserts_the_rule_hints_and_re_ensures() {
     assert_eq!(
         stdout,
         format!(
-            "path: direct — firewall rule in {conf} (does not change client proxy settings)\n\
+            "path: direct — firewall rule in {direct} (does not change client proxy settings)\n\
              entry already present: 10.0.0.5:8443\n\
              gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
              profile 'main' ready (network egresslock-main, policy verified)\n",
-            conf = conf.display()
+            direct = direct.display()
         )
     );
     assert_eq!(
@@ -6502,10 +7219,10 @@ fn direct_disallow_proves_the_kill_and_clears_the_pending_record() {
     let home = tempdir("dd-kill");
     // The pinned world: the conf carries the rule, the witness
     // record carries its resolved set.
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -6521,31 +7238,34 @@ fn direct_disallow_proves_the_kill_and_clears_the_pending_record() {
         &env,
         &backend,
     );
-    let conf = confdir(&home).join("main.conf");
+    let conf = profile_conf(&home, "main");
+    let direct = direct_allowlist(&home, "main");
     assert_eq!(code, ExitCode::Ok, "rc: {stderr}");
     assert_eq!(
         stdout,
         format!(
-            "path: direct — firewall rule in {conf} (does not change client proxy settings)\n\
+            "path: direct — firewall rule in {direct} (does not change client proxy settings)\n\
              created network egresslock-main (10.100.0.0/24)\n\
              started anchor egresslock-anchor-main\n\
              gateway 'egresslock-gateway-main' ready (allowlist applied, health verified)\n\
              profile 'main' ready (network egresslock-main, policy verified)\n\
-             removed: rule allow-host 10.0.0.5:8443 from {conf}\n",
-            conf = conf.display()
+             removed: 10.0.0.5:8443 from {direct}\n",
+            direct = direct.display()
         )
     );
     assert_eq!(
         stderr,
         format!("{}re-ensuring profile 'main' ...\n", using_config(&home))
     );
-    // The rule is gone from the conf, the pending record is
-    // cleared (the run's own key left an empty record → unlink),
-    // and the pin-free ruleset carries no witness record either
-    // (the zero-rule ensure drops it).
+    // The rule is gone from direct.allowlist (profile.conf was never
+    // rewritten), the pending record is cleared (the run's own key
+    // left an empty record → unlink), and the pin-free ruleset
+    // carries no witness record either (the zero-rule ensure drops
+    // it).
+    assert_eq!(fs::read(&direct).unwrap(), b"");
     assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
-    assert!(!confdir(&home).join("main.revoke-pending").exists());
-    assert!(!confdir(&home).join("main.pins").exists());
+    assert!(!pending_path(&home, "main").exists());
+    assert!(!pin_path(&home, "main").exists());
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -6556,10 +7276,10 @@ fn direct_disallow_proves_the_kill_and_clears_the_pending_record() {
 #[test]
 fn direct_disallow_conf_delete_dirsync_runs_s1_restore_and_unwinds_pending() {
     let home = tempdir("dd-conf-dirsync-s1");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -6570,11 +7290,11 @@ fn direct_disallow_conf_delete_dirsync_runs_s1_restore_and_unwinds_pending() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     let _clear = ClearInjectedFailures;
-    // Fail ONLY the first conf-path directory fsync (the delete rename);
-    // the preimage restore's fsync succeeds.
+    // Fail ONLY the first direct.allowlist-path directory fsync (the
+    // delete rename); the preimage restore's fsync succeeds.
     set_dirsync_fail_for_path(Some(&conf), 0, 1);
     let (code, stdout, stderr) = run(
         &["disallow", "main", "10.0.0.5:8443", "--direct"],
@@ -6586,18 +7306,19 @@ fn direct_disallow_conf_delete_dirsync_runs_s1_restore_and_unwinds_pending() {
     assert_eq!(stdout, "");
     // The S1 restore put the byte-exact preimage back and unwound the
     // pending record; the pin witness is untouched and no leftovers.
-    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
-    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(fs::read(&conf).unwrap(), b"10.0.0.5:8443\n");
     assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes()
     );
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     assert!(
         stderr.contains(&format!(
             "Error: cannot make the change at '{}' durable (directory fsync failed with error \
              13)\n",
-            confdir(&home).display()
+            profile_dir(&home, "main").display()
         )),
         "stderr: {stderr}"
     );
@@ -6621,10 +7342,10 @@ fn direct_disallow_conf_delete_dirsync_runs_s1_restore_and_unwinds_pending() {
 #[test]
 fn direct_disallow_conf_and_restore_dirsync_discloses_durability_uncertain() {
     let home = tempdir("dd-conf-dirsync-uncertain");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -6635,11 +7356,12 @@ fn direct_disallow_conf_and_restore_dirsync_discloses_durability_uncertain() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     let _clear = ClearInjectedFailures;
-    // Fail the next two conf-path directory fsyncs: the delete rename
-    // and the preimage restore rename both land, then fail their fsync.
+    // Fail the next two direct.allowlist-path directory fsyncs: the
+    // delete rename and the preimage restore rename both land, then
+    // fail their fsync.
     set_dirsync_fail_for_path(Some(&conf), 0, 2);
     let (code, stdout, stderr) = run(
         &["disallow", "main", "10.0.0.5:8443", "--direct"],
@@ -6650,12 +7372,9 @@ fn direct_disallow_conf_and_restore_dirsync_discloses_durability_uncertain() {
     assert_eq!(stdout, "");
     // The restore rename landed (the rule is back on disk) but its
     // durability is unconfirmed; the pending record stays armed.
-    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&conf).unwrap(), b"10.0.0.5:8443\n");
     assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.5|8443 10.0.0.5\n");
-    assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
-    );
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     let conf_display = conf.display();
     let uncertain = format!(
@@ -6694,13 +7413,13 @@ fn direct_disallow_conf_and_restore_dirsync_discloses_durability_uncertain() {
 #[test]
 fn direct_disallow_post_delete_ensure_failure_with_restore_dirsync_discloses_uncertain() {
     let home = tempdir("dd-ensure-restore-dirsync");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -6719,7 +7438,7 @@ fn direct_disallow_post_delete_ensure_failure_with_restore_dirsync_discloses_unc
     );
     nft.install(&backend);
     let _clear = ClearInjectedFailures;
-    // Skip the conf delete's fsync (it succeeds), then fail the restore's
+    // Skip the delete's fsync (it succeeds), then fail the restore's
     // fsync after ensure's pre-swap nft install refusal.
     set_dirsync_fail_for_path(Some(&conf), 1, 1);
     let (code, stdout, stderr) = run(
@@ -6738,12 +7457,9 @@ fn direct_disallow_post_delete_ensure_failure_with_restore_dirsync_discloses_unc
         )
     );
     assert!(!stdout.contains("removed:"), "stdout: {stdout}");
-    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
+    assert_eq!(fs::read(&conf).unwrap(), b"10.0.0.5:8443\n");
     assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.5|8443 10.0.0.5\n");
-    assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
-    );
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     assert!(
         stderr.contains("Error: nft policy install failed for profile 'main'"),
@@ -6784,10 +7500,10 @@ fn direct_disallow_post_delete_ensure_failure_with_restore_dirsync_discloses_unc
 #[test]
 fn direct_disallow_pending_write_dirsync_rewinds_the_record_cleanly() {
     let home = tempdir("dd-pending-dirsync-rewind");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -6798,8 +7514,8 @@ fn direct_disallow_pending_write_dirsync_rewinds_the_record_cleanly() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = profile_conf(&home, "main");
+    let pending = pending_path(&home, "main");
     let _clear = ClearInjectedFailures;
     // Fail ONLY the pending-record path's first directory fsync; the
     // rewind removes the fresh record without another atomic write.
@@ -6815,16 +7531,13 @@ fn direct_disallow_pending_write_dirsync_rewinds_the_record_cleanly() {
     // was rewound (fresh entry → empty → unlinked).
     assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
     assert!(!pending.exists(), "pending record left behind");
-    assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
-    );
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     assert!(
         stderr.contains(&format!(
             "Error: cannot record the pending revocation for profile 'main' ({}): the rule \
-             10.0.0.5:8443 was not removed and the firewall was not changed — check the config \
-             directory, then retry: egresslock disallow main 10.0.0.5:8443 --direct\n",
+             10.0.0.5:8443 was not removed and the firewall was not changed — check the account \
+             state directory, then retry: egresslock disallow main 10.0.0.5:8443 --direct\n",
             pending.display()
         )),
         "stderr: {stderr}"
@@ -6845,10 +7558,10 @@ fn direct_disallow_pending_write_dirsync_rewinds_the_record_cleanly() {
 #[test]
 fn direct_disallow_paired_pending_and_conf_dirsync_stays_fail_closed() {
     let home = tempdir("dd-paired-dirsync");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -6859,8 +7572,8 @@ fn direct_disallow_paired_pending_and_conf_dirsync_stays_fail_closed() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = profile_conf(&home, "main");
+    let pending = pending_path(&home, "main");
     let _clear = ClearInjectedFailures;
     // A persistent parent-directory fsync failure covers every atomic
     // write in this run — both the pending-record write and the conf
@@ -6875,16 +7588,13 @@ fn direct_disallow_paired_pending_and_conf_dirsync_stays_fail_closed() {
     assert_eq!(stdout, "");
     assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
     assert!(!pending.exists(), "pending record left behind");
-    assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
-    );
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     assert!(
         stderr.contains(&format!(
             "Error: cannot record the pending revocation for profile 'main' ({}): the rule \
-             10.0.0.5:8443 was not removed and the firewall was not changed — check the config \
-             directory, then retry: egresslock disallow main 10.0.0.5:8443 --direct\n",
+             10.0.0.5:8443 was not removed and the firewall was not changed — check the account \
+             state directory, then retry: egresslock disallow main 10.0.0.5:8443 --direct\n",
             pending.display()
         )),
         "stderr: {stderr}"
@@ -6902,10 +7612,10 @@ fn direct_disallow_paired_pending_and_conf_dirsync_stays_fail_closed() {
 #[test]
 fn direct_disallow_pending_write_pre_rename_failure_leaves_conf_untouched() {
     let home = tempdir("dd-pending-pre-rename");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -6916,8 +7626,8 @@ fn direct_disallow_pending_write_pre_rename_failure_leaves_conf_untouched() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = profile_conf(&home, "main");
+    let pending = pending_path(&home, "main");
     for inject in [
         (set_temp_write_fails as fn(bool), "TempWrite"),
         (set_rename_fails as fn(bool), "RenameFailed"),
@@ -6939,7 +7649,7 @@ fn direct_disallow_pending_write_pre_rename_failure_leaves_conf_untouched() {
         );
         assert!(!pending.exists(), "{} pending record left behind", inject.1);
         assert_eq!(
-            fs::read(confdir(&home).join("main.pins")).unwrap(),
+            fs::read(pin_path(&home, "main")).unwrap(),
             record_bytes,
             "{}",
             inject.1
@@ -6954,7 +7664,7 @@ fn direct_disallow_pending_write_pre_rename_failure_leaves_conf_untouched() {
             stderr.contains(&format!(
                 "Error: cannot record the pending revocation for profile 'main' ({}): the rule \
                  10.0.0.5:8443 was not removed and the firewall was not changed — check the \
-                 config directory, then retry: egresslock disallow main 10.0.0.5:8443 \
+                 account state directory, then retry: egresslock disallow main 10.0.0.5:8443 \
                  --direct\n",
                 pending.display()
             )),
@@ -6982,13 +7692,13 @@ fn direct_disallow_pending_write_pre_rename_failure_leaves_conf_untouched() {
 #[test]
 fn direct_disallow_post_swap_flush_proven_keeps_the_removal_and_discloses() {
     let home = tempdir("dd-flush-proven");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     // The gateway health wait fails AFTER the step-9 flush proof, so
     // the lane is at PostSwapFlushProven (not the f1-ii half state).
     let backend = green_lane_with_rt(
@@ -7020,10 +7730,14 @@ fn direct_disallow_post_swap_flush_proven_keeps_the_removal_and_discloses() {
     // The conf line is gone and the pending record stays. The
     // committed zero-rule install already dropped the pin witness
     // (the `.pins` commit is step 9's, before the step-10 failure).
-    assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
+    assert_eq!(fs::read(&conf).unwrap(), b"");
+    assert_eq!(
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes()
+    );
     assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.5|8443 10.0.0.5\n");
     assert!(
-        !confdir(&home).join("main.pins").exists(),
+        !pin_path(&home, "main").exists(),
         "the committed zero-rule install drops the pin record"
     );
     // The gateway refusal precedes the exact PostSwapFlushProven
@@ -7062,13 +7776,13 @@ fn direct_disallow_post_swap_flush_proven_keeps_the_removal_and_discloses() {
 #[test]
 fn direct_disallow_post_swap_policy_verified_keeps_the_removal_and_discloses() {
     let home = tempdir("dd-policy-verified");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     let backend = green_lane(
         &home,
         &main_profile(),
@@ -7107,10 +7821,14 @@ fn direct_disallow_post_swap_policy_verified_keeps_the_removal_and_discloses() {
     // The conf line is gone and the pending record stays byte-exact
     // (the confirmation failed before its clear); the step-7
     // zero-rule install already dropped the pin witness.
-    assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
+    assert_eq!(fs::read(&conf).unwrap(), b"");
+    assert_eq!(
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes()
+    );
     assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.5|8443 10.0.0.5\n");
     assert!(
-        !confdir(&home).join("main.pins").exists(),
+        !pin_path(&home, "main").exists(),
         "the committed zero-rule install drops the pin record"
     );
     // The exact PostSwapPolicyVerified sentence follows its own
@@ -7142,13 +7860,13 @@ fn direct_disallow_post_swap_policy_verified_keeps_the_removal_and_discloses() {
 #[test]
 fn direct_disallow_pre_swap_install_failure_restores_the_rule_and_discloses() {
     let home = tempdir("dd-pre-swap");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     // The re-ensure sees the rule-free conf (the only rule was
     // revoked).
     let backend = green_lane(
@@ -7186,12 +7904,13 @@ fn direct_disallow_pre_swap_install_failure_restores_the_rule_and_discloses() {
     assert!(!stdout.contains("removed:"), "stdout: {stdout}");
     // The S1 restore: the pre-image back byte-exact, the pending
     // record unwound (unlinked), the witness untouched.
-    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
-    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(fs::read(&conf).unwrap(), b"10.0.0.5:8443\n");
     assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes()
     );
+    assert!(!pending.exists(), "pending record left behind");
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     // The stable install key precedes the full S1 sentence and the
     // direct anchor note.
@@ -7223,13 +7942,13 @@ fn direct_disallow_pre_swap_install_failure_restores_the_rule_and_discloses() {
 #[test]
 fn direct_disallow_post_swap_install_failure_keeps_the_removal_and_discloses() {
     let home = tempdir("dd-post-swap");
-    write_conf(&home, "main", TWO_PIN_CONF);
+    write_two_pin_conf(&home);
     let profile = two_pin_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &two_ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     // The re-ensure sees the one-rule conf (10.0.0.5 stays).
     let backend = green_lane(
         &home,
@@ -7265,12 +7984,13 @@ fn direct_disallow_post_swap_install_failure_keeps_the_removal_and_discloses() {
     assert!(!stdout.contains("removed:"), "stdout: {stdout}");
     // The half-done state: the revoked line is out of the conf, the
     // pending record and the pre-run witness stay byte-exact.
-    assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
-    assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.6|8443 10.0.0.6\n");
+    assert_eq!(fs::read(&conf).unwrap(), b"10.0.0.5:8443\n");
     assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes()
     );
+    assert_eq!(fs::read(&pending).unwrap(), b"10.0.0.6|8443 10.0.0.6\n");
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     // The stable pin-readback key precedes the f1-ii disclosure; the
     // pin-record line itself is EGL-737's wording, deliberately
@@ -7302,10 +8022,12 @@ fn direct_disallow_refuses_every_gate_before_any_mutation() {
     //     fix line, before the probe or any record.
     {
         let home = tempdir("dd-symlink");
-        let target = confdir(&home).join("real.conf");
-        fs::create_dir_all(confdir(&home)).unwrap();
-        fs::write(&target, PIN_CONF).unwrap();
-        let link = confdir(&home).join("main.conf");
+        let pdir = profile_dir(&home, "main");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(pdir.join("profile.conf"), MAIN_CONF).unwrap();
+        let target = pdir.join("real-allowlist");
+        fs::write(&target, b"10.0.0.5:8443\n").unwrap();
+        let link = direct_allowlist(&home, "main");
         symlink(&target, &link).unwrap();
         let env = kit_env(&home);
         let backend = MockBackend::new();
@@ -7316,21 +8038,19 @@ fn direct_disallow_refuses_every_gate_before_any_mutation() {
             &env,
             &backend,
         );
-        assert_eq!(code, ExitCode::FailClosed);
+        assert_eq!(code, ExitCode::Usage);
         assert!(stdout.is_empty());
         assert_eq!(
             stderr,
             format!(
-                "{using}Error: cannot rewrite {link}: it is a symbolic link; the --direct conf \
-                 writers replace a regular conf file only. The config was not changed.\n  fix: \
-                 edit the file it points to by hand while no egresslock command is running, \
-                 then run as testuser: egresslock ensure main\n",
+                "{using}Error: direct allowlist '{link}' is a symbolic link, not a regular \
+                 file; refusing (fail closed)\n",
                 using = using_config(&home),
                 link = link.display()
             )
         );
-        assert_eq!(fs::read(&link).unwrap(), PIN_CONF.as_bytes());
-        assert_eq!(fs::read(&target).unwrap(), PIN_CONF.as_bytes());
+        assert_eq!(fs::read(&link).unwrap(), b"10.0.0.5:8443\n");
+        assert_eq!(fs::read(&target).unwrap(), b"10.0.0.5:8443\n");
         let _ = fs::remove_dir_all(&home);
     }
     // (b) EGL-679 F1: the conntrack probe fails rc 3 — the refusal
@@ -7338,10 +8058,11 @@ fn direct_disallow_refuses_every_gate_before_any_mutation() {
     //     nothing is mutated, no record exists.
     {
         let home = tempdir("dd-probe");
-        write_conf(&home, "main", PIN_CONF);
+        write_pinned_conf(&home);
+        fs::write(proxy_allowlist(&home, "main"), b"example.org\n").unwrap();
         let profile = pinned_profile();
         let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-        fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+        seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
         let env = kit_env(&home);
         let backend = MockBackend::new();
         let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &[]).fail("-C"));
@@ -7365,16 +8086,17 @@ fn direct_disallow_refuses_every_gate_before_any_mutation() {
         // EGL-139-D2/R2: the conf is untouched and no pending record
         // was written.
         assert_eq!(
-            fs::read(confdir(&home).join("main.conf")).unwrap(),
+            fs::read(profile_conf(&home, "main")).unwrap(),
             PIN_CONF.as_bytes()
         );
-        assert!(!confdir(&home).join("main.revoke-pending").exists());
+        assert!(!pending_path(&home, "main").exists());
         let _ = fs::remove_dir_all(&home);
     }
     // (c) The absent-rule no-op: rc 1, nothing touched.
     {
         let home = tempdir("dd-absent");
         write_conf(&home, "main", MAIN_CONF);
+        fs::write(proxy_allowlist(&home, "main"), b"example.org\n").unwrap();
         let env = kit_env(&home);
         let backend = MockBackend::new();
         let nft = Rc::new(Nft::absent());
@@ -7386,8 +8108,7 @@ fn direct_disallow_refuses_every_gate_before_any_mutation() {
         assert_eq!(
             stderr,
             format!(
-                "{}Error: rule not present in profile 'main': rule allow-host 10.0.0.5:8443 \
-                 (direct path)\n",
+                "{}Error: rule not present in profile 'main': 10.0.0.5:8443 (direct path)\n",
                 using_config(&home)
             )
         );
@@ -7438,7 +8159,7 @@ fn allow_proxy_post_mutation_broken_pipe_still_re_ensures() {
         )
         .expect_err("a lost post-mutation line must report rc 1");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-        let src = confdir(&home).join("main-allowlist");
+        let src = proxy_allowlist(&home, "main");
         assert_eq!(
             fs::read(&src).unwrap(),
             b"service.example:443\napi.example:8443\n",
@@ -7524,7 +8245,7 @@ fn allow_proxy_cleanup_warning_broken_pipe_still_re_ensures() {
     )
     .expect_err("a lost warning line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(
         fs::read(&src).unwrap(),
         b"example.com\napi.example:8443\n",
@@ -7579,7 +8300,7 @@ fn allow_proxy_converged_ensure_io_error_still_re_ensures() {
     )
     .expect_err("the lost ready line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(
         fs::read(&src).unwrap(),
         b"service.example:443\napi.example:8443\n",
@@ -7604,7 +8325,7 @@ fn allow_proxy_converged_ensure_io_error_still_re_ensures() {
 #[test]
 fn direct_allow_post_mutation_broken_pipe_still_re_ensures() {
     for (i, (stdout_prefix, stderr_prefix)) in [
-        (Some("added: rule"), None),
+        (Some("added:"), None),
         (None, Some("note: IPv4")),
         (None, Some("re-ensuring profile")),
     ]
@@ -7638,11 +8359,16 @@ fn direct_allow_post_mutation_broken_pipe_still_re_ensures() {
         )
         .expect_err("a lost post-mutation line must report rc 1");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-        let conf = confdir(&home).join("main.conf");
+        let direct = direct_allowlist(&home, "main");
         assert_eq!(
-            fs::read(&conf).unwrap(),
-            format!("{MAIN_CONF}    rule allow-host 10.0.0.5:8443\n").as_bytes(),
+            fs::read(&direct).unwrap(),
+            b"10.0.0.5:8443\n",
             "the inserted rule must stay committed"
+        );
+        assert_eq!(
+            fs::read(profile_conf(&home, "main")).unwrap(),
+            MAIN_CONF.as_bytes(),
+            "profile.conf must never be rewritten"
         );
         assert!(
             stdout.text().contains("profile 'main' ready"),
@@ -7658,7 +8384,7 @@ fn direct_allow_post_mutation_broken_pipe_still_re_ensures() {
 #[test]
 fn direct_allow_already_present_broken_pipe_still_re_ensures() {
     let home = tempdir("da-epipe-noop");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -7679,7 +8405,7 @@ fn direct_allow_already_present_broken_pipe_still_re_ensures() {
     .expect_err("a lost already-present line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     assert_eq!(
-        fs::read(confdir(&home).join("main.conf")).unwrap(),
+        fs::read(profile_conf(&home, "main")).unwrap(),
         PIN_CONF.as_bytes()
     );
     assert!(
@@ -7716,11 +8442,16 @@ fn direct_allow_converged_ensure_io_error_still_re_ensures() {
     )
     .expect_err("the lost ready line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    let conf = confdir(&home).join("main.conf");
+    let direct = direct_allowlist(&home, "main");
     assert_eq!(
-        fs::read(&conf).unwrap(),
-        format!("{MAIN_CONF}    rule allow-host 10.0.0.5:8443\n").as_bytes(),
+        fs::read(&direct).unwrap(),
+        b"10.0.0.5:8443\n",
         "the inserted rule must stay committed"
+    );
+    assert_eq!(
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes(),
+        "profile.conf must never be rewritten"
     );
     let calls = backend.calls();
     assert!(
@@ -7728,9 +8459,7 @@ fn direct_allow_converged_ensure_io_error_still_re_ensures() {
         "the warm re-ensure must still run: {calls:?}"
     );
     assert!(
-        stdout
-            .text()
-            .contains("added: rule allow-host 10.0.0.5:8443"),
+        stdout.text().contains("added: 10.0.0.5:8443"),
         "the added line before the ready write must still land: {}",
         stdout.text()
     );
@@ -7776,7 +8505,7 @@ fn disallow_proxy_broken_pipe_after_mutation_still_re_ensures() {
         )
         .expect_err("a lost post-mutation line must report rc 1");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-        let src = confdir(&home).join("main-allowlist");
+        let src = proxy_allowlist(&home, "main");
         assert_eq!(
             fs::read(&src).unwrap(),
             b"api.example:8443\n",
@@ -7831,7 +8560,7 @@ fn disallow_proxy_cleanup_warning_broken_pipe_still_re_ensures() {
     )
     .expect_err("a lost warning line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
     let leftovers = mutation_leftovers(&home);
     assert!(
@@ -7879,7 +8608,7 @@ fn disallow_proxy_converged_ensure_io_error_still_cleans_backup() {
     )
     .expect_err("the lost ready line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     assert_eq!(fs::read(&src).unwrap(), b"api.example:8443\n");
     assert_eq!(
         mutation_leftovers(&home),
@@ -7912,10 +8641,10 @@ fn disallow_direct_broken_pipe_after_mutation_still_re_ensures() {
         .enumerate()
     {
         let home = tempdir(&format!("dd-epipe-post-{i}"));
-        write_conf(&home, "main", PIN_CONF);
+        write_pinned_conf(&home);
         let profile = pinned_profile();
         let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-        fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+        seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
         let env = kit_env(&home);
         let backend = green_lane(
             &home,
@@ -7945,10 +8674,14 @@ fn disallow_direct_broken_pipe_after_mutation_still_re_ensures() {
         )
         .expect_err("a lost post-mutation line must report rc 1");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
-        let conf = confdir(&home).join("main.conf");
-        assert_eq!(fs::read(&conf).unwrap(), MAIN_CONF.as_bytes());
-        assert!(!confdir(&home).join("main.revoke-pending").exists());
-        assert!(!confdir(&home).join("main.pins").exists());
+        let direct = direct_allowlist(&home, "main");
+        assert_eq!(fs::read(&direct).unwrap(), b"");
+        assert_eq!(
+            fs::read(profile_conf(&home, "main")).unwrap(),
+            MAIN_CONF.as_bytes()
+        );
+        assert!(!pending_path(&home, "main").exists());
+        assert!(!pin_path(&home, "main").exists());
         assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
         assert!(
             stdout.text().contains("profile 'main' ready"),
@@ -7956,9 +8689,7 @@ fn disallow_direct_broken_pipe_after_mutation_still_re_ensures() {
             stdout.text()
         );
         assert!(
-            stdout
-                .text()
-                .contains("removed: rule allow-host 10.0.0.5:8443 from"),
+            stdout.text().contains("removed: 10.0.0.5:8443 from"),
             "the success tail must still run: {}",
             stdout.text()
         );
@@ -7972,10 +8703,10 @@ fn disallow_direct_broken_pipe_after_mutation_still_re_ensures() {
 #[test]
 fn disallow_direct_converged_ensure_io_error_still_runs_tail() {
     let home = tempdir("dd-epipe-ensure-err");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -7997,16 +8728,15 @@ fn disallow_direct_converged_ensure_io_error_still_runs_tail() {
     )
     .expect_err("the lost ready line must report rc 1");
     assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    assert_eq!(fs::read(direct_allowlist(&home, "main")).unwrap(), b"");
     assert_eq!(
-        fs::read(confdir(&home).join("main.conf")).unwrap(),
+        fs::read(profile_conf(&home, "main")).unwrap(),
         MAIN_CONF.as_bytes()
     );
-    assert!(!confdir(&home).join("main.revoke-pending").exists());
-    assert!(!confdir(&home).join("main.pins").exists());
+    assert!(!pending_path(&home, "main").exists());
+    assert!(!pin_path(&home, "main").exists());
     assert!(
-        stdout
-            .text()
-            .contains("removed: rule allow-host 10.0.0.5:8443 from"),
+        stdout.text().contains("removed: 10.0.0.5:8443 from"),
         "the removed tail must still run: {}",
         stdout.text()
     );
@@ -8019,10 +8749,10 @@ fn disallow_direct_converged_ensure_io_error_still_runs_tail() {
 #[test]
 fn direct_lane_fail_broken_stderr_still_rewinds_pending_record() {
     let home = tempdir("dd-epipe-pending-rewind");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -8033,8 +8763,8 @@ fn direct_lane_fail_broken_stderr_still_rewinds_pending_record() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = profile_conf(&home, "main");
+    let pending = pending_path(&home, "main");
     let _clear = ClearInjectedFailures;
     set_dirsync_fail_for_path(Some(&pending), 0, 1);
     let mut stderr = BrokenPipeSink::new(PipeCut::AfterNewlines(1));
@@ -8050,10 +8780,7 @@ fn direct_lane_fail_broken_stderr_still_rewinds_pending_record() {
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(fs::read(&conf).unwrap(), PIN_CONF.as_bytes());
     assert!(!pending.exists(), "the pending record must be rewound");
-    assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
-    );
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     assert_eq!(stderr.text(), using_config(&home));
     assert!(stdout.is_empty());
@@ -8067,10 +8794,10 @@ fn direct_lane_fail_broken_stderr_still_rewinds_pending_record() {
 #[test]
 fn direct_lane_fail_broken_stderr_still_restores_conf_preimage() {
     let home = tempdir("dd-epipe-conf-restore");
-    write_conf(&home, "main", PIN_CONF);
+    write_pinned_conf(&home);
     let profile = pinned_profile();
     let record_bytes = PinRecord::from_resolved(&profile.direct_rules, &ip_pins()).unwrap();
-    fs::write(confdir(&home).join("main.pins"), &record_bytes).unwrap();
+    seed_state_file(&home, &pin_path(&home, "main"), &record_bytes);
     let env = kit_env(&home);
     let backend = green_lane(
         &home,
@@ -8081,8 +8808,8 @@ fn direct_lane_fail_broken_stderr_still_restores_conf_preimage() {
     );
     let nft = pinned_nft(&profile, &main_profile());
     nft.install(&backend);
-    let conf = confdir(&home).join("main.conf");
-    let pending = confdir(&home).join("main.revoke-pending");
+    let conf = direct_allowlist(&home, "main");
+    let pending = pending_path(&home, "main");
     let _clear = ClearInjectedFailures;
     set_dirsync_fail_for_path(Some(&conf), 0, 1);
     let mut stderr = BrokenPipeSink::new(PipeCut::AfterNewlines(1));
@@ -8098,14 +8825,16 @@ fn direct_lane_fail_broken_stderr_still_restores_conf_preimage() {
     assert_eq!(code, ExitCode::FailClosed);
     assert_eq!(
         fs::read(&conf).unwrap(),
-        PIN_CONF.as_bytes(),
-        "the conf preimage must be restored"
+        b"10.0.0.5:8443\n",
+        "the direct.allowlist preimage must be restored"
+    );
+    assert_eq!(
+        fs::read(profile_conf(&home, "main")).unwrap(),
+        MAIN_CONF.as_bytes(),
+        "profile.conf must never be rewritten"
     );
     assert!(!pending.exists(), "the pending record must be unwound");
-    assert_eq!(
-        fs::read(confdir(&home).join("main.pins")).unwrap(),
-        record_bytes
-    );
+    assert_eq!(fs::read(pin_path(&home, "main")).unwrap(), record_bytes);
     assert_eq!(mutation_leftovers(&home), Vec::<PathBuf>::new());
     assert_eq!(stderr.text(), using_config(&home));
     assert!(stdout.is_empty());
@@ -8150,7 +8879,7 @@ fn denied_proxy_view_parses_dedupes_and_filters_by_coverage() {
     let env = kit_env(&home);
     // The coverage allowlist: a bare entry (the 443 group) and an
     // explicit :80.
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     fs::write(&src, b"example.com\nplain.example:80\n").unwrap();
     // The window filter compares against the REAL clock (the host
     // clock the frozen `date +%s` reads), so the fixture derives
@@ -8294,7 +9023,7 @@ fn denied_proxy_view_truncates_tail_biased_at_the_cap() {
     write_conf(&home, "main", MAIN_CONF);
     // The coverage allowlist (the truncation survivor is not
     // covered by it).
-    let src = confdir(&home).join("main-allowlist");
+    let src = proxy_allowlist(&home, "main");
     fs::write(&src, b"example.org\n").unwrap();
     // One full denial line behind a junk line: the cap is sized so
     // the (max + 1) window starts mid-junk — the partial first
@@ -8446,4 +9175,534 @@ fn denied_direct_lists_sorts_and_classifies() {
         );
     }
     let _ = fs::remove_dir_all(&home);
+}
+
+// --- EGL-793 R-EGL-793-5 rework regressions (F8-F12) -------------------
+
+/// EGL-793 F8 / R6: gateway+anchor removal failure does not count as a
+/// clean teardown — the profile `pins` witness survives.
+#[test]
+fn teardown_named_keeps_pins_when_a_container_removal_fails() {
+    let home = tempdir("td-named-rmfail-pins");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .ps(&[&["egresslock-gateway-main", "egresslock-anchor-main"]])
+            .nets(&[&["egresslock-main"], &[]])
+            .rm_err(&["egresslock-gateway-main", "egresslock-anchor-main"]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main"], &["d_main"]));
+    nft.install(&backend);
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"record");
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "stderr: {stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("note: could not remove gateway egresslock-gateway-main")
+            && stdout.contains("note: could not remove anchor egresslock-anchor-main"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read(&pin_path).unwrap(),
+        b"record",
+        "a failed container removal must defer pin-record cleanup"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F9 / R7: teardown refuses a symlinked per-profile state
+/// directory, leaving the link and referent records untouched.
+#[test]
+fn teardown_named_refuses_a_symlinked_profile_state_dir() {
+    let home = tempdir("td-named-symlink-profile");
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::absent());
+    nft.install(&backend);
+    let victim = home.join("victim-profile");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("pins"), b"victim-record").unwrap();
+    fs::write(victim.join("revoke-pending"), b"legacy-like-record").unwrap();
+    let profiles = state_dir(&home).join("profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    let link = profiles.join("main");
+    symlink(&victim, &link).unwrap();
+    let (code, stdout, stderr) = run(&["teardown", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::Ok, "stderr: {stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("note: skipped profile state cleanup for profile 'main'"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&link.display().to_string()) && stdout.contains("symlink"),
+        "the refusal names the symlinked component: {stdout}"
+    );
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(victim.join("pins")).unwrap(), b"victim-record");
+    assert_eq!(
+        fs::read(victim.join("revoke-pending")).unwrap(),
+        b"legacy-like-record"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F9 / R7: zero-rule ensure refuses a symlinked profile
+/// state directory before any mutation (no stale-record cleanup or
+/// pending heal through another profile's tree).
+#[test]
+fn ensure_refuses_a_symlinked_profile_state_dir_before_any_mutation() {
+    let home = tempdir("es-symlink-profile");
+    write_conf(&home, "main", MAIN_CONF);
+    let victim = home.join("victim-profile");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("pins"), b"victim-record").unwrap();
+    fs::write(victim.join("revoke-pending"), b"not-a-wire-line\n").unwrap();
+    let profiles = state_dir(&home).join("profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    let link = profiles.join("main");
+    symlink(&victim, &link).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "{}Error: refusing the account state path",
+            using_config(&home)
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&link.display().to_string()), "{stderr}");
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(
+        backend
+            .calls()
+            .iter()
+            .all(|call| call.starts_with("unshare_netns true")),
+        "validation runs before any runtime/firewall mutation: {:?}",
+        backend.calls()
+    );
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(victim.join("pins")).unwrap(), b"victim-record");
+    assert_eq!(
+        fs::read(victim.join("revoke-pending")).unwrap(),
+        b"not-a-wire-line\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F9 / R7: verify refuses a symlinked profile state directory
+/// before reading either record.
+#[test]
+fn verify_named_refuses_a_symlinked_profile_state_dir() {
+    let home = tempdir("vf-symlink-profile");
+    write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
+    let victim = home.join("victim-profile");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("pins"), b"victim-record").unwrap();
+    fs::write(victim.join("revoke-pending"), b"not-a-wire-line\n").unwrap();
+    let profiles = state_dir(&home).join("profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    let link = profiles.join("main");
+    symlink(&victim, &link).unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&main_profile())
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "{}Error: refusing the account state path",
+            using_config(&home)
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&link.display().to_string()), "{stderr}");
+    assert!(stderr.contains("symlink"), "{stderr}");
+    assert!(fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(victim.join("pins")).unwrap(), b"victim-record");
+    assert_eq!(
+        fs::read(victim.join("revoke-pending")).unwrap(),
+        b"not-a-wire-line\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F10 / R8: a direct-rule profile whose existing state
+/// directory is not writable refuses before the nft swap, pin bytes
+/// unchanged.
+#[test]
+fn ensure_refuses_an_unwritable_profile_state_dir_before_the_swap() {
+    let home = tempdir("es-unwritable-profile");
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    write_pinned_conf(&home);
+    let profile_dir = state_profile_dir(&home, "main");
+    let pin_path = pin_path(&home, "main");
+    seed_state_file(&home, &pin_path, b"original-pin\n");
+    chmod_path(&profile_dir, 0o500);
+    let env = kit_env(&home);
+    let profile = pinned_profile();
+    let backend = green_ensure(&home, &profile, &ip_pins(), b"example.org\n");
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    chmod_path(&profile_dir, 0o700);
+    assert_eq!(
+        code,
+        ExitCode::FailClosed,
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("cannot write it") && stderr.contains("fail closed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read(&pin_path).unwrap(),
+        b"original-pin\n",
+        "the pin record must be unchanged on a pre-swap refusal"
+    );
+    assert!(
+        !backend.calls().iter().any(|c| c.contains("-f - timeout=")),
+        "no nft swap may run after the state-dir validation fails: {:?}",
+        backend.calls()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F11 / R9: an obstructed profile-state component (a regular
+/// file where `profiles/<p>` should be) fails closed for verify; the
+/// pending-record path is never treated as absent.
+#[test]
+fn verify_named_fails_closed_on_an_obstructed_profile_state_path() {
+    let home = tempdir("vf-obstructed-profile");
+    write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
+    let pending = pending_path(&home, "main");
+    seed_state_file(&home, &pending, b"example.com|443 192.0.2.1\n");
+    let profile_dir = state_profile_dir(&home, "main");
+    fs::remove_dir_all(&profile_dir).unwrap();
+    fs::write(&profile_dir, b"obstructed").unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&main_profile())
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("refusing the account state path")
+            && stderr.contains("exists but is not a directory")
+            && stderr.contains("fail closed"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("policy and gateway verified"),
+        "an obstructed state path must never verify green: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F11 / R9: the same obstruction fails zero-rule ensure before
+/// any mutation.
+#[test]
+fn ensure_fails_closed_on_an_obstructed_profile_state_path() {
+    let home = tempdir("es-obstructed-profile");
+    write_conf(&home, "main", MAIN_CONF);
+    let pending = pending_path(&home, "main");
+    seed_state_file(&home, &pending, b"example.com|443 192.0.2.1\n");
+    let profile_dir = state_profile_dir(&home, "main");
+    fs::remove_dir_all(&profile_dir).unwrap();
+    fs::write(&profile_dir, b"obstructed").unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("refusing the account state path")
+            && stderr.contains("exists but is not a directory")
+            && stderr.contains("fail closed"),
+        "{stderr}"
+    );
+    assert!(
+        backend
+            .calls()
+            .iter()
+            .all(|call| call.starts_with("unshare_netns true")),
+        "no mutation may run: {:?}",
+        backend.calls()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F12 / R10: an unmigrated legacy confdir pending record fails
+/// closed with the migration hint on verify (never silently absent).
+#[test]
+fn verify_named_refuses_a_legacy_pending_record_with_a_migration_hint() {
+    let home = tempdir("vf-legacy-pending");
+    write_conf(&home, "main", MAIN_CONF);
+    write_proxy_allowlist(&home, "main", "");
+    let legacy = confdir(&home).join("main.revoke-pending");
+    fs::write(&legacy, b"example.com|443 192.0.2.1\n").unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let rt = Rc::new(
+        Rt::new()
+            .with_green_gateway(&main_profile())
+            .ps_running(&[&["egresslock-anchor-main", "egresslock-gateway-main"]]),
+    );
+    rt.install(&backend);
+    let nft = Rc::new(green_nft(&main_profile(), &BTreeMap::new()));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["verify", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "{}verify: the legacy pending-revocation record {} for profile 'main' is present",
+            using_config(&home),
+            legacy.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("migrate") && stderr.contains("fail closed"),
+        "the refusal carries the migration hint: {stderr}"
+    );
+    assert!(
+        !stderr.contains("policy and gateway verified"),
+        "a legacy pending record must never verify green: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&legacy).unwrap(),
+        b"example.com|443 192.0.2.1\n",
+        "the legacy record must be left untouched"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-793 F12 / R10: ensure refuses an unmigrated legacy pending
+/// record with the migration hint before any mutation.
+#[test]
+fn ensure_refuses_a_legacy_pending_record_with_a_migration_hint() {
+    let home = tempdir("es-legacy-pending");
+    write_conf(&home, "main", MAIN_CONF);
+    let legacy = confdir(&home).join("main.revoke-pending");
+    fs::write(&legacy, b"example.com|443 192.0.2.1\n").unwrap();
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    assert_eq!(code, ExitCode::FailClosed);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "{}Error: the legacy pending-revocation record {} for profile 'main' is present",
+            using_config(&home),
+            legacy.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("migrate") && stderr.contains("fail closed"),
+        "{stderr}"
+    );
+    assert!(
+        backend
+            .calls()
+            .iter()
+            .all(|call| call.starts_with("unshare_netns true")),
+        "no mutation may run: {:?}",
+        backend.calls()
+    );
+    assert_eq!(fs::read(&legacy).unwrap(), b"example.com|443 192.0.2.1\n");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-795 F11 / R7: an unreadable (`0000`) sibling profile directory
+/// makes the expected-chain set fail closed BEFORE any ensure mutation
+/// — the sibling's live chain and drop set are never swept as
+/// unexpected, and no network/anchor/policy mutation runs.
+#[test]
+fn ensure_fails_closed_on_an_unreadable_sibling_before_any_mutation() {
+    let home = tempdir("es-unreadable-sibling");
+    if fs::metadata(&home).unwrap().uid() == 0 {
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    write_conf(&home, "main", MAIN_CONF);
+    let other = profile_dir(&home, "other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("profile.conf"), MAIN_CONF).unwrap();
+    chmod_path(&other, 0o000);
+    let env = kit_env(&home);
+    let backend = MockBackend::new();
+    let nft = Rc::new(Nft::table(&["p_v6deny", "p_main", "p_other"], &["d_other"]));
+    nft.install(&backend);
+    let (code, stdout, stderr) = run(&["ensure", "main"], &env, &backend);
+    chmod_path(&other, 0o700);
+    assert_eq!(code, ExitCode::FailClosed, "rc: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains(&format!(
+            "{}Error: cannot inspect the profile config '{}': ",
+            using_config(&home),
+            other.join("profile.conf").display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("fail closed"), "{stderr}");
+    assert!(
+        !stderr.contains("removed unexpected chain"),
+        "the unreadable sibling must not be swept: {stderr}"
+    );
+    assert!(
+        !nft.ops()
+            .iter()
+            .any(|op| op.starts_with("-f") || op.starts_with("flush") || op.starts_with("delete")),
+        "no nft mutation may run: {:?}",
+        nft.ops()
+    );
+    assert!(
+        backend
+            .calls()
+            .iter()
+            .all(|call| call.starts_with("unshare_netns true")),
+        "no backend mutation may run: {:?}",
+        backend.calls()
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// EGL-795 F12 / R8: both direct verbs refuse a missing or malformed
+/// required `proxy.allowlist` before touching `direct.allowlist`, the
+/// pending record, or the firewall.
+#[test]
+fn direct_lane_requires_proxy_allowlist_before_any_mutation() {
+    for (label, proxy_bytes) in [("missing", None), ("malformed", Some(&b"foo;bar\n"[..]))] {
+        // allow --direct
+        {
+            let home = tempdir(&format!("f12-allow-{label}"));
+            write_conf(&home, "main", MAIN_CONF);
+            write_direct_allowlist(&home, "main", "10.0.0.5:8443\n");
+            if let Some(bytes) = proxy_bytes {
+                fs::write(proxy_allowlist(&home, "main"), bytes).unwrap();
+            }
+            let env = kit_env(&home);
+            let backend = MockBackend::new();
+            let (code, stdout, stderr) = run(
+                &["allow", "main", "10.0.0.6:8443", "--direct"],
+                &env,
+                &backend,
+            );
+            assert_eq!(code, ExitCode::FailClosed, "{label} allow rc: {stderr}");
+            assert_eq!(stdout, "");
+            assert_eq!(
+                fs::read(direct_allowlist(&home, "main")).unwrap(),
+                b"10.0.0.5:8443\n",
+                "{label} allow must not mutate direct.allowlist"
+            );
+            let proxy_path = proxy_allowlist(&home, "main");
+            if proxy_bytes.is_none() {
+                assert_eq!(
+                    stderr,
+                    format!(
+                        "{}Error: allowlist file missing: {} (expected \
+                         profiles/main/proxy.allowlist)\n",
+                        using_config(&home),
+                        proxy_path.display()
+                    )
+                );
+            } else {
+                assert!(stderr.starts_with(&using_config(&home)), "{stderr}");
+                assert!(
+                    stderr.contains(&format!("Error: {}:1:", proxy_path.display())),
+                    "{stderr}"
+                );
+            }
+            assert!(
+                backend.calls().is_empty(),
+                "{label} allow must not touch the backend: {:?}",
+                backend.calls()
+            );
+            let _ = fs::remove_dir_all(&home);
+        }
+        // disallow --direct
+        {
+            let home = tempdir(&format!("f12-disallow-{label}"));
+            write_conf(&home, "main", MAIN_CONF);
+            write_direct_allowlist(&home, "main", "10.0.0.5:8443\n");
+            if let Some(bytes) = proxy_bytes {
+                fs::write(proxy_allowlist(&home, "main"), bytes).unwrap();
+            }
+            let env = kit_env(&home);
+            let backend = MockBackend::new();
+            let (code, stdout, stderr) = run(
+                &["disallow", "main", "10.0.0.5:8443", "--direct"],
+                &env,
+                &backend,
+            );
+            assert_eq!(code, ExitCode::FailClosed, "{label} disallow rc: {stderr}");
+            assert_eq!(stdout, "");
+            assert_eq!(
+                fs::read(direct_allowlist(&home, "main")).unwrap(),
+                b"10.0.0.5:8443\n",
+                "{label} disallow must not mutate direct.allowlist"
+            );
+            assert!(!pending_path(&home, "main").exists());
+            let proxy_path = proxy_allowlist(&home, "main");
+            if proxy_bytes.is_none() {
+                assert_eq!(
+                    stderr,
+                    format!(
+                        "{}Error: allowlist file missing: {} (expected \
+                         profiles/main/proxy.allowlist)\n",
+                        using_config(&home),
+                        proxy_path.display()
+                    )
+                );
+            } else {
+                assert!(stderr.starts_with(&using_config(&home)), "{stderr}");
+                assert!(
+                    stderr.contains(&format!("Error: {}:1:", proxy_path.display())),
+                    "{stderr}"
+                );
+            }
+            assert!(
+                backend.calls().is_empty(),
+                "{label} disallow must not touch the backend: {:?}",
+                backend.calls()
+            );
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
 }

@@ -317,11 +317,17 @@ for _f in README.md SECURITY.md LICENSE CHANGELOG.md VERSION_BASE lib-version.sh
 done
 _stage_regular "$kit/install-kit.sh" install-kit.sh 0755
 _stage_regular "$kit/uninstall-kit.sh" uninstall-kit.sh 0755
+_stage_regular "$kit/scripts/migrate-v015-to-v016.sh" scripts/migrate-v015-to-v016.sh 0755
 for _f in gateway/Containerfile gateway/entrypoint.sh gateway/security-floor gateway/squid.conf \
           apparmor/README.md apparmor/usr.bin.pasta.local \
-          examples/main.conf examples/main-allowlist \
           examples/egl-base/Containerfile examples/egl-base/README.md examples/egl-base/security-floor; do
     _stage_regular "$kit/$_f" "$_f" 0644
+done
+install -d -m 0700 "$stage/egresslock/examples/profiles/main"
+for _f in profile.conf proxy.allowlist direct.allowlist; do
+    [[ -f "$kit/examples/profiles/main/$_f" && ! -L "$kit/examples/profiles/main/$_f" ]] \
+        || _manifest_fail "required payload file is missing or not a regular file: $kit/examples/profiles/main/$_f"
+    install -m 0600 "$kit/examples/profiles/main/$_f" "$stage/egresslock/examples/profiles/main/$_f"
 done
 _stage_regular "$kit/examples/egl-base/build-egl-base" examples/egl-base/build-egl-base 0755
 [[ -f "$kit/examples/recipes/agent-container-example/Containerfile" \

@@ -175,21 +175,27 @@ assert_setup_source_clean() { # <file> <label>
     fi
 }
 
-# Synthetic conf for the kit's engine-side exercises (neutral hosts).
-# EGL-325: there is no runtime conf selector. The account confdir is fixed
-# at <passwd-home>/.config/egresslock and the file basename must match the
-# profile it defines, so the fixture lives there as workstation.conf.
+# Synthetic v1 profile for the kit's engine-side exercises (neutral hosts).
+# EGL-325/EGL-795: the account confdir is fixed at
+# <passwd-home>/.config/egresslock and each profile lives in its own
+# profiles/<name>/ directory.
 export ARCMOCK_DNS_BASE="git.example.test=192.0.2.10,cache.example.test=192.0.2.11"
-mkdir -p "$HOME/.config/egresslock"
-KITCONF="$HOME/.config/egresslock/workstation.conf"
+mkdir -p "$HOME/.config/egresslock/profiles/workstation"
+KITCONF="$HOME/.config/egresslock/profiles/workstation/profile.conf"
 cat > "$KITCONF" <<'EOF'
-profile workstation 10.50.0.0/24
-    rule allow-host git.example.test:443
-    rule allow-host git.example.test:2222
-    rule allow-host cache.example.test:11434
-    gateway 10.50.0.2 3128 workstation-allowlist
+schema = 1
+[network]
+subnet = 10.50.0.0/24
+gateway_ip = 10.50.0.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$HOME/.config/egresslock/workstation-allowlist"
+: > "$HOME/.config/egresslock/profiles/workstation/proxy.allowlist"
+cat > "$HOME/.config/egresslock/profiles/workstation/direct.allowlist" <<'EOF'
+git.example.test:443
+git.example.test:2222
+cache.example.test:11434
+EOF
 export PATH="$TESTROOT/bin:$TREE_ROOT:$PATH"
 # EGL-352: capture this harness process's own fd 2; the unconditional tail
 # check fails a green run that wrote to it.
@@ -269,6 +275,9 @@ done
 # EGL-69-D2: the prefix ships the pasta AppArmor snippet (root-owned).
 [[ -f "$OPT/apparmor/usr.bin.pasta.local" && -f "$OPT/apparmor/README.md" ]] \
     && a16 pass || a16 fail "apparmor snippet deployed to prefix (EGL-69-D2)"
+# EGL-796: the standalone v0.15 -> v0.16 migration helper deploys executable.
+[[ -f "$OPT/scripts/migrate-v015-to-v016.sh" && -x "$OPT/scripts/migrate-v015-to-v016.sh" ]] \
+    && a16 pass || a16 fail "migration helper script deployed executable to prefix (EGL-796)"
 # EGL-556-D2: the prefix ships the docs pages the messages point at —
 # regular .md only, structure preserved, and `go-w` like the other trees;
 # tickets/ and the generated BOARD.md stay process material.
@@ -293,7 +302,7 @@ fi
 # added to the manifest or this reds) and the deployed modes are the
 # documented 0644/0755 set even under a nonstandard umask (install -m,
 # not cp -R).
-a16_tree_leaves() { ( cd "$1" && find gateway apparmor examples -type f -printf '%p\n' | sort ); }
+a16_tree_leaves() { ( cd "$1" && find gateway apparmor examples scripts -type f -printf '%p\n' | sort ); }
 if [[ "$(a16_tree_leaves "$TREE_ROOT")" == "$(a16_tree_leaves "$OPT")" ]]; then
     a16 pass
 else
@@ -328,7 +337,7 @@ cp -a "$TREE_ROOT/install-kit.sh" "$TREE_ROOT/VERSION_BASE" \
       "$TREE_ROOT/lib-version.sh" \
       "$TREE_ROOT/README.md" "$TREE_ROOT/SECURITY.md" "$TREE_ROOT/LICENSE" \
       "$TREE_ROOT/gateway" "$TREE_ROOT/apparmor" "$TREE_ROOT/examples" \
-      "$TREE_ROOT/docs" "$TREE_ROOT/systemd" "$sc/"
+      "$TREE_ROOT/docs" "$TREE_ROOT/systemd" "$TREE_ROOT/scripts" "$sc/"
 # 1. listed-but-missing: the gate names the leaf and writes nothing.
 rm -f "$sc/gateway/squid.conf"
 o="$(a16_kit549_run "$sc" "$scp")"; rc=$?
@@ -425,7 +434,7 @@ w_out="$(env EGRESSLOCK_DIR="$STATE/empty-dir" EGRESSLOCK_PROFILE=workstation \
 # and nothing ensured is rc 0 with only the aggregate resolution line.
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" teardown workstation >/dev/null 2>&1 || true
 va_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
-[[ "$va_rc" == 0 && "$va_out" == "using configs in $HOME/.config/egresslock (1 profiles)"* \
+[[ "$va_rc" == 0 && "$va_out" == "using configs in $HOME/.config/egresslock/profiles (1 profiles)"* \
    && "$va_out" != *"verified (ensured)"* ]] \
     && a16 pass || a16 fail "egresslock-verify sweep with nothing ensured (rc=$va_rc, out: $va_out)"
 # EGL-333-D6: a set EGRESSLOCK_PROFILE is ignored silently — the wrapper
@@ -437,11 +446,12 @@ va_out="$(env EGRESSLOCK_PROFILE=workstation EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$O
    && "$va_out" != *"EGRESSLOCK_PROFILE"* ]] \
     && a16 pass || a16 fail "egresslock-verify ignores a set EGRESSLOCK_PROFILE (rc=$va_rc, out: $va_out)"
 # ensured mode (PROFILE unset): the sweep runs bare `verify --ensured`
-# against the account's fixed confdir aggregate. The workstation fixture
-# already lives in that confdir, so the named-mode ensure above is the
-# anchor the sweep must find.
-# EGL-140-D1: the pin record is a sibling of the RESOLVED conf; re-ensure
-# so the record is present beside the confdir conf the sweep resolves.
+# against the account's fixed profiles/ aggregate. The workstation
+# profile already lives in that tree, so the named-mode ensure above is
+# the anchor the sweep must find.
+# EGL-140-D1: the pin record is a sibling of the RESOLVED profile.conf;
+# re-ensure so the record is present beside the profiles/ conf the sweep
+# resolves.
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure workstation >/dev/null 2>&1
 va_out="$(env -u EGRESSLOCK_PROFILE EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; va_rc=$?
 [[ "$va_rc" == 0 && "$va_out" == *"verified (ensured)"* ]] \
@@ -819,39 +829,203 @@ else
     a115 fail "set EGRESSLOCK_PROFILE is ignored, argv stays --ensured (rc=$v_rc, record: $(cat "$mk115/record"), out: $v_out)"
 fi
 
-# 3. End-to-end aggregate: two *.conf in the fixed confdir, both anchors
-#    ensured -> the sweep verifies BOTH profiles (and the engine's
-#    aggregate disclosure names the confdir).
-cat > "$HOME/.config/egresslock/second.conf" <<'EOF'
-profile second 10.50.1.0/24
-    rule allow-host git.example.test:443
-    gateway 10.50.1.2 3128 second-allowlist
+# 3. End-to-end aggregate: two profile directories under the fixed
+#    confdir's profiles/ tree, both anchors ensured -> the sweep verifies
+#    BOTH profiles (and the engine's aggregate disclosure names the
+#    profiles directory).
+mkdir -p "$HOME/.config/egresslock/profiles/second"
+cat > "$HOME/.config/egresslock/profiles/second/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.50.1.0/24
+gateway_ip = 10.50.1.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$HOME/.config/egresslock/second-allowlist"
+: > "$HOME/.config/egresslock/profiles/second/proxy.allowlist"
+cat > "$HOME/.config/egresslock/profiles/second/direct.allowlist" <<'EOF'
+git.example.test:443
+EOF
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure second >/dev/null 2>&1
 # EGL-140-D1: re-ensure workstation so its pin record is a sibling of the
-# conf the sweep resolves (the tamper drill above expects a green sweep
-# baseline for the tampered half only).
+# profile.conf the sweep resolves (the tamper drill above expects a green
+# sweep baseline for the tampered half only).
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" ensure workstation >/dev/null 2>&1
 v_out="$(env -u EGRESSLOCK_PROFILE \
     EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$OPT/egresslock-verify" 2>&1)"; v_rc=$?
 if [[ "$v_rc" == 0 \
       && "$v_out" == *"profile 'workstation' verified (ensured)"* \
       && "$v_out" == *"profile 'second' verified (ensured)"* \
-      && "$v_out" == *"using configs in"*"(2 profiles)"* ]]; then
+      && "$v_out" == *"using configs in $HOME/.config/egresslock/profiles (2 profiles)"* ]]; then
     a115 pass
 else
-    a115 fail "sweep verifies every ensured profile in the confdir (rc=$v_rc, out: $v_out)"
+    a115 fail "sweep verifies every ensured profile in the profiles tree (rc=$v_rc, out: $v_out)"
 fi
 
-# Cleanup: restore the harness's fixed-confdir and profile state. The
+# Cleanup: restore the harness's fixed profiles tree and profile state. The
 # workstation fixture (KITCONF) stays for the rest of the harness.
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$EGRESSLOCK_PROFILES" teardown second >/dev/null 2>&1 || true
-rm -f "$HOME/.config/egresslock/second.conf" \
-      "$HOME/.config/egresslock/second-allowlist" \
-      "$HOME/.config/egresslock/workstation.pins" "$HOME/.config/egresslock/second.pins"
+rm -rf "$HOME/.config/egresslock/profiles/second"
+rm -f "$HOME/.local/state/egresslock/profiles/workstation/pins" \
+      "$HOME/.local/state/egresslock/profiles/second/pins"
+rmdir "$HOME/.local/state/egresslock/profiles/workstation" \
+      "$HOME/.local/state/egresslock/profiles/second" 2>/dev/null || true
 
 section_end egl115
+
+# EGL-524-D3 (hoisted by EGL-817 before arc17 so the arc17 e89 no-flag leg
+# and the egl491 dirty-host pin share one probe): the availability probe
+# must cover bind capability, not just user namespaces: on a host where
+# `unshare -rm` works but `mount --bind` is blocked (seccomp/AppArmor/
+# container policy), a namespace-bound leg would otherwise red mid-run
+# instead of taking the named namespace-unavailable skip.
+e434_sel_ns_available() {
+    command -v unshare >/dev/null 2>&1 || return 1
+    unshare -rm bash -c '
+        set -e
+        d=$(mktemp -d)
+        mkdir -p "$d/src" "$d/dst"
+        mount --bind "$d/src" "$d/dst"
+        umount "$d/dst" 2>/dev/null || true
+        rm -rf "$d"
+    ' 2>/dev/null
+}
+
+# EGL-817 D1/P1: shared e89 no-flag fixture + namespaced invocation body.
+# The arc17 e89 leg and the egl491 dirty-host pin (EGL-817-D3a) both call
+# these — a retyped copy would drift.
+e89_fixture_prepare() { # <u-root>
+    local u="$1"
+    e89_bin="$u/e89-root-bin"; mkdir -p "$e89_bin" "$u/units" "$u/wbin"
+    cat > "$e89_bin/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-u" ]]; then
+    echo 0
+    exit 0
+fi
+exec /usr/bin/id "$@"
+EOF
+    cat > "$e89_bin/getent" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == "passwd" && "\$2" == "root" ]]; then
+    printf 'root:x:0:0:root:%s:/bin/sh\n' "$u/e89home"
+    exit 0
+fi
+exec /usr/bin/getent "\$@"
+EOF
+    chmod +x "$e89_bin/id" "$e89_bin/getent"
+    # EGL-434: the unit/PATH hooks are test-only too, so the ungated
+    # negative below reads the production defaults. A selective rm/sed
+    # shim keeps that run harmless: it logs the target, and runs the real
+    # tool only for fixture paths under $STATE. The log proves the
+    # defaults were used.
+    cat > "$e89_bin/rm" <<EOF
+#!/usr/bin/env bash
+printf 'rm %s\n' "\$*" >> "$STATE/e89-path-hooks.log"
+for _a in "\$@"; do
+    case "\$_a" in
+        -*) continue ;;
+        "$STATE"/*|./*) ;;
+        *) exit 0 ;;
+    esac
+done
+exec /bin/rm "\$@"
+EOF
+    cat > "$e89_bin/sed" <<EOF
+#!/usr/bin/env bash
+printf 'sed %s\n' "\$*" >> "$STATE/e89-path-hooks.log"
+exec /usr/bin/sed "\$@"
+EOF
+    chmod +x "$e89_bin/rm" "$e89_bin/sed"
+    # Hook sentinels: a gate-less run would remove these (the names match),
+    # so their survival is the mutation-red pin.
+    : > "$u/units/egresslock-verify@.service"
+    : > "$u/units/egresslock-verify@.timer"
+    printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec true\n' "$u/e89negprefix" \
+        > "$u/wbin/egresslock"
+    : > "$u/wbin/egresslock-setup"
+    : > "$STATE/e89-path-hooks.log"
+    mkdir -p "$u/e89home/.config/egresslock/profiles/main" \
+             "$u/e89sentinel/.config/egresslock/profiles/main"
+    : > "$u/e89home/.config/egresslock/profiles/main/profile.conf"
+    : > "$u/e89sentinel/.config/egresslock/profiles/main/profile.conf"
+}
+
+e89_ns_prepare() { # <ns-root>
+    local root="$1"
+    rm -rf "$root"
+    mkdir -p "$root/empty-etc" "$root/empty-deb" "$root/empty-lib"
+    cat > "$root/run.sh" <<'EOF'
+#!/usr/bin/env bash
+# Inside `unshare -rm`: uid 0 with empty fixture overmounts over the
+# EGL-785 live-installation guard's production inputs. $1 = ns root,
+# $2 = uninstall-kit.sh, $3 = e89 fixture root (u). A production path that
+# is absent is left absent (guard sees no live install): never mkdir -p an
+# absent production path on a read-only rootfs (EGL-524-D5 farm note).
+set -euo pipefail
+d=$1; ukit=$2; u=$3
+if [[ -d /etc/systemd/system ]]; then
+    mount --bind "$d/empty-etc" /etc/systemd/system
+fi
+if [[ -d /usr/lib/systemd/system ]]; then
+    mount --bind "$d/empty-deb" /usr/lib/systemd/system
+fi
+if [[ -e /usr/lib/egresslock ]]; then
+    mount --bind "$d/empty-lib" /usr/lib/egresslock
+fi
+exec env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT PATH="$u/e89-root-bin:$PATH" \
+    EGRESSLOCK_UNIT_DIR="$u/units" \
+    EGRESSLOCK_ACCOUNT_HOME="$u/e89sentinel" \
+    EGRESSLOCK_PATH_BINDIR="$u/wbin" EGRESSLOCK_PATH_SBINDIR="$u/wbin" \
+    "$ukit" --prefix "$u/e89negprefix" --account root --purge-account-data
+EOF
+    cat > "$root/launch.sh" <<'EOF'
+#!/usr/bin/env bash
+# Shared invocation of the namespaced e89 no-flag leg body. $1 = ns root,
+# $2 = uninstall-kit.sh, $3 = e89 fixture root. The nested `unshare -rm`
+# isolates the leg even when the caller (the dirty-host pin) is already in
+# a farm namespace.
+set -euo pipefail
+exec unshare -rm bash "$1/run.sh" "$1" "$2" "$3"
+EOF
+    chmod +x "$root/run.sh" "$root/launch.sh"
+}
+e89_ns_run() { # <ns-root> <u-root> — sets e89_ns_out/e89_ns_rc
+    e89_ns_out="$(bash "$1/launch.sh" "$1" "$UKIT" "$2" 2>&1)"; e89_ns_rc=$?
+}
+
+# EGL-817 D2/D3b: shared F1/D37-1 starter-reading invocation shape. The
+# arc22 f1/f1s/f1w legs and the egl491 dirty-host pin both call this script;
+# EGRESSLOCK_SHARE pins the tree's examples source so the hardcoded
+# /usr/share/egresslock/examples preference cannot pre-empt the fixture on
+# a live-.deb host. The legs already run with the test flag, so the hook is
+# live and short-circuits resolve_share_dir before any host read.
+e817_f1_inv="$STATE/egl817-f1-invoke.sh"
+cat > "$e817_f1_inv" <<'EOF'
+#!/usr/bin/env bash
+# $1 = egresslock-setup applet, $2 = tree root (EGRESSLOCK_SHARE pin),
+# $3 = account home, $4 = EGRESSLOCK_DEB_UNIT_DIR, $5 = optional
+# EGRESSLOCK_DEFAULT_UNIT_DIR (empty = unset).
+set -euo pipefail
+skit=$1; tree=$2; home=$3; deb=$4; def=${5:-}
+if [[ -n "$def" ]]; then
+    exec env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_SHARE="$tree" \
+        EGRESSLOCK_DEB_UNIT_DIR="$deb" EGRESSLOCK_ACCOUNT_HOME="$home" \
+        EGRESSLOCK_DEFAULT_UNIT_DIR="$def" \
+        "$skit" --account uacct --init-conf
+else
+    exec env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_SHARE="$tree" \
+        EGRESSLOCK_DEB_UNIT_DIR="$deb" EGRESSLOCK_ACCOUNT_HOME="$home" \
+        "$skit" --account uacct --init-conf
+fi
+EOF
+chmod +x "$e817_f1_inv"
+e817_f1_run() { # <home> <debunits> [default-units] — sets f1_run_out/f1_run_rc
+    local home="$1" deb="$2" def="${3:-}"
+    f1_run_out="$(bash "$e817_f1_inv" "$SKIT" "$TREE_ROOT" "$home" "$deb" "$def" 2>&1)"; f1_run_rc=$?
+}
 
 # --- ARC-17: uninstall-kit --------------------------------------------------
 section_begin arc17 "ARC-17 uninstall-kit"
@@ -866,7 +1040,7 @@ UKIT="$TREE_ROOT/uninstall-kit.sh"
 # executable, egresslock-verify, VERSION, gateway/Containerfile) —
 # because a lone egresslock/VERSION pair no longer authorizes rm -rf.
 u17="$STATE/u17"
-mkdir -p "$u17/prefix/gateway" "$u17/units" "$u17/home/runner/.config/egresslock"
+mkdir -p "$u17/prefix/gateway" "$u17/units" "$u17/home/runner/.config/egresslock/profiles/main"
 cp "$OPT/egresslock" "$u17/prefix/" 2>/dev/null \
     || { : > "$u17/prefix/egresslock"; chmod +x "$u17/prefix/egresslock"; }
 : > "$u17/prefix/egresslock-verify"
@@ -874,7 +1048,7 @@ cp "$OPT/egresslock" "$u17/prefix/" 2>/dev/null \
 : > "$u17/prefix/gateway/Containerfile"
 : > "$u17/units/egresslock-verify@.service"
 : > "$u17/units/egresslock-verify@.timer"
-: > "$u17/home/runner/.config/egresslock/main.conf"
+: > "$u17/home/runner/.config/egresslock/profiles/main/profile.conf"
 : > "$STATE/systemctl.log"
 # R-017-1 F5: a marker-less prefix must NOT be rm -rf'd.
 mkdir -p "$u17/notakit"
@@ -936,7 +1110,7 @@ grep -q "daemon-reload" "$STATE/systemctl.log" \
     && a17 pass || a17 fail "no reload warning on a systemctl host (out: $u_out)"
 [[ "$u_out" == *"instanced templates removed; timers stopped"* ]] \
     && a17 pass || a17 fail "confirmed summary says timers stopped (out: $u_out)"
-[[ -f "$u17/home/runner/.config/egresslock/main.conf" ]] \
+[[ -f "$u17/home/runner/.config/egresslock/profiles/main/profile.conf" ]] \
     && a17 pass || a17 fail "account data preserved by default (D2)"
 grep -qF "teardown all --yes" <<<"$u_out" \
     && a17 pass || a17 fail "reminder points at teardown all --yes (EGL-519)"
@@ -945,30 +1119,164 @@ grep -qF "teardown --orphans" <<<"$u_out" \
 grep -qF "teardown --runtime" <<<"$u_out" \
     && a17 fail "reminder still says teardown --runtime (EGL-519 migration)" || a17 pass
 
-# --purge-account-data removes the confdir. EGL-140-D1:
-# the pin record rides the confdir — a fixture <profile>.pins is kept by
-# the default keep path and removed by the purge, never orphaned.
-mkdir -p "$u17/home/runner/.config/egresslock"
-: > "$u17/home/runner/.config/egresslock/main.conf"
-: > "$u17/home/runner/.config/egresslock/main.pins"
-env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
+# --purge-account-data removes both the confdir and the engine state dir
+# (EGL-793 D6/R3): a real <state_dir>/profiles/main/pins fixture is purged
+# with the account-state line, never left orphaned.
+mkdir -p "$u17/home/runner/.config/egresslock/profiles/main" \
+    "$u17/home/runner/.local/state/egresslock/profiles/main"
+: > "$u17/home/runner/.config/egresslock/profiles/main/profile.conf"
+: > "$u17/home/runner/.local/state/egresslock/profiles/main/pins"
+u17_purge_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
     EGRESSLOCK_ACCOUNT_HOME="$u17/home/runner" \
     EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
-    "$UKIT" --prefix "$u17/prefix" --account root --purge-account-data >/dev/null 2>&1
-[[ ! -e "$u17/home/runner/.config/egresslock" ]] \
-    && a17 pass || a17 fail "--purge-account-data removes the confdir"
+    "$UKIT" --prefix "$u17/prefix" --account root --purge-account-data 2>&1)"; u17_purge_rc=$?
+[[ "$u17_purge_rc" == 0 && ! -e "$u17/home/runner/.config/egresslock" \
+    && ! -e "$u17/home/runner/.local/state/egresslock" \
+    && "$u17_purge_out" == *"uninstall-kit: purged $u17/home/runner/.local/state/egresslock (account state)"* ]] \
+    && a17 pass || a17 fail "--purge-account-data removes the confdir and state dir (rc=$u17_purge_rc, out: $u17_purge_out)"
 
-# EGL-140-D1: the default (no --purge) keep path keeps the pin record
-# WITH the confdir (account data, no root-side orphans).
-mkdir -p "$u17/home/runner/.config/egresslock"
-: > "$u17/home/runner/.config/egresslock/main.conf"
-: > "$u17/home/runner/.config/egresslock/main.pins"
-env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
+# R3: a symlinked state dir is removed as a link only; its external target
+# and the files under it survive untouched.
+mkdir -p "$u17/home/runner/.config/egresslock/profiles/main" "$u17/link-target/profiles/main"
+: > "$u17/home/runner/.config/egresslock/profiles/main/profile.conf"
+printf 'keep-target\n' > "$u17/link-target/profiles/main/pins"
+ln -s "$u17/link-target" "$u17/home/runner/.local/state/egresslock"
+u17_link_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
     EGRESSLOCK_ACCOUNT_HOME="$u17/home/runner" \
     EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
-    "$UKIT" --prefix "$u17/prefix" --account root >/dev/null 2>&1
-[[ -f "$u17/home/runner/.config/egresslock/main.pins" ]] \
-    && a17 pass || a17 fail "uninstall-kit default keeps the pin record with the confdir (EGL-140-D1)"
+    "$UKIT" --prefix "$u17/prefix" --account root --purge-account-data 2>&1)"; u17_link_rc=$?
+[[ "$u17_link_rc" == 0 && ! -L "$u17/home/runner/.local/state/egresslock" \
+    && -d "$u17/link-target/profiles/main" \
+    && "$(cat "$u17/link-target/profiles/main/pins" 2>/dev/null)" == "keep-target" \
+    && "$u17_link_out" == *"uninstall-kit: removed $u17/home/runner/.local/state/egresslock (symbolic link; its target was not touched)"* ]] \
+    && a17 pass || a17 fail "--purge-account-data removes a symlinked state dir without touching its target (rc=$u17_link_rc, out: $u17_link_out)"
+
+# EGL-140-D1 / EGL-793 D6: the default (no --purge) keep path keeps the
+# state dir WITH the confdir (account data, no root-side orphans).
+rm -rf "$u17/home/runner/.local/state"; mkdir -p "$u17/home/runner/.config/egresslock/profiles/main" \
+    "$u17/home/runner/.local/state/egresslock/profiles/main"
+: > "$u17/home/runner/.config/egresslock/profiles/main/profile.conf"
+: > "$u17/home/runner/.local/state/egresslock/profiles/main/pins"
+u17_keep_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
+    EGRESSLOCK_ACCOUNT_HOME="$u17/home/runner" \
+    EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
+    "$UKIT" --prefix "$u17/prefix" --account root 2>&1)"; u17_keep_rc=$?
+[[ "$u17_keep_rc" == 0 \
+    && -f "$u17/home/runner/.config/egresslock/profiles/main/profile.conf" \
+    && -f "$u17/home/runner/.local/state/egresslock/profiles/main/pins" \
+    && "$u17_keep_out" == *"uninstall-kit: kept $u17/home/runner/.local/state/egresslock (account-owned engine state; pass --purge-account-data to remove it)"* ]] \
+    && a17 pass || a17 fail "uninstall-kit default keeps the confdir and state dir (rc=$u17_keep_rc, out: $u17_keep_out)"
+
+# EGL-793 F7: a symlinked `.local/state` parent is refused before any
+# recursive removal; the external state tree survives and the component
+# is named; the independent confdir purge still runs (F16 summary prints).
+u17_f7_home="$u17/f7-state-parent-home"
+rm -rf "$u17_f7_home" "$u17/f7-state-target"
+mkdir -p "$u17_f7_home/.local" "$u17_f7_home/.config/egresslock/profiles/main" \
+    "$u17/f7-state-target/egresslock/profiles/main"
+: > "$u17_f7_home/.config/egresslock/profiles/main/profile.conf"
+printf 'keep-state-parent\n' > "$u17/f7-state-target/egresslock/profiles/main/pins"
+ln -s "$u17/f7-state-target" "$u17_f7_home/.local/state"
+u17_f7_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
+    EGRESSLOCK_ACCOUNT_HOME="$u17_f7_home" \
+    EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
+    "$UKIT" --prefix "$u17/prefix" --account root --purge-account-data 2>&1)"; u17_f7_rc=$?
+[[ "$u17_f7_rc" == 1 && -L "$u17_f7_home/.local/state" \
+    && "$(cat "$u17/f7-state-target/egresslock/profiles/main/pins" 2>/dev/null)" == "keep-state-parent" \
+    && ! -e "$u17_f7_home/.config/egresslock" \
+    && "$u17_f7_out" == *"uninstall-kit: refusing to purge $u17_f7_home/.local/state/egresslock: $u17_f7_home/.local/state is a symbolic link (its target was not touched)"* \
+    && "$u17_f7_out" == *"uninstall-kit: done —"* \
+    && "$u17_f7_out" == *"account-data purge failed"* ]] \
+    && a17 pass || a17 fail "symlinked .local/state parent purge refused, external state survives, confdir still purged (rc=$u17_f7_rc, out: $u17_f7_out)"
+
+# EGL-793 F7: a symlinked `.local` parent is refused and named too.
+u17_f7_local_home="$u17/f7-local-parent-home"
+rm -rf "$u17_f7_local_home" "$u17/f7-local-target"
+mkdir -p "$u17_f7_local_home/.config/egresslock/profiles/main" \
+    "$u17/f7-local-target/state/egresslock/profiles/main"
+: > "$u17_f7_local_home/.config/egresslock/profiles/main/profile.conf"
+printf 'keep-local-parent\n' > "$u17/f7-local-target/state/egresslock/profiles/main/pins"
+ln -s "$u17/f7-local-target" "$u17_f7_local_home/.local"
+u17_f7l_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
+    EGRESSLOCK_ACCOUNT_HOME="$u17_f7_local_home" \
+    EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
+    "$UKIT" --prefix "$u17/prefix" --account root --purge-account-data 2>&1)"; u17_f7l_rc=$?
+[[ "$u17_f7l_rc" == 1 && -L "$u17_f7_local_home/.local" \
+    && "$(cat "$u17/f7-local-target/state/egresslock/profiles/main/pins" 2>/dev/null)" == "keep-local-parent" \
+    && ! -e "$u17_f7_local_home/.config/egresslock" \
+    && "$u17_f7l_out" == *"uninstall-kit: refusing to purge $u17_f7_local_home/.local/state/egresslock: $u17_f7_local_home/.local is a symbolic link (its target was not touched)"* ]] \
+    && a17 pass || a17 fail "symlinked .local parent purge refused and named (rc=$u17_f7l_rc, out: $u17_f7l_out)"
+
+# EGL-793 F7: a symlinked `.config` parent refuses the confdir purge while
+# the external policy tree survives; the real state dir is still purged.
+u17_f7_cfg_home="$u17/f7-config-parent-home"
+rm -rf "$u17_f7_cfg_home" "$u17/f7-config-target"
+mkdir -p "$u17_f7_cfg_home/.local/state/egresslock/profiles/main" \
+    "$u17/f7-config-target/egresslock/profiles/main"
+: > "$u17/f7-config-target/egresslock/profiles/main/profile.conf"
+printf 'keep-config-parent\n' > "$u17_f7_cfg_home/.local/state/egresslock/profiles/main/pins"
+ln -s "$u17/f7-config-target" "$u17_f7_cfg_home/.config"
+u17_f7c_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
+    EGRESSLOCK_ACCOUNT_HOME="$u17_f7_cfg_home" \
+    EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
+    "$UKIT" --prefix "$u17/prefix" --account root --purge-account-data 2>&1)"; u17_f7c_rc=$?
+[[ "$u17_f7c_rc" == 1 && -L "$u17_f7_cfg_home/.config" \
+    && -f "$u17/f7-config-target/egresslock/profiles/main/profile.conf" \
+    && ! -e "$u17_f7_cfg_home/.local/state/egresslock" \
+    && "$u17_f7c_out" == *"uninstall-kit: refusing to purge $u17_f7_cfg_home/.config/egresslock: $u17_f7_cfg_home/.config is a symbolic link (its target was not touched)"* \
+    && "$u17_f7c_out" == *"uninstall-kit: purged $u17_f7_cfg_home/.local/state/egresslock (account state)"* ]] \
+    && a17 pass || a17 fail "symlinked .config parent purge refused, external conf survives, state still purged (rc=$u17_f7c_rc, out: $u17_f7c_out)"
+
+# EGL-793 F16: a failing state-dir rm prints the named FAIL diagnostic and
+# the closing summary, and keeps processing the remaining --account home.
+u17_f16_bin="$u17/f16-bin"
+rm -rf "$u17_f16_bin" "$u17/f16-home-a" "$u17/f16-home-b"
+mkdir -p "$u17_f16_bin" \
+    "$u17/f16-home-a/.config/egresslock/profiles/main" \
+    "$u17/f16-home-a/.local/state/egresslock/profiles/main" \
+    "$u17/f16-home-b/.config/egresslock/profiles/main" \
+    "$u17/f16-home-b/.local/state/egresslock/profiles/main"
+: > "$u17/f16-home-a/.config/egresslock/profiles/main/profile.conf"
+: > "$u17/f16-home-a/.local/state/egresslock/profiles/main/pins"
+: > "$u17/f16-home-b/.config/egresslock/profiles/main/profile.conf"
+: > "$u17/f16-home-b/.local/state/egresslock/profiles/main/pins"
+cat > "$u17_f16_bin/getent" <<'SH'
+#!/bin/sh
+if [ "$1" = passwd ]; then
+    case "$2" in
+        root) echo "root:x:0:0:root:${U17_HOME_A}:/bin/sh"; exit 0 ;;
+        nobody) echo "nobody:x:65534:65534:nobody:${U17_HOME_B}:/usr/sbin/nologin"; exit 0 ;;
+    esac
+fi
+exit 1
+SH
+cat > "$u17_f16_bin/rm" <<'SH'
+#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = "${U17_FAIL_RM:-}" ]; then
+        echo "rm: simulated failure on $arg" >&2
+        exit 1
+    fi
+done
+exec /bin/rm "$@"
+SH
+chmod 755 "$u17_f16_bin/getent" "$u17_f16_bin/rm"
+u17_f16_out="$(PATH="$u17_f16_bin:$PATH" env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    EGRESSLOCK_ACCOUNT_HOME="" EGRESSLOCK_UNIT_DIR="$u17/units" \
+    U17_HOME_A="$u17/f16-home-a" U17_HOME_B="$u17/f16-home-b" \
+    U17_FAIL_RM="$u17/f16-home-a/.local/state/egresslock" \
+    EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
+    "$UKIT" --prefix "$u17/prefix" --account root --account nobody --purge-account-data 2>&1)"; u17_f16_rc=$?
+[[ "$u17_f16_rc" == 1 \
+    && -d "$u17/f16-home-a/.local/state/egresslock/profiles/main" \
+    && ! -e "$u17/f16-home-a/.config/egresslock" \
+    && ! -e "$u17/f16-home-b/.local/state/egresslock" \
+    && ! -e "$u17/f16-home-b/.config/egresslock" \
+    && "$u17_f16_out" == *"uninstall-kit: FAIL - could not purge $u17/f16-home-a/.local/state/egresslock (account state); remove it manually"* \
+    && "$u17_f16_out" == *"uninstall-kit: purged $u17/f16-home-b/.local/state/egresslock (account state)"* \
+    && "$u17_f16_out" == *"uninstall-kit: done —"* \
+    && "$u17_f16_out" == *"account-data purge failed"* ]] \
+    && a17 pass || a17 fail "failing state purge names FAIL, prints summary, and processes the remaining account (rc=$u17_f16_rc, out: $u17_f16_out)"
 
 # Unknown account fails closed; missing value is a usage error (exit 2).
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u17/units" \
@@ -1327,74 +1635,30 @@ e785_out="$(e785_debrun "$u17/egreslock")"; e785_rc=$?
 # EGL-382: the account-home hook is test-only. Fake root (id -u -> 0)
 # plus a getent passwd stub: without the flag the passwd-resolved home is
 # used and the hook home is untouched; with the flag the hook wins.
-e89_bin="$u17/e89-root-bin"; mkdir -p "$e89_bin"
-cat > "$e89_bin/id" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-u" ]]; then
-    echo 0
-    exit 0
+# EGL-817-D1: the no-flag leg runs namespace-bound with the EGL-785 guard's
+# production inputs overmounted empty (shared body: e89_ns_prepare/run), so
+# a live-.deb/wrapper host cannot turn the ignored-hook proof into the
+# guard's designed refusal; the flag-on sibling below is hermetic without
+# a namespace (deb_unit_guard=0 with the flag and EGRESSLOCK_UNIT_DIR set).
+e89_fixture_prepare "$u17"
+if e434_sel_ns_available; then
+    e89_ns_prepare "$u17/e89-ns"
+    e89_ns_run "$u17/e89-ns" "$u17"
+    e89_out="$e89_ns_out"; e89_rc="$e89_ns_rc"
+    e89_log="$(cat "$STATE/e89-path-hooks.log" 2>/dev/null || true)"
+    [[ "$e89_rc" == 0 && ! -e "$u17/e89home/.config/egresslock" \
+        && -e "$u17/e89sentinel/.config/egresslock" \
+        && -e "$u17/units/egresslock-verify@.service" \
+        && -e "$u17/units/egresslock-verify@.timer" \
+        && -e "$u17/wbin/egresslock" && -e "$u17/wbin/egresslock-setup" \
+        && "$e89_log" == *"/etc/systemd/system/egresslock-verify@.service"* \
+        && "$e89_log" != *"$u17/units"* && "$e89_log" != *"$u17/wbin"* ]] \
+        && a17 pass || a17 fail "account-home hook ignored without the test flag (rc=$e89_rc, out: $e89_out, log: $e89_log)"
+else
+    skip "namespace-unavailable" "e89 no-flag account-home hook leg skipped: unshare -rm or bind mount unavailable"
 fi
-exec /usr/bin/id "$@"
-EOF
-cat > "$e89_bin/getent" <<EOF
-#!/usr/bin/env bash
-if [[ "\$1" == "passwd" && "\$2" == "root" ]]; then
-    printf 'root:x:0:0:root:%s:/bin/sh\n' "$u17/e89home"
-    exit 0
-fi
-exec /usr/bin/getent "\$@"
-EOF
-chmod +x "$e89_bin/id" "$e89_bin/getent"
-# EGL-434: the unit/PATH hooks are test-only too, so the ungated negative
-# below reads the production defaults. A selective rm/sed shim keeps that
-# run harmless: it logs the target, and runs the real tool only for
-# fixture paths under $STATE. The log proves the defaults were used.
-cat > "$e89_bin/rm" <<EOF
-#!/usr/bin/env bash
-printf 'rm %s\n' "\$*" >> "$STATE/e89-path-hooks.log"
-for _a in "\$@"; do
-    case "\$_a" in
-        -*) continue ;;
-        "$STATE"/*|./*) ;;
-        *) exit 0 ;;
-    esac
-done
-exec /bin/rm "\$@"
-EOF
-cat > "$e89_bin/sed" <<EOF
-#!/usr/bin/env bash
-printf 'sed %s\n' "\$*" >> "$STATE/e89-path-hooks.log"
-exec /usr/bin/sed "\$@"
-EOF
-chmod +x "$e89_bin/rm" "$e89_bin/sed"
-# Hook sentinels: a gate-less run would remove these (the names match),
-# so their survival is the mutation-red pin.
-: > "$u17/units/egresslock-verify@.service"
-: > "$u17/units/egresslock-verify@.timer"
-mkdir -p "$u17/wbin"
-printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec true\n' "$u17/e89negprefix" \
-    > "$u17/wbin/egresslock"
-: > "$u17/wbin/egresslock-setup"
-: > "$STATE/e89-path-hooks.log"
-mkdir -p "$u17/e89home/.config/egresslock" "$u17/e89sentinel/.config/egresslock"
-: > "$u17/e89home/.config/egresslock/main.conf"
-: > "$u17/e89sentinel/.config/egresslock/main.conf"
-e89_out="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT PATH="$e89_bin:$PATH" \
-    EGRESSLOCK_UNIT_DIR="$u17/units" \
-    EGRESSLOCK_ACCOUNT_HOME="$u17/e89sentinel" \
-    EGRESSLOCK_PATH_BINDIR="$u17/wbin" EGRESSLOCK_PATH_SBINDIR="$u17/wbin" \
-    "$UKIT" --prefix "$u17/e89negprefix" --account root --purge-account-data 2>&1)"; e89_rc=$?
-e89_log="$(cat "$STATE/e89-path-hooks.log" 2>/dev/null || true)"
-[[ "$e89_rc" == 0 && ! -e "$u17/e89home/.config/egresslock" \
-    && -e "$u17/e89sentinel/.config/egresslock" \
-    && -e "$u17/units/egresslock-verify@.service" \
-    && -e "$u17/units/egresslock-verify@.timer" \
-    && -e "$u17/wbin/egresslock" && -e "$u17/wbin/egresslock-setup" \
-    && "$e89_log" == *"/etc/systemd/system/egresslock-verify@.service"* \
-    && "$e89_log" != *"$u17/units"* && "$e89_log" != *"$u17/wbin"* ]] \
-    && a17 pass || a17 fail "account-home hook ignored without the test flag (rc=$e89_rc, out: $e89_out, log: $e89_log)"
-mkdir -p "$u17/e89home/.config/egresslock"
-: > "$u17/e89home/.config/egresslock/main.conf"
+mkdir -p "$u17/e89home/.config/egresslock/profiles/main"
+: > "$u17/e89home/.config/egresslock/profiles/main/profile.conf"
 e89_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$e89_bin:$PATH" \
     EGRESSLOCK_UNIT_DIR="$u17/units" \
     EGRESSLOCK_ACCOUNT_HOME="$u17/e89sentinel" \
@@ -1418,7 +1682,7 @@ e433d="$STATE/egl433"; rm -rf "$e433d"; mkdir -p "$e433d"
 
 # A2 fixture: a real kit prefix (the four markers), a sentinel, and a
 # gateway secret, reached through a symlink.
-mkdir -p "$e433d/u/units" "$e433d/u/home/root/.config/egresslock" "$e433d/u/kit/gateway"
+mkdir -p "$e433d/u/units" "$e433d/u/home/root/.config/egresslock/profiles/main" "$e433d/u/kit/gateway"
 cp "$OPT/egresslock" "$e433d/u/kit/" 2>/dev/null \
     || { : > "$e433d/u/kit/egresslock"; chmod +x "$e433d/u/kit/egresslock"; }
 : > "$e433d/u/kit/egresslock-verify"
@@ -1426,7 +1690,7 @@ cp "$OPT/egresslock" "$e433d/u/kit/" 2>/dev/null \
 : > "$e433d/u/kit/gateway/Containerfile"
 printf 'operator notes\n' > "$e433d/u/kit/operator-notes.txt"
 printf 'gateway-secret\n' > "$e433d/u/kit/gateway/secret.txt"
-: > "$e433d/u/home/root/.config/egresslock/main.conf"
+: > "$e433d/u/home/root/.config/egresslock/profiles/main/profile.conf"
 : > "$e433d/u/units/egresslock-verify@.service"
 : > "$e433d/u/units/egresslock-verify@.timer"
 ln -s "$e433d/u/kit" "$e433d/u/link"
@@ -1711,7 +1975,8 @@ e555_real_stat="$(type -P stat)"
 e555_real_rm="$(type -P rm)"
 e555_real_find="$(type -P find)"
 e555_real_mkdir="$(type -P mkdir)"
-mkdir -p "$e555d/units" "$e555d/home/root/.config/egresslock"
+mkdir -p "$e555d/units" "$e555d/home/root/.config/egresslock/profiles/main"
+: > "$e555d/home/root/.config/egresslock/profiles/main/profile.conf"
 e555_install() { # <prefix>
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e555d/units" \
         EGRESSLOCK_PATH_BINDIR="$1.bin" EGRESSLOCK_PATH_SBINDIR="$1.sbin" \
@@ -2000,14 +2265,14 @@ grep -q '^systemctl daemon-reload$' "$q121/shim.log" \
 u121="$STATE/egl121u"
 mk121_prefix() {
     rm -rf "$u121"
-    mkdir -p "$u121/prefix/gateway" "$u121/units" "$u121/home/runner/.config/egresslock"
+    mkdir -p "$u121/prefix/gateway" "$u121/units" "$u121/home/runner/.config/egresslock/profiles/main"
     : > "$u121/prefix/egresslock"; chmod +x "$u121/prefix/egresslock"
     : > "$u121/prefix/egresslock-verify"
     : > "$u121/prefix/VERSION"
     : > "$u121/prefix/gateway/Containerfile"
     : > "$u121/units/egresslock-verify@.service"
     : > "$u121/units/egresslock-verify@.timer"
-    : > "$u121/home/runner/.config/egresslock/main.conf"
+    : > "$u121/home/runner/.config/egresslock/profiles/main/profile.conf"
 }
 mk121_prefix
 o121="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$u121/units" \
@@ -2220,14 +2485,14 @@ mk463_prefix() {
     rm -rf "$d463/prefix" "$d463/units" "$d463/home" "$d463/wbin" "$d463/wsbin"
     mkdir -p "$d463/prefix/gateway" "$d463/units" \
         "$d463/units/timers.target.wants" \
-        "$d463/home/runner/.config/egresslock"
+        "$d463/home/runner/.config/egresslock/profiles/main"
     : > "$d463/prefix/egresslock"; chmod +x "$d463/prefix/egresslock"
     : > "$d463/prefix/egresslock-verify"
     : > "$d463/prefix/VERSION"
     : > "$d463/prefix/gateway/Containerfile"
     : > "$d463/units/egresslock-verify@.service"
     : > "$d463/units/egresslock-verify@.timer"
-    : > "$d463/home/runner/.config/egresslock/main.conf"
+    : > "$d463/home/runner/.config/egresslock/profiles/main/profile.conf"
 }
 
 # 1. Per-account disable fails: rc 0, one named warning, no false summary,
@@ -3053,18 +3318,32 @@ a18d="$STATE/a18"
 SKITP="$OPT"
 rm -rf "$a18d"
 mkdir -p "$a18d/home/cacct/.config/egresslock"
-# Minimal conf with one gateway profile; allowlist next to the conf.
-printf 'profile p1 10.99.0.0/24\n    gateway 10.99.0.2 3128 p1-allowlist\n' \
-    > "$a18d/site.conf"
-printf '# starter\n' > "$a18d/p1-allowlist"
-# Pathless/aggregate fixture used by the derived-prefix and AppArmor legs.
-printf 'profile p2 10.99.1.0/24\n    gateway 10.99.1.2 3128 p2-allowlist\n' \
-    > "$a18d/plain.conf"
-printf '# starter\n' > "$a18d/p2-allowlist"
+# v1 profile directories: the profile name comes from the directory name,
+# never from profile.conf contents. p1 is the valid gateway profile; p2 is
+# the second valid profile for the derived-prefix legs.
+mkdir -p "$a18d/p1" "$a18d/p2"
+cat > "$a18d/p1/profile.conf" <<'P1CONF'
+schema = 1
+[network]
+subnet = 10.99.0.0/24
+gateway_ip = 10.99.0.2
+gateway_port = 3128
+[policy]
+P1CONF
+printf '# starter\n' > "$a18d/p1/proxy.allowlist"
+cat > "$a18d/p2/profile.conf" <<'P2CONF'
+schema = 1
+[network]
+subnet = 10.99.1.0/24
+gateway_ip = 10.99.1.2
+gateway_port = 3128
+[policy]
+P2CONF
+printf '# starter\n' > "$a18d/p2/proxy.allowlist"
 : > "$STATE/systemctl.log"; : > "$STATE/buildlog"
 
 # Root-only refusal (no hook).
-env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" >/dev/null 2>&1
+env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/p1" >/dev/null 2>&1
 [[ $? == 1 ]] && a18 pass || a18 fail "refuses non-root without the test hook"
 # Usage errors → rc 2.
 a18_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
@@ -3078,21 +3357,21 @@ $SKIT --prefix "$SKITP" -h 2>/dev/null | grep -q "one-command" \
 # the run reaches the check (without it the root guard exits first and
 # the assertion is vacuous — R-EGL-325-2 F3).
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/missing.conf" >/dev/null 2>&1
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/missing-profile" >/dev/null 2>&1
 [[ $? == 1 && ! -e "$a18d/home/cacct/.config/egresslock/unit.env" ]] \
-    && a18 pass || a18 fail "missing conf → rc 1, nothing written"
-chmod 000 "$a18d/site.conf"
+    && a18 pass || a18 fail "missing profile dir → rc 1, nothing written"
+chmod 000 "$a18d/p1/profile.conf"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" >/dev/null 2>&1
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/p1" >/dev/null 2>&1
 [[ $? == 1 && ! -e "$a18d/home/cacct/.config/egresslock/unit.env" ]] \
-    && a18 pass || a18 fail "unreadable conf → rc 1, nothing written"
-chmod 644 "$a18d/site.conf"
+    && a18 pass || a18 fail "unreadable profile.conf → rc 1, nothing written"
+chmod 600 "$a18d/p1/profile.conf"
 
-# Happy path: aggregate init, gateway conf -> imported pair + gateway
-# build, and no per-account wiring file (EGL-333-D2).
+# Happy path: aggregate init, v1 profile directory -> imported profile dir +
+# gateway build, and no per-account wiring file (EGL-333-D2).
 s_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
     EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:test \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" 2>&1)"; s_rc=$?
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/p1" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 ]] && a18 pass || a18 fail "setup-account run (rc=$s_rc, out: $s_out)"
 # EGL-200 M1: the tail ends on the next-step block, naming the confdir's
 # first profile (the imported p1) and the aggregate timer behavior.
@@ -3105,83 +3384,117 @@ s_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home
 # EGL-600 P3: --enable was absent, so no scheduled-check claim may print.
 [[ "$s_out" != *"the scheduled check"* ]] \
     && a18 pass || a18 fail "EGL-600 P3: no scheduled-check claim without --enable (out: $s_out)"
-p1conf="$a18d/home/cacct/.config/egresslock/p1.conf"
-[[ -f "$p1conf" ]] \
-    && a18 pass || a18 fail "--from installs as <profile>.conf in the fixed confdir"
+p1dir="$a18d/home/cacct/.config/egresslock/profiles/p1"
+p1conf="$p1dir/profile.conf"
+p1proxy="$p1dir/proxy.allowlist"
+p1direct="$p1dir/direct.allowlist"
+[[ -f "$p1conf" && -f "$p1proxy" && -f "$p1direct" ]] \
+    && a18 pass || a18 fail "--from installs the profiles/<name>/ trio in the fixed confdir"
+[[ ! -s "$p1direct" ]] \
+    && a18 pass || a18 fail "absent source direct.allowlist materializes empty in the destination"
 [[ ! -e "$a18d/home/cacct/.config/egresslock/unit.env" ]] \
     && a18 pass || a18 fail "init writes no unit.env (EGL-333-D2)"
-[[ "$(stat -c %a "$p1conf")" == 600 ]] && a18 pass || a18 fail "imported conf is 0600"
+[[ "$(stat -c %a "$p1conf")" == 600 && "$(stat -c %a "$p1proxy")" == 600 \
+    && "$(stat -c %a "$p1direct")" == 600 ]] \
+    && a18 pass || a18 fail "imported profile files are 0600"
+[[ "$(stat -c %a "$p1dir")" == 700 \
+    && "$(stat -c %a "$a18d/home/cacct/.config/egresslock/profiles")" == 700 ]] \
+    && a18 pass || a18 fail "imported profile directories are 0700"
 grep -q "build -t localhost/egresslock-gateway:test" "$STATE/buildlog" \
     && a18 pass || a18 fail "gateway image built as the account (build-if-missing)"
-# Idempotent re-run: same pair, still no wiring file.
+# Idempotent re-run: same profile dir, still no wiring file.
 s_rc=0
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
     EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:test \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" >/dev/null 2>&1 || s_rc=$?
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/p1" >/dev/null 2>&1 || s_rc=$?
 [[ "$s_rc" == 0 && ! -e "$a18d/home/cacct/.config/egresslock/unit.env" ]] \
     && a18 pass || a18 fail "re-run is a no-op and writes no unit.env (rc=$s_rc)"
 
-# A conf with no gateway line is rejected at staged validation (EGL-366):
-# rc 1 with the engine's named cause, nothing imported, the existing conf
-# and the build log untouched.
-printf 'profile p2 10.99.1.0/24\n' > "$a18d/nogw.conf"
+# An invalid v1 profile.conf is rejected at staged validation (EGL-366 /
+# EGL-795 D8): rc 1 with the engine's named cause, nothing imported, the
+# existing profile and the build log untouched.
+mkdir -p "$a18d/bogus"
+cat > "$a18d/bogus/profile.conf" <<'BOGUSCONF'
+schema = 1
+[network]
+subnet = 10.99.1.0/24
+gateway_ip = 10.99.1.2
+gateway_port = 3128
+bogus = yes
+BOGUSCONF
+printf '# starter\n' > "$a18d/bogus/proxy.allowlist"
 builds_before="$(wc -l < "$STATE/buildlog")"
 p1conf_before="$(cat "$p1conf")"
 plain_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/nogw.conf" 2>&1)"; plain_rc=$?
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/bogus" 2>&1)"; plain_rc=$?
 if [[ "$plain_rc" == 1 \
-      && "$plain_out" == *"staged pair failed validation"* \
-      && "$plain_out" == *"profile 'p2' has no 'gateway' directive"* \
+      && "$plain_out" == *"staged profile failed validation"* \
+      && "$plain_out" == *"unknown key 'bogus' in section [network]"* \
       && "$(cat "$p1conf")" == "$p1conf_before" \
-      && ! -e "$a18d/home/cacct/.config/egresslock/p2.conf" \
+      && ! -e "$a18d/home/cacct/.config/egresslock/profiles/bogus" \
       && "$(wc -l < "$STATE/buildlog")" == "$builds_before" ]]; then
     a18 pass
 else
-    a18 fail "no-gateway conf is rejected named before wiring (rc=$plain_rc, out: $plain_out)"
+    a18 fail "invalid profile.conf is rejected named before wiring (rc=$plain_rc, out: $plain_out)"
 fi
 
-# Conf that fails engine validation → rc 1, the existing conf untouched,
-# and the install really rolled back (hook mode so install/validation
-# actually run — R-EGL-325-2 F3; without the hook the root guard exits
-# first).
-printf 'profile p3 10.99.2.0/24\n    rule bogus-directive\n' > "$a18d/bad.conf"
-p3conf="$a18d/home/cacct/.config/egresslock/p3.conf"
-rm -f "$p3conf"
+# A profile.conf that fails engine validation → rc 1, the existing profile
+# untouched, and no destination profile is installed.
+mkdir -p "$a18d/bad"
+cat > "$a18d/bad/profile.conf" <<'BADCONF'
+schema = 2
+[network]
+subnet = 10.99.2.0/24
+gateway_ip = 10.99.2.2
+gateway_port = 3128
+BADCONF
+printf '# starter\n' > "$a18d/bad/proxy.allowlist"
+p3dir="$a18d/home/cacct/.config/egresslock/profiles/p3"
+rm -rf "$p3dir"
 p1conf_before="$(cat "$p1conf")"
 bad_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/bad.conf" 2>&1)"; bad_rc=$?
-if [[ "$bad_rc" == 1 && "$bad_out" == *"staged pair failed validation"* ]]; then
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/bad" --profile p3 2>&1)"; bad_rc=$?
+if [[ "$bad_rc" == 1 && "$bad_out" == *"staged profile failed validation"* ]]; then
     a18 pass
 else
-    a18 fail "unparseable conf → rc 1 at import validation (rc=$bad_rc, out: $bad_out)"
+    a18 fail "unparseable profile.conf → rc 1 at import validation (rc=$bad_rc, out: $bad_out)"
 fi
 [[ "$(cat "$p1conf")" == "$p1conf_before" ]] \
-    && a18 pass || a18 fail "unparseable conf → existing conf unchanged"
-[[ ! -e "$p3conf" ]] \
-    && a18 pass || a18 fail "unparseable conf → no partial dest"
-# A pre-existing different destination is never replaced (A1): import
+    && a18 pass || a18 fail "unparseable profile.conf → existing profile unchanged"
+[[ ! -e "$p3dir" ]] \
+    && a18 pass || a18 fail "unparseable profile.conf → no partial dest"
+# A pre-existing different destination profile is never replaced (A1): import
 # refuses before validation/copy; the prior bytes stay.
-printf 'profile p3 10.99.77.0/24\n' > "$p3conf"; chmod 600 "$p3conf"
-cp -p "$p3conf" "$a18d/p3.prior"
+mkdir -p "$p3dir"
+cat > "$p3dir/profile.conf" <<'P3PRIOR'
+schema = 1
+[network]
+subnet = 10.99.77.0/24
+gateway_ip = 10.99.77.2
+gateway_port = 3128
+P3PRIOR
+: > "$p3dir/proxy.allowlist"
+: > "$p3dir/direct.allowlist"
+chmod 600 "$p3dir/profile.conf" "$p3dir/proxy.allowlist" "$p3dir/direct.allowlist"
+cp -p "$p3dir/profile.conf" "$a18d/p3.prior"
 bad_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/bad.conf" 2>&1)"; bad_rc=$?
-[[ "$bad_rc" == 1 && "$bad_out" == *"destination conf differs"* ]] \
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/bad" --profile p3 2>&1)"; bad_rc=$?
+[[ "$bad_rc" == 1 && "$bad_out" == *"destination profile differs"* ]] \
     && a18 pass || a18 fail "differing prior dest refused (A1; rc=$bad_rc, out: $bad_out)"
-cmp -s "$a18d/p3.prior" "$p3conf" \
+cmp -s "$a18d/p3.prior" "$p3dir/profile.conf" \
     && a18 pass || a18 fail "differing prior dest untouched byte-identically"
-rm -f "$p3conf" "$a18d/p3.prior"
+rm -rf "$p3dir" "$a18d/p3.prior"
 
-# EGL-333-D9: --profile is a doctor-only flag; init rejects it with the
-# specific usage error before any account-side work (hook mode so the
-# refusal is the verb gate, not the root guard).
+# EGL-333-D9 / EGL-795 D8: --profile is a doctor flag only without --from;
+# init --from accepts it as the destination override (pinned in EGL-328).
 bad_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" --profile nope 2>&1)"; bad_rc=$?
+    "$SKIT" init --prefix "$SKITP" --account cacct --profile nope 2>&1)"; bad_rc=$?
 if [[ "$bad_rc" == 2 \
       && "$bad_out" == *"--profile is a doctor flag only (inspection narrowing); the verify timer checks every profile"* \
       && "$bad_out" == *"egresslock-setup doctor ACCOUNT --profile NAME"* ]]; then
     a18 pass
 else
-    a18 fail "init --profile → rc 2 with the D9 doctor-flag message (rc=$bad_rc, out: $bad_out)"
+    a18 fail "init --profile without --from → rc 2 with the D9 doctor-flag message (rc=$bad_rc, out: $bad_out)"
 fi
 
 # EGL-333-F4 (R-EGL-333-2): the D9 gate keys on the --profile FLAG, not a
@@ -3195,13 +3508,17 @@ if [[ "$bad_rc" == 2 \
 else
     a18 fail "empty --profile (legacy bundle) → rc 2 with the D9 doctor-flag message (rc=$bad_rc, out: $bad_out)"
 fi
-bad_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" --profile '' --enable 2>&1)"; bad_rc=$?
-if [[ "$bad_rc" == 2 \
-      && "$bad_out" == *"--profile is a doctor flag only (inspection narrowing); the verify timer checks every profile"* ]]; then
+# EGL-795 D8: with init --from, the flag is accepted and an empty value
+# falls back to the --from directory basename.
+a18_pp="$a18d/home/pprofile"
+rm -rf "$a18_pp"
+bad_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18_pp" \
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/p1" --profile '' 2>&1)"; bad_rc=$?
+if [[ "$bad_rc" == 0 \
+      && -f "$a18_pp/.config/egresslock/profiles/p1/profile.conf" ]]; then
     a18 pass
 else
-    a18 fail "empty --profile (init verb) → rc 2 with the D9 doctor-flag message (rc=$bad_rc, out: $bad_out)"
+    a18 fail "empty --profile with init --from defaults to the --from basename (rc=$bad_rc, out: $bad_out)"
 fi
 
 # Prefix derivation (R-follow-up): no --prefix → read the deployed
@@ -3211,20 +3528,20 @@ sd="$STATE/a18-derived"
 rm -rf "$sd"; mkdir -p "$sd/home/dacct"
 s_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$sd/home/dacct" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" init --account dacct --from "$a18d/plain.conf" 2>&1)"; s_rc=$?
+    "$SKIT" init --account dacct --from "$a18d/p2" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 ]] && a18 pass || a18 fail "no --prefix derives from the installed template (rc=$s_rc, out: $s_out)"
-[[ -f "$sd/home/dacct/.config/egresslock/p2.conf" ]] \
-    && a18 pass || a18 fail "derived-prefix run installs <profile>.conf"
+[[ -f "$sd/home/dacct/.config/egresslock/profiles/p2/profile.conf" ]] \
+    && a18 pass || a18 fail "derived-prefix run installs the profile dir"
 # And a custom --prefix still wins over the derived one.
 s_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$sd/home/dacct" \
-    "$SKIT" init --prefix "$a18d" --account dacct --from "$a18d/plain.conf" 2>&1)"; s_rc=$?
+    "$SKIT" init --prefix "$a18d" --account dacct --from "$a18d/p2" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 1 && "$s_out" == *"no engine at $a18d/egresslock"* ]] \
     && a18 pass || a18 fail "explicit --prefix overrides the derivation (rc=$s_rc, out: $s_out)"
 
 # --enable asks systemd for the timer and enables linger (ARC-28).
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" --enable >/dev/null 2>&1
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/p1" --enable >/dev/null 2>&1
 grep -q "enable --now egresslock-verify@cacct.timer" "$STATE/systemctl.log" \
     && a18 pass || a18 fail "--enable enables the per-account timer"
 grep -q "enable-linger cacct" "$STATE/loginctl.log" \
@@ -3234,7 +3551,7 @@ grep -q "show-user cacct -p Linger --value" "$STATE/loginctl.log" \
 # Plain run (no --enable) must not touch loginctl (ARC-28-D3).
 : > "$STATE/loginctl.log"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" >/dev/null 2>&1
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/p1" >/dev/null 2>&1
 [[ ! -s "$STATE/loginctl.log" ]] \
     && a18 pass || a18 fail "no --enable -> no loginctl (ARC-28-D3)"
 # Fail-closed linger branch (ARC-28 review note 2 follow-up): when
@@ -3243,7 +3560,7 @@ env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
 f_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
     ARCMOCK_LINGER_ANSWER=no \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" --enable 2>&1)"; f_rc=$?
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/p1" --enable 2>&1)"; f_rc=$?
 if [[ "$f_rc" == 1 && "$f_out" == *"linger for 'cacct' did not stick"* \
       && "$f_out" == *"loginctl enable-linger cacct"* ]]; then
     a18 pass
@@ -3257,15 +3574,37 @@ section_begin egl328 "EGL-328 import pair writer + pathless init"
 e328() { assert "$@"; }
 e328d="$STATE/e328"
 rm -rf "$e328d"; mkdir -p "$e328d/home"
-printf 'profile ci 10.98.0.0/24\n    gateway 10.98.0.2 3128 ci-allowlist\n' \
-    > "$e328d/site.conf"
-printf '# ci allowlist\n.example.test\n' > "$e328d/ci-allowlist"
-printf 'profile p2 10.98.1.0/24\n    gateway 10.98.1.2 3128 p2-allowlist\n' > "$e328d/p2.conf"
-printf '# starter\n' > "$e328d/p2-allowlist"
-printf 'profile p2 10.98.1.0/24\n' > "$e328d/nogw.conf"
-printf 'profile abs 10.98.2.0/24\n    gateway 10.98.2.2 3128 %s/abs-allowlist\n' "$e328d" \
-    > "$e328d/abs.conf"
-printf '.abs.example.test\n' > "$e328d/abs-allowlist"
+e328_mkprofile() { # <dir> <subnet> <gateway_ip> <proxy-src-file> [<direct-src-file>]
+    local dir="$1" subnet="$2" gw="$3" proxy_src="$4" direct_src="${5:-}"
+    rm -rf "$dir"; mkdir -p "$dir"
+    cat > "$dir/profile.conf" <<CONF
+schema = 1
+[network]
+subnet = $subnet
+gateway_ip = $gw
+gateway_port = 3128
+[policy]
+CONF
+    cp "$proxy_src" "$dir/proxy.allowlist"
+    if [[ -n "$direct_src" ]]; then
+        cp "$direct_src" "$dir/direct.allowlist"
+    fi
+}
+printf '# ci allowlist\n.example.test\n' > "$e328d/ci-proxy-src"
+printf '# starter\n' > "$e328d/p2-proxy-src"
+printf '# direct\n' > "$e328d/ci-direct-src"
+e328_mkprofile "$e328d/ci" 10.98.0.0/24 10.98.0.2 "$e328d/ci-proxy-src"
+e328_mkprofile "$e328d/p2" 10.98.1.0/24 10.98.1.2 "$e328d/p2-proxy-src"
+mkdir -p "$e328d/nogw"
+cat > "$e328d/nogw/profile.conf" <<'NOGWCONF'
+schema = 1
+[network]
+subnet = 10.98.1.0/24
+gateway_ip = 10.98.1.2
+gateway_port = 3128
+bogus = yes
+NOGWCONF
+printf '# starter\n' > "$e328d/nogw/proxy.allowlist"
 e328_run() { # <home> <setup args...>
     local h="$1"; shift
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$h" \
@@ -3280,262 +3619,320 @@ e328_run_bounded() { # <home> <setup args...> — FIFO legs must fail, not hang
 }
 e328_h="$e328d/home/u1"
 
-# EGL-366 F4/R-EGL-366-17 F-W1: `help import` states the required gateway
-# with a generic <port> (3128 is the `init` default, not an import
-# requirement) and no longer claims a gateway-less source is a conf-only
-# import.
+# EGL-795 D8/D9: `help import` documents the v1 directory inputs, the
+# allowlist-first/profile.conf-last commit, and the regular-file-source
+# refusal (a directory is required; --from expects a profile directory).
 o="$("$SKIT" help import 2>&1)"; rc=$?
-if [[ "$rc" == 0 && "$o" == *"every profile needs a gateway"* \
-      && "$o" == *"refused at staged validation"* \
-      && "$o" == *'gateway IP PORT PROFILE-allowlist'* \
-      && "$o" == *"both destination halves"*"must be regular files or absent"* \
-      && "$o" == *"non-regular half        refuse, rc 1, nothing moved or deleted"* \
-      && "$o" == *"regular files only; refused for a directory"* \
+if [[ "$rc" == 0 && "$o" == *"Copy one profile directory into the account's fixed config directory"* \
+      && "$o" == *"--from must name a directory"* \
+      && "$o" == *"profile.conf      required; v1 INI (schema = 1)"* \
+      && "$o" == *"proxy.allowlist   required unless --allowlist PATH overrides it"* \
+      && "$o" == *"direct.allowlist  optional; when absent an empty 0600 file is"* \
+      && "$o" == *"Passing a regular file such as main.conf or profile.conf is refused"* \
+      && "$o" == *"--from expects a profile directory"* \
+      && "$o" == *"absent destination      install the whole profile directory"* \
+      && "$o" == *"identical content       no-op, rc 0"* \
+      && "$o" == *"differing or torn       refuse, rc 1, destination untouched"* \
       && "$o" == *"private mount namespace"* \
-      && "$o" == *"Import does not write into the confdir beyond the"*"pair, alter linger/timer/user@, or run ensure."* \
-      && "$o" == *"A forced replacement deletes the"*"regular files it replaces, after the staged pair validates"* \
+      && "$o" == *"Import does not write into the confdir beyond"* \
+      && "$o" == *"never heals a"*"torn profile"* \
       && "$o" != *"No gateway line means conf only"* ]]; then
     e328 pass
 else
-    e328 fail "help import requires a gateway and states the regular-file rule (rc=$rc, out: $o)"
+    e328 fail "help import documents the v1 profile-directory contract (rc=$rc, out: $o)"
 fi
 
-# 1. import copies the pair; dest name comes from the source profile line
-#    (source basename differs), mode 0600, no unit.env written.
-o="$(e328_run "$e328_h" import --account u1 --from "$e328d/site.conf" 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"installed conf $e328_h/.config/egresslock/ci.conf (profile 'ci')"* \
-    && "$o" == *"installed allowlist $e328_h/.config/egresslock/ci-allowlist"* \
-    && -f "$e328_h/.config/egresslock/ci.conf" \
-    && -f "$e328_h/.config/egresslock/ci-allowlist" \
+# 1. import copies the profile directory; dest name defaults to the --from
+#    basename, mode 0600 files in 0700 dirs, optional direct.allowlist
+#    materialized empty, no unit.env written.
+o="$(e328_run "$e328_h" import --account u1 --from "$e328d/ci" 2>&1)"; rc=$?
+ci_dir="$e328_h/.config/egresslock/profiles/ci"
+ci_conf="$ci_dir/profile.conf"
+ci_proxy="$ci_dir/proxy.allowlist"
+ci_direct="$ci_dir/direct.allowlist"
+[[ "$rc" == 0 && "$o" == *"installed profile 'ci' at $ci_dir"* \
+    && -f "$ci_conf" && -f "$ci_proxy" && -f "$ci_direct" \
     && ! -e "$e328_h/.config/egresslock/unit.env" ]] \
-    && e328 pass || e328 fail "import pair + dest-name from profile, no unit.env (rc=$rc, out: $o)"
-cmp -s "$e328d/site.conf" "$e328_h/.config/egresslock/ci.conf" \
-    && e328 pass || e328 fail "import conf byte-identical"
-cmp -s "$e328d/ci-allowlist" "$e328_h/.config/egresslock/ci-allowlist" \
-    && e328 pass || e328 fail "import allowlist byte-identical"
-[[ "$(stat -c %a "$e328_h/.config/egresslock/ci.conf")" == 600 \
-    && "$(stat -c %a "$e328_h/.config/egresslock/ci-allowlist")" == 600 ]] \
-    && e328 pass || e328 fail "import halves are 0600"
+    && e328 pass || e328 fail "import profile dir + dest-name from basename, no unit.env (rc=$rc, out: $o)"
+cmp -s "$e328d/ci/profile.conf" "$ci_conf" \
+    && e328 pass || e328 fail "import profile.conf byte-identical"
+cmp -s "$e328d/ci/proxy.allowlist" "$ci_proxy" \
+    && e328 pass || e328 fail "import proxy.allowlist byte-identical"
+[[ ! -s "$ci_direct" ]] \
+    && e328 pass || e328 fail "import materializes empty direct.allowlist when absent"
+[[ "$(stat -c %a "$ci_conf")" == 600 && "$(stat -c %a "$ci_proxy")" == 600 \
+   && "$(stat -c %a "$ci_direct")" == 600 ]] \
+    && e328 pass || e328 fail "import files are 0600"
+[[ "$(stat -c %a "$ci_dir")" == 700 \
+   && "$(stat -c %a "$e328_h/.config/egresslock/profiles")" == 700 ]] \
+    && e328 pass || e328 fail "import profile directories are 0700"
 
 # 2. Identical re-run = no-op rc 0 (same inode, no temp leftovers).
-ci_conf="$e328_h/.config/egresslock/ci.conf"
 ci_ino="$(stat -c %i "$ci_conf")"; ci_sum="$(sha256sum "$ci_conf" | cut -d' ' -f1)"
-o="$(e328_run "$e328_h" import --account u1 --from "$e328d/site.conf" 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"unchanged"* \
+o="$(e328_run "$e328_h" import --account u1 --from "$e328d/ci" 2>&1)"; rc=$?
+[[ "$rc" == 0 && "$o" == *"unchanged ($ci_dir)"* \
     && "$(stat -c %i "$ci_conf")" == "$ci_ino" \
     && "$(sha256sum "$ci_conf" | cut -d' ' -f1)" == "$ci_sum" \
     && -z "$(find "$e328_h/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
     && e328 pass || e328 fail "identical import is a no-op (rc=$rc, out: $o)"
 
-# 2a. EGL-366 F3: a gateway-less source and an identical existing
+# 2a. EGL-366 F3: an invalid source profile.conf and an identical existing
 #     destination are not an unchanged success — the destination is
 #     validated first. rc 1 names the source; the destination bytes stay.
-printf 'profile legacy 10.98.6.0/24\n' > "$e328d/legacy.conf"
-legacy_conf="$e328_h/.config/egresslock/legacy.conf"
-cp -p "$e328d/legacy.conf" "$legacy_conf"
+e328_mkprofile "$e328d/legacy" 10.98.6.0/24 10.98.6.2 "$e328d/p2-proxy-src"
+cat > "$e328d/legacy/profile.conf" <<'LEGACYCONF'
+schema = 2
+[network]
+subnet = 10.98.6.0/24
+gateway_ip = 10.98.6.2
+gateway_port = 3128
+LEGACYCONF
+legacy_dir="$e328_h/.config/egresslock/profiles/legacy"
+rm -rf "$legacy_dir"; mkdir -p "$legacy_dir"
+cp "$e328d/legacy/profile.conf" "$legacy_dir/profile.conf"
+cp "$e328d/legacy/proxy.allowlist" "$legacy_dir/proxy.allowlist"
+: > "$legacy_dir/direct.allowlist"
+chmod 600 "$legacy_dir/profile.conf" "$legacy_dir/proxy.allowlist" "$legacy_dir/direct.allowlist"
+legacy_conf="$legacy_dir/profile.conf"
 legacy_sum="$(sha256sum "$legacy_conf" | cut -d' ' -f1)"
-o="$(e328_run "$e328_h" import --account u1 --from "$e328d/legacy.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"destination pair failed validation"* \
-      && "$o" == *"profile 'legacy' has no 'gateway' directive"* \
-      && "$o" == *"fix: edit the source conf $e328d/legacy.conf"* \
+o="$(e328_run "$e328_h" import --account u1 --from "$e328d/legacy" 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"destination profile failed validation: $legacy_dir"* \
+      && "$o" == *"Error: $e328d/legacy/profile.conf:1: unsupported profile.conf schema '2' (expected schema = 1)"* \
+      && "$o" == *"fix: edit the source profile directory $e328d/legacy (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
       && "$(sha256sum "$legacy_conf" | cut -d' ' -f1)" == "$legacy_sum" \
       && -z "$(find "$e328_h/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
     e328 pass
 else
-    e328 fail "identical legacy destination fails validation (rc=$rc, out: $o)"
+    e328 fail "identical invalid destination fails validation (rc=$rc, out: $o)"
 fi
-rm -f "$legacy_conf"
+rm -rf "$legacy_dir"
 
 # 2b. EGL-366 F4: staged validation names the --from source to fix,
 #     never the temp validation home/destination, and does not suggest
 #     `ensure` before the import succeeds.
-printf 'profile staged 10.98.7.0/24\n' > "$e328d/staged.conf"
+e328_mkprofile "$e328d/staged" 10.98.7.0/24 10.98.7.2 "$e328d/p2-proxy-src"
+cat > "$e328d/staged/profile.conf" <<'STAGEDCONF'
+schema = 2
+[network]
+subnet = 10.98.7.0/24
+gateway_ip = 10.98.7.2
+gateway_port = 3128
+STAGEDCONF
 e328_h6="$e328d/home/u6"
-o="$(e328_run "$e328_h6" import --account u6 --from "$e328d/staged.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"staged pair failed validation"* \
-      && "$o" == *"Error: $e328d/staged.conf:1: profile 'staged' has no 'gateway' directive"* \
+o="$(e328_run "$e328_h6" import --account u6 --from "$e328d/staged" 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"staged profile failed validation as u6:"* \
+      && "$o" == *"Error: $e328d/staged/profile.conf:1: unsupported profile.conf schema '2' (expected schema = 1)"* \
       && "$o" != *".import."* && "$o" != *"egresslock ensure"* \
-      && "$o" == *"fix: edit the source conf $e328d/staged.conf"* \
-      && ! -e "$e328_h6/.config/egresslock/staged.conf" ]]; then
+      && "$o" == *"fix: edit the source profile directory $e328d/staged (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
+      && ! -e "$e328_h6/.config/egresslock/profiles/staged" ]]; then
     e328 pass
 else
     e328 fail "staged import names the source, not staging (rc=$rc, out: $o)"
 fi
 
-# 2b2. EGL-366 F4 (renamed source): the relay maps the full staged file
-#      name back to the --from source, never <src-dir>/<profile>.conf.
-printf 'profile renamed 10.98.10.0/24\n' > "$e328d/actual-name.conf"
+# 2b2. EGL-366 F4 (renamed source with --profile override): the relay maps
+#      the staged profile path back to the --from directory, never
+#      <src-dir>/profiles/<profile>/ or .import.*.
+e328_mkprofile "$e328d/actual-name" 10.98.10.0/24 10.98.10.2 "$e328d/p2-proxy-src"
+cat > "$e328d/actual-name/profile.conf" <<'ACTUALCONF'
+schema = 2
+[network]
+subnet = 10.98.10.0/24
+gateway_ip = 10.98.10.2
+gateway_port = 3128
+ACTUALCONF
 e328_h7="$e328d/home/u7"
-o="$(e328_run "$e328_h7" import --account u7 --from "$e328d/actual-name.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"staged pair failed validation"* \
-      && "$o" == *"Error: $e328d/actual-name.conf:1: profile 'renamed' has no 'gateway' directive"* \
-      && "$o" != *"renamed.conf"* && "$o" != *".import."* && "$o" != *"egresslock ensure"* \
-      && "$o" == *"fix: edit the source conf $e328d/actual-name.conf"* \
-      && ! -e "$e328_h7/.config/egresslock/renamed.conf" ]]; then
+o="$(e328_run "$e328_h7" import --account u7 --from "$e328d/actual-name" --profile renamed 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"staged profile failed validation as u7:"* \
+      && "$o" == *"Error: $e328d/actual-name/profile.conf:1: unsupported profile.conf schema '2' (expected schema = 1)"* \
+      && "$o" != *"renamed/profile.conf"* && "$o" != *".import."* && "$o" != *"egresslock ensure"* \
+      && "$o" == *"fix: edit the source profile directory $e328d/actual-name (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
+      && ! -e "$e328_h7/.config/egresslock/profiles/renamed" ]]; then
     e328 pass
 else
-    e328 fail "renamed source import names the --from file (rc=$rc, out: $o)"
+    e328 fail "renamed source import names the --from directory (rc=$rc, out: $o)"
 fi
 
-# 2c. EGL-366 F3: the pair branch is validated too — an identical
-#     destination pair that no longer parses is not "unchanged".
-printf 'profile badpair 10.98.8.0/24\n    gateway 10.98.8.2 3128 badpair-allowlist\n    rule bogus\n' > "$e328d/badpair.conf"
-printf '# pair\n' > "$e328d/badpair-allowlist"
-badpair_conf="$e328_h/.config/egresslock/badpair.conf"
-badpair_al="$e328_h/.config/egresslock/badpair-allowlist"
-cp -p "$e328d/badpair.conf" "$badpair_conf"
-cp -p "$e328d/badpair-allowlist" "$badpair_al"
+# 2c. EGL-366 F3: the whole profile directory is validated too — an
+#     identical destination profile that no longer parses is not "unchanged".
+e328_mkprofile "$e328d/badpair" 10.98.8.0/24 10.98.8.2 "$e328d/p2-proxy-src" "$e328d/ci-direct-src"
+cat > "$e328d/badpair/profile.conf" <<'BADPAIRCONF'
+schema = 1
+[network]
+subnet = 10.98.8.0/24
+gateway_ip = 10.98.8.2
+gateway_port = 3128
+bogus = yes
+BADPAIRCONF
+badpair_dir="$e328_h/.config/egresslock/profiles/badpair"
+rm -rf "$badpair_dir"; mkdir -p "$badpair_dir"
+cp "$e328d/badpair/profile.conf" "$badpair_dir/profile.conf"
+cp "$e328d/badpair/proxy.allowlist" "$badpair_dir/proxy.allowlist"
+cp "$e328d/badpair/direct.allowlist" "$badpair_dir/direct.allowlist"
+chmod 600 "$badpair_dir/profile.conf" "$badpair_dir/proxy.allowlist" "$badpair_dir/direct.allowlist"
+badpair_conf="$badpair_dir/profile.conf"
+badpair_proxy="$badpair_dir/proxy.allowlist"
+badpair_direct="$badpair_dir/direct.allowlist"
 badpair_conf_sum="$(sha256sum "$badpair_conf" | cut -d' ' -f1)"
-badpair_al_sum="$(sha256sum "$badpair_al" | cut -d' ' -f1)"
-o="$(e328_run "$e328_h" import --account u1 --from "$e328d/badpair.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"destination pair failed validation"* \
-      && "$o" == *"unknown rule kind 'bogus'"* \
-      && "$o" == *"fix: edit the source conf $e328d/badpair.conf"* \
-      && -f "$badpair_conf" && -f "$badpair_al" \
+badpair_proxy_sum="$(sha256sum "$badpair_proxy" | cut -d' ' -f1)"
+badpair_direct_sum="$(sha256sum "$badpair_direct" | cut -d' ' -f1)"
+o="$(e328_run "$e328_h" import --account u1 --from "$e328d/badpair" 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"destination profile failed validation: $badpair_dir"* \
+      && "$o" == *"unknown key 'bogus' in section [network]"* \
+      && "$o" == *"fix: edit the source profile directory $e328d/badpair (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
+      && -f "$badpair_conf" && -f "$badpair_proxy" && -f "$badpair_direct" \
       && "$(sha256sum "$badpair_conf" | cut -d' ' -f1)" == "$badpair_conf_sum" \
-      && "$(sha256sum "$badpair_al" | cut -d' ' -f1)" == "$badpair_al_sum" \
+      && "$(sha256sum "$badpair_proxy" | cut -d' ' -f1)" == "$badpair_proxy_sum" \
+      && "$(sha256sum "$badpair_direct" | cut -d' ' -f1)" == "$badpair_direct_sum" \
       && -z "$(find "$e328_h/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
     e328 pass
 else
-    e328 fail "identical invalid pair fails validation, both halves untouched (rc=$rc, out: $o)"
+    e328 fail "identical invalid profile fails validation, all files untouched (rc=$rc, out: $o)"
 fi
-rm -f "$badpair_conf" "$badpair_al"
+rm -rf "$badpair_dir"
 
-# 3. A differing destination is refused without clobbering (A1).
-printf 'profile ci 10.98.9.0/24\n' > "$e328d/site.conf"
-printf 'this is the live allowlist\n' > "$e328_h/.config/egresslock/ci-allowlist"
+# 3. A differing destination profile is refused without clobbering (A1).
+e328_mkprofile "$e328d/ci" 10.98.9.0/24 10.98.9.2 "$e328d/ci-proxy-src"
 cp -p "$ci_conf" "$e328d/ci.prior"
-o="$(e328_run "$e328_h" import --account u1 --from "$e328d/site.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"destination conf differs"* \
-    && "$o" == *"fix: re-run with --force to replace it (the destination conf must be a regular file), or move the destination conf aside"* ]] \
-    && e328 pass || e328 fail "differing conf refused rc 1 (rc=$rc, out: $o)"
+printf '# live allowlist\n.live.example.test\n' > "$ci_proxy"
+cp -p "$ci_proxy" "$e328d/ci-proxy.prior"
+o="$(e328_run "$e328_h" import --account u1 --from "$e328d/ci" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"refusing: destination profile differs: $ci_dir"* \
+    && "$o" == *"fix: re-run with --force to replace the profile, or move the destination profile aside"* ]] \
+    && e328 pass || e328 fail "differing destination refused rc 1 (rc=$rc, out: $o)"
 cmp -s "$e328d/ci.prior" "$ci_conf" \
-    && e328 pass || e328 fail "refused import leaves the dest conf byte-identical"
+    && e328 pass || e328 fail "refused import leaves the dest profile.conf byte-identical"
+cmp -s "$e328d/ci-proxy.prior" "$ci_proxy" \
+    && e328 pass || e328 fail "refused import leaves the dest proxy.allowlist byte-identical"
 
-# 4. Missing source allowlist is A2: refuse before any dest write.
-printf 'profile ci 10.98.0.0/24\n    gateway 10.98.0.2 3128 ci-allowlist\n' \
-    > "$e328d/site.conf"
+# 4. Missing source proxy.allowlist is refused before any dest write.
+e328_mkprofile "$e328d/ci" 10.98.0.0/24 10.98.0.2 "$e328d/ci-proxy-src"
 e328_h2="$e328d/home/u2"
-mv "$e328d/ci-allowlist" "$e328d/ci-allowlist.away"
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/site.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"allowlist not found"* \
-    && ! -e "$e328_h2/.config/egresslock/ci.conf" \
+mv "$e328d/ci/proxy.allowlist" "$e328d/ci/proxy.allowlist.away"
+o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/ci" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"proxy.allowlist not found"* \
+    && ! -e "$e328_h2/.config/egresslock/profiles/ci" \
     && ! -e "$e328_h2/.config/egresslock/unit.env" ]] \
-    && e328 pass || e328 fail "missing allowlist refuses before dest write (rc=$rc, out: $o)"
-mv "$e328d/ci-allowlist.away" "$e328d/ci-allowlist"
+    && e328 pass || e328 fail "missing source allowlist refuses before dest write (rc=$rc, out: $o)"
+mv "$e328d/ci/proxy.allowlist.away" "$e328d/ci/proxy.allowlist"
 
-# 5. Torn destination: refused by default; --force replaces both halves
-#    (never writes only the missing half). Restore the source first.
-printf 'profile ci 10.98.0.0/24\n    gateway 10.98.0.2 3128 ci-allowlist\n' \
-    > "$e328d/site.conf"
-printf '# ci allowlist\n.example.test\n' > "$e328d/ci-allowlist"
+# 5. Torn destination (profile.conf present, proxy.allowlist missing):
+#    refused by default; --force replaces the whole profile directory.
+e328_mkprofile "$e328d/ci" 10.98.0.0/24 10.98.0.2 "$e328d/ci-proxy-src"
+printf '# ci allowlist\n.example.test\n' > "$e328d/ci/proxy.allowlist"
 e328_h3="$e328d/home/u3"
-mkdir -p "$e328_h3/.config/egresslock"
-cp "$e328d/site.conf" "$e328_h3/.config/egresslock/ci.conf"
-o="$(e328_run "$e328_h3" import --account u3 --from "$e328d/site.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"destination pair is torn"* \
-    && "$o" == *"fix: re-run with --force to replace the whole pair (both halves must be regular files), or restore the missing half first"* \
-    && ! -e "$e328_h3/.config/egresslock/ci-allowlist" ]] \
+rm -rf "$e328_h3"; mkdir -p "$e328_h3/.config/egresslock/profiles/ci"
+cp "$e328d/ci/profile.conf" "$e328_h3/.config/egresslock/profiles/ci/profile.conf"
+o="$(e328_run "$e328_h3" import --account u3 --from "$e328d/ci" 2>&1)"; rc=$?
+[[ "$rc" == 1 \
+    && "$o" == *"refusing: destination profile is torn: present $e328_h3/.config/egresslock/profiles/ci/profile.conf, missing $e328_h3/.config/egresslock/profiles/ci/proxy.allowlist"* \
+    && "$o" == *"fix: re-run with --force to replace the whole profile, or restore the missing file first"* \
+    && ! -e "$e328_h3/.config/egresslock/profiles/ci/proxy.allowlist" ]] \
     && e328 pass || e328 fail "torn destination refused, no half written (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h3" import --account u3 --from "$e328d/site.conf" --force 2>&1)"; rc=$?
-[[ "$rc" == 0 && -f "$e328_h3/.config/egresslock/ci-allowlist" \
-    && -f "$e328_h3/.config/egresslock/ci.conf" ]] \
-    && e328 pass || e328 fail "import --force replaces a torn pair (rc=$rc, out: $o)"
+o="$(e328_run "$e328_h3" import --account u3 --from "$e328d/ci" --force 2>&1)"; rc=$?
+[[ "$rc" == 0 && -f "$e328_h3/.config/egresslock/profiles/ci/proxy.allowlist" \
+   && -f "$e328_h3/.config/egresslock/profiles/ci/profile.conf" \
+   && -f "$e328_h3/.config/egresslock/profiles/ci/direct.allowlist" ]] \
+    && e328 pass || e328 fail "import --force replaces a torn profile (rc=$rc, out: $o)"
 
-# 6. --force replaces a differing pair (allowlist and conf together).
-printf 'profile ci 10.98.3.0/24\n    gateway 10.98.3.2 3128 ci-allowlist\n' \
-    > "$e328d/site.conf"
-printf '.forced.example.test\n' > "$e328d/ci-allowlist"
-o="$(e328_run "$e328_h" import --account u1 --from "$e328d/site.conf" --force 2>&1)"; rc=$?
-[[ "$rc" == 0 ]] && e328 pass || e328 fail "import --force replaces a differing pair (rc=$rc, out: $o)"
-cmp -s "$e328d/site.conf" "$ci_conf" \
-    && cmp -s "$e328d/ci-allowlist" "$e328_h/.config/egresslock/ci-allowlist" \
-    && e328 pass || e328 fail "--force installed both source halves byte-identically"
+# 6. --force replaces a differing profile (allowlist and conf together).
+e328_mkprofile "$e328d/ci" 10.98.3.0/24 10.98.3.2 "$e328d/ci-proxy-src"
+printf '.forced.example.test\n' > "$e328d/ci/proxy.allowlist"
+o="$(e328_run "$e328_h" import --account u1 --from "$e328d/ci" --force 2>&1)"; rc=$?
+[[ "$rc" == 0 ]] && e328 pass || e328 fail "import --force replaces a differing profile (rc=$rc, out: $o)"
+cmp -s "$e328d/ci/profile.conf" "$ci_conf" \
+    && cmp -s "$e328d/ci/proxy.allowlist" "$ci_proxy" \
+    && e328 pass || e328 fail "--force installed both source files byte-identically"
 
-# 6d. EGL-418: the reported repro — a destination allowlist directory
-#     holding an operator file is refused rc 1, with and without --force;
-#     nothing is moved or deleted, and the printed move-aside command
-#     makes the same import succeed with the marker preserved.
+# 6d. EGL-418: a destination proxy.allowlist directory holding an operator
+#     file is refused rc 1, with and without --force; nothing is moved or
+#     deleted. Moving the directory aside lets the import succeed with the
+#     marker preserved.
 e418d="$e328d/e418"
 mkdir -p "$e418d"
-printf 'profile ci 10.98.30.0/24\n    gateway 10.98.30.2 3128 ci-allowlist\n' \
-    > "$e418d/ci.conf"
-printf '# e418 source\n.e418.example.test\n' > "$e418d/ci-allowlist"
+mkdir -p "$e418d/ci"
+cat > "$e418d/ci/profile.conf" <<'E418CONF'
+schema = 1
+[network]
+subnet = 10.98.30.0/24
+gateway_ip = 10.98.30.2
+gateway_port = 3128
+[policy]
+E418CONF
+printf '# e418 source\n.e418.example.test\n' > "$e418d/ci/proxy.allowlist"
 e418_h40="$e328d/home/e418-u40"
-rm -rf "$e418_h40"; mkdir -p "$e418_h40/.config/egresslock/ci-allowlist"
-printf 'marker\n' > "$e418_h40/.config/egresslock/ci-allowlist/marker"
-e418_dir="$e418_h40/.config/egresslock/ci-allowlist"
-e418_q="$(printf '%q' "$e418_dir")"; e418_qbak="$(printf '%q' "$e418_dir.bak")"
+rm -rf "$e418_h40"; mkdir -p "$e418_h40/.config/egresslock/profiles/ci/proxy.allowlist"
+printf 'marker\n' > "$e418_h40/.config/egresslock/profiles/ci/proxy.allowlist/marker"
+e418_dir="$e418_h40/.config/egresslock/profiles/ci/proxy.allowlist"
 for force in "" "--force"; do
-    o="$(e328_run "$e418_h40" import --account e418u40 --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run "$e418_h40" import --account e418u40 --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination proxy.allowlist is a directory: $e418_dir"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_dir is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination allowlist is a directory: $e418_dir"* \
-          && "$o" == *"fix: move it aside (only that directory moves; its contents are not deleted), then re-run this import; --force cannot replace it:"* \
-          && "$o" == *"         mv -n -T -- $e418_q $e418_qbak"* \
-          && "$o" == *"if that name already exists, nothing moves; pick another name."* \
+          && "$o" == *"$e418_want"* \
+          && "$o" == *"fix: move it aside (only that path moves), then re-run this import; --force cannot replace it"* \
           && -d "$e418_dir" && "$(cat "$e418_dir/marker")" == "marker" \
-          && ! -e "$e418_h40/.config/egresslock/ci.conf" \
+          && ! -e "$e418_h40/.config/egresslock/profiles/ci/profile.conf" \
           && -z "$(find "$e418_h40/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "destination allowlist directory refused${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "destination proxy.allowlist directory refused${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
-# 6d-occupied. EGL-532-D3: the printed move-aside is non-clobbering — an
-#     occupied `.bak` name moves nothing (`-n`), so the source and the
-#     occupant both stay.
-mkdir -p "$e418_dir.bak"
-occ_cmd="$(printf '%s\n' "$o" | sed -n "s/^         \(mv .*\)$/\1/p" | head -n 1)"
-eval "$occ_cmd" 2>/dev/null
-[[ -d "$e418_dir" && "$(cat "$e418_dir/marker")" == "marker" \
-   && -d "$e418_dir.bak" && -z "$(ls -A "$e418_dir.bak")" ]] \
-    && e328 pass || e328 fail "occupied .bak: printed mv -n moves nothing (out: $o)"
-rmdir "$e418_dir.bak"
-fix_cmd="$(printf '%s\n' "$o" | sed -n "s/^         \(mv .*\)$/\1/p" | head -n 1)"
-eval "$fix_cmd" 2>/dev/null
-[[ -d "$e418_dir.bak" && "$(cat "$e418_dir.bak/marker")" == "marker" ]] \
-    && e328 pass || e328 fail "printed move-aside command moves only the directory (out: $o)"
-o="$(e328_run "$e418_h40" import --account e418u40 --from "$e418d/ci.conf" 2>&1)"; rc=$?
+e418_dirbak="$e418_h40/.config/egresslock/ci-proxy.allowlist.away"
+mv -n -T -- "$e418_dir" "$e418_dirbak"
+[[ -d "$e418_dirbak" && "$(cat "$e418_dirbak/marker")" == "marker" ]] \
+    && e328 pass || e328 fail "moving proxy.allowlist directory aside keeps the marker"
+rmdir "$e418_h40/.config/egresslock/profiles/ci"
+o="$(e328_run "$e418_h40" import --account e418u40 --from "$e418d/ci" 2>&1)"; rc=$?
 if [[ "$rc" == 0 && -f "$e418_dir" && ! -L "$e418_dir" \
-      && "$(cat "$e418_dir.bak/marker")" == "marker" \
+      && "$(cat "$e418_dirbak/marker")" == "marker" \
       && -z "$(find "$e418_h40/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]] \
-   && cmp -s "$e418d/ci-allowlist" "$e418_dir"; then
+   && cmp -s "$e418d/ci/proxy.allowlist" "$e418_dir"; then
     e328 pass
 else
-    e328 fail "import after the printed move-aside succeeds, marker preserved (rc=$rc, out: $o)"
+    e328 fail "import after moving the destination directory aside succeeds, marker preserved (rc=$rc, out: $o)"
 fi
 
-# 6e. EGL-418: the conf half as a directory is refused the same way with
-#     and without --force; both bad halves are named (conf first).
+# 6e. EGL-418: the profile.conf half as a directory is refused the same way
+#     with and without --force; profile.conf is named first.
 e418_h41="$e328d/home/e418-u41"
-rm -rf "$e418_h41"; mkdir -p "$e418_h41/.config/egresslock/ci.conf"
-printf 'conf-marker\n' > "$e418_h41/.config/egresslock/ci.conf/marker"
-e418_cdir="$e418_h41/.config/egresslock/ci.conf"
+rm -rf "$e418_h41"; mkdir -p "$e418_h41/.config/egresslock/profiles/ci/profile.conf"
+printf 'conf-marker\n' > "$e418_h41/.config/egresslock/profiles/ci/profile.conf/marker"
+e418_cdir="$e418_h41/.config/egresslock/profiles/ci/profile.conf"
 for force in "" "--force"; do
-    o="$(e328_run "$e418_h41" import --account e418u41 --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run "$e418_h41" import --account e418u41 --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination profile.conf is a directory: $e418_cdir"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_cdir is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination conf is a directory: $e418_cdir"* \
-          && "$o" == *"--force cannot replace it:"* \
+          && "$o" == *"$e418_want"* \
+          && "$o" == *"--force cannot replace it"* \
           && -d "$e418_cdir" && "$(cat "$e418_cdir/marker")" == "conf-marker" \
           && -z "$(find "$e418_h41/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "destination conf directory refused${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "destination profile.conf directory refused${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
 e418_h42="$e328d/home/e418-u42"
-rm -rf "$e418_h42"; mkdir -p "$e418_h42/.config/egresslock/ci.conf" "$e418_h42/.config/egresslock/ci-allowlist"
-printf 'c\n' > "$e418_h42/.config/egresslock/ci.conf/marker"
-printf 'a\n' > "$e418_h42/.config/egresslock/ci-allowlist/marker"
-o="$(e328_run "$e418_h42" import --account e418u42 --from "$e418d/ci.conf" --force 2>&1)"; rc=$?
+rm -rf "$e418_h42"; mkdir -p "$e418_h42/.config/egresslock/profiles/ci/profile.conf" "$e418_h42/.config/egresslock/profiles/ci/proxy.allowlist"
+printf 'c\n' > "$e418_h42/.config/egresslock/profiles/ci/profile.conf/marker"
+printf 'a\n' > "$e418_h42/.config/egresslock/profiles/ci/proxy.allowlist/marker"
+o="$(e328_run "$e418_h42" import --account e418u42 --from "$e418d/ci" --force 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$o" == *"destination conf is a directory: $e418_h42/.config/egresslock/ci.conf"*"destination allowlist is a directory: $e418_h42/.config/egresslock/ci-allowlist"* \
-      && -d "$e418_h42/.config/egresslock/ci.conf" \
-      && -d "$e418_h42/.config/egresslock/ci-allowlist" \
+      && "$o" == *"refusing: destination $e418_h42/.config/egresslock/profiles/ci/profile.conf is not a regular file"* \
+      && -d "$e418_h42/.config/egresslock/profiles/ci/profile.conf" \
+      && -d "$e418_h42/.config/egresslock/profiles/ci/proxy.allowlist" \
       && -z "$(find "$e418_h42/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
     e328 pass
 else
-    e328 fail "both non-regular halves named, nothing moved (rc=$rc, out: $o)"
+    e328 fail "first non-regular half (profile.conf) named, nothing moved (rc=$rc, out: $o)"
 fi
 
 # 6f. EGL-418: a symlink (live target and dangling) and a FIFO are
@@ -3545,14 +3942,19 @@ fi
 e418_target="$e328d/e418-target"
 printf 'target-bytes\n' > "$e418_target"
 e418_h43="$e328d/home/e418-u43"
-rm -rf "$e418_h43"; mkdir -p "$e418_h43/.config/egresslock"
-ln -s "$e418_target" "$e418_h43/.config/egresslock/ci-allowlist"
+rm -rf "$e418_h43"; mkdir -p "$e418_h43/.config/egresslock/profiles/ci"
+ln -s "$e418_target" "$e418_h43/.config/egresslock/profiles/ci/proxy.allowlist"
 for force in "" "--force"; do
-    o="$(e328_run "$e418_h43" import --account e418u43 --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run "$e418_h43" import --account e418u43 --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination proxy.allowlist is a symbolic link: $e418_h43/.config/egresslock/profiles/ci/proxy.allowlist"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_h43/.config/egresslock/profiles/ci/proxy.allowlist is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination allowlist is a symbolic link: $e418_h43/.config/egresslock/ci-allowlist"* \
-          && "$o" == *"move the link aside (only the link moves; the file it points to is not touched)"* \
-          && -L "$e418_h43/.config/egresslock/ci-allowlist" \
+          && "$o" == *"$e418_want"* \
+          && "$o" == *"move it aside (only that path moves)"* \
+          && -L "$e418_h43/.config/egresslock/profiles/ci/proxy.allowlist" \
           && "$(cat "$e418_target")" == "target-bytes" \
           && -z "$(find "$e418_h43/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
@@ -3561,14 +3963,19 @@ for force in "" "--force"; do
     fi
 done
 e418_h44="$e328d/home/e418-u44"
-rm -rf "$e418_h44"; mkdir -p "$e418_h44/.config/egresslock"
-ln -s "$e328d/e418-no-such-target" "$e418_h44/.config/egresslock/ci.conf"
+rm -rf "$e418_h44"; mkdir -p "$e418_h44/.config/egresslock/profiles/ci"
+ln -s "$e328d/e418-no-such-target" "$e418_h44/.config/egresslock/profiles/ci/profile.conf"
 for force in "" "--force"; do
-    o="$(e328_run "$e418_h44" import --account e418u44 --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run "$e418_h44" import --account e418u44 --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination profile.conf is a symbolic link: $e418_h44/.config/egresslock/profiles/ci/profile.conf"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_h44/.config/egresslock/profiles/ci/profile.conf is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination conf is a symbolic link: $e418_h44/.config/egresslock/ci.conf"* \
-          && -L "$e418_h44/.config/egresslock/ci.conf" \
-          && ! -e "$e418_h44/.config/egresslock/ci.conf" \
+          && "$o" == *"$e418_want"* \
+          && -L "$e418_h44/.config/egresslock/profiles/ci/profile.conf" \
+          && ! -e "$e418_h44/.config/egresslock/profiles/ci/profile.conf" \
           && -z "$(find "$e418_h44/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
@@ -3576,433 +3983,491 @@ for force in "" "--force"; do
     fi
 done
 e418_h43b="$e328d/home/e418-u43b"
-rm -rf "$e418_h43b"; mkdir -p "$e418_h43b/.config/egresslock"
-ln -s "$e418_target" "$e418_h43b/.config/egresslock/ci.conf"
+rm -rf "$e418_h43b"; mkdir -p "$e418_h43b/.config/egresslock/profiles/ci"
+ln -s "$e418_target" "$e418_h43b/.config/egresslock/profiles/ci/profile.conf"
 for force in "" "--force"; do
-    o="$(e328_run "$e418_h43b" import --account e418u43b --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run "$e418_h43b" import --account e418u43b --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination profile.conf is a symbolic link: $e418_h43b/.config/egresslock/profiles/ci/profile.conf"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_h43b/.config/egresslock/profiles/ci/profile.conf is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination conf is a symbolic link: $e418_h43b/.config/egresslock/ci.conf"* \
-          && -L "$e418_h43b/.config/egresslock/ci.conf" \
+          && "$o" == *"$e418_want"* \
+          && -L "$e418_h43b/.config/egresslock/profiles/ci/profile.conf" \
           && "$(cat "$e418_target")" == "target-bytes" \
           && -z "$(find "$e418_h43b/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "live symlink at the conf half refused${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "live symlink at the profile.conf half refused${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
 e418_h44b="$e328d/home/e418-u44b"
-rm -rf "$e418_h44b"; mkdir -p "$e418_h44b/.config/egresslock"
-ln -s "$e328d/e418-no-such-target" "$e418_h44b/.config/egresslock/ci-allowlist"
+rm -rf "$e418_h44b"; mkdir -p "$e418_h44b/.config/egresslock/profiles/ci"
+ln -s "$e328d/e418-no-such-target" "$e418_h44b/.config/egresslock/profiles/ci/proxy.allowlist"
 for force in "" "--force"; do
-    o="$(e328_run "$e418_h44b" import --account e418u44b --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run "$e418_h44b" import --account e418u44b --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination proxy.allowlist is a symbolic link: $e418_h44b/.config/egresslock/profiles/ci/proxy.allowlist"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_h44b/.config/egresslock/profiles/ci/proxy.allowlist is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination allowlist is a symbolic link: $e418_h44b/.config/egresslock/ci-allowlist"* \
-          && -L "$e418_h44b/.config/egresslock/ci-allowlist" \
-          && ! -e "$e418_h44b/.config/egresslock/ci-allowlist" \
+          && "$o" == *"$e418_want"* \
+          && -L "$e418_h44b/.config/egresslock/profiles/ci/proxy.allowlist" \
+          && ! -e "$e418_h44b/.config/egresslock/profiles/ci/proxy.allowlist" \
           && -z "$(find "$e418_h44b/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "dangling symlink at the allowlist half refused${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "dangling symlink at the proxy.allowlist half refused${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
 e418_h45="$e328d/home/e418-u45"
-rm -rf "$e418_h45"; mkdir -p "$e418_h45/.config/egresslock"
-mkfifo "$e418_h45/.config/egresslock/ci.conf"
+rm -rf "$e418_h45"; mkdir -p "$e418_h45/.config/egresslock/profiles/ci"
+mkfifo "$e418_h45/.config/egresslock/profiles/ci/profile.conf"
 for force in "" "--force"; do
-    o="$(e328_run_bounded "$e418_h45" import --account e418u45 --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run_bounded "$e418_h45" import --account e418u45 --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination profile.conf is not a regular file: $e418_h45/.config/egresslock/profiles/ci/profile.conf"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_h45/.config/egresslock/profiles/ci/profile.conf is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination conf is not a regular file: $e418_h45/.config/egresslock/ci.conf"* \
-          && -p "$e418_h45/.config/egresslock/ci.conf" \
+          && "$o" == *"$e418_want"* \
+          && -p "$e418_h45/.config/egresslock/profiles/ci/profile.conf" \
           && -z "$(find "$e418_h45/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "FIFO destination conf refused${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "FIFO destination profile.conf refused${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
 e418_h46="$e328d/home/e418-u46"
-rm -rf "$e418_h46"; mkdir -p "$e418_h46/.config/egresslock"
-mkfifo "$e418_h46/.config/egresslock/ci-allowlist"
+rm -rf "$e418_h46"; mkdir -p "$e418_h46/.config/egresslock/profiles/ci"
+mkfifo "$e418_h46/.config/egresslock/profiles/ci/proxy.allowlist"
 for force in "" "--force"; do
-    o="$(e328_run_bounded "$e418_h46" import --account e418u46 --from "$e418d/ci.conf" $force 2>&1)"; rc=$?
+    o="$(e328_run_bounded "$e418_h46" import --account e418u46 --from "$e418d/ci" $force 2>&1)"; rc=$?
+    if [[ -z "$force" ]]; then
+        e418_want="egresslock-setup: import: refusing: destination proxy.allowlist is not a regular file: $e418_h46/.config/egresslock/profiles/ci/proxy.allowlist"
+    else
+        e418_want="egresslock-setup: import: refusing: destination $e418_h46/.config/egresslock/profiles/ci/proxy.allowlist is not a regular file"
+    fi
     if [[ "$rc" == 1 \
-          && "$o" == *"refusing: destination allowlist is not a regular file: $e418_h46/.config/egresslock/ci-allowlist"* \
-          && -p "$e418_h46/.config/egresslock/ci-allowlist" \
+          && "$o" == *"$e418_want"* \
+          && -p "$e418_h46/.config/egresslock/profiles/ci/proxy.allowlist" \
           && -z "$(find "$e418_h46/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "FIFO destination allowlist refused${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "FIFO destination proxy.allowlist refused${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
 
 # Shared by the 6b-rev torn-destination control.
-rb_src="$e328d/rb.conf"
-cat > "$rb_src" <<'EOF'
-profile rbci 10.98.4.0/24
-    gateway 10.98.4.2 3128 rbci-allowlist
-EOF
-printf '.new.example.test\n' > "$e328d/rbci-allowlist"
+e328_mkprofile "$e328d/rbci" 10.98.4.0/24 10.98.4.2 "$e328d/p2-proxy-src"
+printf '.new.example.test\n' > "$e328d/rbci/proxy.allowlist"
+rb_src="$e328d/rbci"
 
-
-# 6b-rev. Reverse torn destination (stray allowlist, no conf) is refused
-#     before any dest write; the stray allowlist is untouched. F2/
-#     R-EGL-328-9.
+# 6b-rev. Reverse torn destination (stray proxy.allowlist, no profile.conf) is
+#     refused before any dest write; the stray allowlist is untouched.
 rb_h5="$e328d/home/u16"
-mkdir -p "$rb_h5/.config/egresslock"
-printf '# stray allowlist\n.stray.example.test\n' > "$rb_h5/.config/egresslock/rbci-allowlist"
-cp -p "$rb_h5/.config/egresslock/rbci-allowlist" "$e328d/rbci-allowlist.prior"
+rm -rf "$rb_h5"; mkdir -p "$rb_h5/.config/egresslock/profiles/rbci"
+printf '# stray allowlist\n.stray.example.test\n' > "$rb_h5/.config/egresslock/profiles/rbci/proxy.allowlist"
+cp -p "$rb_h5/.config/egresslock/profiles/rbci/proxy.allowlist" "$e328d/rbci-allowlist.prior"
 o="$(e328_run "$rb_h5" import --account u16 --from "$rb_src" 2>&1)"; rc=$?
 [[ "$rc" == 1 \
-    && "$o" == *"destination pair is torn: missing $rb_h5/.config/egresslock/rbci.conf, present $rb_h5/.config/egresslock/rbci-allowlist"* \
-    && "$o" == *"fix: re-run with --force to replace the whole pair (both halves must be regular files), or move the stray allowlist aside"* \
-    && ! -e "$rb_h5/.config/egresslock/rbci.conf" \
+    && "$o" == *"refusing: destination profile is torn: missing $rb_h5/.config/egresslock/profiles/rbci/profile.conf, present $rb_h5/.config/egresslock/profiles/rbci/proxy.allowlist"* \
+    && "$o" == *"fix: re-run with --force to replace the whole profile, or restore the missing file first"* \
+    && ! -e "$rb_h5/.config/egresslock/profiles/rbci/profile.conf" \
     && ! -e "$rb_h5/.config/egresslock/unit.env" ]] \
     && e328 pass || e328 fail "reverse torn destination refused, no conf written (rc=$rc, out: $o)"
-cmp -s "$e328d/rbci-allowlist.prior" "$rb_h5/.config/egresslock/rbci-allowlist" \
+cmp -s "$e328d/rbci-allowlist.prior" "$rb_h5/.config/egresslock/profiles/rbci/proxy.allowlist" \
     && e328 pass || e328 fail "reverse torn refusal leaves the stray allowlist untouched"
 
-
-# 7. Import usage surface: --from required; no --conf/--profile/--init-conf.
+# 7. Import usage surface: --from is a required directory; --conf/--init-conf/
+#    --enable are refused; --profile NAME is the destination override (D8).
 o="$(e328_run "$e328_h2" import --account u2 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"import requires --from"* ]] \
     && e328 pass || e328 fail "import missing --from rc 2 (rc=$rc)"
-o="$(e328_run "$e328_h2" import --account u2 --conf "$e328d/site.conf" 2>&1)"; rc=$?
+o="$(e328_run "$e328_h2" import --account u2 --conf "$e328d/ci/profile.conf" 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"takes --from, not --conf"* ]] \
     && e328 pass || e328 fail "import --conf rc 2 (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/site.conf" --profile ci 2>&1)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"--profile is a doctor flag only (inspection narrowing)"* \
-    && "$o" == *"import names the dest from the source conf's profile line"* ]] \
-    && e328 pass || e328 fail "import --profile rc 2 (rc=$rc, out: $o)"
-# EGL-333-F4 (R-EGL-333-2): an empty value is the same flag, same refusal.
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/site.conf" --profile '' 2>&1)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"--profile is a doctor flag only (inspection narrowing)"* \
-    && "$o" == *"import names the dest from the source conf's profile line"* ]] \
-    && e328 pass || e328 fail "import --profile '' rc 2 (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/site.conf" --init-conf 2>&1)"; rc=$?
+o="$(e328_run "$e328_h2" import --account u2 --init-conf 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"belong to init"* ]] \
     && e328 pass || e328 fail "import --init-conf rc 2 (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/site.conf" --enable 2>&1)"; rc=$?
+o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/ci" --enable 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"belong to init"* ]] \
     && e328 pass || e328 fail "import --enable rc 2 (rc=$rc, out: $o)"
+o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/ci/profile.conf" 2>&1)"; rc=$?
+[[ "$rc" == 2 && "$o" == *"--from expects a profile directory"* \
+   && "$o" == *"got a regular file"* \
+   && ! -e "$e328_h2/.config/egresslock/profiles/ci" ]] \
+    && e328 pass || e328 fail "regular-file --from rc 2 naming --from expects a profile directory (rc=$rc, out: $o)"
+# --profile NAME selects a different destination profile name.
+e328_hov="$e328d/home/u-override"
+rm -rf "$e328_hov"
+o="$(e328_run "$e328_hov" import --account uov --from "$e328d/ci" --profile chosen 2>&1)"; rc=$?
+[[ "$rc" == 0 \
+   && "$o" == *"installed profile 'chosen' at $e328_hov/.config/egresslock/profiles/chosen"* \
+   && -f "$e328_hov/.config/egresslock/profiles/chosen/profile.conf" \
+   && ! -e "$e328_hov/.config/egresslock/profiles/ci" ]] \
+    && e328 pass || e328 fail "import --profile NAME overrides the destination profile (rc=$rc, out: $o)"
+# Empty --profile with --from is accepted and defaults to the --from basename.
+e328_hov2="$e328d/home/u-override-empty"
+rm -rf "$e328_hov2"
+o="$(e328_run "$e328_hov2" import --account uov2 --from "$e328d/ci" --profile '' 2>&1)"; rc=$?
+[[ "$rc" == 0 && -f "$e328_hov2/.config/egresslock/profiles/ci/profile.conf" ]] \
+    && e328 pass || e328 fail "import --profile '' defaults to --from basename (rc=$rc, out: $o)"
 
-# 7b. --allowlist overrides the source sibling; the destination name is
-#     still <profile>-allowlist. Source bytes stay untouched.
+# 7b. --allowlist overrides the source proxy.allowlist; the destination name
+#     is profiles/<name>/proxy.allowlist. Source bytes stay untouched.
 printf '.override.example.test\n' > "$e328d/ci-override"
-cp -p "$e328d/ci-allowlist" "$e328d/ci-allowlist.before-override"
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/site.conf" --allowlist "$e328d/ci-override" 2>&1)"; rc=$?
-[[ "$rc" == 0 && -f "$e328_h2/.config/egresslock/ci-allowlist" \
-    && "$(cat "$e328_h2/.config/egresslock/ci-allowlist")" == ".override.example.test" \
-    && "$(cat "$e328d/ci-allowlist")" == "$(cat "$e328d/ci-allowlist.before-override")" ]] \
-    && e328 pass || e328 fail "import --allowlist override installs the pair (rc=$rc, out: $o)"
+cp -p "$e328d/ci/proxy.allowlist" "$e328d/ci-proxy.before-override"
+o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/ci" --allowlist "$e328d/ci-override" 2>&1)"; rc=$?
+[[ "$rc" == 0 && -f "$e328_h2/.config/egresslock/profiles/ci/proxy.allowlist" \
+    && "$(cat "$e328_h2/.config/egresslock/profiles/ci/proxy.allowlist")" == ".override.example.test" \
+    && "$(cat "$e328d/ci/proxy.allowlist")" == "$(cat "$e328d/ci-proxy.before-override")" ]] \
+    && e328 pass || e328 fail "import --allowlist override installs the profile (rc=$rc, out: $o)"
 
-# 7c. EGL-381-D3/R-EGL-381-4 F4: the source gateway line must name
-#     exactly <profile>-allowlist; another profile's basename is refused
-#     with the named fix (and safe copy guidance) before any dest write
-#     (the file exists, so the refusal is the name rule, not a missing
-#     source half). A fresh home gets no confdir/staging; a pre-existing
-#     destination pair keeps its bytes, with and without --force.
-printf 'profile collide 10.98.6.0/24\n    gateway 10.98.6.2 3128 shared-allowlist\n' \
-    > "$e328d/collide.conf"
-printf '# another profile\n' > "$e328d/shared-allowlist"
+# 7c. A source half that is not a readable regular file (symlinked
+#     proxy.allowlist) is refused before any dest write; --force does not
+#     bypass it, and a pre-existing destination profile keeps its bytes.
+printf 'target\n' > "$e328d/not-a-regular-target"
+e328_mkprofile "$e328d/nonreg" 10.98.6.0/24 10.98.6.2 "$e328d/p2-proxy-src"
+rm -f "$e328d/nonreg/proxy.allowlist"
+ln -s "$e328d/not-a-regular-target" "$e328d/nonreg/proxy.allowlist"
 rm -rf "$e328d/home/u12"
-o="$(e328_run "$e328d/home/u12" import --account u12 --from "$e328d/collide.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"must be 'collide-allowlist'"* \
-    && "$o" == *"fix: edit the gateway line in $e328d/collide.conf to name 'collide-allowlist'"* \
-    && "$o" == *"copy the entries you intend"* \
-    && "$o" == *"do not move or overwrite it"* \
+o="$(e328_run "$e328d/home/u12" import --account u12 --from "$e328d/nonreg" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"proxy.allowlist is not a readable regular file: $e328d/nonreg/proxy.allowlist"* \
     && ! -e "$e328d/home/u12/.config/egresslock" \
     && -z "$(find "$e328d/home/u12" -name '.import*' -print -quit 2>/dev/null)" ]] \
-    && e328 pass || e328 fail "nonconforming source allowlist name refused before any write (rc=$rc, out: $o)"
-o="$(e328_run "$e328d/home/u12" import --account u12 --from "$e328d/collide.conf" --force 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"must be 'collide-allowlist'"* \
-    && "$o" == *"fix: edit the gateway line in $e328d/collide.conf to name 'collide-allowlist'"* \
+    && e328 pass || e328 fail "non-regular source proxy.allowlist refused before any write (rc=$rc, out: $o)"
+o="$(e328_run "$e328d/home/u12" import --account u12 --from "$e328d/nonreg" --force 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"proxy.allowlist is not a readable regular file: $e328d/nonreg/proxy.allowlist"* \
     && ! -e "$e328d/home/u12/.config/egresslock" ]] \
-    && e328 pass || e328 fail "--force does not bypass the nonconforming source refusal (rc=$rc, out: $o)"
-# Pre-existing destination pair: the refusal is before any write, so
-# both halves keep their exact pre-run bytes and no staging survives.
+    && e328 pass || e328 fail "--force does not bypass the non-regular source refusal (rc=$rc, out: $o)"
+# Pre-existing destination profile keeps both existing files byte-identically.
 e328_h12="$e328d/home/u12b"
-rm -rf "$e328_h12"; mkdir -p "$e328_h12/.config/egresslock"
-printf 'profile collide 10.98.6.0/24\n' > "$e328_h12/.config/egresslock/collide.conf"
-printf '# prior collide\n.prior.example.test\n' > "$e328_h12/.config/egresslock/collide-allowlist"
-cp -p "$e328_h12/.config/egresslock/collide.conf" "$e328d/collide.prior.conf"
-cp -p "$e328_h12/.config/egresslock/collide-allowlist" "$e328d/collide.prior.allowlist"
+rm -rf "$e328_h12"; mkdir -p "$e328_h12/.config/egresslock/profiles/nonreg"
+cat > "$e328_h12/.config/egresslock/profiles/nonreg/profile.conf" <<'PRIORNONREG'
+schema = 1
+[network]
+subnet = 10.98.60.0/24
+gateway_ip = 10.98.60.2
+gateway_port = 3128
+PRIORNONREG
+printf '# prior nonreg\n.prior.example.test\n' > "$e328_h12/.config/egresslock/profiles/nonreg/proxy.allowlist"
+chmod 600 "$e328_h12/.config/egresslock/profiles/nonreg/profile.conf" \
+    "$e328_h12/.config/egresslock/profiles/nonreg/proxy.allowlist"
+cp -p "$e328_h12/.config/egresslock/profiles/nonreg/profile.conf" "$e328d/nonreg.prior.conf"
+cp -p "$e328_h12/.config/egresslock/profiles/nonreg/proxy.allowlist" "$e328d/nonreg.prior.allowlist"
 for force in "" "--force"; do
-    o="$(e328_run "$e328_h12" import --account u12b --from "$e328d/collide.conf" $force 2>&1)"; rc=$?
-    if [[ "$rc" == 1 && "$o" == *"must be 'collide-allowlist'"* \
-          && "$o" == *"fix: edit the gateway line in $e328d/collide.conf to name 'collide-allowlist'"* ]] \
-       && cmp -s "$e328d/collide.prior.conf" "$e328_h12/.config/egresslock/collide.conf" \
-       && cmp -s "$e328d/collide.prior.allowlist" "$e328_h12/.config/egresslock/collide-allowlist" \
+    o="$(e328_run "$e328_h12" import --account u12b --from "$e328d/nonreg" $force 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && "$o" == *"proxy.allowlist is not a readable regular file: $e328d/nonreg/proxy.allowlist"* ]] \
+       && cmp -s "$e328d/nonreg.prior.conf" "$e328_h12/.config/egresslock/profiles/nonreg/profile.conf" \
+       && cmp -s "$e328d/nonreg.prior.allowlist" "$e328_h12/.config/egresslock/profiles/nonreg/proxy.allowlist" \
        && [[ -z "$(find "$e328_h12/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
         e328 pass
     else
-        e328 fail "nonconforming refusal preserves prior dest bytes${force:+ with --force} (rc=$rc, out: $o)"
+        e328 fail "non-regular source refusal preserves prior dest bytes${force:+ with --force} (rc=$rc, out: $o)"
     fi
 done
 
-# 7d. --allowlist with a conf that has no gateway line is refused.
-o="$(e328_run "$e328d/home/u12" import --account u12 --from "$e328d/nogw.conf" --allowlist "$e328d/ci-override" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"no gateway line"* \
-    && ! -e "$e328d/home/u12/.config/egresslock/p2.conf" ]] \
-    && e328 pass || e328 fail "--allowlist without gateway refused (rc=$rc, out: $o)"
+# 7d. --allowlist with an invalid profile.conf is still refused at staged
+#     validation before any destination is installed.
+o="$(e328_run "$e328d/home/u12c" import --account u12c --from "$e328d/nogw" --allowlist "$e328d/ci-override" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"staged profile failed validation"* \
+    && "$o" == *"unknown key 'bogus' in section [network]"* \
+    && ! -e "$e328d/home/u12c/.config/egresslock/profiles/nogw" ]] \
+    && e328 pass || e328 fail "--allowlist with invalid profile.conf refused (rc=$rc, out: $o)"
 
-# 8. EGL-381-D1/D3: an absolute allowlist reference is refused before
-#    any dest write (the source file exists, so the refusal is the name
-#    rule), and --force does not bypass it.
+# 8. A non-regular profile.conf source half is refused before any dest write;
+#    --force does not bypass it, and a pre-existing destination profile keeps
+#    its bytes.
+e328_mkprofile "$e328d/badsrc" 10.98.2.0/24 10.98.2.2 "$e328d/p2-proxy-src"
+rm -f "$e328d/badsrc/profile.conf"
+ln -s "$e328d/not-a-regular-target" "$e328d/badsrc/profile.conf"
 e328_h4="$e328d/home/u4"
-o="$(e328_run "$e328_h4" import --account u4 --from "$e328d/abs.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"must be 'abs-allowlist'"* \
-    && "$o" == *"fix: edit the gateway line in $e328d/abs.conf to name 'abs-allowlist'"* \
-    && "$o" == *"copy the entries you intend"* \
+rm -rf "$e328_h4"
+o="$(e328_run "$e328_h4" import --account u4 --from "$e328d/badsrc" 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"profile.conf is not a readable regular file: $e328d/badsrc/profile.conf"* \
     && ! -e "$e328_h4/.config/egresslock" ]] \
-    && e328 pass || e328 fail "absolute allowlist refused before any write (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h4" import --account u4 --from "$e328d/abs.conf" --force 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"must be 'abs-allowlist'"* \
-    && "$o" == *"fix: edit the gateway line in $e328d/abs.conf to name 'abs-allowlist'"* \
+    && e328 pass || e328 fail "non-regular source profile.conf refused before any write (rc=$rc, out: $o)"
+o="$(e328_run "$e328_h4" import --account u4 --from "$e328d/badsrc" --force 2>&1)"; rc=$?
+[[ "$rc" == 1 && "$o" == *"profile.conf is not a readable regular file: $e328d/badsrc/profile.conf"* \
     && ! -e "$e328_h4/.config/egresslock" ]] \
-    && e328 pass || e328 fail "--force does not bypass the absolute allowlist refusal (rc=$rc, out: $o)"
-# Pre-existing destination pair keeps its bytes (the name refusal runs
-# before the destination is read or staged).
+    && e328 pass || e328 fail "--force does not bypass the non-regular profile.conf refusal (rc=$rc, out: $o)"
 e328_h4b="$e328d/home/u4b"
-rm -rf "$e328_h4b"; mkdir -p "$e328_h4b/.config/egresslock"
-printf 'profile abs 10.98.2.0/24\n' > "$e328_h4b/.config/egresslock/abs.conf"
-printf '# prior abs\n.prior-abs.example.test\n' > "$e328_h4b/.config/egresslock/abs-allowlist"
-cp -p "$e328_h4b/.config/egresslock/abs.conf" "$e328d/abs.prior.conf"
-cp -p "$e328_h4b/.config/egresslock/abs-allowlist" "$e328d/abs.prior.allowlist"
-o="$(e328_run "$e328_h4b" import --account u4b --from "$e328d/abs.conf" --force 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"must be 'abs-allowlist'"* ]] \
-   && cmp -s "$e328d/abs.prior.conf" "$e328_h4b/.config/egresslock/abs.conf" \
-   && cmp -s "$e328d/abs.prior.allowlist" "$e328_h4b/.config/egresslock/abs-allowlist" \
+rm -rf "$e328_h4b"; mkdir -p "$e328_h4b/.config/egresslock/profiles/badsrc"
+printf 'schema = 1\n[network]\nsubnet = 10.98.20.0/24\ngateway_ip = 10.98.20.2\ngateway_port = 3128\n' > "$e328_h4b/.config/egresslock/profiles/badsrc/profile.conf"
+printf '# prior badsrc\n.prior-badsrc.example.test\n' > "$e328_h4b/.config/egresslock/profiles/badsrc/proxy.allowlist"
+chmod 600 "$e328_h4b/.config/egresslock/profiles/badsrc/profile.conf" "$e328_h4b/.config/egresslock/profiles/badsrc/proxy.allowlist"
+cp -p "$e328_h4b/.config/egresslock/profiles/badsrc/profile.conf" "$e328d/badsrc.prior.conf"
+cp -p "$e328_h4b/.config/egresslock/profiles/badsrc/proxy.allowlist" "$e328d/badsrc.prior.allowlist"
+o="$(e328_run "$e328_h4b" import --account u4b --from "$e328d/badsrc" --force 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"profile.conf is not a readable regular file: $e328d/badsrc/profile.conf"* ]] \
+   && cmp -s "$e328d/badsrc.prior.conf" "$e328_h4b/.config/egresslock/profiles/badsrc/profile.conf" \
+   && cmp -s "$e328d/badsrc.prior.allowlist" "$e328_h4b/.config/egresslock/profiles/badsrc/proxy.allowlist" \
    && [[ -z "$(find "$e328_h4b/.config/egresslock" -maxdepth 1 -name '.import*' -print -quit)" ]]; then
     e328 pass
 else
-    e328 fail "absolute refusal preserves prior dest bytes (rc=$rc, out: $o)"
+    e328 fail "non-regular profile.conf refusal preserves prior dest bytes (rc=$rc, out: $o)"
 fi
 
-# 8b. R-EGL-381-4 F3: import reads the gateway field the way the engine
-#     does (strip a `#` comment, CR, and surrounding whitespace). A
-#     conforming inline-comment or CRLF pair must import and validate
-#     in place, not be mistaken for a non-pair refusal.
-printf 'profile commented 10.98.12.0/24\n    gateway 10.98.12.2 3128 commented-allowlist#pair-half\n' \
-    > "$e328d/commented.conf"
-printf '# commented\n' > "$e328d/commented-allowlist"
-printf 'profile crlf 10.98.13.0/24\r\n    gateway 10.98.13.2 3128 crlf-allowlist\r\n' \
-    > "$e328d/crlf.conf"
-printf '# crlf\r\n' > "$e328d/crlf-allowlist"
+# 8b. R-EGL-381-4 F3: import accepts a v1 profile.conf with an inline comment
+#     or CRLF endings and imports it byte-identically; in-place re-run (source
+#     is the destination) validates and reports unchanged.
+mkdir -p "$e328d/commented"
+cat > "$e328d/commented/profile.conf" <<'COMMENTEDCONF'
+schema = 1 # inline comment
+[network]
+subnet = 10.98.12.0/24 # trailing comment
+gateway_ip = 10.98.12.2
+gateway_port = 3128
+[policy]
+COMMENTEDCONF
+printf '# commented\n' > "$e328d/commented/proxy.allowlist"
+mkdir -p "$e328d/crlf"
+printf 'schema = 1\r\n[network]\r\nsubnet = 10.98.13.0/24\r\ngateway_ip = 10.98.13.2\r\ngateway_port = 3128\r\n[policy]\r\n' \
+    > "$e328d/crlf/profile.conf"
+printf '# crlf\r\n' > "$e328d/crlf/proxy.allowlist"
 for form in commented crlf; do
     h="$e328d/home/u20$form"
-    o="$(e328_run "$h" import --account "u20$form" --from "$e328d/$form.conf" 2>&1)"; rc=$?
-    [[ "$rc" == 0 && -f "$h/.config/egresslock/$form.conf" \
-        && -f "$h/.config/egresslock/$form-allowlist" ]] \
+    o="$(e328_run "$h" import --account "u20$form" --from "$e328d/$form" 2>&1)"; rc=$?
+    [[ "$rc" == 0 && -f "$h/.config/egresslock/profiles/$form/profile.conf" \
+        && -f "$h/.config/egresslock/profiles/$form/proxy.allowlist" ]] \
         && e328 pass || e328 fail "$form source imports (rc=$rc, out: $o)"
+    cmp -s "$e328d/$form/profile.conf" "$h/.config/egresslock/profiles/$form/profile.conf" \
+        && cmp -s "$e328d/$form/proxy.allowlist" "$h/.config/egresslock/profiles/$form/proxy.allowlist" \
+        && e328 pass || e328 fail "$form source imports byte-identically"
 done
 for form in commented crlf; do
     h="$e328d/home/u21$form"
-    mkdir -p "$h/.config/egresslock"
-    cp "$e328d/$form.conf" "$h/.config/egresslock/$form.conf"
-    cp "$e328d/$form-allowlist" "$h/.config/egresslock/$form-allowlist"
-    o="$(e328_run "$h" import --account "u21$form" --from "$h/.config/egresslock/$form.conf" 2>&1)"; rc=$?
-    [[ "$rc" == 0 && "$o" == *"source is the destination"* ]] \
-        && e328 pass || e328 fail "$form in-place import validates (rc=$rc, out: $o)"
+    mkdir -p "$h/.config/egresslock/profiles/$form"
+    cp "$e328d/$form/profile.conf" "$h/.config/egresslock/profiles/$form/profile.conf"
+    cp "$e328d/$form/proxy.allowlist" "$h/.config/egresslock/profiles/$form/proxy.allowlist"
+    chmod 600 "$h/.config/egresslock/profiles/$form/profile.conf" "$h/.config/egresslock/profiles/$form/proxy.allowlist"
+    o="$(e328_run "$h" import --account "u21$form" --from "$h/.config/egresslock/profiles/$form" 2>&1)"; rc=$?
+    [[ "$rc" == 0 && "$o" == *"unchanged ($h/.config/egresslock/profiles/$form)"* ]] \
+        && e328 pass || e328 fail "$form in-place import validates unchanged (rc=$rc, out: $o)"
 done
 
-# 8c. R-EGL-381-8 F1: recognize a gateway line exactly as the engine
-#     does — after stripping a `#` comment, leading [[:space:]] (space,
-#     tab, CR, VT, FF) is trimmed before the directive match. Selecting
-#     with raw awk fields missed a line whose indentation starts with
-#     CR/VT: a conforming pair imported as conf-only success (the old
-#     allowlist stayed), and a non-pair reached staged validation and
-#     created the destination confdir before its refusal.
+# 8c. v1 profile.conf accepts CR/VT-leading whitespace (trimmed like POSIX
+#     blanks) on every key: a conforming directory imports, --force replaces
+#     both files, an in-place torn profile is refused without creating the
+#     missing allowlist, and a source without proxy.allowlist is refused
+#     before any fresh confdir is created.
 for lead in cr vt; do
     case "$lead" in
         cr) lpre=$'\r' ;;
         vt) lpre=$'\v' ;;
     esac
     form="lead$lead"
-    printf 'profile %s 10.98.14.0/24\n%s    gateway 10.98.14.2 3128 %s-allowlist\n' \
-        "$form" "$lpre" "$form" > "$e328d/$form.conf"
-    printf '# %s source\n.%s.example.test\n' "$lead" "$lead" > "$e328d/$form-allowlist"
-    # Fresh import: both halves, byte-identical.
+    mkdir -p "$e328d/$form"
+    printf '%sschema = 1\n[network]\n%ssubnet = 10.98.14.0/24\n%sgateway_ip = 10.98.14.2\n%sgateway_port = 3128\n' \
+        "$lpre" "$lpre" "$lpre" "$lpre" > "$e328d/$form/profile.conf"
+    printf '# %s source\n.lead-%s.example.test\n' "$lead" "$lead" > "$e328d/$form/proxy.allowlist"
+    # Fresh import: both files, byte-identical.
     h="$e328d/home/u22$lead"
-    o="$(e328_run "$h" import --account "u22$lead" --from "$e328d/$form.conf" 2>&1)"; rc=$?
-    if [[ "$rc" == 0 && -f "$h/.config/egresslock/$form.conf" \
-          && -f "$h/.config/egresslock/$form-allowlist" ]] \
-       && cmp -s "$e328d/$form.conf" "$h/.config/egresslock/$form.conf" \
-       && cmp -s "$e328d/$form-allowlist" "$h/.config/egresslock/$form-allowlist"; then
+    o="$(e328_run "$h" import --account "u22$lead" --from "$e328d/$form" 2>&1)"; rc=$?
+    if [[ "$rc" == 0 && -f "$h/.config/egresslock/profiles/$form/profile.conf" \
+          && -f "$h/.config/egresslock/profiles/$form/proxy.allowlist" ]] \
+       && cmp -s "$e328d/$form/profile.conf" "$h/.config/egresslock/profiles/$form/profile.conf" \
+       && cmp -s "$e328d/$form/proxy.allowlist" "$h/.config/egresslock/profiles/$form/proxy.allowlist"; then
         e328 pass
     else
-        e328 fail "$lead-prefixed gateway fresh import installs both halves (rc=$rc, out: $o)"
+        e328 fail "$lead-prefixed keys fresh import installs the profile (rc=$rc, out: $o)"
     fi
-    # Forced import over a differing pair: both halves come from the source
-    # (a missed gateway line would leave the old allowlist bytes).
-    printf '.new-%s.example.test\n' "$lead" > "$e328d/$form-allowlist"
-    o="$(e328_run "$h" import --account "u22$lead" --from "$e328d/$form.conf" --force 2>&1)"; rc=$?
+    # Forced import over a differing pair: both files come from the source.
+    printf '.new-%s.example.test\n' "$lead" > "$e328d/$form/proxy.allowlist"
+    o="$(e328_run "$h" import --account "u22$lead" --from "$e328d/$form" --force 2>&1)"; rc=$?
     if [[ "$rc" == 0 ]] \
-       && cmp -s "$e328d/$form.conf" "$h/.config/egresslock/$form.conf" \
-       && cmp -s "$e328d/$form-allowlist" "$h/.config/egresslock/$form-allowlist"; then
+       && cmp -s "$e328d/$form/profile.conf" "$h/.config/egresslock/profiles/$form/profile.conf" \
+       && cmp -s "$e328d/$form/proxy.allowlist" "$h/.config/egresslock/profiles/$form/proxy.allowlist"; then
         e328 pass
     else
-        e328 fail "$lead-prefixed gateway --force imports both source halves (rc=$rc, out: $o)"
+        e328 fail "$lead-prefixed keys --force imports both source files (rc=$rc, out: $o)"
     fi
-    # In-place torn pair: the gateway line is seen, so the missing half is
-    # refused (not an unchanged rc 0 that leaves the torn pair live).
+    # In-place torn profile: source directory lacks proxy.allowlist, so the
+    # missing half is refused (not an unchanged rc 0).
     h2="$e328d/home/u23$lead"
-    mkdir -p "$h2/.config/egresslock"
-    cp "$e328d/$form.conf" "$h2/.config/egresslock/$form.conf"
-    o="$(e328_run "$h2" import --account "u23$lead" --from "$h2/.config/egresslock/$form.conf" 2>&1)"; rc=$?
-    [[ "$rc" == 1 && "$o" == *"allowlist not found"* \
-        && ! -e "$h2/.config/egresslock/$form-allowlist" ]] \
-        && e328 pass || e328 fail "$lead-prefixed gateway in-place torn pair refused (rc=$rc, out: $o)"
-    # Non-pair with the same leading whitespace: refused by name before
-    # staging or any destination write (no fresh confdir).
+    mkdir -p "$h2/.config/egresslock/profiles/$form"
+    cp "$e328d/$form/profile.conf" "$h2/.config/egresslock/profiles/$form/profile.conf"
+    o="$(e328_run "$h2" import --account "u23$lead" --from "$h2/.config/egresslock/profiles/$form" 2>&1)"; rc=$?
+    [[ "$rc" == 1 && "$o" == *"proxy.allowlist not found"* \
+        && ! -e "$h2/.config/egresslock/profiles/$form/proxy.allowlist" ]] \
+        && e328 pass || e328 fail "$lead-prefixed in-place torn profile refused (rc=$rc, out: $o)"
+    # Non-pair with the same leading whitespace (no proxy.allowlist): refused
+    # before staging or any destination write (no fresh confdir).
     npform="nonpair$lead"
-    printf 'profile %s 10.98.15.0/24\n%s    gateway 10.98.15.2 3128 shared-allowlist\n' \
-        "$npform" "$lpre" > "$e328d/$npform.conf"
-    printf '# shared\n' > "$e328d/shared-allowlist"
+    mkdir -p "$e328d/$npform"
+    printf '%sschema = 1\n[network]\n%ssubnet = 10.98.15.0/24\n%sgateway_ip = 10.98.15.2\n%sgateway_port = 3128\n' \
+        "$lpre" "$lpre" "$lpre" "$lpre" > "$e328d/$npform/profile.conf"
     h3="$e328d/home/u24$lead"
-    o="$(e328_run "$h3" import --account "u24$lead" --from "$e328d/$npform.conf" 2>&1)"; rc=$?
-    if [[ "$rc" == 1 && "$o" == *"must be '$npform-allowlist'"* \
-          && "$o" == *"fix: edit the gateway line in $e328d/$npform.conf to name '$npform-allowlist'"* \
+    o="$(e328_run "$h3" import --account "u24$lead" --from "$e328d/$npform" 2>&1)"; rc=$?
+    if [[ "$rc" == 1 && "$o" == *"proxy.allowlist not found"* \
           && ! -e "$h3/.config/egresslock" \
           && -z "$(find "$h3" -name '.import*' -print -quit 2>/dev/null)" ]]; then
         e328 pass
     else
-        e328 fail "$lead-prefixed non-pair gateway refused before any write (rc=$rc, out: $o)"
+        e328 fail "$lead-prefixed source without proxy.allowlist refused before any write (rc=$rc, out: $o)"
     fi
 done
 
-# 8d. EGL-375-D8: import/init inherit the engine's strict allowlist-entry
-#     validation through the bare `allowlist` probe. An invalid entry is
-#     refused before commit and named; the destination is untouched.
-printf 'profile inv 10.98.20.0/24\n    gateway 10.98.20.2 3128 inv-allowlist\n' \
-    > "$e328d/inv.conf"
-printf '# invalid entry\n+ .bad.example.test\n' > "$e328d/inv-allowlist"
-inv_bad="invalid allowlist entry '+.bad.example.test'"
+# 8d. EGL-375-D8 / EGL-795 D8: import/init inherit the engine's strict v1
+#     allowlist-entry validation through the staged `allowlist` probe. An
+#     invalid entry is refused before commit and named; the destination is
+#     untouched.
+e328_mkprofile "$e328d/inv" 10.98.20.0/24 10.98.20.2 "$e328d/p2-proxy-src"
+mkdir -p "$e328d/inv"
+printf '# invalid entry\n+ .bad.example.test\n' > "$e328d/inv/proxy.allowlist"
+inv_bad="invalid allowlist attribute '.bad.example.test' (expected key=value)"
 
 # (b) fresh/staged import: rc 1, engine error mapped to the --from source,
-#     no destination half and no staging/backup survives.
+#     no destination profile and no staging/backup survives.
 inv_h="$e328d/home/u30"
-o="$(e328_run "$inv_h" import --account u30 --from "$e328d/inv.conf" 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"staged pair failed validation as u30:"* \
+o="$(e328_run "$inv_h" import --account u30 --from "$e328d/inv" 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"staged profile failed validation as u30:"* \
       && "$o" == *"$inv_bad"* \
-      && "$o" == *"fix: edit the source conf $e328d/inv.conf"* \
-      && ! -e "$inv_h/.config/egresslock/inv.conf" \
-      && ! -e "$inv_h/.config/egresslock/inv-allowlist" \
+      && "$o" == *"fix: edit the source profile directory $e328d/inv (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
+      && ! -e "$inv_h/.config/egresslock/profiles/inv" \
       && -z "$(find "$inv_h" \( -name '.import*' -o -name '.import-backup.*' \) -print -quit 2>/dev/null)" ]]; then
     e328 pass
 else
     e328 fail "invalid-entry staged import refused before commit (rc=$rc, out: $o)"
 fi
 
-# (c) identical/live halves still validate: rc 1, destination-pair refusal
-#     (not `unchanged`), destination bytes untouched.
+# (c) identical/live profile still validates: rc 1, destination-profile
+#     refusal (not `unchanged`), destination bytes untouched.
 inv_h2="$e328d/home/u31"
-mkdir -p "$inv_h2/.config/egresslock"
-cp "$e328d/inv.conf" "$inv_h2/.config/egresslock/inv.conf"
-cp "$e328d/inv-allowlist" "$inv_h2/.config/egresslock/inv-allowlist"
-cp -p "$inv_h2/.config/egresslock/inv.conf" "$e328d/inv.prior.conf"
-cp -p "$inv_h2/.config/egresslock/inv-allowlist" "$e328d/inv.prior.allowlist"
-o="$(e328_run "$inv_h2" import --account u31 --from "$e328d/inv.conf" 2>&1)"; rc=$?
+mkdir -p "$inv_h2/.config/egresslock/profiles/inv"
+cp "$e328d/inv/profile.conf" "$inv_h2/.config/egresslock/profiles/inv/profile.conf"
+cp "$e328d/inv/proxy.allowlist" "$inv_h2/.config/egresslock/profiles/inv/proxy.allowlist"
+chmod 600 "$inv_h2/.config/egresslock/profiles/inv/profile.conf" "$inv_h2/.config/egresslock/profiles/inv/proxy.allowlist"
+cp -p "$inv_h2/.config/egresslock/profiles/inv/profile.conf" "$e328d/inv.prior.conf"
+cp -p "$inv_h2/.config/egresslock/profiles/inv/proxy.allowlist" "$e328d/inv.prior.allowlist"
+o="$(e328_run "$inv_h2" import --account u31 --from "$e328d/inv" 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$o" == *"destination pair failed validation: $inv_h2/.config/egresslock/inv.conf"* \
+      && "$o" == *"destination profile failed validation: $inv_h2/.config/egresslock/profiles/inv"* \
       && "$o" == *"$inv_bad"* && "$o" != *"unchanged"* ]] \
-   && cmp -s "$e328d/inv.prior.conf" "$inv_h2/.config/egresslock/inv.conf" \
-   && cmp -s "$e328d/inv.prior.allowlist" "$inv_h2/.config/egresslock/inv-allowlist"; then
+   && cmp -s "$e328d/inv.prior.conf" "$inv_h2/.config/egresslock/profiles/inv/profile.conf" \
+   && cmp -s "$e328d/inv.prior.allowlist" "$inv_h2/.config/egresslock/profiles/inv/proxy.allowlist"; then
     e328 pass
 else
-    e328 fail "invalid identical pair refused as failed validation, dest untouched (rc=$rc, out: $o)"
+    e328 fail "invalid identical profile refused as failed validation, dest untouched (rc=$rc, out: $o)"
 fi
 
-# (d) files-in-place: the wrapper names the allowlist and relays the
-#     engine's entry error (it used to discard stderr); bytes/modes stay.
+# (d) files-in-place: source == destination with an invalid proxy allowlist
+#     validates live, names the profile directory and relays the engine's
+#     entry error; bytes/modes stay.
 inv_h3="$e328d/home/u32"
-mkdir -p "$inv_h3/.config/egresslock"
-cp "$e328d/inv.conf" "$inv_h3/.config/egresslock/inv.conf"
-cp "$e328d/inv-allowlist" "$inv_h3/.config/egresslock/inv-allowlist"
-cp -p "$inv_h3/.config/egresslock/inv.conf" "$e328d/inv.inplace.conf"
-cp -p "$inv_h3/.config/egresslock/inv-allowlist" "$e328d/inv.inplace.allowlist"
-inv_modes="$(stat -c '%a %n' "$inv_h3/.config/egresslock/inv.conf" "$inv_h3/.config/egresslock/inv-allowlist")"
-o="$(e328_run "$inv_h3" import --account u32 --from "$inv_h3/.config/egresslock/inv.conf" 2>&1)"; rc=$?
+mkdir -p "$inv_h3/.config/egresslock/profiles/inv"
+cp "$e328d/inv/profile.conf" "$inv_h3/.config/egresslock/profiles/inv/profile.conf"
+cp "$e328d/inv/proxy.allowlist" "$inv_h3/.config/egresslock/profiles/inv/proxy.allowlist"
+chmod 600 "$inv_h3/.config/egresslock/profiles/inv/profile.conf" "$inv_h3/.config/egresslock/profiles/inv/proxy.allowlist"
+cp -p "$inv_h3/.config/egresslock/profiles/inv/profile.conf" "$e328d/inv.inplace.conf"
+cp -p "$inv_h3/.config/egresslock/profiles/inv/proxy.allowlist" "$e328d/inv.inplace.allowlist"
+inv_modes="$(stat -c '%a %n' "$inv_h3/.config/egresslock/profiles/inv/profile.conf" "$inv_h3/.config/egresslock/profiles/inv/proxy.allowlist")"
+o="$(e328_run "$inv_h3" import --account u32 --from "$inv_h3/.config/egresslock/profiles/inv" 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$o" == *"allowlist failed validation in place: $inv_h3/.config/egresslock/inv-allowlist"* \
-      && "$o" == *"fix: correct the allowlist at $inv_h3/.config/egresslock/inv-allowlist (the --from source is also the destination), then re-run this import; nothing was changed."* \
+      && "$o" == *"destination profile failed validation: $inv_h3/.config/egresslock/profiles/inv"* \
+      && "$o" == *"fix: edit the source profile directory $inv_h3/.config/egresslock/profiles/inv (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
       && "$o" == *"$inv_bad"* && "$o" != *"unchanged"* \
-      && "$(stat -c '%a %n' "$inv_h3/.config/egresslock/inv.conf" "$inv_h3/.config/egresslock/inv-allowlist")" == "$inv_modes" ]] \
-   && cmp -s "$e328d/inv.inplace.conf" "$inv_h3/.config/egresslock/inv.conf" \
-   && cmp -s "$e328d/inv.inplace.allowlist" "$inv_h3/.config/egresslock/inv-allowlist"; then
+      && "$(stat -c '%a %n' "$inv_h3/.config/egresslock/profiles/inv/profile.conf" "$inv_h3/.config/egresslock/profiles/inv/proxy.allowlist")" == "$inv_modes" ]] \
+   && cmp -s "$e328d/inv.inplace.conf" "$inv_h3/.config/egresslock/profiles/inv/profile.conf" \
+   && cmp -s "$e328d/inv.inplace.allowlist" "$inv_h3/.config/egresslock/profiles/inv/proxy.allowlist"; then
     e328 pass
 else
     e328 fail "files-in-place refusal relays the engine entry error (rc=$rc, out: $o)"
 fi
 
-# (d2) files-in-place: a conf that fails the deployed engine's load is
-#      refused in place, the engine line relayed, with the staged
-#      sibling's fix naming the in-place file; bytes/modes stay.
+# (d2) files-in-place: a profile.conf that fails the deployed engine's load is
+#      refused, the engine line relayed, with the source-directory fix naming
+#      the in-place directory; bytes/modes stay.
 inv_h4b="$e328d/home/u40"
-mkdir -p "$inv_h4b/.config/egresslock"
-printf 'profile invc 10.98.21.0/24\n    bogus-directive yes\n' > "$inv_h4b/.config/egresslock/invc.conf"
-cp -p "$inv_h4b/.config/egresslock/invc.conf" "$e328d/invc.inplace.conf"
-inv_c_modes="$(stat -c '%a %n' "$inv_h4b/.config/egresslock/invc.conf")"
-o="$(e328_run "$inv_h4b" import --account u40 --from "$inv_h4b/.config/egresslock/invc.conf" 2>&1)"; rc=$?
+rm -rf "$inv_h4b"; mkdir -p "$inv_h4b/.config/egresslock/profiles/invc"
+cat > "$inv_h4b/.config/egresslock/profiles/invc/profile.conf" <<'INVCCONF'
+schema = 1
+[network]
+subnet = 10.98.21.0/24
+gateway_ip = 10.98.21.2
+gateway_port = 3128
+bogus = yes
+INVCCONF
+printf '# starter\n' > "$inv_h4b/.config/egresslock/profiles/invc/proxy.allowlist"
+chmod 600 "$inv_h4b/.config/egresslock/profiles/invc/profile.conf" "$inv_h4b/.config/egresslock/profiles/invc/proxy.allowlist"
+cp -p "$inv_h4b/.config/egresslock/profiles/invc/profile.conf" "$e328d/invc.inplace.conf"
+inv_c_modes="$(stat -c '%a %n' "$inv_h4b/.config/egresslock/profiles/invc/profile.conf")"
+o="$(e328_run "$inv_h4b" import --account u40 --from "$inv_h4b/.config/egresslock/profiles/invc" 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$o" == *"conf failed validation in place: $inv_h4b/.config/egresslock/invc.conf"* \
-      && "$o" == *"fix: correct the conf at $inv_h4b/.config/egresslock/invc.conf (the --from source is also the destination), then re-run this import; nothing was changed."* \
+      && "$o" == *"destination profile failed validation: $inv_h4b/.config/egresslock/profiles/invc"* \
+      && "$o" == *"fix: edit the source profile directory $inv_h4b/.config/egresslock/profiles/invc (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
+      && "$o" == *"unknown key 'bogus' in section [network]"* \
       && "$o" != *"unchanged"* \
-      && "$(stat -c '%a %n' "$inv_h4b/.config/egresslock/invc.conf")" == "$inv_c_modes" ]] \
-   && cmp -s "$e328d/invc.inplace.conf" "$inv_h4b/.config/egresslock/invc.conf"; then
+      && "$(stat -c '%a %n' "$inv_h4b/.config/egresslock/profiles/invc/profile.conf")" == "$inv_c_modes" ]] \
+   && cmp -s "$e328d/invc.inplace.conf" "$inv_h4b/.config/egresslock/profiles/invc/profile.conf"; then
     e328 pass
 else
-    e328 fail "files-in-place conf refusal carries the fix line (rc=$rc, out: $o)"
+    e328 fail "files-in-place conf refusal carries the source-directory fix line (rc=$rc, out: $o)"
 fi
 
-# (d3) files-in-place torn pair: the gateway names its sibling allowlist,
-#      which is missing; --allowlist supplies a readable stand-in so the
-#      in-place torn branch (not the source-pair "allowlist not found"
-#      gate) is reached. The fix names the in-place allowlist and the
-#      account, advises no --force, and nothing is created.
+# (d3) files-in-place torn profile with --allowlist override: the override
+#      supplies a readable proxy source, but the destination profile (source
+#      == destination) is still missing proxy.allowlist, so it is refused as
+#      torn without creating the missing file.
 inv_h4c="$e328d/home/u41"
-mkdir -p "$inv_h4c/.config/egresslock"
-printf 'profile invt 10.98.22.0/24\n    gateway 10.98.22.2 3128 invt-allowlist\n' \
-    > "$inv_h4c/.config/egresslock/invt.conf"
+rm -rf "$inv_h4c"; mkdir -p "$inv_h4c/.config/egresslock/profiles/invt"
+cat > "$inv_h4c/.config/egresslock/profiles/invt/profile.conf" <<'INVTCONF'
+schema = 1
+[network]
+subnet = 10.98.22.0/24
+gateway_ip = 10.98.22.2
+gateway_port = 3128
+[policy]
+INVTCONF
 : > "$e328d/invt-standin-allowlist"
-o="$(e328_run "$inv_h4c" import --account u41 --from "$inv_h4c/.config/egresslock/invt.conf" \
+o="$(e328_run "$inv_h4c" import --account u41 --from "$inv_h4c/.config/egresslock/profiles/invt" \
     --allowlist "$e328d/invt-standin-allowlist" 2>&1)"; rc=$?
 if [[ "$rc" == 1 \
-      && "$o" == *"destination pair is torn (source --from is the destination)"* \
-      && "$o" == *"fix: create the missing allowlist at $inv_h4c/.config/egresslock/invt-allowlist as u41 (an empty file is the valid deny-all starter), then re-run this import; nothing was changed."* \
-      && "$o" != *"--force"* \
-      && ! -e "$inv_h4c/.config/egresslock/invt-allowlist" ]]; then
+      && "$o" == *"refusing: destination profile is torn: present $inv_h4c/.config/egresslock/profiles/invt/profile.conf, missing $inv_h4c/.config/egresslock/profiles/invt/proxy.allowlist"* \
+      && "$o" == *"fix: re-run with --force to replace the whole profile, or restore the missing file first"* \
+      && ! -e "$inv_h4c/.config/egresslock/profiles/invt/proxy.allowlist" ]]; then
     e328 pass
 else
-    e328 fail "files-in-place torn refusal carries the no-force fix line (rc=$rc, out: $o)"
+    e328 fail "files-in-place torn refusal with --allowlist names the torn profile (rc=$rc, out: $o)"
 fi
 
 # (e) init --from: refused at import before any account wiring/timer work.
 inv_h4="$e328d/home/u33"
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
-o="$(e328_run "$inv_h4" init --account u33 --from "$e328d/inv.conf" --enable 2>&1)"; rc=$?
+o="$(e328_run "$inv_h4" init --account u33 --from "$e328d/inv" --enable 2>&1)"; rc=$?
 if [[ "$rc" == 1 && "$o" == *"$inv_bad"* \
-      && ! -e "$inv_h4/.config/egresslock/inv.conf" \
-      && ! -e "$inv_h4/.config/egresslock/inv-allowlist" \
+      && ! -e "$inv_h4/.config/egresslock/profiles/inv" \
       && ! -e "$inv_h4/.config/egresslock/unit.env" \
       && ! -s "$STATE/systemctl.log" ]]; then
     e328 pass
 else
-    e328 fail "init --from refuses an invalid-entry pair before wiring (rc=$rc, out: $o)"
+    e328 fail "init --from refuses an invalid-entry profile before wiring (rc=$rc, out: $o)"
 fi
 
-# (f) --force does not skip the check: a prior pair keeps its bytes and no
+# (f) --force does not skip the check: a prior profile keeps its bytes and no
 #     staging/backup survives.
 inv_h5="$e328d/home/u34"
-mkdir -p "$inv_h5/.config/egresslock"
-printf 'profile inv 10.98.99.0/24\n    gateway 10.98.99.2 3128 inv-allowlist\n' \
-    > "$inv_h5/.config/egresslock/inv.conf"
-printf '.prior.example.test\n' > "$inv_h5/.config/egresslock/inv-allowlist"
-cp -p "$inv_h5/.config/egresslock/inv.conf" "$e328d/inv.force.conf"
-cp -p "$inv_h5/.config/egresslock/inv-allowlist" "$e328d/inv.force.allowlist"
-o="$(e328_run "$inv_h5" import --account u34 --from "$e328d/inv.conf" --force 2>&1)"; rc=$?
-if [[ "$rc" == 1 && "$o" == *"staged pair failed validation as u34:"* \
+rm -rf "$inv_h5"; mkdir -p "$inv_h5/.config/egresslock/profiles/inv"
+cat > "$inv_h5/.config/egresslock/profiles/inv/profile.conf" <<'INVFPRIOR'
+schema = 1
+[network]
+subnet = 10.98.99.0/24
+gateway_ip = 10.98.99.2
+gateway_port = 3128
+INVFPRIOR
+printf '.prior.example.test\n' > "$inv_h5/.config/egresslock/profiles/inv/proxy.allowlist"
+chmod 600 "$inv_h5/.config/egresslock/profiles/inv/profile.conf" "$inv_h5/.config/egresslock/profiles/inv/proxy.allowlist"
+cp -p "$inv_h5/.config/egresslock/profiles/inv/profile.conf" "$e328d/inv.force.conf"
+cp -p "$inv_h5/.config/egresslock/profiles/inv/proxy.allowlist" "$e328d/inv.force.allowlist"
+o="$(e328_run "$inv_h5" import --account u34 --from "$e328d/inv" --force 2>&1)"; rc=$?
+if [[ "$rc" == 1 && "$o" == *"staged profile failed validation as u34:"* \
       && "$o" == *"$inv_bad"* ]] \
-   && cmp -s "$e328d/inv.force.conf" "$inv_h5/.config/egresslock/inv.conf" \
-   && cmp -s "$e328d/inv.force.allowlist" "$inv_h5/.config/egresslock/inv-allowlist" \
+   && cmp -s "$e328d/inv.force.conf" "$inv_h5/.config/egresslock/profiles/inv/profile.conf" \
+   && cmp -s "$e328d/inv.force.allowlist" "$inv_h5/.config/egresslock/profiles/inv/proxy.allowlist" \
    && [[ -z "$(find "$inv_h5/.config/egresslock" -maxdepth 1 \( -name '.import*' -o -name '.import-backup.*' \) -print -quit)" ]]; then
     e328 pass
 else
@@ -4010,16 +4475,16 @@ else
 fi
 
 # 9. --from already the destination: validate in place, no-op rc 0.
-o="$(e328_run "$e328_h" import --account u1 --from "$ci_conf" 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"source is the destination"* ]] \
+o="$(e328_run "$e328_h" import --account u1 --from "$ci_dir" 2>&1)"; rc=$?
+[[ "$rc" == 0 && "$o" == *"unchanged ($ci_dir)"* ]] \
     && e328 pass || e328 fail "import --from dest validates in place (rc=$rc, out: $o)"
 
 # 10. init --from wires after import; the timer is aggregate and no
 #     per-account wiring file is written (EGL-333-D2).
 e328_h5="$e328d/home/u5"
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
-o="$(e328_run "$e328_h5" init --account u5 --from "$e328d/site.conf" --enable 2>&1)"; rc=$?
-[[ "$rc" == 0 && -f "$e328_h5/.config/egresslock/ci.conf" \
+o="$(e328_run "$e328_h5" init --account u5 --from "$e328d/ci" --enable 2>&1)"; rc=$?
+[[ "$rc" == 0 && -f "$e328_h5/.config/egresslock/profiles/ci/profile.conf" \
     && ! -e "$e328_h5/.config/egresslock/unit.env" \
     && "$o" == *"the scheduled check will verify every profile whose anchor is running"* ]] \
     && e328 pass || e328 fail "init --from imports, wires aggregate, writes no unit.env (rc=$rc, out: $o)"
@@ -4027,44 +4492,44 @@ assert_kit_lines_paste_safe "setup aggregate line" "$o" '^egresslock-setup: the 
 grep -q "enable --now egresslock-verify@u5.timer" "$STATE/systemctl.log" \
     && e328 pass || e328 fail "init --from --enable arms the timer"
 
-# 11. init --from --profile is rejected by the EGL-333-D9 verb gate
-#     (rc 2, no writes) — --profile is doctor's inspection narrowing only.
-e328_h6="$e328d/home/u6"
-o="$(e328_run "$e328_h6" init --account u6 --from "$e328d/site.conf" --profile nope 2>&1)"; rc=$?
-[[ "$rc" == 2 \
-    && "$o" == *"--profile is a doctor flag only (inspection narrowing); the verify timer checks every profile"* \
-    && ! -e "$e328_h6/.config/egresslock/ci.conf" \
-    && ! -e "$e328_h6/.config/egresslock/unit.env" ]] \
-    && e328 pass || e328 fail "init --from --profile rc 2 at the D9 gate before wiring (rc=$rc, out: $o)"
+# 11. init --from --profile NAME overrides the destination profile name
+#     (EGL-795 D8); the next-step block names it.
+e328_h6p="$e328d/home/u6-profile"
+rm -rf "$e328_h6p"
+o="$(e328_run "$e328_h6p" init --account u6 --from "$e328d/ci" --profile chosen 2>&1)"; rc=$?
+[[ "$rc" == 0 \
+    && -f "$e328_h6p/.config/egresslock/profiles/chosen/profile.conf" \
+    && ! -e "$e328_h6p/.config/egresslock/profiles/ci" \
+    && ! -e "$e328_h6p/.config/egresslock/unit.env" \
+    && "$o" == *"egresslock ensure chosen"* ]] \
+    && e328 pass || e328 fail "init --from --profile overrides the destination profile and next steps (rc=$rc, out: $o)"
 
-# 11b. EGL-380: 'all' stays reserved at the setup CLI edge — rc 2 before
-#      any account-side read/write. init now rejects --profile earlier
-#      (D9), so the reserved edge is exercised through doctor, which still
-#      parses the flag.
-e328_h12="$e328d/home/u12"
-o="$(e328_run "$e328_h12" doctor --account u12 --profile all 2>&1)"; rc=$?
+# 11b. EGL-380 / EGL-795 D8: 'all' stays reserved at the setup CLI edge —
+#      rc 2 before any account-side read/write.
+e328_h12r="$e328d/home/u12-reserved"
+rm -rf "$e328_h12r"
+o="$(e328_run "$e328_h12r" doctor --account u12 --profile all 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"reserved"* && "$o" == *"teardown all"* \
     && "$o" == *"choose another name"* \
-    && ! -e "$e328_h12/.config/egresslock" ]] \
+    && ! -e "$e328_h12r/.config/egresslock" ]] \
     && e328 pass || e328 fail "doctor --profile all reserved, no writes (rc=$rc, out: $o)"
 
-# 11c. EGL-380: importing a source whose profile line names 'all' is rc 1
-#      (the source-check shape) and leaves the destination untouched.
-printf 'profile all 10.98.3.0/24\n    gateway 10.98.3.2 3128 all-allowlist\n' \
-    > "$e328d/all-src.conf"
-printf '# all\n' > "$e328d/all-allowlist"
+# 11c. Importing a source directory named 'all' is refused rc 2 (reserved
+#      profile name) and leaves the destination untouched.
+e328_mkprofile "$e328d/all" 10.98.3.0/24 10.98.3.2 "$e328d/p2-proxy-src"
 e328_h13="$e328d/home/u13"
-o="$(e328_run "$e328_h13" import --account u13 --from "$e328d/all-src.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"reserved"* && "$o" == *"teardown all"* \
-    && "$o" == *"choose another name"* \
-    && ! -e "$e328_h13/.config/egresslock/all.conf" \
-    && ! -e "$e328_h13/.config/egresslock/all-allowlist" ]] \
-    && e328 pass || e328 fail "import of profile all rc 1, no dest pair (rc=$rc, out: $o)"
+rm -rf "$e328_h13"
+o="$(e328_run "$e328_h13" import --account u13 --from "$e328d/all" 2>&1)"; rc=$?
+[[ "$rc" == 2 && "$o" == *"profile name 'all' is reserved"* \
+    && "$o" == *"teardown all"* && "$o" == *"choose another name"* \
+    && ! -e "$e328_h13/.config/egresslock/profiles/all" ]] \
+    && e328 pass || e328 fail "import of profile dir all rc 2, no dest (rc=$rc, out: $o)"
 
 # 11d. EGL-573/EGL-519-P6: 'v6deny' is reserved at the same setup CLI
 #      edge — rc 2 before any account-side read/write, naming the shared
 #      IPv6-deny chain it would derive.
 e328_h14="$e328d/home/u519d"
+rm -rf "$e328_h14"
 o="$(e328_run "$e328_h14" doctor --account u519d --profile v6deny 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"profile name 'v6deny' is reserved"* \
     && "$o" == *"shared IPv6-deny chain 'p_v6deny'"* \
@@ -4072,63 +4537,61 @@ o="$(e328_run "$e328_h14" doctor --account u519d --profile v6deny 2>&1)"; rc=$?
     && ! -e "$e328_h14/.config/egresslock" ]] \
     && e328 pass || e328 fail "doctor --profile v6deny reserved, no writes (rc=$rc, out: $o)"
 
-# 11e. EGL-573/EGL-519-P6: importing a source whose profile line names
-#      'v6deny' is rc 1 (the source-check shape) and leaves the
-#      destination untouched.
-printf 'profile v6deny 10.98.4.0/24\n    gateway 10.98.4.2 3128 v6deny-allowlist\n' \
-    > "$e328d/v6deny-src.conf"
-printf '# v6deny\n' > "$e328d/v6deny-allowlist"
+# 11e. EGL-573/EGL-519-P6: importing a source directory named 'v6deny' is
+#      refused rc 2 (reserved profile name) and leaves the destination
+#      untouched.
+e328_mkprofile "$e328d/v6deny" 10.98.4.0/24 10.98.4.2 "$e328d/p2-proxy-src"
 e328_h15="$e328d/home/u519i"
-o="$(e328_run "$e328_h15" import --account u519i --from "$e328d/v6deny-src.conf" 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"profile name 'v6deny' is reserved"* \
+rm -rf "$e328_h15"
+o="$(e328_run "$e328_h15" import --account u519i --from "$e328d/v6deny" 2>&1)"; rc=$?
+[[ "$rc" == 2 && "$o" == *"profile name 'v6deny' is reserved"* \
     && "$o" == *"shared IPv6-deny chain 'p_v6deny'"* \
     && "$o" == *"choose another name"* \
-    && ! -e "$e328_h15/.config/egresslock/v6deny.conf" \
-    && ! -e "$e328_h15/.config/egresslock/v6deny-allowlist" ]] \
-    && e328 pass || e328 fail "import of profile v6deny rc 1, no dest pair (rc=$rc, out: $o)"
+    && ! -e "$e328_h15/.config/egresslock/profiles/v6deny" ]] \
+    && e328 pass || e328 fail "import of profile dir v6deny rc 2, no dest (rc=$rc, out: $o)"
 
 # 12. Pathless re-arm is aggregate: init writes no wiring file, and
 #     importing another profile never creates one (EGL-333-D2/D5).
-e328_h7="$e328d/home/u7"
-e328_run "$e328_h7" import --account u7 --from "$e328d/site.conf" >/dev/null 2>&1
+e328_run "$e328_h7" import --account u7 --from "$e328d/ci" >/dev/null 2>&1
 : > "$STATE/systemctl.log"
 e328_run "$e328_h7" init --account u7 --enable >/dev/null 2>&1; rc=$?
 [[ "$rc" == 0 && ! -e "$e328_h7/.config/egresslock/unit.env" ]] \
     && e328 pass || e328 fail "pathless init arms the timer and writes no unit.env (rc=$rc)"
 grep -q "enable --now egresslock-verify@u7.timer" "$STATE/systemctl.log" \
     && e328 pass || e328 fail "pathless init without --from arms the timer"
-e328_run "$e328_h7" import --account u7 --from "$e328d/p2.conf" >/dev/null 2>&1; rc=$?
+e328_run "$e328_h7" import --account u7 --from "$e328d/p2" >/dev/null 2>&1; rc=$?
 [[ "$rc" == 0 && ! -e "$e328_h7/.config/egresslock/unit.env" ]] \
     && e328 pass || e328 fail "import of another profile creates no unit.env (A4, rc=$rc)"
 e328_run "$e328_h7" init --account u7 --enable >/dev/null 2>&1; rc=$?
 [[ "$rc" == 0 && ! -e "$e328_h7/.config/egresslock/unit.env" ]] \
     && e328 pass || e328 fail "re-run init stays aggregate with no unit.env (rc=$rc)"
 
-# 13. Doctor inspects the confdir without unit.env; a missing conf fails
+# 13. Doctor inspects the confdir without unit.env; a missing profile fails
 #     rc 1 with the import fix, and no unit.env row exists (EGL-333-D2).
 e328_h8="$e328d/home/u8"
-e328_run "$e328_h8" import --account u8 --from "$e328d/site.conf" >/dev/null 2>&1
+rm -rf "$e328_h8"
+e328_run "$e328_h8" import --account u8 --from "$e328d/ci" >/dev/null 2>&1
 : > "$STATE/systemctl.log"
 e328_run "$e328_h8" init --account u8 --enable >/dev/null 2>&1
 grep -q "enable --now egresslock-verify@u8.timer" "$STATE/systemctl.log" \
     && e328 pass || e328 fail "pathless init arms the timer without --from"
 o="$(e328_run "$e328_h8" doctor --account u8 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"OK: conf parse: ok ($e328_h8/.config/egresslock)"* \
+[[ "$rc" == 0 && "$o" == *"OK: conf parse: ok ($e328_h8/.config/egresslock/profiles)"* \
     && "$o" != *"unit.env"* ]] \
     && e328 pass || e328 fail "doctor inspects the confdir with no unit.env row (rc=$rc, out: $o)"
-rm -f "$e328_h8/.config/egresslock/ci.conf"
+rm -rf "$e328_h8/.config/egresslock/profiles/ci"
 o="$(e328_run "$e328_h8" doctor --account u8 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"PROBLEM: conf parse: FAIL ($e328_h8/.config/egresslock)"* \
+[[ "$rc" == 1 && "$o" == *"PROBLEM: conf parse: FAIL ($e328_h8/.config/egresslock/profiles)"* \
     && "$o" == *"import u8 --from"* && "$o" != *"OK: conf parse"* \
     && "$o" != *"unit.env"* ]] \
     && e328 pass || e328 fail "doctor on an emptied confdir names import fix, no unit.env (rc=$rc, out: $o)"
 
 # 14. Doctor on an empty confdir fails closed, naming both writers (never
-#     inventing main.conf).
+#     inventing a profile).
 e328_h9="$e328d/home/u9"
-mkdir -p "$e328_h9"
+rm -rf "$e328_h9"; mkdir -p "$e328_h9"
 o="$(e328_run "$e328_h9" doctor --account u9 2>&1)"; rc=$?
-[[ "$rc" == 1 && "$o" == *"PROBLEM: conf parse: FAIL ($e328_h9/.config/egresslock)"* \
+[[ "$rc" == 1 && "$o" == *"PROBLEM: conf parse: FAIL ($e328_h9/.config/egresslock/profiles)"* \
     && "$o" == *"init u9 --init-conf"* \
     && "$o" == *"import u9 --from"* ]] \
     && e328 pass || e328 fail "empty-confdir doctor names --init-conf/import --from (rc=$rc, out: $o)"
@@ -4137,9 +4600,11 @@ o="$(e328_run "$e328_h9" doctor --account u9 2>&1)"; rc=$?
 #      named-mode request: doctor's pathless timer fix must not carry
 #      --profile even while the hint selects 'ci'.
 e328_h11="$e328d/home/u11"
-e328_run "$e328_h11" import --account u11 --from "$e328d/site.conf" >/dev/null 2>&1
+rm -rf "$e328_h11"
+e328_run "$e328_h11" import --account u11 --from "$e328d/ci" >/dev/null 2>&1
+printf 'profile ci\n' > "$e328d/hint-ci.conf"
 : > "$STATE/systemctl-timer-off"
-o="$(e328_run "$e328_h11" doctor --account u11 --conf "$e328_h11/.config/egresslock/ci.conf" 2>&1)"; rc=$?
+o="$(e328_run "$e328_h11" doctor --account u11 --conf "$e328d/hint-ci.conf" 2>&1)"; rc=$?
 rm -f "$STATE/systemctl-timer-off"
 [[ "$rc" == 1 \
     && "$o" == *"OK: conf parse: ok (profile 'ci'"* \
@@ -4158,33 +4623,35 @@ o="$(e328_run "$e328_h11" doctor --account u11 2>&1)"; rc=$?
     && e328 pass || e328 fail "legacy unit.env is ignored by doctor (rc=$rc/$rc1, out: $o)"
 rm -f "$e328_h11/.config/egresslock/unit.env"
 
-# 15. Unreadable source refused before dest write.
-chmod 000 "$e328d/p2.conf"
-o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/p2.conf" 2>&1)"; rc=$?
+# 15. Unreadable source profile.conf refused before dest write.
+chmod 000 "$e328d/p2/profile.conf"
+o="$(e328_run "$e328_h2" import --account u2 --from "$e328d/p2" 2>&1)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"cannot read"* \
-    && ! -e "$e328_h2/.config/egresslock/p2.conf" ]] \
+    && ! -e "$e328_h2/.config/egresslock/profiles/p2" ]] \
     && e328 pass || e328 fail "unreadable source refused (rc=$rc, out: $o)"
-chmod 644 "$e328d/p2.conf"
+chmod 600 "$e328d/p2/profile.conf"
 
 # 16. init --init-conf and --from are mutually exclusive (rc 2, no writes).
 e328_h10="$e328d/home/u10"
-o="$(e328_run "$e328_h10" init --account u10 --init-conf --from "$e328d/site.conf" 2>&1)"; rc=$?
+rm -rf "$e328_h10"
+o="$(e328_run "$e328_h10" init --account u10 --init-conf --from "$e328d/ci" 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"mutually exclusive"* \
-    && ! -e "$e328_h10/.config/egresslock/main.conf" ]] \
+    && ! -e "$e328_h10/.config/egresslock/profiles/main/profile.conf" ]] \
     && e328 pass || e328 fail "--init-conf + --from rc 2, no writes (rc=$rc, out: $o)"
 # 16b. EGL-329: the retired init alias is a flag-keyed rc 2 refusal; the
 #      verb-less bundle takes the same line, and nothing is written.
-o="$(e328_run "$e328_h10" --account u10 --conf "$e328d/site.conf" --init-conf 2>&1)"; rc=$?
+o="$(e328_run "$e328_h10" --account u10 --conf "$e328d/ci/profile.conf" --init-conf 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"init no longer accepts --conf; use init ACCOUNT --from PATH, or import ACCOUNT --from PATH"* \
-    && ! -e "$e328_h10/.config/egresslock/main.conf" \
-    && ! -e "$e328_h10/.config/egresslock/ci.conf" ]] \
+    && ! -e "$e328_h10/.config/egresslock/profiles/main/profile.conf" \
+    && ! -e "$e328_h10/.config/egresslock/profiles/ci/profile.conf" ]] \
     && e328 pass || e328 fail "flat --conf + --init-conf refusal rc 2, no writes (rc=$rc, out: $o)"
 
 # 16c. EGL-329 fresh pins: init --conf PATH and init --conf '' take the
 #      same refusal (the check keys on the flag, not the value), and
 #      init --conf PATH --init-conf ships no starter.
 e328_h12="$e328d/home/u12"
-o="$(e328_run "$e328_h12" init --account u12 --conf "$e328d/site.conf" 2>&1)"; rc=$?
+rm -rf "$e328_h12"
+o="$(e328_run "$e328_h12" init --account u12 --conf "$e328d/ci/profile.conf" 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"init no longer accepts --conf; use init ACCOUNT --from PATH, or import ACCOUNT --from PATH"* \
     && ! -e "$e328_h12/.config/egresslock" ]] \
     && e328 pass || e328 fail "init --conf rc 2 before any write (rc=$rc, out: $o)"
@@ -4192,37 +4659,39 @@ o="$(e328_run "$e328_h12" init --account u12 --conf '' 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"init no longer accepts --conf; use init ACCOUNT --from PATH, or import ACCOUNT --from PATH"* \
     && ! -e "$e328_h12/.config/egresslock" ]] \
     && e328 pass || e328 fail "init --conf '' rc 2 keys on the flag (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h12" init --account u12 --conf "$e328d/site.conf" --init-conf 2>&1)"; rc=$?
+o="$(e328_run "$e328_h12" init --account u12 --conf "$e328d/ci/profile.conf" --init-conf 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"init no longer accepts --conf; use init ACCOUNT --from PATH, or import ACCOUNT --from PATH"* \
-    && ! -e "$e328_h12/.config/egresslock/main.conf" ]] \
+    && ! -e "$e328_h12/.config/egresslock/profiles/main/profile.conf" ]] \
     && e328 pass || e328 fail "init --conf + --init-conf rc 2, no starter (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h12" --account u12 --conf "$e328d/site.conf" 2>&1)"; rc=$?
+o="$(e328_run "$e328_h12" --account u12 --conf "$e328d/ci/profile.conf" 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"init no longer accepts --conf; use init ACCOUNT --from PATH, or import ACCOUNT --from PATH"* \
     && ! -e "$e328_h12/.config/egresslock" ]] \
     && e328 pass || e328 fail "verb-less --conf rc 2 before any write (rc=$rc, out: $o)"
-o="$(e328_run "$e328_h12" --account u12 --from "$e328d/site.conf" 2>&1)"; rc=$?
+o="$(e328_run "$e328_h12" --account u12 --from "$e328d/ci" 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"--from is only valid with init or import"* ]] \
     && e328 pass || e328 fail "verb-less --from stays rc 2 at the from-gate (rc=$rc, out: $o)"
 
 # 17. EGL-408: import's first write creates the confdir leaf 0700 while a
 #     missing ~/.config stays at the ambient umask; an existing 0755
 #     confdir keeps its mode.
-printf 'profile e408 10.98.40.0/24\n    gateway 10.98.40.2 3128 e408-allowlist\n' \
-    > "$e328d/e408.conf"
-printf '# e408\n' > "$e328d/e408-allowlist"
+printf '# e408\n' > "$e328d/e408-proxy-src"
+e328_mkprofile "$e328d/e408" 10.98.40.0/24 10.98.40.2 "$e328d/e408-proxy-src"
 e408_h="$e328d/home/e408-fresh"
 rm -rf "$e408_h"
-o="$( ( umask 022; e328_run "$e408_h" import --account e408u --from "$e328d/e408.conf" ) 2>&1 )"; rc=$?
+o="$( ( umask 022; e328_run "$e408_h" import --account e408u --from "$e328d/e408" ) 2>&1 )"; rc=$?
 [[ "$rc" == 0 \
       && "$(stat -c %a "$e408_h/.config/egresslock" 2>/dev/null)" == 700 \
+      && "$(stat -c %a "$e408_h/.config/egresslock/profiles" 2>/dev/null)" == 700 \
+      && "$(stat -c %a "$e408_h/.config/egresslock/profiles/e408" 2>/dev/null)" == 700 \
       && "$(stat -c %a "$e408_h/.config" 2>/dev/null)" == 755 ]] \
-    && e328 pass || e328 fail "import creates a fresh confdir 0700, ~/.config stays 0755 (rc=$rc, out: $o)"
+    && e328 pass || e328 fail "import creates a fresh confdir/profiles tree 0700, ~/.config stays 0755 (rc=$rc, out: $o)"
 e408_e="$e328d/home/e408-existing"
 rm -rf "$e408_e"; mkdir -p "$e408_e/.config/egresslock"
 chmod 755 "$e408_e/.config/egresslock"
-o="$( ( umask 022; e328_run "$e408_e" import --account e408u --from "$e328d/e408.conf" ) 2>&1 )"; rc=$?
+o="$( ( umask 022; e328_run "$e408_e" import --account e408u --from "$e328d/e408" ) 2>&1 )"; rc=$?
 [[ "$rc" == 0 \
-      && "$(stat -c %a "$e408_e/.config/egresslock")" == 755 ]] \
+      && "$(stat -c %a "$e408_e/.config/egresslock")" == 755 \
+      && "$(stat -c %a "$e408_e/.config/egresslock/profiles/e408")" == 700 ]] \
     && e328 pass || e328 fail "import leaves an existing 0755 confdir unchanged (rc=$rc, out: $o)"
 
 section_end egl328
@@ -4232,18 +4701,34 @@ section_begin egl51 "EGL-51 user manager before build"
 e51() { assert "$@"; }
 e51d="$STATE/e51"
 rm -rf "$e51d"; mkdir -p "$e51d/home/gacct/.config/egresslock"
-printf 'profile p1 10.99.3.0/24\n    gateway 10.99.3.2 3128 p1-allowlist\n' > "$e51d/site.conf"
-printf '# starter\n' > "$e51d/p1-allowlist"
-printf 'profile p2 10.99.4.0/24\n' > "$e51d/plain.conf"
+mkdir -p "$e51d/p1" "$e51d/p2"
+cat > "$e51d/p1/profile.conf" <<'P1CONF'
+schema = 1
+[network]
+subnet = 10.99.3.0/24
+gateway_ip = 10.99.3.2
+gateway_port = 3128
+[policy]
+P1CONF
+printf '# starter\n' > "$e51d/p1/proxy.allowlist"
+cat > "$e51d/p2/profile.conf" <<'P2CONF'
+schema = 1
+[network]
+subnet = 10.99.4.0/24
+gateway_ip = 10.99.4.2
+gateway_port = 3128
+bogus = yes
+P2CONF
+printf '# starter\n' > "$e51d/p2/proxy.allowlist"
 e51uid="$(id -u)"   # hook mode: the invoking process IS the account
 
-# 1. --enable + gateway conf: linger BEFORE user@ start BEFORE the build;
+# 1. --enable + valid profile: linger BEFORE user@ start BEFORE the build;
 #    the timer enable still happens; linger is not repeated (D2).
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
 rm -f "$STATE/callorder.log" "$STATE/buildlog"
 s_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e51d/home/gacct" \
     EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e51a \
-    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/site.conf" --enable 2>&1)"; s_rc=$?
+    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/p1" --enable 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 ]] && e51 pass || e51 fail "--enable gateway run (rc=$s_rc, out: $s_out)"
 grep -q "loginctl enable-linger gacct" "$STATE/callorder.log" \
     && e51 pass || e51 fail "linger enabled during the same run (EGL-51-D2)"
@@ -4265,13 +4750,13 @@ grep -q "enable --now egresslock-verify@gacct.timer" "$STATE/systemctl.log" \
 grep -q "build -t localhost/egresslock-gateway:e51a --format docker -f $SKITP/gateway/Containerfile $SKITP/gateway" "$STATE/buildlog" \
     && e51 pass || e51 fail "first-run build uses --format docker (EGL-52)"
 
-# 2. No --enable + gateway conf: no loginctl at all (ARC-28-D3), the
+# 2. No --enable + valid profile: no loginctl at all (ARC-28-D3), the
 #    user@ start still precedes the build, and the ARC-70-D2 skip hint
 #    is still printed at the end.
 : > "$STATE/loginctl.log"; rm -f "$STATE/callorder.log" "$STATE/buildlog"
 s_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e51d/home/gacct" \
     EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e51b \
-    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/site.conf" 2>&1)"; s_rc=$?
+    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/p1" 2>&1)"; s_rc=$?
 [[ "$s_rc" == 0 && ! -s "$STATE/loginctl.log" ]] \
     && e51 pass || e51 fail "no --enable: rc 0, no loginctl (ARC-28-D3; rc=$s_rc, out: $s_out)"
 um_i="$(grep -n 'systemctl start user@' "$STATE/callorder.log" | head -1 | cut -d: -f1)"
@@ -4281,20 +4766,20 @@ build_i="$(grep -n 'podman build' "$STATE/callorder.log" | head -1 | cut -d: -f1
 [[ "$s_out" == *"timer NOT enabled"* ]] \
     && e51 pass || e51 fail "ARC-70-D2 skip hint still printed"
 
-# 3. Conf with no gateway line is rejected at validation (EGL-366): rc 1
-#    with the engine's named cause, and no user@ start happens.
+# 3. Invalid profile.conf is rejected at validation (EGL-366 / EGL-795 D8):
+#    rc 1 with the engine's named cause, and no user@ start happens.
 rm -f "$STATE/callorder.log"
 e51plain="$e51d/home/plain"
 rm -rf "$e51plain"; mkdir -p "$e51plain"
 e51ng_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e51plain" \
-    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/plain.conf" 2>&1)"; e51ng_rc=$?
+    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/p2" 2>&1)"; e51ng_rc=$?
 if [[ "$e51ng_rc" == 1 \
-      && "$e51ng_out" == *"staged pair failed validation"* \
-      && "$e51ng_out" == *"profile 'p2' has no 'gateway' directive"* ]] \
+      && "$e51ng_out" == *"staged profile failed validation"* \
+      && "$e51ng_out" == *"unknown key 'bogus' in section [network]"* ]] \
    && ! grep -s -q 'start user@' "$STATE/callorder.log"; then
     e51 pass
 else
-    e51 fail "no-gateway conf rejected named, no user@ start (rc=$e51ng_rc, out: $e51ng_out)"
+    e51 fail "invalid profile.conf rejected named, no user@ start (rc=$e51ng_rc, out: $e51ng_out)"
 fi
 
 # 4. user manager not active: fail closed rc 1, stderr names the account,
@@ -4302,7 +4787,7 @@ fi
 touch "$STATE/systemctl-usermgr-fails"
 : > "$STATE/buildlog"; rm -f "$STATE/callorder.log"
 f_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e51d/home/gacct" \
-    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/site.conf" 2>&1)"; f_rc=$?
+    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/p1" 2>&1)"; f_rc=$?
 if [[ "$f_rc" == 1 && "$f_out" == *"no systemd user manager for 'gacct'"* \
       && "$f_out" == *"user@${e51uid}.service inactive"* \
       && "$f_out" == *"systemctl start user@${e51uid}.service"* ]]; then
@@ -4317,7 +4802,7 @@ rm -f "$STATE/systemctl-usermgr-fails"
 touch "$STATE/systemctl-usermgr-fails"
 f_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e51d/home/gacct" \
     ARCMOCK_LINGER_ANSWER=no \
-    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/site.conf" 2>&1)"; f_rc=$?
+    $SKIT init --prefix "$SKITP" --account gacct --from "$e51d/p1" 2>&1)"; f_rc=$?
 if [[ "$f_rc" == 1 && "$f_out" == *"loginctl enable-linger gacct"* \
       && "$f_out" == *"or re-run setup with --enable"* ]]; then
     e51 pass
@@ -4334,17 +4819,20 @@ a19p="$STATE/a19/prefix"        # fresh kit prefix with examples deployed
 a19h="$STATE/a19/home/iacct"    # virtual account home
 rm -rf "$STATE/a19"; mkdir -p "$a19p" "$a19h"
 
-# 1. install-kit deploys examples/ into the prefix (D3), root-owned files.
+# 1. install-kit deploys the v1 example profile tree into the prefix (D9).
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$a19p/wbin" EGRESSLOCK_PATH_SBINDIR="$a19p/wsbin" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$a19p" >/dev/null 2>&1
-[[ -f "$a19p/examples/main.conf" && -f "$a19p/examples/main-allowlist" ]] \
-    && a19 pass || a19 fail "install-kit deploys examples/ (main.conf + main-allowlist)"
+[[ -f "$a19p/examples/profiles/main/profile.conf" \
+   && -f "$a19p/examples/profiles/main/proxy.allowlist" \
+   && -f "$a19p/examples/profiles/main/direct.allowlist" \
+   && ! -e "$a19p/examples/main.conf" && ! -e "$a19p/examples/main-allowlist" ]] \
+    && a19 pass || a19 fail "install-kit deploys examples/profiles/main trio (and drops flat examples)"
 # The example itself must parse under the deployed engine and list 'main'.
-a19_list="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$a19p/examples/main.conf")" \
+a19_list="$(env ARCMOCK_PASSWD_HOME="$(conf_home_ro "$a19p/examples/profiles/main/profile.conf")" \
     EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$a19p/egresslock" list 2>&1)"
 [[ "$a19_list" == *"main"* ]] \
-    && a19 pass || a19 fail "shipped example conf parses and lists 'main'"
+    && a19 pass || a19 fail "shipped example profile parses and lists 'main'"
 
 # 1b. EGL-408: --init-conf creates a fresh confdir leaf 0700 while a
 #     missing ~/.config stays at the ambient umask; an existing 0755
@@ -4355,8 +4843,10 @@ a19_out="$( ( umask 022; env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_
     $SKIT --prefix "$a19p" --account iacct --init-conf ) 2>&1 )"; a19_rc=$?
 [[ "$a19_rc" == 0 \
       && "$(stat -c %a "$a408h/.config/egresslock" 2>/dev/null)" == 700 \
+      && "$(stat -c %a "$a408h/.config/egresslock/profiles" 2>/dev/null)" == 700 \
+      && "$(stat -c %a "$a408h/.config/egresslock/profiles/main" 2>/dev/null)" == 700 \
       && "$(stat -c %a "$a408h/.config" 2>/dev/null)" == 755 ]] \
-    && a19 pass || a19 fail "--init-conf creates a fresh confdir 0700, ~/.config stays 0755 (rc=$a19_rc, out: $a19_out)"
+    && a19 pass || a19 fail "--init-conf creates a fresh confdir/profiles tree 0700, ~/.config stays 0755 (rc=$a19_rc, out: $a19_out)"
 a408e="$STATE/a19/e408-existing"
 rm -rf "$a408e"; mkdir -p "$a408e/.config/egresslock"
 chmod 755 "$a408e/.config/egresslock"
@@ -4366,22 +4856,29 @@ a19_out="$( ( umask 022; env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_
       && "$(stat -c %a "$a408e/.config/egresslock")" == 755 ]] \
     && a19 pass || a19 fail "--init-conf leaves an existing 0755 confdir unchanged (rc=$a19_rc, out: $a19_out)"
 
-# 2. --init-conf alone: writes the README well-known path + the
-#    empty sibling allowlist, byte-compatible with the shipped pair.
+# 2. --init-conf alone: writes the README well-known profiles/main/ trio,
+#    byte-compatible with the shipped examples.
 a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
     $SKIT --prefix "$a19p" --account iacct --init-conf 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 0 ]] && a19 pass || a19 fail "--init-conf run (rc=$a19_rc, out: $a19_out)"
-a19_conf="$a19h/.config/egresslock/main.conf"
-a19_al="$a19h/.config/egresslock/main-allowlist"
-[[ -f "$a19_conf" && -f "$a19_al" ]] \
-    && a19 pass || a19 fail "--init-conf creates conf + sibling allowlist"
-cmp -s "$a19p/examples/main.conf" "$a19_conf" \
-    && a19 pass || a19 fail "--init-conf conf is byte-identical to the shipped example"
-cmp -s "$a19p/examples/main-allowlist" "$a19_al" \
-    && a19 pass || a19 fail "--init-conf allowlist is byte-identical to the shipped example"
+a19dir="$a19h/.config/egresslock/profiles/main"
+a19_conf="$a19dir/profile.conf"
+a19_al="$a19dir/proxy.allowlist"
+a19_direct="$a19dir/direct.allowlist"
+[[ -f "$a19_conf" && -f "$a19_al" && -f "$a19_direct" ]] \
+    && a19 pass || a19 fail "--init-conf creates profiles/main/{profile.conf,proxy.allowlist,direct.allowlist}"
+cmp -s "$a19p/examples/profiles/main/profile.conf" "$a19_conf" \
+    && a19 pass || a19 fail "--init-conf profile.conf is byte-identical to the shipped example"
+cmp -s "$a19p/examples/profiles/main/proxy.allowlist" "$a19_al" \
+    && a19 pass || a19 fail "--init-conf proxy.allowlist is byte-identical to the shipped example"
+cmp -s "$a19p/examples/profiles/main/direct.allowlist" "$a19_direct" \
+    && a19 pass || a19 fail "--init-conf direct.allowlist is byte-identical to the shipped example"
+[[ "$(stat -c %a "$a19_conf")" == 600 && "$(stat -c %a "$a19_al")" == 600 \
+   && "$(stat -c %a "$a19_direct")" == 600 ]] \
+    && a19 pass || a19 fail "--init-conf files are 0600"
 a19_list="$(env ARCMOCK_PASSWD_HOME="$a19h" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 "$a19p/egresslock" list 2>&1)"
 [[ "$a19_list" == *"main"* ]] \
-    && a19 pass || a19 fail "init'd conf parses and lists 'main'"
+    && a19 pass || a19 fail "init'd profile parses and lists 'main'"
 [[ ! -e "$a19h/.config/egresslock/unit.env" ]] \
     && a19 pass || a19 fail "--init-conf writes no unit.env (fixed confdir)"
 
@@ -4396,34 +4893,41 @@ for a19p_named in named main; do
     [[ "$a19_rc" == 2 \
         && "$a19_out" == *"--profile is a doctor flag only (inspection narrowing); the verify timer checks every profile"* ]] \
         && a19 pass || a19 fail "--init-conf --profile $a19p_named → D9 usage rc 2 (rc=$a19_rc, out: $a19_out)"
-    [[ ! -e "$a19f5h/.config/egresslock/main.conf" && ! -e "$a19f5h/.config/egresslock/named.conf" ]] \
+    [[ ! -e "$a19f5h/.config/egresslock/profiles/main/profile.conf" \
+       && ! -e "$a19f5h/.config/egresslock/profiles/named/profile.conf" ]] \
         && a19 pass || a19 fail "--init-conf --profile $a19p_named writes nothing"
 done
 rm -rf "$a19f5h"
 
-# 3. Never overwrites: an existing conf keeps its content. A complete
-#    pair re-run stays rc 0 (no refusal); a missing sibling allowlist
-#    makes the pair torn and --init-conf REFUSES (EGL-100: rc 1, names
-#    present + missing, never heals, never announces ready).
+# 3. Never overwrites: an existing profile keeps its content. A complete
+#    profile re-run stays rc 0 (no refusal); a missing proxy.allowlist
+#    makes the profile torn and --init-conf REFUSES (EGL-100 / EGL-795 D7:
+#    rc 1, names present + missing, never heals, never announces ready).
 a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
     $SKIT --prefix "$a19p" --account iacct --init-conf 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 0 && "$a19_out" != *"torn conf pair"* ]] \
-    && a19 pass || a19 fail "complete pair re-run stays rc 0, no refusal (rc=$a19_rc, out: $a19_out)"
-printf 'profile custom 10.198.0.0/24\n' > "$a19_conf"
+    && a19 pass || a19 fail "complete profile re-run stays rc 0, no refusal (rc=$a19_rc, out: $a19_out)"
+cat > "$a19_conf" <<'CUSTOMCONF'
+schema = 1
+[network]
+subnet = 10.198.0.0/24
+gateway_ip = 10.198.0.2
+gateway_port = 3128
+CUSTOMCONF
 rm -f "$a19_al"
 a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
     $SKIT --prefix "$a19p" --account iacct --init-conf 2>&1)"; a19_rc=$?
-grep -qx "profile custom 10.198.0.0/24" "$a19_conf" \
-    && a19 pass || a19 fail "--init-conf never overwrites an existing conf"
+grep -qx "subnet = 10.198.0.0/24" "$a19_conf" \
+    && a19 pass || a19 fail "--init-conf never overwrites an existing profile.conf"
 [[ ! -e "$a19_al" ]] \
-    && a19 pass || a19 fail "--init-conf on existing conf does NOT create a missing sibling allowlist"
+    && a19 pass || a19 fail "--init-conf on existing conf does NOT create a missing proxy allowlist"
 [[ "$a19_rc" == 1 ]] \
-    && a19 pass || a19 fail "torn pair refused (rc=$a19_rc, out: $a19_out)"
+    && a19 pass || a19 fail "torn profile refused (rc=$a19_rc, out: $a19_out)"
 [[ "$a19_out" == *"torn conf pair"* && "$a19_out" == *"present:"* && "$a19_out" == *"missing:"* ]] \
     && a19 pass || a19 fail "torn refusal names present + missing halves (out: $a19_out)"
 [[ "$a19_out" != *"is ready"* ]] \
     && a19 pass || a19 fail "torn run never announces ready (out: $a19_out)"
-rm -f "$a19_conf"
+rm -rf "$a19dir"
 
 # 3b. EGL-433-D5: --init-conf classifies both halves with -L before -e.
 #     A dangling link is false for -e, so the old code replaced the link
@@ -4436,146 +4940,163 @@ e433_init() { # <home>
         $SKIT --prefix "$a19p" --account iacct --init-conf
 }
 e433_dh="$STATE/a19/e433-dangling-conf"
-rm -rf "$e433_dh"; mkdir -p "$e433_dh/.config/egresslock"
-ln -s "$e433_dh/missing-conf" "$e433_dh/.config/egresslock/main.conf"
+rm -rf "$e433_dh"; mkdir -p "$e433_dh/.config/egresslock/profiles/main"
+ln -s "$e433_dh/missing-conf" "$e433_dh/.config/egresslock/profiles/main/profile.conf"
 a19_out="$(e433_init "$e433_dh" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"egresslock-setup: --init-conf: refusing: destination conf is a symbolic link to a missing file: $e433_dh/.config/egresslock/main.conf"* \
+    && "$a19_out" == *"egresslock-setup: --init-conf: refusing: destination conf is a symbolic link to a missing file: $e433_dh/.config/egresslock/profiles/main/profile.conf"* \
     && "$a19_out" == *"the starter is written only to a missing path; move the link aside (only the link moves) to a name that does not exist, then re-run:"* \
-    && "$a19_out" == *"    mv -n -T -- $e433_dh/.config/egresslock/main.conf $e433_dh/.config/egresslock/main.conf.bak"* \
+    && "$a19_out" == *"    mv -n -T -- $e433_dh/.config/egresslock/profiles/main/profile.conf $e433_dh/.config/egresslock/profiles/main/profile.conf.bak"* \
     && "$a19_out" == *"if that name already exists, nothing moves; pick another name. the conf pair was not changed."* \
-    && -L "$e433_dh/.config/egresslock/main.conf" \
-    && ! -e "$e433_dh/.config/egresslock/main.conf" \
-    && ! -e "$e433_dh/.config/egresslock/main-allowlist" \
-    && ! -L "$e433_dh/.config/egresslock/main-allowlist" ]] \
+    && -L "$e433_dh/.config/egresslock/profiles/main/profile.conf" \
+    && ! -e "$e433_dh/.config/egresslock/profiles/main/profile.conf" \
+    && ! -e "$e433_dh/.config/egresslock/profiles/main/proxy.allowlist" \
+    && ! -L "$e433_dh/.config/egresslock/profiles/main/proxy.allowlist" ]] \
     && a19 pass || a19 fail "dangling init conf link refused by name, link intact (rc=$a19_rc, out: $a19_out)"
 
 e433_alh="$STATE/a19/e433-dangling-al"
-rm -rf "$e433_alh"; mkdir -p "$e433_alh/.config/egresslock"
-ln -s "$e433_alh/missing-allowlist" "$e433_alh/.config/egresslock/main-allowlist"
+rm -rf "$e433_alh"; mkdir -p "$e433_alh/.config/egresslock/profiles/main"
+ln -s "$e433_alh/missing-allowlist" "$e433_alh/.config/egresslock/profiles/main/proxy.allowlist"
 a19_out="$(e433_init "$e433_alh" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"refusing: destination allowlist is a symbolic link to a missing file: $e433_alh/.config/egresslock/main-allowlist"* \
-    && "$a19_out" == *"    mv -n -T -- $e433_alh/.config/egresslock/main-allowlist $e433_alh/.config/egresslock/main-allowlist.bak"* \
-    && -L "$e433_alh/.config/egresslock/main-allowlist" \
-    && ! -e "$e433_alh/.config/egresslock/main-allowlist" \
-    && ! -e "$e433_alh/.config/egresslock/main.conf" ]] \
+    && "$a19_out" == *"refusing: destination allowlist is a symbolic link to a missing file: $e433_alh/.config/egresslock/profiles/main/proxy.allowlist"* \
+    && "$a19_out" == *"    mv -n -T -- $e433_alh/.config/egresslock/profiles/main/proxy.allowlist $e433_alh/.config/egresslock/profiles/main/proxy.allowlist.bak"* \
+    && -L "$e433_alh/.config/egresslock/profiles/main/proxy.allowlist" \
+    && ! -e "$e433_alh/.config/egresslock/profiles/main/proxy.allowlist" \
+    && ! -e "$e433_alh/.config/egresslock/profiles/main/profile.conf" ]] \
     && a19 pass || a19 fail "dangling init allowlist link refused, no conf left behind (rc=$a19_rc, out: $a19_out)"
 
 e433_th="$STATE/a19/e433-torn-dangling"
-rm -rf "$e433_th"; mkdir -p "$e433_th/.config/egresslock"
-printf 'profile custom 10.196.0.0/24\n' > "$e433_th/.config/egresslock/main.conf"
-ln -s "$e433_th/missing-allowlist" "$e433_th/.config/egresslock/main-allowlist"
+rm -rf "$e433_th"; mkdir -p "$e433_th/.config/egresslock/profiles/main"
+printf 'custom\n' > "$e433_th/.config/egresslock/profiles/main/profile.conf"
+ln -s "$e433_th/missing-allowlist" "$e433_th/.config/egresslock/profiles/main/proxy.allowlist"
 a19_out="$(e433_init "$e433_th" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"refusing: destination allowlist is a symbolic link to a missing file: $e433_th/.config/egresslock/main-allowlist"* \
+    && "$a19_out" == *"refusing: destination allowlist is a symbolic link to a missing file: $e433_th/.config/egresslock/profiles/main/proxy.allowlist"* \
     && "$a19_out" != *"torn conf pair"* \
     && "$a19_out" != *"touch"* \
-    && -L "$e433_th/.config/egresslock/main-allowlist" \
-    && "$(cat "$e433_th/.config/egresslock/main.conf")" == "profile custom 10.196.0.0/24" ]] \
-    && a19 pass || a19 fail "dangling allowlist in a torn pair refused without the touch hint (rc=$a19_rc, out: $a19_out)"
+    && -L "$e433_th/.config/egresslock/profiles/main/proxy.allowlist" \
+    && "$(cat "$e433_th/.config/egresslock/profiles/main/profile.conf")" == "custom" ]] \
+    && a19 pass || a19 fail "dangling allowlist in a torn profile refused without the touch hint (rc=$a19_rc, out: $a19_out)"
 # Both dangling halves are named, conf first.
 e433_bh="$STATE/a19/e433-both-dangling"
-rm -rf "$e433_bh"; mkdir -p "$e433_bh/.config/egresslock"
-ln -s "$e433_bh/missing-conf" "$e433_bh/.config/egresslock/main.conf"
-ln -s "$e433_bh/missing-allowlist" "$e433_bh/.config/egresslock/main-allowlist"
+rm -rf "$e433_bh"; mkdir -p "$e433_bh/.config/egresslock/profiles/main"
+ln -s "$e433_bh/missing-conf" "$e433_bh/.config/egresslock/profiles/main/profile.conf"
+ln -s "$e433_bh/missing-allowlist" "$e433_bh/.config/egresslock/profiles/main/proxy.allowlist"
 a19_out="$(e433_init "$e433_bh" 2>&1)"; a19_rc=$?
 conf_pos="${a19_out%%destination allowlist*}"
 [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"destination conf is a symbolic link to a missing file: $e433_bh/.config/egresslock/main.conf"* \
-    && "$a19_out" == *"destination allowlist is a symbolic link to a missing file: $e433_bh/.config/egresslock/main-allowlist"* \
+    && "$a19_out" == *"destination conf is a symbolic link to a missing file: $e433_bh/.config/egresslock/profiles/main/profile.conf"* \
+    && "$a19_out" == *"destination allowlist is a symbolic link to a missing file: $e433_bh/.config/egresslock/profiles/main/proxy.allowlist"* \
     && "$conf_pos" == *"destination conf is a symbolic link"* \
-    && -L "$e433_bh/.config/egresslock/main.conf" \
-    && -L "$e433_bh/.config/egresslock/main-allowlist" ]] \
+    && -L "$e433_bh/.config/egresslock/profiles/main/profile.conf" \
+    && -L "$e433_bh/.config/egresslock/profiles/main/proxy.allowlist" ]] \
     && a19 pass || a19 fail "both dangling halves named, conf first (rc=$a19_rc, out: $a19_out)"
 
 # Live-link / directory halves keep the existing "exists / leave" branch:
 # nothing is written through the link, the link/directory stays.
 e433_lh="$STATE/a19/e433-live-conf"
-rm -rf "$e433_lh"; mkdir -p "$e433_lh/.config/egresslock"
-ln -s "$a19p/examples/main.conf" "$e433_lh/.config/egresslock/main.conf"
-: > "$e433_lh/.config/egresslock/main-allowlist"
+rm -rf "$e433_lh"; mkdir -p "$e433_lh/.config/egresslock/profiles/main"
+ln -s "$a19p/examples/profiles/main/profile.conf" "$e433_lh/.config/egresslock/profiles/main/profile.conf"
+: > "$e433_lh/.config/egresslock/profiles/main/proxy.allowlist"
 a19_out="$(e433_init "$e433_lh" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 0 \
-    && "$a19_out" == *"conf exists ($e433_lh/.config/egresslock/main.conf); leaving conf and allowlist untouched"* \
-    && -L "$e433_lh/.config/egresslock/main.conf" \
-    && "$(cat "$e433_lh/.config/egresslock/main.conf")" == "$(cat "$a19p/examples/main.conf")" ]] \
+    && "$a19_out" == *"conf exists ($e433_lh/.config/egresslock/profiles/main/profile.conf); leaving conf and allowlist untouched"* \
+    && -L "$e433_lh/.config/egresslock/profiles/main/profile.conf" \
+    && "$(cat "$e433_lh/.config/egresslock/profiles/main/profile.conf")" == "$(cat "$a19p/examples/profiles/main/profile.conf")" ]] \
     && a19 pass || a19 fail "live init conf link keeps the exists/leave branch (rc=$a19_rc, out: $a19_out)"
 e433_dh2="$STATE/a19/e433-dir-conf"
-rm -rf "$e433_dh2"; mkdir -p "$e433_dh2/.config/egresslock/main.conf"
-printf 'conf-marker\n' > "$e433_dh2/.config/egresslock/main.conf/marker"
-: > "$e433_dh2/.config/egresslock/main-allowlist"
+rm -rf "$e433_dh2"; mkdir -p "$e433_dh2/.config/egresslock/profiles/main/profile.conf"
+printf 'conf-marker\n' > "$e433_dh2/.config/egresslock/profiles/main/profile.conf/marker"
+: > "$e433_dh2/.config/egresslock/profiles/main/proxy.allowlist"
 a19_out="$(e433_init "$e433_dh2" 2>&1)"; a19_rc=$?
-[[ "$a19_out" == *"conf exists ($e433_dh2/.config/egresslock/main.conf); leaving conf and allowlist untouched"* \
-    && -d "$e433_dh2/.config/egresslock/main.conf" \
-    && "$(cat "$e433_dh2/.config/egresslock/main.conf/marker")" == "conf-marker" ]] \
+[[ "$a19_rc" == 1 \
+    && "$a19_out" == *"conf exists ($e433_dh2/.config/egresslock/profiles/main/profile.conf); leaving conf and allowlist untouched"* \
+    && -d "$e433_dh2/.config/egresslock/profiles/main/profile.conf" \
+    && "$(cat "$e433_dh2/.config/egresslock/profiles/main/profile.conf/marker")" == "conf-marker" ]] \
     && a19 pass || a19 fail "directory at the init conf path keeps the exists/leave branch (rc=$a19_rc, out: $a19_out)"
 e433_lalh="$STATE/a19/e433-live-al"
-rm -rf "$e433_lalh"; mkdir -p "$e433_lalh/.config/egresslock"
+rm -rf "$e433_lalh"; mkdir -p "$e433_lalh/.config/egresslock/profiles/main"
 printf '# live allowlist\n.live.example.test\n' > "$e433_lalh/live-allowlist"
-ln -s "$e433_lalh/live-allowlist" "$e433_lalh/.config/egresslock/main-allowlist"
+ln -s "$e433_lalh/live-allowlist" "$e433_lalh/.config/egresslock/profiles/main/proxy.allowlist"
 a19_out="$(e433_init "$e433_lalh" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 0 \
-    && "$a19_out" == *"wrote starter $e433_lalh/.config/egresslock/main.conf"* \
-    && -L "$e433_lalh/.config/egresslock/main-allowlist" \
+    && "$a19_out" == *"wrote starter $e433_lalh/.config/egresslock/profiles/main/profile.conf"* \
+    && "$a19_out" == *"$e433_lalh/.config/egresslock/profiles/main/proxy.allowlist was already present and was left in place"* \
+    && -L "$e433_lalh/.config/egresslock/profiles/main/proxy.allowlist" \
     && "$(cat "$e433_lalh/live-allowlist")" == $'# live allowlist\n.live.example.test' \
-    && -f "$e433_lalh/.config/egresslock/main.conf" \
-    && ! -L "$e433_lalh/.config/egresslock/main.conf" ]] \
+    && -f "$e433_lalh/.config/egresslock/profiles/main/profile.conf" \
+    && ! -L "$e433_lalh/.config/egresslock/profiles/main/profile.conf" ]] \
     && a19 pass || a19 fail "live allowlist link is left in place when the conf is written (rc=$a19_rc, out: $a19_out)"
 e433_dalh="$STATE/a19/e433-dir-al"
-rm -rf "$e433_dalh"; mkdir -p "$e433_dalh/.config/egresslock/main-allowlist"
-printf 'al-marker\n' > "$e433_dalh/.config/egresslock/main-allowlist/marker"
+rm -rf "$e433_dalh"; mkdir -p "$e433_dalh/.config/egresslock/profiles/main/proxy.allowlist"
+printf 'al-marker\n' > "$e433_dalh/.config/egresslock/profiles/main/proxy.allowlist/marker"
 a19_out="$(e433_init "$e433_dalh" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 1 \
-    && "$a19_out" == *"wrote starter $e433_dalh/.config/egresslock/main.conf"* \
-    && -d "$e433_dalh/.config/egresslock/main-allowlist" \
-    && "$(cat "$e433_dalh/.config/egresslock/main-allowlist/marker")" == "al-marker" \
-    && -f "$e433_dalh/.config/egresslock/main.conf" \
-    && ! -L "$e433_dalh/.config/egresslock/main.conf" ]] \
+    && "$a19_out" == *"wrote starter $e433_dalh/.config/egresslock/profiles/main/profile.conf"* \
+    && -d "$e433_dalh/.config/egresslock/profiles/main/proxy.allowlist" \
+    && "$(cat "$e433_dalh/.config/egresslock/profiles/main/proxy.allowlist/marker")" == "al-marker" \
+    && -f "$e433_dalh/.config/egresslock/profiles/main/profile.conf" \
+    && ! -L "$e433_dalh/.config/egresslock/profiles/main/profile.conf" ]] \
     && a19 pass || a19 fail "directory at the init allowlist path is left in place (conf written, validation fails) (rc=$a19_rc, out: $a19_out)"
 
-# Positive control: an empty home still writes a regular 0600 pair.
+# Positive control: an empty home still writes a regular 0600 trio in 0700 dirs.
 e433_okh="$STATE/a19/e433-empty-home"
 rm -rf "$e433_okh"; mkdir -p "$e433_okh"
 a19_out="$(e433_init "$e433_okh" 2>&1)"; a19_rc=$?
 [[ "$a19_rc" == 0 \
-    && -f "$e433_okh/.config/egresslock/main.conf" \
-    && -f "$e433_okh/.config/egresslock/main-allowlist" \
-    && ! -L "$e433_okh/.config/egresslock/main.conf" \
-    && ! -L "$e433_okh/.config/egresslock/main-allowlist" \
-    && "$(stat -c %a "$e433_okh/.config/egresslock/main.conf")" == 600 \
-    && "$(stat -c %a "$e433_okh/.config/egresslock/main-allowlist")" == 600 ]] \
-    && a19 pass || a19 fail "empty home still writes a regular 0600 starter pair (rc=$a19_rc, out: $a19_out)"
+    && -f "$e433_okh/.config/egresslock/profiles/main/profile.conf" \
+    && -f "$e433_okh/.config/egresslock/profiles/main/proxy.allowlist" \
+    && -f "$e433_okh/.config/egresslock/profiles/main/direct.allowlist" \
+    && ! -L "$e433_okh/.config/egresslock/profiles/main/profile.conf" \
+    && ! -L "$e433_okh/.config/egresslock/profiles/main/proxy.allowlist" \
+    && ! -L "$e433_okh/.config/egresslock/profiles/main/direct.allowlist" \
+    && "$(stat -c %a "$e433_okh/.config/egresslock/profiles/main/profile.conf")" == 600 \
+    && "$(stat -c %a "$e433_okh/.config/egresslock/profiles/main/proxy.allowlist")" == 600 \
+    && "$(stat -c %a "$e433_okh/.config/egresslock/profiles/main/direct.allowlist")" == 600 \
+    && "$(stat -c %a "$e433_okh/.config/egresslock/profiles/main")" == 700 ]] \
+    && a19 pass || a19 fail "empty home still writes a regular 0600 starter trio (rc=$a19_rc, out: $a19_out)"
 
 
-# 4. EGL-325: init --from is an install-time copy into the fixed confdir,
-#    not a destination selector. The source is installed as
-#    <profile>.conf (profile from the source's first `profile` line),
-#    0600, and the source path is left untouched; no starter pair is
-#    written next to the source.
-a19_src="$STATE/a19/custom/site.conf"
-mkdir -p "$STATE/a19/custom"
-printf 'profile site 10.197.0.0/24\n    gateway 10.197.0.2 3128 site-allowlist\n' > "$a19_src"
-printf '# starter\n' > "$STATE/a19/custom/site-allowlist"
+# 4. EGL-325 / EGL-795 D8: init --from installs one profile directory into
+#    the fixed confdir at profiles/<basename>/; the source stays untouched
+#    and no starter trio is written next to it.
+a19_src="$STATE/a19/custom/site"
+mkdir -p "$a19_src"
+cat > "$a19_src/profile.conf" <<'SITECONF'
+schema = 1
+[network]
+subnet = 10.197.0.0/24
+gateway_ip = 10.197.0.2
+gateway_port = 3128
+[policy]
+SITECONF
+printf '# starter\n' > "$a19_src/proxy.allowlist"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
     $SKIT init --prefix "$a19p" --account iacct --from "$a19_src" >/dev/null 2>&1
-[[ -f "$a19h/.config/egresslock/site.conf" && -f "$a19_src" ]] \
-    && a19 pass || a19 fail "--from installs as <profile>.conf in the fixed confdir"
-cmp -s "$a19_src" "$a19h/.config/egresslock/site.conf" \
-    && a19 pass || a19 fail "--from install copies the source byte-identically"
-[[ "$(stat -c %a "$a19h/.config/egresslock/site.conf" 2>/dev/null)" == "600" ]] \
-    && a19 pass || a19 fail "--from install is 0600"
-[[ ! -e "$STATE/a19/custom/main-allowlist" ]] \
+a19_sitedir="$a19h/.config/egresslock/profiles/site"
+[[ -f "$a19_sitedir/profile.conf" && -f "$a19_sitedir/proxy.allowlist" \
+   && -f "$a19_sitedir/direct.allowlist" && -f "$a19_src/profile.conf" ]] \
+    && a19 pass || a19 fail "--from installs profiles/site/ in the fixed confdir"
+cmp -s "$a19_src/profile.conf" "$a19_sitedir/profile.conf" \
+    && a19 pass || a19 fail "--from install copies profile.conf byte-identically"
+cmp -s "$a19_src/proxy.allowlist" "$a19_sitedir/proxy.allowlist" \
+    && a19 pass || a19 fail "--from install copies proxy.allowlist byte-identically"
+[[ "$(stat -c %a "$a19_sitedir/profile.conf" 2>/dev/null)" == "600" ]] \
+    && a19 pass || a19 fail "--from install profile.conf is 0600"
+[[ ! -e "$STATE/a19/custom/main.conf" && ! -e "$STATE/a19/custom/main-allowlist" ]] \
     && a19 pass || a19 fail "--from install writes no starter pair next to the source"
 rm -rf "$STATE/a19/custom"
 
-# 5. Missing examples fail closed with a pointer at install-kit.
+# 5. Missing examples fail closed with a pointer at install-kit (fresh home
+#    so the existing-profile early return cannot mask the missing share tree).
 a19_nopref="$STATE/a19/noprefix"
-mkdir -p "$a19_nopref"
+a19_nohome="$STATE/a19/noprefix-home"
+rm -rf "$a19_nopref" "$a19_nohome"; mkdir -p "$a19_nopref" "$a19_nohome"
 cp "$a19p/egresslock" "$a19_nopref/egresslock"
-a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
+a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19_nohome" \
     $SKIT --prefix "$a19_nopref" --account iacct --init-conf 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 && "$a19_out" == *"re-run install-kit.sh"* ]] \
+[[ "$a19_rc" == 1 && "$a19_out" == *"re-run install-kit"* ]] \
     && a19 pass || a19 fail "missing examples → rc 1, points at install-kit (rc=$a19_rc, out: $a19_out)"
 
 # 6. EGL-328: pathless init wires the on-disk confdir without a path;
@@ -4585,8 +5106,8 @@ a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
 [[ "$a19_rc" == 0 && "$a19_out" == *"1) validate conf … OK"* ]] \
     && a19 pass || a19 fail "pathless init wires an existing confdir (rc=$a19_rc, out: $a19_out)"
 a19_out="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a19h" \
-    $SKIT init --prefix "$a19p" --account iacct --from "$STATE/a19/nope.conf" 2>&1)"; a19_rc=$?
-[[ "$a19_rc" == 1 && "$a19_out" == *"conf not found"* ]] \
+    $SKIT init --prefix "$a19p" --account iacct --from "$STATE/a19/nope-profile" 2>&1)"; a19_rc=$?
+[[ "$a19_rc" == 1 && "$a19_out" == *"profile directory not found"* ]] \
     && a19 pass || a19 fail "missing --from still exits 1 fail-closed (rc=$a19_rc)"
 
 section_end arc19
@@ -4599,18 +5120,35 @@ rm -rf "$STATE/e38"; mkdir -p "$e38p"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e38p/wbin" EGRESSLOCK_PATH_SBINDIR="$e38p/wsbin" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e38p" >/dev/null 2>&1
-[[ -f "$e38p/egresslock" && -f "$e38p/gateway/Containerfile" && -f "$e38p/examples/main.conf" ]] \
+[[ -f "$e38p/egresslock" && -f "$e38p/gateway/Containerfile" \
+   && -f "$e38p/examples/profiles/main/profile.conf" ]] \
     && e38 pass || e38 fail "e38 fixture: kit deployed to $e38p"
 e38h="$STATE/e38/home/uctx"
 mkdir -p "$e38h/.config/egresslock"
-printf 'profile p1 10.99.5.0/24\n    gateway 10.99.5.2 3128 p1-allowlist\n' > "$STATE/e38/site.conf"
-printf '# starter\n' > "$STATE/e38/p1-allowlist"
-printf 'profile p2 10.99.6.0/24\n' > "$STATE/e38/plain.conf"
+mkdir -p "$STATE/e38/p1" "$STATE/e38/plain"
+cat > "$STATE/e38/p1/profile.conf" <<'P1CONF'
+schema = 1
+[network]
+subnet = 10.99.5.0/24
+gateway_ip = 10.99.5.2
+gateway_port = 3128
+[policy]
+P1CONF
+printf '# starter\n' > "$STATE/e38/p1/proxy.allowlist"
+cat > "$STATE/e38/plain/profile.conf" <<'PLAINCONF'
+schema = 1
+[network]
+subnet = 10.99.6.0/24
+gateway_ip = 10.99.6.2
+gateway_port = 3128
+bogus = yes
+PLAINCONF
+printf '# starter\n' > "$STATE/e38/plain/proxy.allowlist"
 # Run-map extractor: the numbered lines only (D38-6 format).
 e38_map() { grep -E '^[0-9]\) .* … (OK|SKIP|FAIL)$' <<<"$1"; }
 
-# 1. Bundle --init-conf without --enable (starter conf has a gateway
-#    line): full map in execution order, N from 1, linger/timer SKIP.
+# 1. Bundle --init-conf without --enable (v1 starter profile has a network
+#    segment): full map in execution order, N from 1, linger/timer SKIP.
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"; : > "$STATE/buildlog"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e38a \
@@ -4619,18 +5157,18 @@ e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
 [[ "$(e38_map "$e38o")" == $'1) validate conf … OK\n2) linger … SKIP\n3) user manager … OK\n4) gateway image … OK\n5) timer … SKIP' ]] \
     && e38 pass || e38 fail "init-conf map order/status (EGL-333-D2: 5 steps): $(e38_map "$e38o" | tr '\n' '|')"
 # EGL-200 M1: the init-conf tail ends on the next-step block (starter
-# conf first profile 'main').
+# profile first profile 'main').
 [[ "$e38o" == *"next steps (as the account):"* \
     && "$e38o" == *"  sudo -iu uctx"* \
     && "$e38o" == *"  egresslock ensure main"* ]] \
     && e38 pass || e38 fail "EGL-200 M1: init-conf block names starter first profile (out: $e38o)"
 
-# 2. Bundle --enable + gateway conf: linger OK < user manager OK <
+# 2. Bundle --enable + imported profile: linger OK < user manager OK <
 #    gateway image OK < timer OK (D38-7 execution order).
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"; : > "$STATE/buildlog"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e38b \
-    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/site.conf" --enable 2>&1)"; e38_rc=$?
+    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/p1" --enable 2>&1)"; e38_rc=$?
 [[ "$e38_rc" == 0 ]] && e38 pass || e38 fail "--enable bundle run (rc=$e38_rc, out: $e38o)"
 li="$(grep -n '2) linger … OK' <<<"$e38o" | head -1 | cut -d: -f1)"
 ui="$(grep -n '3) user manager … OK' <<<"$e38o" | head -1 | cut -d: -f1)"
@@ -4644,36 +5182,36 @@ ti="$(grep -n '5) timer … OK' <<<"$e38o" | head -1 | cut -d: -f1)"
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     ARCMOCK_LINGER_ANSWER=no \
-    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/site.conf" --enable 2>&1)"; e38_rc=$?
+    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/p1" --enable 2>&1)"; e38_rc=$?
 [[ "$e38_rc" == 1 && "$(e38_map "$e38o" | tail -1)" == "2) linger … FAIL" ]] \
     && e38 pass || e38 fail "FAIL is the last numbered step (rc=$e38_rc, map: $(e38_map "$e38o" | tr '\n' '|'))"
 
-# 3. Conf with no gateway line is refused at import validation (EGL-366):
-#    rc 1 with the engine's named cause, and no numbered step runs (no
-#    linger, no user@, no build).
+# 3. Invalid profile.conf is refused at import validation (EGL-366 /
+#    EGL-795 D8): rc 1 with the engine's named cause, and no numbered step
+#    runs (no linger, no user@, no build).
 e38plain="$STATE/e38/home/plain"
 rm -rf "$e38plain"; mkdir -p "$e38plain"
 : > "$STATE/systemctl.log"; : > "$STATE/loginctl.log"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38plain" \
-    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/plain.conf" --enable 2>&1)"; e38_rc=$?
+    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/plain" --enable 2>&1)"; e38_rc=$?
 if [[ "$e38_rc" == 1 \
       && -z "$(e38_map "$e38o")" \
-      && "$e38o" == *"import: staged pair failed validation as uctx:"* \
-      && "$e38o" == *"profile 'p2' has no 'gateway' directive"* ]] \
+      && "$e38o" == *"import: staged profile failed validation as uctx:"* \
+      && "$e38o" == *"unknown key 'bogus' in section [network]"* ]] \
    && ! grep -s -q 'enable-linger' "$STATE/loginctl.log"; then
     e38 pass
 else
-    e38 fail "no-gateway conf refused at import validation, no step runs (rc=$e38_rc, out: $e38o)"
+    e38 fail "invalid profile.conf refused at import validation, no step runs (rc=$e38_rc, out: $e38o)"
 fi
 
-# 4. --doctor with --account on a fresh home: rc 1 from the missing conf,
+# 4. --doctor with --account on a fresh home: rc 1 from the missing profile,
 #    with the import fix (D38-2); there is no unit.env row to report
 #    (EGL-333-D2).
 e38h2="$STATE/e38/home/fresh"
 mkdir -p "$e38h2"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h2" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account fresh --conf "$STATE/e38/site.conf" --doctor 2>&1)"; e38_rc=$?
+    $SKIT --prefix "$e38p" --account fresh --profile p1 --conf "$STATE/e38/p1/profile.conf" --doctor 2>&1)"; e38_rc=$?
 if [[ "$e38_rc" == 1 && "$e38o" == *"PROBLEM: conf parse: FAIL (profile 'p1')"* \
       && "$e38o" == *"import fresh --from"* \
       && "$e38o" != *"unit.env"* ]]; then
@@ -4685,12 +5223,12 @@ fi
 [[ "$e38o" == *"OK: kit engine: present ($e38p)"* && "$e38o" == *"OK: unit templates: installed ($UNITS)"* ]] \
     && e38 pass || e38 fail "doctor: host slice rows (out: $e38o)"
 
-# 5. --doctor with --account + gateway conf + inactive user manager:
+# 5. --doctor with --account + profile + inactive user manager:
 #    rc 1, the fix names `systemctl start user@` (D38-7.2).
 touch "$STATE/systemctl-usermgr-fails"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --doctor 2>&1)"; e38_rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --conf "$STATE/e38/p1/profile.conf" --doctor 2>&1)"; e38_rc=$?
 if [[ "$e38_rc" == 1 && "$e38o" == *"PROBLEM: user manager: not active"* \
       && "$e38o" == *"fix: sudo systemctl start user@"* ]]; then
     e38 pass
@@ -4701,10 +5239,10 @@ rm -f "$STATE/systemctl-usermgr-fails"
 # Healthy account slice (marker gone): rc 0, image + parse rows ok, and
 # no unit.env row (EGL-333-D2). --profile p1 stays as inspection narrowing.
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
-    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/site.conf" >/dev/null 2>&1
+    $SKIT init --prefix "$e38p" --account uctx --from "$STATE/e38/p1" >/dev/null 2>&1
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e38_rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --conf "$STATE/e38/p1/profile.conf" --doctor 2>&1)"; e38_rc=$?
 [[ "$e38_rc" == 0 && "$e38o" == *"OK: gateway image: present"* \
     && "$e38o" == *"OK: conf parse: ok (profile 'p1'"* \
     && "$e38o" == *"OK: timer: enabled"* && "$e38o" == *"OK: linger: on"* \
@@ -4734,11 +5272,11 @@ e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_GW_IMAGE='-privileged' \
 e38uenv="$e38h/.config/egresslock/unit.env"
 e38o_before="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e38_rc_before=$?
-printf 'EGRESSLOCK_PROFILE=p1\nEGRESSLOCK_CONF=%s\n' "$e38h/.config/egresslock/p1.conf" > "$e38uenv"
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --conf "$STATE/e38/p1/profile.conf" --doctor 2>&1)"; e38_rc_before=$?
+printf 'EGRESSLOCK_PROFILE=p1\nEGRESSLOCK_CONF=%s\n' "$e38h/.config/egresslock/profiles/p1/profile.conf" > "$e38uenv"
 e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e38_rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --conf "$STATE/e38/p1/profile.conf" --doctor 2>&1)"; e38_rc=$?
 if [[ "$e38_rc" == "$e38_rc_before" && "$e38o" == "$e38o_before" \
       && "$e38o" != *"unit.env"* ]]; then
     e38 pass
@@ -4753,7 +5291,7 @@ e38o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" $SKIT -
     && "$e38o" == *"NOTE: no accounts have egresslock-verify services on this host"* ]] \
     && e38 pass || e38 fail "EGL-24 pin: --doctor runs (rc=$e38_rc, out: $e38o)"
 # Usage conflicts: --build-gateway x --account, --doctor x --apparmor-add.
-e38o="$($SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --build-gateway 2>&1)"; e38_rc=$?
+e38o="$($SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/p1/profile.conf" --build-gateway 2>&1)"; e38_rc=$?
 [[ "$e38_rc" == 2 && "$e38o" == *"cannot be combined with --account"* ]] \
     && e38 pass || e38 fail "build-gateway x account is a usage error (rc=$e38_rc)"
 e38o="$($SKIT --doctor --apparmor-add 2>&1)"; e38_rc=$?
@@ -4841,98 +5379,131 @@ env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$e409u" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e409p" >/dev/null 2>&1
 [[ -f "$e409p/egresslock" && -f "$e409u/egresslock-verify@.service" ]] \
     && e409 pass || e409 fail "e409 fixture: kit deployed to $e409p with unit templates in $e409u"
-printf 'profile p1 10.99.9.0/24\n    gateway 10.99.9.2 3128 p1-allowlist\n' > "$e409d/site.conf"
-printf 'profile p2 10.99.10.0/24\n    gateway 10.99.10.2 3128 p2-allowlist\n' > "$e409d/site2.conf"
-printf '# starter\n' > "$e409d/p1-allowlist"
-printf '# starter\n' > "$e409d/p2-allowlist"
+cat > "$e409d/site.conf" <<'P1CONF'
+schema = 1
+[network]
+subnet = 10.99.9.0/24
+gateway_ip = 10.99.9.2
+gateway_port = 3128
+[policy]
+P1CONF
+cat > "$e409d/site2.conf" <<'P2CONF'
+schema = 1
+[network]
+subnet = 10.99.10.0/24
+gateway_ip = 10.99.10.2
+gateway_port = 3128
+[policy]
+P2CONF
+printf '# starter\n' > "$e409d/p1-proxy"
+printf '# direct\n' > "$e409d/p1-direct"
+printf '# starter\n' > "$e409d/p2-proxy"
+printf '# direct\n' > "$e409d/p2-direct"
 
-# Named fixture: the p1 pair, 0600; the confdir is the supported 0755
-# default.
+# Named fixture: the p1 trio, 0600 in 0700 profile dirs; the confdir is the
+# supported 0755 default.
 e409_stage() {
-    rm -rf "$e409cd"; mkdir -p "$e409cd"; chmod 755 "$e409cd"
-    cp "$e409d/site.conf" "$e409cd/p1.conf"
-    cp "$e409d/p1-allowlist" "$e409cd/p1-allowlist"
-    chmod 600 "$e409cd/p1.conf" "$e409cd/p1-allowlist"
+    rm -rf "$e409cd"; mkdir -p "$e409cd/profiles/p1"; chmod 755 "$e409cd"
+    chmod 700 "$e409cd/profiles" "$e409cd/profiles/p1"
+    cp "$e409d/site.conf" "$e409cd/profiles/p1/profile.conf"
+    cp "$e409d/p1-proxy" "$e409cd/profiles/p1/proxy.allowlist"
+    cp "$e409d/p1-direct" "$e409cd/profiles/p1/direct.allowlist"
+    chmod 600 "$e409cd/profiles/p1/profile.conf" \
+        "$e409cd/profiles/p1/proxy.allowlist" \
+        "$e409cd/profiles/p1/direct.allowlist"
 }
-# Aggregate fixture: two 0600 pairs.
+# Aggregate fixture: two 0600 profile trios in 0700 profile dirs.
 e409_stage_aggregate() {
-    rm -rf "$e409cd"; mkdir -p "$e409cd"; chmod 755 "$e409cd"
-    cp "$e409d/site.conf" "$e409cd/p1.conf"
-    cp "$e409d/p1-allowlist" "$e409cd/p1-allowlist"
-    cp "$e409d/site2.conf" "$e409cd/p2.conf"
-    cp "$e409d/p2-allowlist" "$e409cd/p2-allowlist"
-    chmod 600 "$e409cd/p1.conf" "$e409cd/p1-allowlist" \
-        "$e409cd/p2.conf" "$e409cd/p2-allowlist"
+    rm -rf "$e409cd"; mkdir -p "$e409cd/profiles/p1" "$e409cd/profiles/p2"; chmod 755 "$e409cd"
+    chmod 700 "$e409cd/profiles" "$e409cd/profiles/p1" "$e409cd/profiles/p2"
+    cp "$e409d/site.conf" "$e409cd/profiles/p1/profile.conf"
+    cp "$e409d/p1-proxy" "$e409cd/profiles/p1/proxy.allowlist"
+    cp "$e409d/p1-direct" "$e409cd/profiles/p1/direct.allowlist"
+    cp "$e409d/site2.conf" "$e409cd/profiles/p2/profile.conf"
+    cp "$e409d/p2-proxy" "$e409cd/profiles/p2/proxy.allowlist"
+    cp "$e409d/p2-direct" "$e409cd/profiles/p2/direct.allowlist"
+    chmod 600 "$e409cd/profiles/p1/profile.conf" \
+        "$e409cd/profiles/p1/proxy.allowlist" \
+        "$e409cd/profiles/p1/direct.allowlist" \
+        "$e409cd/profiles/p2/profile.conf" \
+        "$e409cd/profiles/p2/proxy.allowlist" \
+        "$e409cd/profiles/p2/direct.allowlist"
 }
 e409_run() {
     env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e409h" \
         EGRESSLOCK_UNIT_DIR="$e409u" \
         $SKIT --prefix "$e409p" --account u409 --doctor "$@" 2>&1
 }
-e409_modes() { stat -c '%a %n' "$e409cd/p1.conf" "$e409cd/p1-allowlist" "$e409cd" | sort; }
+e409_modes() {
+    stat -c '%a %n' \
+        "$e409cd/profiles/p1/profile.conf" \
+        "$e409cd/profiles/p1/proxy.allowlist" \
+        "$e409cd/profiles/p1/direct.allowlist" \
+        "$e409cd/profiles" "$e409cd/profiles/p1" "$e409cd" | sort
+}
 
-# 1. Healthy named install: one OK row with the checked-file count, rc 0;
-#    the supported 0755 confdir is silent.
+# 1. Healthy named install: one OK row with the checked-file count (trio = 3),
+#    rc 0; the supported 0755 confdir is silent.
 e409_stage
 e409o="$(e409_run --profile p1)"; e409rc=$?
 [[ "$e409rc" == 0 \
-    && "$e409o" == *"OK: policy file modes: 0600 (2 files) — every checked policy file is owner-only"* \
+    && "$e409o" == *"OK: policy file modes: 0600 (3 files) — every checked policy file is owner-only"* \
     && "$e409o" != *"PROBLEM: policy file modes"* ]] \
-    && e409 pass || e409 fail "healthy named install: one OK row (2 files), rc 0 (rc=$e409rc, out: $e409o)"
+    && e409 pass || e409 fail "healthy named install: one OK row (3 files), rc 0 (rc=$e409rc, out: $e409o)"
 
-# 2. Legacy 0644 pair: 2 PROBLEM rows naming each path + its mode, each with
+# 2. Legacy 0644 files: 2 PROBLEM rows naming each path + its mode, each with
 #    the account chmod fix, rc 1, no OK row; the run must not chmod anything.
 e409_stage
-chmod 644 "$e409cd/p1.conf" "$e409cd/p1-allowlist"
+chmod 644 "$e409cd/profiles/p1/profile.conf" "$e409cd/profiles/p1/proxy.allowlist"
 e409_before="$(e409_modes)"
 e409o="$(e409_run --profile p1)"; e409rc=$?
 e409_after="$(e409_modes)"
 e409_n="$(printf '%s\n' "$e409o" | grep -c '^PROBLEM: policy file modes: ' || true)"
 [[ "$e409rc" == 1 && "$e409_n" == 2 \
-    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/p1.conf is 644, not 0600 — the account's policy files are owner-only (0600), and proxy allow rewrites only a 0600 allowlist"* \
-    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/p1-allowlist is 644, not 0600"* \
-    && "$e409o" == *"  fix: sudo -u u409 -- chmod 600 -- $e409cd/p1.conf"* \
-    && "$e409o" == *"  fix: sudo -u u409 -- chmod 600 -- $e409cd/p1-allowlist"* \
+    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/profiles/p1/profile.conf is 644, not 0600 — the account's policy files are owner-only (0600), and proxy allow rewrites only a 0600 allowlist"* \
+    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/profiles/p1/proxy.allowlist is 644, not 0600"* \
+    && "$e409o" == *"  fix: sudo -u u409 -- chmod 600 -- $e409cd/profiles/p1/profile.conf"* \
+    && "$e409o" == *"  fix: sudo -u u409 -- chmod 600 -- $e409cd/profiles/p1/proxy.allowlist"* \
     && "$e409o" != *"OK: policy file modes"* ]] \
-    && e409 pass || e409 fail "legacy 0644 pair: 2 PROBLEM rows + fixes, rc 1, no OK (rc=$e409rc, n=$e409_n, out: $e409o)"
+    && e409 pass || e409 fail "0644 files: 2 PROBLEM rows + fixes, rc 1, no OK (rc=$e409rc, n=$e409_n, out: $e409o)"
 [[ "$e409_before" == "$e409_after" ]] \
     && e409 pass || e409 fail "doctor never chmods: modes unchanged (before: $(printf '%s' "$e409_before" | tr '\n' '|'), after: $(printf '%s' "$e409_after" | tr '\n' '|'))"
 
-# 3. Mixed: one 0644 allowlist -> one PROBLEM naming only that file, and no
-#    OK row while a PROBLEM stands.
+# 3. Mixed: one 0644 proxy allowlist -> one PROBLEM naming only that file, and
+#    no OK row while a PROBLEM stands.
 e409_stage
-chmod 644 "$e409cd/p1-allowlist"
+chmod 644 "$e409cd/profiles/p1/proxy.allowlist"
 e409o="$(e409_run --profile p1)"; e409rc=$?
 e409_n="$(printf '%s\n' "$e409o" | grep -c '^PROBLEM: policy file modes: ' || true)"
 [[ "$e409rc" == 1 && "$e409_n" == 1 \
-    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/p1-allowlist is 644"* \
-    && "$e409o" != *"policy file modes: $e409cd/p1.conf"* \
+    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/profiles/p1/proxy.allowlist is 644"* \
+    && "$e409o" != *"policy file modes: $e409cd/profiles/p1/profile.conf"* \
     && "$e409o" != *"OK: policy file modes"* ]] \
-    && e409 pass || e409 fail "mixed pair: only the bad file reports, no OK (rc=$e409rc, n=$e409_n, out: $e409o)"
+    && e409 pass || e409 fail "mixed profile: only the bad file reports, no OK (rc=$e409rc, n=$e409_n, out: $e409o)"
 
 # 4. Symlinks are followed to the mode that applies: a 0600 target is clean;
 #    a 0644 target reports under the symlink path.
 e409_stage
-mv "$e409cd/p1-allowlist" "$e409d/al-0600"; chmod 600 "$e409d/al-0600"
-ln -s "$e409d/al-0600" "$e409cd/p1-allowlist"
+mv "$e409cd/profiles/p1/proxy.allowlist" "$e409d/al-0600"; chmod 600 "$e409d/al-0600"
+ln -s "$e409d/al-0600" "$e409cd/profiles/p1/proxy.allowlist"
 e409o="$(e409_run --profile p1)"; e409rc=$?
-[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (2 files)"* ]] \
+[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (3 files)"* ]] \
     && e409 pass || e409 fail "symlink to a 0600 target is clean (rc=$e409rc, out: $e409o)"
 chmod 644 "$e409d/al-0600"
 e409o="$(e409_run --profile p1)"; e409rc=$?
 [[ "$e409rc" == 1 \
-    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/p1-allowlist is 644"* \
+    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/profiles/p1/proxy.allowlist is 644"* \
     && "$e409o" != *"OK: policy file modes"* ]] \
     && e409 pass || e409 fail "symlink to a 0644 target reports the symlink path (rc=$e409rc, out: $e409o)"
 
 # 5. A missing candidate adds no row (conf parse owns missing wiring);
-#    the OK count covers only present files.
+#    the OK count covers only present files (profile.conf + direct.allowlist).
 e409_stage
-rm -f "$e409cd/p1-allowlist"
+rm -f "$e409cd/profiles/p1/proxy.allowlist"
 e409o="$(e409_run --profile p1)"; e409rc=$?
-[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (1 files)"* \
-    && "$(printf '%s\n' "$e409o" | grep -c 'policy file modes.*p1-allowlist' || true)" == 0 ]] \
-    && e409 pass || e409 fail "missing allowlist: skipped, count 1 (rc=$e409rc, out: $e409o)"
+[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (2 files)"* \
+    && "$(printf '%s\n' "$e409o" | grep -c 'policy file modes.*proxy.allowlist' || true)" == 0 ]] \
+    && e409 pass || e409 fail "missing allowlist: skipped, count 2 (rc=$e409rc, out: $e409o)"
 
 # 6. Confdir: only other-write reports. 755/775/700 are supported and
 #    silent; 777 (and sticky 1777) are PROBLEM; setgid 2775 is silent.
@@ -4969,36 +5540,45 @@ e409o="$(e409_run --profile p1)"; e409rc=$?
     && "$e409o" != *"policy file modes: $e409cd is"* ]] \
     && e409 pass || e409 fail "setgid/group-writable 2775 confdir stays silent (rc=$e409rc, out: $e409o)"
 
-# 7. Excluded family: the engine records and the build log are never mode
-#    rows, and an orphan *-allowlist with no conf is not checked.
+# 7. Moved engine state (EGL-793 D7/F15): engine records and the build log
+#    live under <state_dir>, so doctor's confdir walk never sees them; an
+#    orphan *-allowlist with no conf is still not checked. Also stage
+#    legacy confdir records (the pre-0.16 paths) with 0644 modes: doctor
+#    must ignore them too (candidate selection is profiles/<name>/ policy
+#    files, never the legacy state names).
 e409_stage_aggregate
-printf '# pins\n' > "$e409cd/p1.pins"; chmod 644 "$e409cd/p1.pins"
-printf '# pending\n' > "$e409cd/p1.revoke-pending"; chmod 644 "$e409cd/p1.revoke-pending"
-printf 'build log\n' > "$e409cd/gateway-build.log"; chmod 644 "$e409cd/gateway-build.log"
+e409state="$e409h/.local/state/egresslock"
+mkdir -p "$e409state/profiles/p1"
+printf '# pins\n' > "$e409state/profiles/p1/pins"; chmod 644 "$e409state/profiles/p1/pins"
+printf '# pending\n' > "$e409state/profiles/p1/revoke-pending"; chmod 644 "$e409state/profiles/p1/revoke-pending"
+printf 'build log\n' > "$e409state/gateway-build.log"; chmod 644 "$e409state/gateway-build.log"
+printf '# legacy pins\n' > "$e409cd/p1.pins"; chmod 644 "$e409cd/p1.pins"
+printf '# legacy pending\n' > "$e409cd/p1.revoke-pending"; chmod 644 "$e409cd/p1.revoke-pending"
+printf 'legacy build log\n' > "$e409cd/gateway-build.log"; chmod 644 "$e409cd/gateway-build.log"
 printf '# orphan\n' > "$e409cd/orphan-allowlist"; chmod 644 "$e409cd/orphan-allowlist"
 e409o="$(e409_run)"; e409rc=$?
-[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (4 files)"* \
-    && "$e409o" != *"p1.pins"* && "$e409o" != *"revoke-pending"* \
+[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (6 files)"* \
+    && "$e409o" != *"pins"* && "$e409o" != *"revoke-pending"* \
     && "$e409o" != *"gateway-build.log"* && "$e409o" != *"orphan-allowlist"* ]] \
-    && e409 pass || e409 fail "excluded family + orphan allowlist produce no mode rows (rc=$e409rc, out: $e409o)"
+    && e409 pass || e409 fail "moved/legacy engine state + orphan allowlist produce no mode rows (rc=$e409rc, out: $e409o)"
 
-# 8. Aggregate checks every *.conf pair; named checks only the selected
-#    pair. A bad p2 is an aggregate PROBLEM but is invisible to the named
+# 8. Aggregate checks every profile trio; named checks only the selected
+#    profile. A bad p2 is an aggregate PROBLEM but is invisible to the named
 #    p1 run.
 e409_stage_aggregate
 e409o="$(e409_run)"; e409rc=$?
-[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (4 files)"* ]] \
-    && e409 pass || e409 fail "aggregate healthy: 4 files OK, rc 0 (rc=$e409rc, out: $e409o)"
-chmod 644 "$e409cd/p2.conf"
+[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (6 files)"* ]] \
+    && e409 pass || e409 fail "aggregate healthy: 6 files OK, rc 0 (rc=$e409rc, out: $e409o)"
+chmod 644 "$e409cd/profiles/p2/profile.conf"
 e409o="$(e409_run)"; e409rc=$?
 e409_n="$(printf '%s\n' "$e409o" | grep -c '^PROBLEM: policy file modes: ' || true)"
 [[ "$e409rc" == 1 && "$e409_n" == 1 \
-    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/p2.conf is 644"* \
+    && "$e409o" == *"PROBLEM: policy file modes: $e409cd/profiles/p2/profile.conf is 644"* \
     && "$e409o" != *"OK: policy file modes"* ]] \
     && e409 pass || e409 fail "aggregate reports the bad p2 only (rc=$e409rc, n=$e409_n, out: $e409o)"
 e409o="$(e409_run --profile p1)"; e409rc=$?
-[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (2 files)"* \
-    && "$e409o" != *"p2.conf"* ]] \
+[[ "$e409rc" == 0 && "$e409o" == *"OK: policy file modes: 0600 (3 files)"* \
+    && "$e409o" != *"profiles/p2"* ]] \
     && e409 pass || e409 fail "named p1 ignores the bad p2 (rc=$e409rc, out: $e409o)"
 
 # 9. Account-less host slice stays mode-silent (the pointer NOTE names the
@@ -5020,22 +5600,23 @@ e409o="$($SKIT help doctor 2>&1)"; e409rc=$?
 #     captured lines are re-parsed through a `sudo` stub that records its
 #     argv; each path must arrive as one argv element.
 e409q="$e409d/home u'q"; e409qcd="$e409q/.config/egresslock"
-rm -rf "$e409q"; mkdir -p "$e409qcd"; chmod 777 "$e409qcd"
-cp "$e409d/site.conf" "$e409qcd/p1.conf"
-cp "$e409d/p1-allowlist" "$e409qcd/p1-allowlist"
-chmod 644 "$e409qcd/p1.conf"; chmod 600 "$e409qcd/p1-allowlist"
+rm -rf "$e409q"; mkdir -p "$e409qcd/profiles/p1"
+chmod 777 "$e409qcd"; chmod 700 "$e409qcd/profiles" "$e409qcd/profiles/p1"
+cp "$e409d/site.conf" "$e409qcd/profiles/p1/profile.conf"
+cp "$e409d/p1-proxy" "$e409qcd/profiles/p1/proxy.allowlist"
+chmod 644 "$e409qcd/profiles/p1/profile.conf"; chmod 600 "$e409qcd/profiles/p1/proxy.allowlist"
 e409qo="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e409q" \
     EGRESSLOCK_UNIT_DIR="$e409u" \
     $SKIT --prefix "$e409p" --account u409 --doctor --profile p1 2>&1)"; e409qrc=$?
-printf -v e409q_qcf '%q' "$e409qcd/p1.conf"
+printf -v e409q_qcf '%q' "$e409qcd/profiles/p1/profile.conf"
 printf -v e409q_qcd '%q' "$e409qcd"
 e409qfix="$(printf '%s\n' "$e409qo" | grep '^  fix: ' || true)"
 e409q_n="$(printf '%s\n' "$e409qfix" | grep -c . || true)"
 e409qbin="$e409d/bin-fix"; mkdir -p "$e409qbin"
-cat > "$e409qbin/sudo" <<'EOF'
+cat > "$e409qbin/sudo" <<'SUDO_STUB'
 #!/usr/bin/env bash
 printf '%s\0' "$@" > "${FIX_ARGV_OUT:?}"
-EOF
+SUDO_STUB
 chmod +x "$e409qbin/sudo"
 e409q_ok=1
 [[ "$e409qrc" == 1 && "$e409q_n" == 2 ]] || e409q_ok=0
@@ -5054,7 +5635,7 @@ mapfile -d '' -t e409q_a2 < "$e409d/argv-2" 2>/dev/null || e409q_ok=0
     && "${e409q_a1[0]}" == "-u" && "${e409q_a1[1]}" == "u409" \
     && "${e409q_a1[2]}" == "--" && "${e409q_a1[3]}" == "chmod" \
     && "${e409q_a1[4]}" == "600" && "${e409q_a1[5]}" == "--" \
-    && "${e409q_a1[6]}" == "$e409qcd/p1.conf" ]] || e409q_ok=0
+    && "${e409q_a1[6]}" == "$e409qcd/profiles/p1/profile.conf" ]] || e409q_ok=0
 [[ "${#e409q_a2[@]}" == 7 \
     && "${e409q_a2[0]}" == "-u" && "${e409q_a2[1]}" == "u409" \
     && "${e409q_a2[2]}" == "--" && "${e409q_a2[3]}" == "chmod" \
@@ -5090,9 +5671,12 @@ t_out="$(env EGRESSLOCK_BIN="$EGRESSLOCK_BIN" EGRESSLOCK_TARBALL_OUT="$p22/k.tgz
     && a22 pass || a22 fail "tarball build (rc=$t_rc, out: $t_out)"
 mkdir -p "$p22/x"; tar -xzf "$p22/k.tgz" -C "$p22/x"
 for f in README.txt egresslock/install-kit.sh egresslock/uninstall-kit.sh \
+         egresslock/scripts/migrate-v015-to-v016.sh \
          "egresslock/bin/$test_deb_arch/egresslock" \
          egresslock/gateway/Containerfile egresslock/gateway/security-floor \
-         egresslock/examples/main.conf \
+         egresslock/examples/profiles/main/profile.conf \
+         egresslock/examples/profiles/main/proxy.allowlist \
+         egresslock/examples/profiles/main/direct.allowlist \
          egresslock/examples/egl-base/Containerfile \
          egresslock/examples/egl-base/build-egl-base \
          egresslock/examples/egl-base/security-floor \
@@ -5101,6 +5685,20 @@ for f in README.txt egresslock/install-kit.sh egresslock/uninstall-kit.sh \
          egresslock/systemd/egresslock-verify@.timer; do
     [[ -e "$p22/x/$f" ]] && a22 pass || a22 fail "tarball contains $f"
 done
+for f in egresslock/examples/main.conf egresslock/examples/main-allowlist; do
+    [[ ! -e "$p22/x/$f" ]] && a22 pass || a22 fail "tarball omits legacy $f"
+done
+[[ "$(stat -c %a "$p22/x/egresslock/scripts/migrate-v015-to-v016.sh")" == 755 ]] \
+    && a22 pass || a22 fail "tarball migration script mode is 0755"
+# EGL-795 D1/D9: the profiles/main directory ships 0700 and its trio 0600.
+if [[ "$(stat -c %a "$p22/x/egresslock/examples/profiles/main")" == 700 \
+      && "$(stat -c %a "$p22/x/egresslock/examples/profiles/main/profile.conf")" == 600 \
+      && "$(stat -c %a "$p22/x/egresslock/examples/profiles/main/proxy.allowlist")" == 600 \
+      && "$(stat -c %a "$p22/x/egresslock/examples/profiles/main/direct.allowlist")" == 600 ]]; then
+    a22 pass
+else
+    a22 fail "tarball examples/profiles/main modes are 0700 dir / 0600 files"
+fi
 # EGL-1 flatten: the kit root is now the repo root, so the tar sweep
 # must keep shipping kit payload only — no git dir, no process files, no
 # Rust source tree (EGL-703 D2 ships prebuilt bin/<arch>/ engines instead)
@@ -5135,12 +5733,27 @@ for applet in egresslock-start egresslock-verify egresslock-setup; do
 done
 [[ "$(head -c4 "$p22/opt/egresslock" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == 7f454c46 ]] \
     && a22 pass || a22 fail "tarball install deployed an ELF engine"
-[[ -d "$p22/opt/gateway" && -f "$p22/opt/examples/main.conf" \
+[[ -d "$p22/opt/gateway" \
+    && -f "$p22/opt/examples/profiles/main/profile.conf" \
+    && -f "$p22/opt/examples/profiles/main/proxy.allowlist" \
+    && -f "$p22/opt/examples/profiles/main/direct.allowlist" \
+    && ! -e "$p22/opt/examples/main.conf" \
+    && ! -e "$p22/opt/examples/main-allowlist" \
     && -f "$p22/opt/examples/egl-base/Containerfile" \
     && -x "$p22/opt/examples/egl-base/build-egl-base" \
     && -f "$p22/opt/docs/reference/operator-obligations.md" \
     && -f "$u22/egresslock-verify@.service" ]] \
     && a22 pass || a22 fail "tarball install deployed gateway/examples/egl-base/docs/units"
+# EGL-795 D9: install-kit's manifest deploys the starter directory 0700
+# and its three files 0600, independent of the caller's umask.
+if [[ "$(stat -c %a "$p22/opt/examples/profiles/main")" == 700 \
+      && "$(stat -c %a "$p22/opt/examples/profiles/main/profile.conf")" == 600 \
+      && "$(stat -c %a "$p22/opt/examples/profiles/main/proxy.allowlist")" == 600 \
+      && "$(stat -c %a "$p22/opt/examples/profiles/main/direct.allowlist")" == 600 ]]; then
+    a22 pass
+else
+    a22 fail "tarball install deployed examples/profiles/main as 0700 dir / 0600 files"
+fi
 grep -q "ExecStart=$p22/opt/egresslock-verify" "$u22/egresslock-verify@.service" \
     && a22 pass || a22 fail "tarball install rewrote ExecStart with the prefix"
 
@@ -5169,11 +5782,13 @@ s_out="$(env EGRESSLOCK_DEB_KEEP_STAGE="$p22/stage" \
 [[ "$s_rc" == 0 ]] && a22 pass || a22 fail "deb staging run (rc=$s_rc, out: $s_out)"
 for f in DEBIAN/control DEBIAN/preinst DEBIAN/postinst DEBIAN/postrm \
          usr/bin/egresslock usr/sbin/egresslock-setup \
+         usr/share/egresslock/scripts/migrate-v015-to-v016.sh \
          usr/lib/egresslock/egresslock usr/lib/egresslock/egresslock-setup \
          usr/lib/egresslock/VERSION usr/lib/egresslock/gateway/Containerfile \
          usr/lib/egresslock/gateway/security-floor \
-         usr/share/egresslock/examples/main.conf \
-         usr/share/egresslock/examples/main-allowlist \
+         usr/share/egresslock/examples/profiles/main/profile.conf \
+         usr/share/egresslock/examples/profiles/main/proxy.allowlist \
+         usr/share/egresslock/examples/profiles/main/direct.allowlist \
          usr/share/egresslock/examples/egl-base/Containerfile \
          usr/share/egresslock/examples/egl-base/README.md \
          usr/share/egresslock/examples/egl-base/build-egl-base \
@@ -5189,6 +5804,22 @@ for f in DEBIAN/control DEBIAN/preinst DEBIAN/postinst DEBIAN/postrm \
          usr/lib/systemd/system/egresslock-verify@.timer; do
     [[ -e "$p22/stage/$f" ]] && a22 pass || a22 fail "deb stage contains $f"
 done
+for f in usr/share/egresslock/examples/main.conf \
+         usr/share/egresslock/examples/main-allowlist; do
+    [[ ! -e "$p22/stage/$f" ]] && a22 pass || a22 fail "deb stage omits legacy $f"
+done
+[[ "$(stat -c %a "$p22/stage/usr/share/egresslock/scripts/migrate-v015-to-v016.sh")" == 755 ]] \
+    && a22 pass || a22 fail "deb stage migration script mode is 0755"
+# EGL-795 D1/D9: the staged starter profile directory is 0700 with
+# 0600 files.
+if [[ "$(stat -c %a "$p22/stage/usr/share/egresslock/examples/profiles/main")" == 700 \
+      && "$(stat -c %a "$p22/stage/usr/share/egresslock/examples/profiles/main/profile.conf")" == 600 \
+      && "$(stat -c %a "$p22/stage/usr/share/egresslock/examples/profiles/main/proxy.allowlist")" == 600 \
+      && "$(stat -c %a "$p22/stage/usr/share/egresslock/examples/profiles/main/direct.allowlist")" == 600 ]]; then
+    a22 pass
+else
+    a22 fail "deb stage examples/profiles/main modes are 0700 dir / 0600 files"
+fi
 # EGL-703 D1: one static ELF in the libdir plus three relative applet
 # symlinks (argv[0] dispatch preserves every ExecStart/wrapper path).
 if [[ -f "$p22/stage/usr/lib/egresslock/egresslock" \
@@ -5735,15 +6366,31 @@ sed "s|__EGRESSLOCK_PREFIX__|$f1/libdir|g" \
     "$TREE_ROOT/systemd/egresslock-verify@.service" \
     > "$f1/debunits/egresslock-verify@.service"
 install -m 0755 "$EGRESSLOCK_BIN" "$f1/libdir/egresslock"
-f1_out="$(env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
-    EGRESSLOCK_DEB_UNIT_DIR="$f1/debunits" EGRESSLOCK_ACCOUNT_HOME="$f1/home/uacct" \
-    "$SKIT" --account uacct --init-conf 2>&1)"; f1_rc=$?
-if [[ "$f1_rc" == 0 && ! -e "$f1/home/uacct/.config/egresslock/unit.env" \
-      && -f "$f1/home/uacct/.config/egresslock/main.conf" \
+# EGL-817-D2: f1/f1s/f1w use the shared invocation shape (e817_f1_inv),
+# whose test-mode EGRESSLOCK_SHARE pin makes the starter source the tree
+# instead of a host /usr/share/egresslock/examples that can pre-empt it.
+e817_f1_run "$f1/home/uacct" "$f1/debunits"; f1_out="$f1_run_out"; f1_rc="$f1_run_rc"
+f1cd="$f1/home/uacct/.config/egresslock"
+f1p="$f1cd/profiles/main"
+f1_bytes=0
+if [[ -f "$f1p/profile.conf" && -f "$f1p/proxy.allowlist" && -f "$f1p/direct.allowlist" ]] \
+   && cmp -s "$f1p/profile.conf" "$TREE_ROOT/examples/profiles/main/profile.conf" \
+   && cmp -s "$f1p/proxy.allowlist" "$TREE_ROOT/examples/profiles/main/proxy.allowlist" \
+   && cmp -s "$f1p/direct.allowlist" "$TREE_ROOT/examples/profiles/main/direct.allowlist"; then
+    f1_bytes=1
+fi
+if [[ "$f1_rc" == 0 && ! -e "$f1cd/unit.env" \
+      && -d "$f1cd/profiles" && "$(stat -c %a "$f1cd/profiles")" == 700 \
+      && -d "$f1p" && "$(stat -c %a "$f1p")" == 700 \
+      && -f "$f1p/profile.conf" && "$(stat -c %a "$f1p/profile.conf")" == 600 \
+      && -f "$f1p/proxy.allowlist" && "$(stat -c %a "$f1p/proxy.allowlist")" == 600 \
+      && -f "$f1p/direct.allowlist" && "$(stat -c %a "$f1p/direct.allowlist")" == 600 \
+      && ! -e "$f1cd/main.conf" && ! -e "$f1cd/main-allowlist" \
+      && "$f1_bytes" == 1 \
       && "$f1_out" != *"no engine at"* ]]; then
     a22 pass
 else
-    a22 fail "F1 deb-host setup derives the libdir prefix (rc=$f1_rc, out: $f1_out)"
+    a22 fail "F1 deb-host setup derives the libdir prefix and writes the examples/profiles/main starter trio (rc=$f1_rc, out: $f1_out)"
 fi
 
 # R-EGL-37-1 D37-1: a stale /etc unit pointing at a dead prefix while the
@@ -5760,10 +6407,7 @@ sed "s|__EGRESSLOCK_PREFIX__|$f1s/libdir|g" \
     "$TREE_ROOT/systemd/egresslock-verify@.service" \
     > "$f1s/debunits/egresslock-verify@.service"
 install -m 0755 "$EGRESSLOCK_BIN" "$f1s/libdir/egresslock"
-f1s_out="$(env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
-    EGRESSLOCK_DEB_UNIT_DIR="$f1s/debunits" EGRESSLOCK_ACCOUNT_HOME="$f1s/home/uacct" \
-    EGRESSLOCK_DEFAULT_UNIT_DIR="$f1s/etcunits" \
-    "$SKIT" --account uacct --init-conf 2>&1)"; f1s_rc=$?
+e817_f1_run "$f1s/home/uacct" "$f1s/debunits" "$f1s/etcunits"; f1s_out="$f1_run_out"; f1s_rc="$f1_run_rc"
 [[ "$f1s_rc" == 0 && "$f1s_out" != *"no engine at"* ]] \
     && a22 pass || a22 fail "D37-1 stale-/etc retry adopts live deb prefix (rc=$f1s_rc, out: $f1s_out)"
 
@@ -5806,10 +6450,7 @@ sed "s|__EGRESSLOCK_PREFIX__|$f1w/libdir|g" \
     > "$f1w/debunits/egresslock-verify@.service"
 install -m 0755 "$EGRESSLOCK_BIN" "$f1w/opt-live/egresslock"
 install -m 0755 "$EGRESSLOCK_BIN" "$f1w/libdir/egresslock"
-f1w_out="$(env -u EGRESSLOCK_UNIT_DIR EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
-    EGRESSLOCK_DEB_UNIT_DIR="$f1w/debunits" EGRESSLOCK_ACCOUNT_HOME="$f1w/home/uacct" \
-    EGRESSLOCK_DEFAULT_UNIT_DIR="$f1w/etcunits" \
-    "$SKIT" --account uacct --init-conf 2>&1)"; f1w_rc=$?
+e817_f1_run "$f1w/home/uacct" "$f1w/debunits" "$f1w/etcunits"; f1w_out="$f1_run_out"; f1w_rc="$f1_run_rc"
 # Prove the /opt engine (not the deb libdir) served the run: drop a
 # marker the deb engine does not have.
 printf 'opt-live\n' > "$f1w/opt-live/.engine-marker"
@@ -5941,8 +6582,8 @@ rm -rf "$aa22/aad/local"; mkdir -p "$aa22/aad/local"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" \
-    EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc=$?
+    EGRESSLOCK_ACCOUNT_HOME="$aa22/home-hint" \
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$TREE_ROOT/examples/profiles/main" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"hint: the podman network helper (pasta) is confined by AppArmor"* \
     && "$o" == *"apparmor add"* \
     && ! -e "$aa22/aad/local/usr.bin.pasta" \
@@ -6167,7 +6808,7 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" \
     EGRESSLOCK_ACCOUNT_HOME="$aa22/home39" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc=$?
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$TREE_ROOT/examples/profiles/main" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"hint: the podman network helper (pasta) is confined by AppArmor"* \
     && "$o" == *"is confined by AppArmor."* \
     && "$o" != *"(rule file:"* \
@@ -6179,7 +6820,7 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 PATH="$aa22/bin:$PATH" \
     EGRESSLOCK_SHARE="$aa22/share" EGRESSLOCK_APPARMOR_D="$aa22/aad" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles.nopodman" \
     EGRESSLOCK_ACCOUNT_HOME="$aa22/home39" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc=$?
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$TREE_ROOT/examples/profiles/main" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" != *"hint: the podman network helper"* \
     && "$o" == *"AppArmor: this host's podman is not confined by AppArmor, so no extra AppArmor rule is needed — no action needed."* ]] \
     && a22 pass || a22 fail "EGL-39 unlabeled no-flag run: no hint, one-liner (rc=$rc, out: $o)"
@@ -6728,12 +7369,12 @@ o390_ref="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
 o390_pctl="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT -u EGRESSLOCK_APPARMOR_PROFILES \
     PATH="$aa390:$aa22/bin:$PATH" \
     EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc390_pctl=$?
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$TREE_ROOT/examples/profiles/main" 2>&1)"; rc390_pctl=$?
 o390_pneg="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT \
     PATH="$aa390:$aa22/bin:$PATH" \
     EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc390_pneg=$?
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$TREE_ROOT/examples/profiles/main" 2>&1)"; rc390_pneg=$?
 # EGL-491-D7: equal modulo the ignored-hook warnings, which are pinned.
 # The preamble reads the profiles listing (not the profile dir), so the
 # PROFILES warning is the one it must add.
@@ -6742,10 +7383,10 @@ o390_pnegs="$(printf '%s\n' "$o390_pneg" | strip_egl491_warnings)"
 # Test mode honors the fixture on the preamble (positive control).
 o390_ppos="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     PATH="$aa390:$aa22/bin:$PATH" EGRESSLOCK_SHARE="$aa22/share" \
-    EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
+    EGRESSLOCK_ACCOUNT_HOME="$aa22/home390p" \
     EGRESSLOCK_APPARMOR_D="$aa22/aad39" \
     EGRESSLOCK_APPARMOR_PROFILES="$aa22/profiles" \
-    "$SKIT" init --prefix "$SKITP" --account cacct --from "$a18d/plain.conf" 2>&1)"; rc390_ppos=$?
+    "$SKIT" init --prefix "$SKITP" --account cacct --from "$TREE_ROOT/examples/profiles/main" 2>&1)"; rc390_ppos=$?
 [[ "$o390_ppos" == *"hint: the podman network helper (pasta) is confined by AppArmor"* ]] \
     && a22 pass || a22 fail "EGL-390 profiles hook honored by the account preamble with the test flag (rc=$rc390_ppos, out: $o390_ppos)"
 
@@ -6836,7 +7477,12 @@ EOF
 run746() { # <root> <label> <dpkg args...>
     local r="$1" label="$2"; shift 2
     local rc=0
-    dpkg --root="$r" --admindir="$r/var/lib/dpkg" --log="$r/dpkg.log" \
+    # EGL-809: dpkg's checkpath() requires ldconfig/start-stop-daemon (and
+    # friends) on PATH. A non-interactive non-root SSH session lacks the sbin
+    # dirs, so append the standard trio (never prepend — earlier PATH entries,
+    # notably $TESTROOT/bin mocks, must win). Absent programs still fail closed.
+    PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin" \
+        dpkg --root="$r" --admindir="$r/var/lib/dpkg" --log="$r/dpkg.log" \
         --force-not-root --force-script-chrootless "$@" \
         >"$r/stdout" 2>"$r/stderr" || rc=$?
     if [[ "$rc" == 0 && ! -s "$r/stderr" ]]; then
@@ -7360,21 +8006,8 @@ fi
 # with a benign fixture — so the ignored-hook proof does not depend on
 # the host being deb-free. e434_sel_ns_prepare writes the per-leg root
 # and its run.sh; e434_sel_ns_run executes it (0 = namespace available).
-# The availability probe must cover bind capability, not just user
-# namespaces: on a host where `unshare -rm` works but `mount --bind` is
-# blocked (seccomp/AppArmor/container policy), the leg would otherwise
-# red mid-run instead of taking the named namespace-unavailable skip.
-e434_sel_ns_available() {
-    command -v unshare >/dev/null 2>&1 || return 1
-    unshare -rm bash -c '
-        set -e
-        d=$(mktemp -d)
-        mkdir -p "$d/src" "$d/dst"
-        mount --bind "$d/src" "$d/dst"
-        umount "$d/dst" 2>/dev/null || true
-        rm -rf "$d"
-    ' 2>/dev/null
-}
+# The bind-capability availability probe is hoisted before arc17
+# (EGL-817) so the arc17 e89 leg and this pin share one definition.
 e434_sel_ns_prepare() { # <root> <prefix>
     local root="$1" prefix="$2"
     rm -rf "$root" "$prefix"
@@ -7865,22 +8498,41 @@ section_end arc23
 section_begin arc70 "ARC-70 drift-signal hint"
 a70() { assert "$@"; }
 
+# EGL-795: --from takes a v1 profile directory; staged source + isolated
+# account home so this section does not depend on the legacy arc18 pair.
+a70d="$STATE/arc70"; rm -rf "$a70d"
+a70h="$a70d/home/cacct"
+a70src="$a70d/p1"
+mkdir -p "$a70h"
+install -d -m 0700 "$a70src"
+cat > "$a70src/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.11.0/24
+gateway_ip = 10.99.11.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$a70src/proxy.allowlist"
+: > "$a70src/direct.allowlist"
+chmod 600 "$a70src/profile.conf" "$a70src/proxy.allowlist" "$a70src/direct.allowlist"
+
 # 1. Account setup without --enable: the re-run line is runnable and
 #    named with the account's own paths (EGL-102-F1/R4; EGL-333-D7: plain
 #    pathless init — no --profile). EGL-270 P3 (candidate 5): the bare
 #    "timer NOT enabled" clause was trimmed — egl51 #2 pins the hint
 #    line's presence; the ("did not arm drift checks" + re-arm) bits
 #    below are its only home.
-o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" 2>&1)"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a70h" \
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a70src" 2>&1)"
 [[ "$o" == *"this run did not arm drift checks"* \
     && "$o" == *"sudo egresslock-setup init cacct --enable"* ]] \
     && a70 pass || a70 fail "no --enable -> loud hint with runnable re-run line (out: $o)"
 
 # 2. With --enable: no hint (the enable commands already ran), and the
 #    system changes are announced before they happen (post-R-070-2).
-o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a18d/home/cacct" \
-    $SKIT init --prefix "$SKITP" --account cacct --from "$a18d/site.conf" --enable 2>&1)"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$a70h" \
+    $SKIT init --prefix "$SKITP" --account cacct --from "$a70src" --enable 2>&1)"
 [[ "$o" != *"timer NOT enabled"* \
     && "$o" == *"enabling verify timer for cacct"* \
     && "$o" == *"enabling linger for cacct"* ]] \
@@ -8139,39 +8791,66 @@ section_begin egl55 "EGL-55 doctor profile-networks row"
 e55() { assert "$@"; }
 mkdir -p "$STATE/e55"
 
+# EGL-795: doctor's account slice walks <account-home>/.config/egresslock/
+# profiles/<name>/; stage a valid v1 profile p1 (0700 dirs, 0600 files) in
+# the shared e38 account home.
+e55h="$e38h"
+e55p="$e55h/.config/egresslock/profiles/p1"
+install -d -m 0700 "$e55h/.config/egresslock" "$e55h/.config/egresslock/profiles" "$e55p"
+chmod 700 "$e55h/.config/egresslock" "$e55h/.config/egresslock/profiles" "$e55p"
+cat > "$e55p/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.5.0/24
+gateway_ip = 10.99.5.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$e55p/proxy.allowlist"
+: > "$e55p/direct.allowlist"
+chmod 600 "$e55p/profile.conf" "$e55p/proxy.allowlist" "$e55p/direct.allowlist"
+
 # 1. Healthy account slice, no networks yet: advisory missing row, rc 0.
 rm -f "$STATE/networks"/*
-e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
+e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e55h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e55rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e55rc=$?
 [[ "$e55rc" == 0 && "$e55o" == *"NOTE: profile networks: missing (p1) — run as the account: egresslock ensure p1"* ]] \
     && e55 pass || e55 fail "D55-1 missing row, rc stays 0 (rc=$e55rc, out: $e55o)"
 
 # 2. Network present in the account store: present (p1), still rc 0.
 printf 'driver=bridge\nsubnet=10.99.5.0/24\ngateway=10.99.5.1\nipv6_enabled=false\n' \
     > "$STATE/networks/egresslock-p1"
-e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
+e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e55h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e55rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e55rc=$?
 [[ "$e55rc" == 0 && "$e55o" == *"OK: profile networks: present (p1)"* ]] \
     && e55 pass || e55 fail "D55-1 present row (rc=$e55rc, out: $e55o)"
 
-# 3. EGL-323: a conf with a second `profile` block is refused at load
-#    (one profile per conf file). The walked path shows the engine error
-#    under the parse FAIL row and the row's named skip; doctor rc 1.
-#    EGL-325: doctor reads the account's fixed confdir, so stage the
-#    fixture as <profile>.conf there before the read-only run.
-printf 'profile pa 10.99.7.0/24\nprofile pb 10.99.8.0/24\n' \
-    > "$STATE/e55/two.conf"
-cp "$STATE/e55/two.conf" "$e38h/.config/egresslock/pa.conf"
-e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
+# 3. EGL-795: a malformed v1 profile.conf under profiles/pa is refused at
+#    load; doctor shows the line-attributed engine error under the parse
+#    FAIL row and the named skip; doctor rc 1.
+e55pa="$e55h/.config/egresslock/profiles/pa"
+install -d -m 0700 "$e55pa"; chmod 700 "$e55pa"
+cat > "$e55pa/profile.conf" <<'EOF'
+schema = 1
+schema = 1
+[network]
+subnet = 10.99.7.0/24
+gateway_ip = 10.99.7.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$e55pa/proxy.allowlist"
+chmod 600 "$e55pa/profile.conf" "$e55pa/proxy.allowlist"
+e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e55h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e55/two.conf" --profile pa --doctor 2>&1)"; e55rc=$?
-[[ "$e55rc" == 1 && "$e55o" == *"PROBLEM: conf parse: FAIL"* \
-    && "$e55o" == *"$e38h/.config/egresslock/pa.conf:2: one profile per conf file: 'pa' is already defined at line 1; put each profile in its own conf file"* \
+    $SKIT --prefix "$e38p" --account uctx --profile pa --doctor 2>&1)"; e55rc=$?
+[[ "$e55rc" == 1 && "$e55o" == *"PROBLEM: conf parse: FAIL (profile 'pa')"* \
+    && "$e55o" == *"$e55pa/profile.conf:2: duplicate 'schema' declaration"* \
     && "$e55o" == *"NOTE: profile networks: skipped (conf parse failed above)"* ]] \
-    && e55 pass || e55 fail "D55-1 two-profile conf rejected at load, row skipped (rc=$e55rc, out: $e55o)"
-rm -f "$e38h/.config/egresslock/pa.conf"
+    && e55 pass || e55 fail "D55-1 malformed v1 profile.conf rejected at load, row skipped (rc=$e55rc, out: $e55o)"
+rm -rf "$e55pa"
 
 # 4. `podman network ls` fails (no session): the row says unknown, does
 #    not fail the doctor, does not start user@ (rc 0 when else healthy).
@@ -8183,8 +8862,8 @@ exec "$TESTROOT/bin/podman" "\$@"
 EOF
 chmod +x "$STATE/e55/bin/podman"
 e55o="$(env PATH="$STATE/e55/bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
-    EGRESSLOCK_ACCOUNT_HOME="$e38h" EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e55rc=$?
+    EGRESSLOCK_ACCOUNT_HOME="$e55h" EGRESSLOCK_UNIT_DIR="$UNITS" \
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e55rc=$?
 [[ "$e55rc" == 0 && "$e55o" == *"NOTE: profile networks: unknown"* \
     && "$e55o" == *"OK: gateway image: present"* ]] \
     && e55 pass || e55 fail "D55-1 ls-failure -> unknown, rc-neutral (rc=$e55rc, out: $e55o)"
@@ -8193,15 +8872,25 @@ rm -f "$STATE/e55/bin/podman"
 # 5. Conf parse already failed: the row is a NAMED skip with the cause
 #    (EGL-102-D6-R2: disclose why, never silently absent); doctor still
 #    rc 1 from the parse row.
-printf 'profile bad 10.99.8.0/24\n    rule nonsense\n' > "$STATE/e55/bad.conf"
-cp "$STATE/e55/bad.conf" "$e38h/.config/egresslock/bad.conf"
-e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
+e55bad="$e55h/.config/egresslock/profiles/bad"
+install -d -m 0700 "$e55bad"; chmod 700 "$e55bad"
+cat > "$e55bad/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.8.0/24
+gateway_ip = 10.99.8.2
+gateway_port = 99999
+[policy]
+EOF
+: > "$e55bad/proxy.allowlist"
+chmod 600 "$e55bad/profile.conf" "$e55bad/proxy.allowlist"
+e55o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e55h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e55/bad.conf" --profile bad --doctor 2>&1)"; e55rc=$?
-[[ "$e55rc" == 1 && "$e55o" == *"PROBLEM: conf parse: FAIL"* \
+    $SKIT --prefix "$e38p" --account uctx --profile bad --doctor 2>&1)"; e55rc=$?
+[[ "$e55rc" == 1 && "$e55o" == *"PROBLEM: conf parse: FAIL (profile 'bad')"* \
     && "$e55o" == *"NOTE: profile networks: skipped (conf parse failed above)"* ]] \
     && e55 pass || e55 fail "D55-1 row skipped when conf parse failed (rc=$e55rc, out: $e55o)"
-rm -f "$e38h/.config/egresslock/bad.conf"
+rm -rf "$e55bad"
 
 section_end egl55
 
@@ -8213,6 +8902,22 @@ section_end egl55
 # image-inspect ($D/image-inspect-<img>); default empty => "base unknown".
 section_begin egl203 "EGL-203 doctor gateway-image staleness row"
 e203() { assert "$@"; }
+# EGL-795: stage a valid v1 profile p1 (0700 dirs, 0600 files) in the
+# shared e38 account home so the account slice is healthy rc 0.
+e203p="$e38h/.config/egresslock/profiles/p1"
+install -d -m 0700 "$e38h/.config/egresslock" "$e38h/.config/egresslock/profiles" "$e203p"
+chmod 700 "$e38h/.config/egresslock" "$e38h/.config/egresslock/profiles" "$e203p"
+cat > "$e203p/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.5.0/24
+gateway_ip = 10.99.5.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$e203p/proxy.allowlist"
+: > "$e203p/direct.allowlist"
+chmod 600 "$e203p/profile.conf" "$e203p/proxy.allowlist" "$e203p/direct.allowlist"
 e203img="localhost/egresslock-gateway:latest"
 e203fix="$STATE/image-inspect-$(echo "$e203img" | tr '/:' '__')"
 e203dig="$(grep '^FROM ' "$e38p/gateway/Containerfile" | grep -oE 'sha256:[0-9a-f]{64}' | head -1)"
@@ -8272,7 +8977,7 @@ done
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_recent" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" == *"OK: gateway image: present ($e203img) — base $e203short"* \
     && "$e203o" == *", built $e203_recent"* && "$e203o" != *"stale:"* \
     && "$e203o" != *"rebuild:"* ]] \
@@ -8290,7 +8995,7 @@ printf 'FROM example/base:pin@sha256:%064d\n' 0 > "$e203share/gateway/Containerf
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_recent" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_SHARE="$e203share" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" == *"OK: gateway image: present ($e203img) — base $e203short"* \
     && "$e203o" != *"stale:"* ]] \
     && e203 pass || e203 fail "D203-3 F2: share pin ignored, neighbor pin matches (rc=$e203rc, out: $e203o)"
@@ -8307,7 +9012,7 @@ e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
 printf 'FROM example/base:pin@sha256:%064d\n' 0 > "$e38p/gateway/Containerfile"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" == *"stale: base pin moved (image base $e203short != deployed pin 000000000000)"* \
     && "$e203o" == *"rebuild in the account shell: egresslock build-gateway && egresslock ensure --replace-gateway PROFILE per affected profile (see \"The gateway image\" reference page)"* ]] \
     && e203 pass || e203 fail "D203-3 neighbor-pin-moved stale row with pointer, rc-neutral (rc=$e203rc, out: $e203o)"
@@ -8319,7 +9024,7 @@ rm -f "$e203fix" "$e203share/gateway/Containerfile"
 printf ' 2026-08-01T00:00:00.000000000Z\n' > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" == *"OK: gateway image: present ($e203img) — base unknown (pre-label image), built 2026-08-01"* \
     && "$e203o" == *"stale: base unknown (pre-label image) — rebuild in the account shell: egresslock build-gateway && egresslock ensure --replace-gateway PROFILE per affected profile (see \"The gateway image\" reference page)"* ]] \
     && e203 pass || e203 fail "D203-3 pre-label row with pointer, rc-neutral (rc=$e203rc, out: $e203o)"
@@ -8332,7 +9037,7 @@ rm -f "$e203fix"
 printf '<no value> 2026-08-01T00:00:00.000000000Z\n' > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"OK: gateway image: present ($e203img) — base unknown (pre-label image), built 2026-08-01"* \
     && "$e203o" == *"stale: base unknown (pre-label image)"* \
@@ -8351,7 +9056,7 @@ EOF
 chmod +x "$STATE/e203/bin/podman"
 e203o="$(env PATH="$STATE/e203/bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
     EGRESSLOCK_ACCOUNT_HOME="$e38h" EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" == *"OK: gateway image: present ($e203img) — base unknown"* \
     && "$e203o" != *"pre-label"* && "$e203o" != *"stale:"* ]] \
     && e203 pass || e203 fail "D203-3 inspect failure degrades to base unknown, rc-neutral (rc=$e203rc, out: $e203o)"
@@ -8363,7 +9068,7 @@ rm -f "$STATE/e203/bin/podman"
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_before_floor" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"rebuild: gateway image built $e203_before_floor is older than the kit's security rebuild floor $e203_floor"* \
     && "$e203o" == *"egresslock build-gateway --force && egresslock ensure --replace-gateway PROFILE per affected profile"* \
@@ -8374,7 +9079,7 @@ e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_over_age" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"security rebuild floor $e203_floor"* \
     && "$e203o" != *"days old"* ]] \
@@ -8386,7 +9091,7 @@ printf '2000-01-01\n' > "$e38p/gateway/security-floor"
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$(date -u -d '45 days ago' '+%Y-%m-%d')" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"is more than 30 days old — refresh it in the account shell:"* \
     && "$e203o" == *"check for a newer egresslock release"* \
@@ -8401,7 +9106,7 @@ for e203_nofloor in absent garbage; do
     printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$(date -u -d '45 days ago' '+%Y-%m-%d')" > "$e203fix"
     e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
         EGRESSLOCK_UNIT_DIR="$UNITS" \
-        $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+        $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
     [[ "$e203rc" == 0 && "$e203o" == *"is more than 30 days old"* \
         && "$e203o" != *"security rebuild floor"* ]] \
         && e203 pass || e203 fail "EGL-487 missing/unparseable floor ($e203_nofloor) degrades to age only (rc=$e203rc, out: $e203o)"
@@ -8412,7 +9117,7 @@ cp -f "$TREE_ROOT/gateway/security-floor" "$e38p/gateway/security-floor"
 printf '%s\n' "$e203dig" > "$e203fix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" == *"OK: gateway image: present ($e203img) — base $e203short"* \
     && "$e203o" != *"rebuild:"* && "$e203o" != *"stale:"* ]] \
     && e203 pass || e203 fail "EGL-487 missing .Created degrades silently (rc=$e203rc, out: $e203o)"
@@ -8427,7 +9132,7 @@ e203eglfix="$STATE/image-inspect-$(echo "$e203eglimg" | tr '/:' '__')"
 rm -f "$STATE/images/localhost_egl-base_latest" "$e203eglfix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 && "$e203o" != *"egl-base image:"* ]] \
     && e203 pass || e203 fail "EGL-487 absent egl-base image prints no row (rc=$e203rc, out: $e203o)"
 
@@ -8435,7 +9140,7 @@ e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_egl_recent" > "$e203eglfix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"OK: egl-base image: present (localhost/egl-base:latest) — base $e203short, built $e203_egl_recent"* \
     && "$e203o" != *"rebuild:"* ]] \
@@ -8444,7 +9149,7 @@ e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
 printf '%s %sT00:00:00.000000000Z\n' "$e203dig" "$e203_egl_before" > "$e203eglfix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"rebuild: egl-base image built $e203_egl_before is older than the kit's security rebuild floor $e203_egl_floor"* \
     && "$e203o" == *"$e38p/examples/egl-base/build-egl-base --force"* ]] \
@@ -8453,7 +9158,7 @@ e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
 printf 'sha256:%064d %sT00:00:00.000000000Z\n' 0 "$e203_egl_recent" > "$e203eglfix"
 e203o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e203rc=$?
+    $SKIT --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e203rc=$?
 [[ "$e203rc" == 0 \
     && "$e203o" == *"stale: base pin moved (image base 000000000000 != deployed pin $e203short)"* \
     && "$e203o" == *"$e38p/examples/egl-base/build-egl-base"* && "$e203o" != *"rebuild:"* ]] \
@@ -8872,7 +9577,8 @@ e102_manifest=(
     gateway/Containerfile gateway/entrypoint.sh gateway/squid.conf
     gateway/security-floor
     apparmor/usr.bin.pasta.local apparmor/README.md
-    examples/main.conf examples/main-allowlist examples/recipes
+    scripts/migrate-v015-to-v016.sh
+    examples/profiles/main/profile.conf examples/profiles/main/proxy.allowlist examples/profiles/main/direct.allowlist examples/recipes
     examples/egl-base/Containerfile examples/egl-base/README.md
     examples/egl-base/build-egl-base examples/egl-base/security-floor
     docs
@@ -9330,6 +10036,22 @@ section_end egl240
 # --- EGL-84: --doctor verify-unit health rows (hermetic systemctl) ----
 section_begin egl84 "EGL-84 doctor verify-unit health"
 e84() { assert "$@"; }
+# EGL-795: stage the healthy v1 profile p1 (0700 dirs, 0600 files) in the
+# shared e38 account home used by the account-slice legs.
+e84p="$e38h/.config/egresslock/profiles/p1"
+install -d -m 0700 "$e38h/.config/egresslock" "$e38h/.config/egresslock/profiles" "$e84p"
+chmod 700 "$e38h/.config/egresslock" "$e38h/.config/egresslock/profiles" "$e84p"
+cat > "$e84p/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.5.0/24
+gateway_ip = 10.99.5.2
+gateway_port = 3128
+[policy]
+EOF
+: > "$e84p/proxy.allowlist"
+: > "$e84p/direct.allowlist"
+chmod 600 "$e84p/profile.conf" "$e84p/proxy.allowlist" "$e84p/direct.allowlist"
 e84d="$STATE/e84"; rm -rf "$e84d"; mkdir -p "$e84d/units" "$e84d/prefix" "$e84d/emptydeb"
 : > "$e84d/prefix/egresslock"
 # Mock unit templates for the doctor rows (ExecStart present, target exec).
@@ -9697,7 +10419,7 @@ printf 'enabled\n' > "$STATE/systemctl-is-enabled"
 : > "$STATE/systemctl-show-fail-ActiveState"
 e84o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e84_rc=$?
+    "$SKIT" --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e84_rc=$?
 [[ "$e84_rc" == 1 \
     && "$e84o" == *"PROBLEM: timer: enabled but its running state is unknown (egresslock-verify@uctx.timer)"* \
     && "$e84o" == *"  fix: sudo systemctl status egresslock-verify@uctx.timer"* \
@@ -9715,7 +10437,7 @@ printf 'enabled\n' > "$STATE/systemctl-is-enabled"
 : > "$STATE/systemctl-show-ActiveState.egresslock-verify@uctx.timer"
 e84o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e84_rc=$?
+    "$SKIT" --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e84_rc=$?
 [[ "$e84_rc" == 1 \
     && "$e84o" == *"PROBLEM: timer: enabled but its running state is unknown (egresslock-verify@uctx.timer)"* \
     && "$e84o" == *"  fix: sudo systemctl status egresslock-verify@uctx.timer"* \
@@ -10008,7 +10730,7 @@ printf '203\n' > "$STATE/systemctl-mainstatus"
 printf 'egresslock-verify@other*\n' > "$STATE/systemctl-health-failed"
 e84o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e84_rc=$?
+    "$SKIT" --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e84_rc=$?
 [[ "$e84_rc" == 0 && "$e84o" != *"out-of-account"* \
     && "$e84o" != *"egresslock-verify@otheracct"* \
     && "$e84o" != *"rc unaffected"* ]] \
@@ -10018,7 +10740,7 @@ e84o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
 printf 'egresslock-verify@uctx*\n' > "$STATE/systemctl-health-failed"
 e84o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e84_rc=$?
+    "$SKIT" --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e84_rc=$?
 own_row="$(grep 'PROBLEM: egresslock-verify@uctx.service: FAILED' <<<"$e84o" | head -1)"
 [[ "$e84_rc" == 1 && "$own_row" == *"egresslock-verify@uctx.service: FAILED"* \
     && "$own_row" != *"out-of-account"* ]] \
@@ -10135,7 +10857,7 @@ printf 'enabled\n' > "$STATE/systemctl-is-enabled"
 printf 'inactive\n' > "$STATE/systemctl-show-ActiveState.egresslock-verify@uctx.timer"
 e84o="$(env ARCMOCK_LINGER_ANSWER=no EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e84_rc=$?
+    "$SKIT" --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e84_rc=$?
 [[ "$e84_rc" == 1 && "$e84o" == *"PROBLEM: timer: enabled but not running (egresslock-verify@uctx.timer)"* \
     && "$e84o" == *"fix: sudo systemctl start egresslock-verify@uctx.timer"* \
     && "$e84o" != *"OK: timer: enabled"* ]] \
@@ -10149,7 +10871,7 @@ rm -f "$STATE/systemctl-is-enabled" "$STATE/systemctl-show-ActiveState.egressloc
 : > "$STATE/systemctl-timer-off"
 e84o="$(env ARCMOCK_LINGER_ANSWER=no EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e38h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    "$SKIT" --prefix "$e38p" --account uctx --conf "$STATE/e38/site.conf" --profile p1 --doctor 2>&1)"; e84_rc=$?
+    "$SKIT" --prefix "$e38p" --account uctx --profile p1 --doctor 2>&1)"; e84_rc=$?
 [[ "$e84_rc" == 1 && "$e84o" == *"PROBLEM: timer: not enabled (egresslock-verify@uctx.timer)"* \
     && "$e84o" == *"fix: sudo egresslock-setup init uctx --enable"* \
     && "$e84o" != *"init uctx --profile"* \
@@ -10228,10 +10950,13 @@ for t287 in "${verbs517[@]}"; do
     o287="$("$SKIT" help "$t287" 2>&1)"; r287=$?
     [[ "$r287" == 0 ]] && eg287 pass || eg287 fail "derived verb help $t287 (rc=$r287)"
     assert_setup_help_lines_paste_safe "help $t287" "$o287"
-    assert_setup_help_page_no_angles "help $t287" "$o287"
+    # EGL-795: v1 pages document the profile-directory path as
+    # `profiles/<name>/`; that path notation is the only permitted angle
+    # bracket in a setup help page.
+    assert_setup_help_page_no_angles "help $t287" "$(sed -E 's#profiles/<name>/##g' <<<"$o287")"
 done
 for t287 in env "env test"; do
-    assert_setup_help_page_no_angles "help $t287" "$("$SKIT" help $t287 2>&1)"
+    assert_setup_help_page_no_angles "help $t287" "$("$SKIT" help $t287 2>&1 | sed -E 's#profiles/<name>/##g')"
 done
 # EGL-517-D3: the setup/kit non-help emitted text (Error/NOTE/fix/usage) is
 # swept too; the source scan keeps a new site from escaping. EGL-704
@@ -10248,8 +10973,8 @@ done
 for t287 in init import doctor build-gateway apparmor env; do
     o="$("$SKIT" help "$t287" 2>/dev/null)"; rc=$?
     case "$t287" in
-        init) want287='egresslock-setup init ACCOUNT [--from CONF] [--init-conf] [--prefix PATH]' ;;
-        import) want287='egresslock-setup import ACCOUNT --from CONF [--allowlist PATH] [--force] [--prefix PATH]' ;;
+        init) want287='egresslock-setup init ACCOUNT [--from PROFILE_DIR] [--profile NAME] [--init-conf] [--prefix PATH]' ;;
+        import) want287='egresslock-setup import ACCOUNT --from PROFILE_DIR [--profile NAME] [--allowlist PATH] [--force] [--prefix PATH]' ;;
         doctor) want287='egresslock-setup doctor [ACCOUNT] [--profile PROFILE] [--prefix PATH]' ;;
         build-gateway) want287='egresslock-setup build-gateway [--force] [--prefix PATH]' ;;
         apparmor) want287='egresslock-setup apparmor add, remove, or check' ;;
@@ -10382,8 +11107,8 @@ env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$s287_i/prefix" >/dev/null 2>&1
 s287_legen() { # <legacy|verb> <image-tag>
     local form="$1" tag="$2"
-    rm -f "$s287_i/home/u287/.config/egresslock/main.conf" \
-          "$s287_i/home/u287/.config/egresslock/main-allowlist"
+    # EGL-795: --init-conf publishes the v1 starter directory profiles/main/.
+    rm -rf "$s287_i/home/u287/.config/egresslock/profiles/main"
     if [[ "$form" == legacy ]]; then
         env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$s287_i/home/u287" \
             EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_GW_IMAGE="localhost/egresslock-gateway:$tag" \
@@ -10507,22 +11232,44 @@ section_end egl287
 # --- EGL-200: setup console output ------------------------------------------
 section_begin egl200 "EGL-200 setup console output"
 e200() { assert "$@"; }
-# Self-contained fixture: deployed prefix, gateway conf + allowlist,
-# single-profile no-gateway conf, one account home (e38 shape).
+# Self-contained fixture: deployed prefix (v1 starter profile directory),
+# two v1 source profile directories, one account home.
 e200p="$STATE/egl200/prefix"
 rm -rf "$STATE/egl200"; mkdir -p "$e200p"
 env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$UNITS" \
     EGRESSLOCK_PATH_BINDIR="$e200p/wbin" EGRESSLOCK_PATH_SBINDIR="$e200p/wsbin" \
     EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$e200p" >/dev/null 2>&1
-[[ -f "$e200p/egresslock" && -f "$e200p/gateway/Containerfile" && -f "$e200p/examples/main.conf" ]] \
+[[ -f "$e200p/egresslock" && -f "$e200p/gateway/Containerfile" \
+    && -f "$e200p/examples/profiles/main/profile.conf" \
+    && -f "$e200p/examples/profiles/main/proxy.allowlist" \
+    && -f "$e200p/examples/profiles/main/direct.allowlist" ]] \
     && e200 pass || e200 fail "egl200 fixture: kit deployed to $e200p"
 e200h="$STATE/egl200/home/actx"
 mkdir -p "$e200h/.config/egresslock"
-printf 'profile p1 10.99.7.0/24\n    gateway 10.99.7.2 3128 p1-allowlist\n' \
-    > "$STATE/egl200/gw.conf"
-printf '# starter\n' > "$STATE/egl200/p1-allowlist"
-printf 'profile pa 10.99.8.0/24\n    gateway 10.99.8.2 3128 pa-allowlist\n' > "$STATE/egl200/pa.conf"
-printf '# starter\n' > "$STATE/egl200/pa-allowlist"
+e200p1="$STATE/egl200/src/p1"
+e200pa="$STATE/egl200/src/pa"
+install -d -m 0700 "$STATE/egl200/src" "$e200p1" "$e200pa"
+cat > "$e200p1/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.7.0/24
+gateway_ip = 10.99.7.2
+gateway_port = 3128
+[policy]
+EOF
+cat > "$e200pa/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.8.0/24
+gateway_ip = 10.99.8.2
+gateway_port = 3128
+[policy]
+EOF
+for e200src in "$e200p1" "$e200pa"; do
+    : > "$e200src/proxy.allowlist"
+    : > "$e200src/direct.allowlist"
+    chmod 600 "$e200src/profile.conf" "$e200src/proxy.allowlist" "$e200src/direct.allowlist"
+done
 e200_map() { grep -E '^[0-9]\) .* … (OK|SKIP|FAIL)$' <<<"$1"; }
 
 # 1. First run, image missing, noisy stream enabled: the terminal shows
@@ -10530,12 +11277,12 @@ e200_map() { grep -E '^[0-9]\) .* … (OK|SKIP|FAIL)$' <<<"$1"; }
 : > "$STATE/build-noisy"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e200gw \
-    $SKIT init --prefix "$e200p" --account actx --from "$STATE/egl200/gw.conf" 2>&1)"; rc=$?
-[[ "$rc" == 0 && "$o" == *"egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: $e200h/.config/egresslock/gateway-build.log"* \
+    $SKIT init --prefix "$e200p" --account actx --from "$e200p1" 2>&1)"; rc=$?
+[[ "$rc" == 0 && "$o" == *"egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: $e200h/.local/state/egresslock/gateway-build.log"* \
     && "$o" != *"MOCK-BUILD-OUTPUT"* ]] \
     && e200 pass || e200 fail "EGL-200 P3-C quiet build: M8 only, stream not on terminal (rc=$rc, out: $o)"
-grep -q "MOCK-BUILD-OUTPUT" "$e200h/.config/egresslock/gateway-build.log" \
-    && e200 pass || e200 fail "EGL-200 P3-C build stream captured in gateway-build.log (log: $(cat "$e200h/.config/egresslock/gateway-build.log" 2>/dev/null))"
+grep -q "MOCK-BUILD-OUTPUT" "$e200h/.local/state/egresslock/gateway-build.log" \
+    && e200 pass || e200 fail "EGL-200 P3-C build stream captured in gateway-build.log (log: $(cat "$e200h/.local/state/egresslock/gateway-build.log" 2>/dev/null))"
 # EGL-328 D8: --from imports p1 but does NOT choose named mode; a pathless
 # init wires aggregate and names the first conf profile in the next block.
 [[ "$o" == *"next steps (as the account):"* \
@@ -10549,7 +11296,7 @@ rm -f "$STATE/build-noisy"
 : > "$STATE/buildlog"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e200gw \
-    $SKIT init --prefix "$e200p" --account actx --from "$STATE/egl200/gw.conf" 2>&1)"; rc=$?
+    $SKIT init --prefix "$e200p" --account actx --from "$e200p1" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"gateway image present"* && "$o" != *"building the gateway image"* ]] \
     && e200 pass || e200 fail "EGL-200 P3-C re-run: image present, no build line (rc=$rc, out: $o)"
 
@@ -10558,10 +11305,10 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
 : > "$STATE/build-noisy"; : > "$STATE/build-fails"
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" EGRESSLOCK_GW_IMAGE=localhost/egresslock-gateway:e200gw2 \
-    $SKIT init --prefix "$e200p" --account actx --from "$STATE/egl200/gw.conf" 2>&1)"; rc=$?
+    $SKIT init --prefix "$e200p" --account actx --from "$e200p1" 2>&1)"; rc=$?
 rm -f "$STATE/build-fails"; rm -f "$STATE/build-noisy"
 [[ "$rc" == 1 && "$(e200_map "$o" | tail -1)" == "4) gateway image … FAIL" \
-    && "$o" == *"egresslock-setup: gateway image build failed; last lines of the build log ($e200h/.config/egresslock/gateway-build.log):"* \
+    && "$o" == *"egresslock-setup: gateway image build failed; last lines of the build log ($e200h/.local/state/egresslock/gateway-build.log):"* \
     && "$o" == *"MOCK-BUILD-OUTPUT"* ]] \
     && e200 pass || e200 fail "EGL-200 P3-C build failure: M9 + tail shown (rc=$rc, map: $(e200_map "$o" | tr '\n' '|'))"
 
@@ -10573,7 +11320,7 @@ rm -f "$STATE/build-fails"; rm -f "$STATE/build-noisy"
 #    profile is the one the operator is told to ensure.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT init --prefix "$e200p" --account actx --from "$STATE/egl200/pa.conf" 2>&1)"; rc=$?
+    $SKIT init --prefix "$e200p" --account actx --from "$e200pa" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" != *"the scheduled check"* \
     && "$o" != *"only profile"* && "$o" != *"verify mode:"* \
     && "$o" == *"  egresslock ensure pa"* && "$o" == *"  egresslock verify pa"* ]] \
@@ -10586,7 +11333,7 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
 #     branch.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT init --prefix "$e200p" --account actx --from "$STATE/egl200/pa.conf" 2>&1)"; rc=$?
+    $SKIT init --prefix "$e200p" --account actx --from "$e200pa" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"egresslock-setup: import: unchanged"* \
     && "$o" == *"  egresslock ensure pa"* && "$o" == *"  egresslock verify pa"* ]] \
     && e200 pass || e200 fail "EGL-333-F5: unchanged pair import names the imported profile (rc=$rc, out: $o)"
@@ -10596,7 +11343,7 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
 #     still names the imported profile.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT init --prefix "$e200p" --account actx --from "$e200h/.config/egresslock/pa.conf" 2>&1)"; rc=$?
+    $SKIT init --prefix "$e200p" --account actx --from "$e200h/.config/egresslock/profiles/pa" 2>&1)"; rc=$?
 [[ "$rc" == 0 && "$o" == *"egresslock-setup: import: unchanged"* \
     && "$o" == *"  egresslock ensure pa"* ]] \
     && e200 pass || e200 fail "EGL-333-F5: source-is-destination import names the imported profile (rc=$rc, out: $o)"
@@ -10612,15 +11359,24 @@ o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h5" \
 [[ "$rc" == 0 && "$o" == *"  egresslock ensure main"* \
     && "$o" != *"the scheduled check"* ]] \
     && e200 pass || e200 fail "EGL-200 M1(c)/EGL-600 P3: first-profile fallback, no claim (rc=$rc, out: $o)"
+e200hm="$e200h5/.config/egresslock/profiles/main"
+[[ "$(stat -c %a "$e200hm" 2>/dev/null)" == 700 \
+    && "$(stat -c %a "$e200hm/profile.conf" 2>/dev/null)" == 600 \
+    && "$(stat -c %a "$e200hm/proxy.allowlist" 2>/dev/null)" == 600 \
+    && "$(stat -c %a "$e200hm/direct.allowlist" 2>/dev/null)" == 600 ]] \
+    && e200 pass || e200 fail "EGL-200 v1 --init-conf stages starter trio (0700 dir, 0600 files)"
 
-# 6. EGL-333-D9: init rejects --profile with the doctor-flag usage error
-#    before anything is installed (no stray conf).
+# 6. EGL-333-D9: init without --from rejects --profile with the
+#    doctor-flag usage error before anything is installed (no stray
+#    profile). EGL-795 D8: with --from, --profile is the destination-name
+#    flag and is accepted.
 o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$e200h" \
     EGRESSLOCK_UNIT_DIR="$UNITS" \
-    $SKIT init --prefix "$e200p" --account actx --from "$STATE/egl200/pa.conf" --profile nope 2>&1)"; rc=$?
+    $SKIT init --prefix "$e200p" --account actx --profile nope 2>&1)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"--profile is a doctor flag only (inspection narrowing)"* \
+    && ! -e "$e200h/.config/egresslock/profiles/nope" \
     && ! -e "$e200h/.config/egresslock/nope.conf" ]] \
-    && e200 pass || e200 fail "EGL-333-D9: init --profile refused rc 2 (rc=$rc, out: $o)"
+    && e200 pass || e200 fail "EGL-333-D9: pathless init --profile refused rc 2 (rc=$rc, out: $o)"
 
 section_end egl200
 
@@ -10643,8 +11399,8 @@ e581_ng() { env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT "$SKIT" "$@" 2>&1; }
 #    parser miss would be rc 2 `unknown argument` instead.
 for e581_v in init import doctor; do
     case "$e581_v" in
-        init)   e581_tail=(--from /nonexistent/none.conf) ;;
-        import) e581_tail=(--from /nonexistent/none.conf) ;;
+        init)   e581_tail=(--from /nonexistent/profile-dir) ;;
+        import) e581_tail=(--from /nonexistent/profile-dir) ;;
         doctor) e581_tail=() ;;
     esac
     o1="$(e581_ng "$e581_v" u581 "${e581_tail[@]}")"; r1=$?
@@ -10667,13 +11423,13 @@ o1="$(e581_run "$e581d/home/u581" init u581 2>&1)"; r1=$?
 o2="$(e581_run "$e581d/home/u581" init --account u581 2>&1)"; r2=$?
 [[ "$r1" == "$r2" && "$o1" == "$o2" && "$o1" == *"no profile configs in"* ]] \
     && e581 pass || e581 fail "init positional == --account (rc $r1/$r2, out: $o1)"
-o1="$(e581_run "$e581d/home/u581" import u581 --from /nonexistent/none.conf 2>&1)"; r1=$?
-o2="$(e581_run "$e581d/home/u581" import --account u581 --from /nonexistent/none.conf 2>&1)"; r2=$?
-[[ "$r1" == "$r2" && "$o1" == "$o2" && "$o1" == *"conf not found"* ]] \
+o1="$(e581_run "$e581d/home/u581" import u581 --from /nonexistent/profile-dir 2>&1)"; r1=$?
+o2="$(e581_run "$e581d/home/u581" import --account u581 --from /nonexistent/profile-dir 2>&1)"; r2=$?
+[[ "$r1" == "$r2" && "$o1" == "$o2" && "$o1" == *"profile directory not found"* ]] \
     && e581 pass || e581 fail "import positional == --account (rc $r1/$r2, out: $o1)"
-o1="$(e581_run "$e581d/home/u581" init u581 --from /nonexistent/none.conf 2>&1)"; r1=$?
-o2="$(e581_run "$e581d/home/u581" init --from /nonexistent/none.conf u581 2>&1)"; r2=$?
-o3="$(e581_run "$e581d/home/u581" init u581 --account u581 --from /nonexistent/none.conf 2>&1)"; r3=$?
+o1="$(e581_run "$e581d/home/u581" init u581 --from /nonexistent/profile-dir 2>&1)"; r1=$?
+o2="$(e581_run "$e581d/home/u581" init --from /nonexistent/profile-dir u581 2>&1)"; r2=$?
+o3="$(e581_run "$e581d/home/u581" init u581 --account u581 --from /nonexistent/profile-dir 2>&1)"; r3=$?
 [[ "$r1" == "$r2" && "$r2" == "$r3" && "$o1" == "$o2" && "$o2" == "$o3" ]] \
     && e581 pass || e581 fail "init operand before/after flags + same value both forms (rc $r1/$r2/$r3)"
 
@@ -10687,7 +11443,7 @@ o1="$(e581_run "$e581d/home/u581" init u581 --account u582 2>&1)"; r1=$?
 
 # 4. One positional max: a second one rides the existing unknown-argument
 #    arm for the three account verbs; the other verbs take no operand.
-for e581_case in "init u581 u582" "import u581 u582 --from /nonexistent/none.conf" "doctor u581 u582"; do
+for e581_case in "init u581 u582" "import u581 u582 --from /nonexistent/profile-dir" "doctor u581 u582"; do
     read -r -a e581_argv <<<"$e581_case"
     o="$(e581_ng "${e581_argv[@]}")"; rc=$?
     [[ "$rc" == 2 && "$o" == *"unknown argument: u582"* ]] \
@@ -10720,10 +11476,10 @@ o2="$(e581_run "$e581d/home/u581" doctor --account u581 --profile main)"; r2=$?
 # 6. Required-account usage names the positional spelling per verb; the
 #    verb-less bundle keeps the legacy flag spelling.
 o="$(e581_ng init)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"egresslock-setup: init requires an account: egresslock-setup init ACCOUNT [--from CONF or --init-conf]"* ]] \
+[[ "$rc" == 2 && "$o" == *"egresslock-setup: init requires an account: egresslock-setup init ACCOUNT [--from PROFILE_DIR or --init-conf]"* ]] \
     && e581 pass || e581 fail "init missing account names init ACCOUNT (rc=$rc, out: $o)"
-o="$(e581_ng import --from /nonexistent/none.conf)"; rc=$?
-[[ "$rc" == 2 && "$o" == *"egresslock-setup: import requires an account: egresslock-setup import ACCOUNT --from CONF"* ]] \
+o="$(e581_ng import --from /nonexistent/profile-dir)"; rc=$?
+[[ "$rc" == 2 && "$o" == *"egresslock-setup: import requires an account: egresslock-setup import ACCOUNT --from PROFILE_DIR"* ]] \
     && e581 pass || e581 fail "import missing account names import ACCOUNT (rc=$rc, out: $o)"
 o="$(e581_ng --init-conf)"; rc=$?
 [[ "$rc" == 2 && "$o" == *"egresslock-setup: --account is required (or a verb: doctor, build-gateway, apparmor add, remove, or check)"* ]] \
@@ -10755,11 +11511,11 @@ e581_allcheck() { # <label> <setup args...>
     fi
 }
 e581_allcheck "init" init all
-e581_allcheck "import" import all --from /nonexistent/none.conf
+e581_allcheck "import" import all --from /nonexistent/profile-dir
 e581_allcheck "doctor" doctor all
 e581_allcheck "legacy bundle" --account all --init-conf
 e581_allcheck "init --account" init --account all
-e581_allcheck "import --account" import --account all --from /nonexistent/none.conf
+e581_allcheck "import --account" import --account all --from /nonexistent/profile-dir
 e581_allcheck "doctor --account" doctor --account all
 e581_allcheck "both forms same value" init all --account all
 [[ ! -e "$e581_hall" ]] \
@@ -10767,7 +11523,7 @@ e581_allcheck "both forms same value" init all --account all
 [[ ! -s "$STATE/systemctl.log" && ! -s "$STATE/loginctl.log" && ! -s "$STATE/buildlog" ]] \
     && e581 pass || e581 fail "reserved all has no systemd/linger/build side effect"
 # Case-sensitive: ALL is a different OS name and stays legal.
-o="$(e581_ng init ALL --from /nonexistent/none.conf)"; rc=$?
+o="$(e581_ng init ALL --from /nonexistent/profile-dir)"; rc=$?
 [[ "$rc" == 1 && "$o" == *"must run as root"* && "$o" != *"is reserved"* ]] \
     && e581 pass || e581 fail "ALL is not reserved (rc=$rc, out: $o)"
 o="$(e581_run "$e581d/home/u581" doctor ALL)"; rc=$?
@@ -10793,7 +11549,7 @@ o="$("$SKIT" help init 2>/dev/null)"
 [[ "$o" == *"--account NAME"* && "$o" == *"legacy alias of ACCOUNT"* ]] \
     && e581 pass || e581 fail "help init documents --account as the hidden alias"
 o="$("$SKIT" help import 2>/dev/null)"
-[[ "$(head -n1 <<<"$o")" == 'egresslock-setup import ACCOUNT --from CONF [--allowlist PATH] [--force] [--prefix PATH]' ]] \
+[[ "$(head -n1 <<<"$o")" == 'egresslock-setup import ACCOUNT --from PROFILE_DIR [--profile NAME] [--allowlist PATH] [--force] [--prefix PATH]' ]] \
     && e581 pass || e581 fail "help import synopsis is positional (got: $(head -n1 <<<"$o"))"
 
 # 9. Emitted next-step producers teach the positional form (the installed
@@ -10877,14 +11633,24 @@ e491_ctls="$(printf '%s\n' "$e491_ctlerr" | strip_egl491_warnings)"
 #    passwd branch (the account home comes from getent), warns once, and
 #    the decoy home is never read or named. Both runs are otherwise
 #    identical so the warning is the only delta.
-mkdir -p "$e491d/accthome/.config/egresslock" \
+mkdir -p "$e491d/accthome/.config/egresslock/profiles/main" \
          "$e491d/decoyhome/.config/egresslock" "$e491d/bin"
-cat > "$e491d/accthome/.config/egresslock/main.conf" <<'EOF'
-profile main 10.99.0.0/24
-    rule allow-host git.example.test:443
-    gateway 10.99.0.2 3128 main-allowlist
+chmod 0700 "$e491d/accthome/.config/egresslock" \
+         "$e491d/accthome/.config/egresslock/profiles" \
+         "$e491d/accthome/.config/egresslock/profiles/main"
+cat > "$e491d/accthome/.config/egresslock/profiles/main/profile.conf" <<'EOF'
+schema = 1
+[network]
+subnet = 10.99.0.0/24
+gateway_ip = 10.99.0.2
+gateway_port = 3128
+[policy]
 EOF
-: > "$e491d/accthome/.config/egresslock/main-allowlist"
+: > "$e491d/accthome/.config/egresslock/profiles/main/proxy.allowlist"
+: > "$e491d/accthome/.config/egresslock/profiles/main/direct.allowlist"
+chmod 0600 "$e491d/accthome/.config/egresslock/profiles/main/profile.conf" \
+         "$e491d/accthome/.config/egresslock/profiles/main/proxy.allowlist" \
+         "$e491d/accthome/.config/egresslock/profiles/main/direct.allowlist"
 : > "$e491d/decoyhome/.config/egresslock/e491-keep"
 cat > "$e491d/bin/id" <<'EOF'
 #!/usr/bin/env bash
@@ -11107,6 +11873,178 @@ else
     skip "namespace-unavailable" "deb-shaped-host neutralization pin skipped: unshare -rm or bind mount unavailable"
 fi
 
+# 4c. EGL-817-D3 dirty-host pin: a live-.deb / live-kit host shape must not
+#     red the e89 no-flag leg or the F1/D37-1 starter-reading legs.
+#     (a) farms every EGL-785 guard input live (an /etc kit-shaped unit with
+#     markers + executable engine, a deb unit naming a live
+#     /usr/lib/egresslock with executable + VERSION) and re-runs the e89
+#     leg's shared namespaced body; the leg's own overmounts must keep it
+#     green. (b) farms a pre-empting /usr/share/egresslock/examples plus a
+#     fixture /etc/passwd (uacct at uid 0; an unmapped-uid chown fails
+#     EINVAL) and re-runs the F1 leg's shared invocation shape, asserting
+#     the share half only: trio written, "share tree is incomplete" absent.
+#     The bundle rc stays unasserted under namespace uid 0 — the engine's
+#     root guard (ARC-25) refuses root after the starter write, and this pin
+#     does not chase it with EGRESSLOCK_ALLOW_ROOT. Dropping the e89
+#     overmounts or the share pin reds the matching part on a clean host.
+e817="$STATE/egl817"; rm -rf "$e817"; mkdir -p "$e817"
+e817e="$e817/e89"
+mkdir -p "$e817e/etcunits" "$e817e/debunits" "$e817e/livekit/gateway" \
+         "$e817e/reallib" "$e817e/farmlib" "$e817e/u"
+e89_fixture_prepare "$e817e/u"
+e89_ns_prepare "$e817e/ns"
+install -m 0755 "$EGRESSLOCK_BIN" "$e817e/livekit/egresslock"
+: > "$e817e/livekit/egresslock-verify"
+: > "$e817e/livekit/VERSION"
+: > "$e817e/livekit/gateway/Containerfile"
+printf 'ExecStart=%s/egresslock-verify\n' "$e817e/livekit" \
+    > "$e817e/etcunits/egresslock-verify@.service"
+: > "$e817e/etcunits/egresslock-verify@.timer"
+printf 'ExecStart=/usr/lib/egresslock/egresslock-verify\n' \
+    > "$e817e/debunits/egresslock-verify@.service"
+: > "$e817e/debunits/egresslock-verify@.timer"
+cat > "$e817e/run.sh" <<'EOF'
+#!/usr/bin/env bash
+# Inside outer `unshare -rm`: farm a live kit + live .deb shape on every
+# EGL-785 live-installation guard input, then run the e89 leg's shared
+# namespaced body (launch.sh supplies the leg's own nested unshare).
+# $1 = root, $2 = uninstall-kit.sh, $3 = e89 ns root, $4 = e89 fixture u.
+set -euo pipefail
+d=$1; ukit=$2; e89ns=$3; u=$4
+
+# Overmount target with fixture in this namespace. Existing dirs bind
+# directly; an absent leaf under an existing parent uses a parent mirror +
+# absolute symlinks (the EGL-524-D5 farm form) so a read-only rootfs never
+# needs mkdir -p on a production path.
+overmount_dir() { # <fixture> <target> <tag>
+    local fixture=$1 target=$2 tag=$3
+    if [[ -d "$target" ]]; then
+        mount --bind "$fixture" "$target"
+        return 0
+    fi
+    local parent=${target%/*} leaf=${target##*/}
+    if [[ ! -d "$parent" ]]; then
+        echo "EGL-817 e89 farm: cannot overmount $target: parent $parent missing" >&2
+        return 1
+    fi
+    local real="$d/$tag-real" farm="$d/$tag-farm" p
+    mkdir -p "$real" "$farm"
+    mount --rbind "$parent" "$real"
+    shopt -s nullglob dotglob
+    for p in "$real"/*; do
+        [[ "${p##*/}" == "$leaf" ]] && continue
+        ln -s "$p" "$farm/${p##*/}"
+    done
+    ln -s "$fixture" "$farm/$leaf"
+    mount --bind "$farm" "$parent"
+}
+
+# Live .deb unit + /etc kit unit over the guard's unit dirs.
+overmount_dir "$d/etcunits" /etc/systemd/system etc-systemd
+overmount_dir "$d/debunits" /usr/lib/systemd/system deb-systemd
+
+# Live /usr/lib/egresslock (engine + VERSION) via /usr/lib rbind mirror +
+# absolute-symlink farm; the unit binds above are submounts and come along.
+mkdir -p "$d/reallib" "$d/farmlib"
+mount --rbind /usr/lib "$d/reallib"
+shopt -s nullglob dotglob
+for p in "$d/reallib"/*; do
+    ln -s "$p" "$d/farmlib/${p##*/}"
+done
+rm -rf "$d/farmlib/egresslock"
+mkdir -p "$d/farmlib/egresslock"
+cp "$d/livekit/egresslock" "$d/farmlib/egresslock/egresslock"
+chmod 0755 "$d/farmlib/egresslock/egresslock"
+printf 'deb-kit\n' > "$d/farmlib/egresslock/VERSION"
+mount --bind "$d/farmlib" /usr/lib
+
+set +e
+bash "$e89ns/launch.sh" "$e89ns" "$ukit" "$u" > "$d/out-e89" 2>&1
+echo $? > "$d/rc-e89"
+exit 0
+EOF
+chmod +x "$e817e/run.sh"
+e817f="$e817/f1"
+mkdir -p "$e817f/home/uacct/.config" "$e817f/debunits" "$e817f/libdir" \
+         "$e817f/live-share/examples/profiles/main" \
+         "$e817f/realshare" "$e817f/farmshare"
+sed "s|__EGRESSLOCK_PREFIX__|$e817f/libdir|g" \
+    "$TREE_ROOT/systemd/egresslock-verify@.service" \
+    > "$e817f/debunits/egresslock-verify@.service"
+install -m 0755 "$EGRESSLOCK_BIN" "$e817f/libdir/egresslock"
+# Fixture passwd: uid-0 uacct maps inside the user namespace; an unmapped
+# uid would fail the starter chown EINVAL.
+printf 'root:x:0:0:root:/root:/bin/sh\nuacct:x:0:0:uacct:%s:/bin/sh\n' \
+    "$e817f/home/uacct" > "$e817f/passwd"
+cat > "$e817f/run.sh" <<'EOF'
+#!/usr/bin/env bash
+# Inside `unshare -rm`: farm a pre-empting /usr/share/egresslock/examples
+# (exists, no readable starter — the reported 0700-dir outcome for a
+# non-root reader) and a fixture /etc/passwd (uacct at uid 0), then run the
+# shared F1/D37-1 invocation shape. $1 = root, $2 = setup applet,
+# $3 = tree root (share pin), $4 = f1 invoke script, $5 = home,
+# $6 = debunits.
+set -euo pipefail
+d=$1; skit=$2; tree=$3; inv=$4; home=$5; deb=$6
+
+mount --bind "$d/passwd" /etc/passwd
+mkdir -p "$d/realshare" "$d/farmshare"
+mount --rbind /usr/share "$d/realshare"
+shopt -s nullglob dotglob
+for p in "$d/realshare"/*; do
+    ln -s "$p" "$d/farmshare/${p##*/}"
+done
+rm -rf "$d/farmshare/egresslock"
+ln -s "$d/live-share" "$d/farmshare/egresslock"
+mount --bind "$d/farmshare" /usr/share
+
+set +e
+bash "$inv" "$skit" "$tree" "$home" "$deb" "" > "$d/out-f1" 2>&1
+echo $? > "$d/rc-f1"
+exit 0
+EOF
+chmod +x "$e817f/run.sh"
+if e434_sel_ns_available; then
+    e817e_outer="$(unshare -rm bash "$e817e/run.sh" "$e817e" "$UKIT" "$e817e/ns" "$e817e/u" 2>&1)"; e817e_outer_rc=$?
+    e817e_rc="$(cat "$e817e/rc-e89" 2>/dev/null)"
+    e817e_out="$(cat "$e817e/out-e89" 2>/dev/null)"
+    e817e_log="$(cat "$STATE/e89-path-hooks.log" 2>/dev/null || true)"
+    [[ "$e817e_outer_rc" == 0 && "$e817e_rc" == 0 \
+        && "$e817e_out" != *"refusing:"* \
+        && ! -e "$e817e/u/e89home/.config/egresslock" \
+        && -e "$e817e/u/e89sentinel/.config/egresslock" \
+        && -e "$e817e/u/units/egresslock-verify@.service" \
+        && -e "$e817e/u/units/egresslock-verify@.timer" \
+        && -e "$e817e/u/wbin/egresslock" && -e "$e817e/u/wbin/egresslock-setup" \
+        && "$e817e_log" == *"/etc/systemd/system/egresslock-verify@.service"* \
+        && "$e817e_log" != *"$e817e/u/units"* \
+        && "$e817e_log" != *"$e817e/u/wbin"* ]] \
+        && e491 pass || e491 fail "dirty-host pin (e89): live kit+deb guard shape stays green under the leg's overmounts (farm rc=$e817e_outer_rc, leg rc=$e817e_rc, out: $e817e_out, farm: $e817e_outer, log: $e817e_log)"
+    e817f_outer="$(unshare -rm bash "$e817f/run.sh" "$e817f" "$SKIT" "$TREE_ROOT" "$e817_f1_inv" "$e817f/home/uacct" "$e817f/debunits" 2>&1)"; e817f_outer_rc=$?
+    e817f_rc="$(cat "$e817f/rc-f1" 2>/dev/null)"
+    e817f_out="$(cat "$e817f/out-f1" 2>/dev/null)"
+    e817f_cd="$e817f/home/uacct/.config/egresslock"
+    e817f_p="$e817f_cd/profiles/main"
+    [[ "$e817f_outer_rc" == 0 \
+        && "$e817f_out" != *"the share tree is incomplete"* \
+        && "$e817f_out" != *"no starter profile.conf"* \
+        && -f "$e817f_p/profile.conf" && -f "$e817f_p/proxy.allowlist" \
+        && -f "$e817f_p/direct.allowlist" \
+        && -d "$e817f_cd/profiles" \
+        && "$(stat -c %a "$e817f_cd/profiles")" == 700 \
+        && -d "$e817f_p" && "$(stat -c %a "$e817f_p")" == 700 \
+        && "$(stat -c %a "$e817f_p/profile.conf")" == 600 \
+        && "$(stat -c %a "$e817f_p/proxy.allowlist")" == 600 \
+        && "$(stat -c %a "$e817f_p/direct.allowlist")" == 600 ]] \
+        && cmp -s "$e817f_p/profile.conf" "$TREE_ROOT/examples/profiles/main/profile.conf" \
+        && cmp -s "$e817f_p/proxy.allowlist" "$TREE_ROOT/examples/profiles/main/proxy.allowlist" \
+        && cmp -s "$e817f_p/direct.allowlist" "$TREE_ROOT/examples/profiles/main/direct.allowlist" \
+        && e491 pass || e491 fail "dirty-host pin (F1/D37-1): pre-empting /usr/share/egresslock/examples cannot pre-empt the starter write (bundle rc unasserted=$e817f_rc, out: $e817f_out, farm rc=$e817f_outer_rc, farm: $e817f_outer)"
+else
+    skip "namespace-unavailable" "dirty-host pin (e89) skipped: unshare -rm or bind mount unavailable"
+    skip "namespace-unavailable" "dirty-host pin (F1/D37-1) skipped: unshare -rm or bind mount unavailable"
+fi
+
 # 5. Uninstall-kit, flag off, namespace root: the unit/PATH/account hooks
 #    are ignored, so the production targets are removed while the hook
 #    sentinels and the decoy home stay, and the getent home is the one
@@ -11129,7 +12067,10 @@ printf '#!/bin/sh\n# egresslock-path-wrapper prefix=%s\nexec true\n' "$e491u/pre
 : > "$e491u/hook-units/egresslock-verify@.timer"
 : > "$e491u/hook-bin/egresslock"
 : > "$e491u/hook-sbin/egresslock-setup"
-: > "$e491u/accthome/.config/egresslock/main.conf"
+mkdir -p "$e491u/accthome/.config/egresslock/profiles/main"
+: > "$e491u/accthome/.config/egresslock/profiles/main/profile.conf"
+: > "$e491u/accthome/.config/egresslock/profiles/main/proxy.allowlist"
+: > "$e491u/accthome/.config/egresslock/profiles/main/direct.allowlist"
 : > "$e491u/decoyhome/.config/egresslock/e491-keep"
 cat > "$e491u/bin/id" <<'EOF'
 #!/usr/bin/env bash
@@ -11273,7 +12214,7 @@ chmod +x "$e558d/tests/test-a.sh" "$e558d/tests/test-b.sh"
 # must be dropped (a decoy file must not appear).
 e558_decoy="$e558d/decoy.result"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
     EGRESSLOCK_TEST_BATTERY_RESULT="$e558_decoy" \
     bash tests/run.sh --serial ) >"$e558d/green.out" 2>"$e558d/green.err" || e558rc=$?
 e558ok=1
@@ -11304,7 +12245,7 @@ results_total
 EOF
 chmod +x "$e558d/tests/test-red.sh"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/red.out" 2>"$e558d/red.err" || e558rc=$?
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/red.out" 2>"$e558d/red.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -qxF 'run.sh: subtotal — test-red.sh: 1 passed, 2 failed, 0 skipped' "$e558d/red.out" || e558ok=0
@@ -11323,7 +12264,7 @@ exit 1
 EOF
 chmod +x "$e558d/tests/test-crash.sh"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/crash.out" 2>"$e558d/crash.err" || e558rc=$?
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/crash.out" 2>"$e558d/crash.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/crash.out" && e558ok=0
@@ -11342,7 +12283,7 @@ exit 0
 EOF
 chmod +x "$e558d/tests/test-norec.sh"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/norec.out" 2>"$e558d/norec.err" || e558rc=$?
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/norec.out" 2>"$e558d/norec.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/norec.out" && e558ok=0
@@ -11365,7 +12306,7 @@ awk 'BEGIN{FS=OFS="\t"} $1=="tree"{$2="tree: git-checkout"} {print}' "$rf" > "$r
 EOF
 chmod +x "$e558d/tests/test-tree.sh"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/tree.out" 2>"$e558d/tree.err" || e558rc=$?
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --serial ) >"$e558d/tree.out" 2>"$e558d/tree.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 1 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/tree.out" && e558ok=0
@@ -11422,14 +12363,14 @@ chmod +x "$e558d/tests/test-engine.sh"
 
 # Probe 6 — partial modes print no battery line and keep their caveat.
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --section s1 ) >"$e558d/section.out" 2>"$e558d/section.err" || e558rc=$?
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --section s1 ) >"$e558d/section.out" 2>"$e558d/section.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 0 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/section.out" && e558ok=0
 grep -q '^run.sh: subtotal — ' "$e558d/section.out" && e558ok=0
 grep -qxF 'run.sh: --section partial TOTAL over: s1 (not the battery total; EGL-464)' "$e558d/section.out" || e558ok=0
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --shard 1/2 ) >"$e558d/shard1.out" 2>"$e558d/shard1.err" || e558rc=$?
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" bash tests/run.sh --shard 1/2 ) >"$e558d/shard1.out" 2>"$e558d/shard1.err" || e558rc=$?
 [[ "$e558rc" == 0 ]] || e558ok=0
 grep -q '^BATTERY TOTAL:' "$e558d/shard1.out" && e558ok=0
 grep -q '^run.sh: subtotal — ' "$e558d/shard1.out" && e558ok=0
@@ -11441,7 +12382,7 @@ grep -q '^run.sh: harness test-engine.sh shard 1/2 ' "$e558d/shard1.out" || e558
 # the inherited decoy path.
 e558_decoy2="$e558d/decoy2.result"
 e558rc=0
-( cd "$e558d" && EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
+( cd "$e558d" && env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
     EGRESSLOCK_TEST_BATTERY_RESULT="$e558_decoy2" \
     bash tests/run.sh --shard 2 ) >"$e558d/shard2.out" 2>"$e558d/shard2.err" || e558rc=$?
 e558ok=1
@@ -11455,7 +12396,7 @@ grep -qxF 'BATTERY TOTAL: 7 passed, 0 failed, 1 skipped (tree: no-git)' "$e558d/
 # Real-run anchor: a single-harness run on the shipped tree keeps today's
 # tail — a harness TOTAL, the skip/coverage trailer, done; no battery line.
 e558rc=0
-bash "$TREE_ROOT/tests/run.sh" --harness docs >"$e558d/docs.out" 2>"$e558d/docs.err" || e558rc=$?
+env -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS bash "$TREE_ROOT/tests/run.sh" --harness docs >"$e558d/docs.out" 2>"$e558d/docs.err" || e558rc=$?
 e558ok=1
 [[ "$e558rc" == 0 ]] || e558ok=0
 grep -q '^RESULTS TOTAL: ' "$e558d/docs.out" || e558ok=0
@@ -11556,6 +12497,7 @@ EOF
     e759_log="$e759root/p1.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/run.sh" --serial >"$e759root/p1.out" 2>"$e759root/p1.err" || e759rc=$?
@@ -11575,6 +12517,7 @@ EOF
     e759_log="$e759root/p2.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/run.sh" --serial >"$e759root/p2.out" 2>"$e759root/p2.err" || e759rc=$?
@@ -11599,6 +12542,7 @@ EOF
     e759_log="$e759root/p3.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/run.sh" --serial >"$e759root/p3.out" 2>"$e759root/p3.err" || e759rc=$?
@@ -11618,6 +12562,7 @@ EOF
     touch "$e759d/Cargo.toml"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         CARGO_TARGET_DIR="$e759_t" PATH="$e759_nocargo" \
         bash "$e759d/tests/run.sh" --serial >"$e759root/p4.out" 2>"$e759root/p4.err" || e759rc=$?
     e759ok=1
@@ -11642,7 +12587,8 @@ EOF
     chmod 0755 "$e759_ovr/egresslock"
     e759_log="$e759root/p5.cargo"; : > "$e759_log"
     e759rc=0
-    env -u EGRESSLOCK_USE_FROZEN_BASH EGRESSLOCK_BIN="$e759_ovr/egresslock" \
+    env -u EGRESSLOCK_USE_FROZEN_BASH -u EGRESSLOCK_TEST_SHARDED \
+        -u EGRESSLOCK_TEST_SECTIONS EGRESSLOCK_BIN="$e759_ovr/egresslock" \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/run.sh" --serial >"$e759root/p5.out" 2>"$e759root/p5.err" || e759rc=$?
@@ -11663,6 +12609,7 @@ EOF
     e759_log="$e759root/p6.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/test-stub.sh" >"$e759root/p6.out" 2>"$e759root/p6.err" || e759rc=$?
@@ -11683,6 +12630,7 @@ EOF
     touch "$e759d/Cargo.lock"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         CARGO_TARGET_DIR="$e759_t" PATH="$e759_nocargo" \
         bash "$e759d/tests/test-stub.sh" >"$e759root/p7.out" 2>"$e759root/p7.err" || e759rc=$?
     e759ok=1
@@ -11703,6 +12651,7 @@ EOF
     e759_log="$e759root/p8.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/run.sh" --serial >"$e759root/p8.out" 2>"$e759root/p8.err" || e759rc=$?
@@ -11725,6 +12674,7 @@ EOF
     e759_log="$e759root/p9.cargo"; : > "$e759_log"
     e759rc=0
     env -u EGRESSLOCK_BIN -u EGRESSLOCK_USE_FROZEN_BASH \
+        -u EGRESSLOCK_TEST_SHARDED -u EGRESSLOCK_TEST_SECTIONS \
         EGL759_CARGO_LOG="$e759_log" CARGO_TARGET_DIR="$e759_t" \
         PATH="$e759_fakebin:$PATH" \
         bash "$e759d/tests/test-stub.sh" >"$e759root/p9.out" 2>"$e759root/p9.err" || e759rc=$?
@@ -11800,7 +12750,7 @@ EOF
             "$TREE_ROOT/install-kit.sh" "$TREE_ROOT/uninstall-kit.sh" \
             "$TREE_ROOT/gateway" "$TREE_ROOT/apparmor" \
             "$TREE_ROOT/examples" "$TREE_ROOT/docs" \
-            "$TREE_ROOT/systemd" "$TREE_ROOT/crates" "$d/"
+            "$TREE_ROOT/systemd" "$TREE_ROOT/scripts" "$TREE_ROOT/crates" "$d/"
         cp -a "$TREE_ROOT/packaging/build-tarball.sh" "$d/packaging/"
         if [[ -d "$TREE_ROOT/.cargo" ]]; then
             cp -a "$TREE_ROOT/.cargo" "$d/"
@@ -12118,10 +13068,13 @@ EOF
                 egresslock/CHANGELOG.md egresslock/VERSION_BASE \
                 egresslock/lib-version.sh egresslock/install-kit.sh \
                 egresslock/uninstall-kit.sh egresslock/KIT_VERSION \
+                egresslock/scripts/migrate-v015-to-v016.sh \
                 egresslock/gateway/Containerfile egresslock/gateway/entrypoint.sh \
                 egresslock/gateway/security-floor egresslock/gateway/squid.conf \
                 egresslock/apparmor/README.md egresslock/apparmor/usr.bin.pasta.local \
-                egresslock/examples/main.conf egresslock/examples/main-allowlist \
+                egresslock/examples/profiles/main/profile.conf \
+                egresslock/examples/profiles/main/proxy.allowlist \
+                egresslock/examples/profiles/main/direct.allowlist \
                 egresslock/examples/egl-base/Containerfile \
                 egresslock/examples/egl-base/README.md \
                 egresslock/examples/egl-base/build-egl-base \
@@ -12171,6 +13124,3339 @@ fi
 rm -rf "$e786root"
 section_end egl786
 
+# --- EGL-795: setup cutover failure matrix (D4/D8 / R1/R4) ----------------
+# R1: an unmigrated top-level legacy *.conf fails closed before mutation on
+# setup import, setup init --init-conf, and setup doctor, naming sorted
+# entries plus the migration hint and leaving the confdir untouched.
+# R4: regular-file --from is a rc 2 usage refusal, a fresh import commits
+# the whole profile directory atomically (materializing an empty 0600
+# direct.allowlist), and a --force mid-commit fault at each of proxy,
+# direct, and profile.conf restores all three preimages and cleans up.
+section_begin egl795 "EGL-795 setup cutover failure matrix"
+e795() { assert "$@"; }
+
+E795="$STATE/egl795"; rm -rf "$E795"; mkdir -p "$E795"
+E795_SETUP="$KIT_BIN_DIR/egresslock-setup"
+E795_REAL_ENGINE="$KIT_BIN_DIR/egresslock"
+E795_PREFIX="$E795/prefix"; mkdir -p "$E795_PREFIX"
+# Deterministic validation-engine wrapper: delegate every validation call to
+# the real static engine, then (only when triggered) delete one staged policy
+# file after validation succeeds so commit_replace hits a real rename failure.
+cat > "$E795_PREFIX/egresslock" <<EOF
+#!/bin/sh
+real='$E795_REAL_ENGINE'
+if [ "\${1:-}" = "allowlist" ] && [ "\${3:-}" = "--direct" ]; then
+    "\$real" "\$@"
+    rc=\$?
+    if [ "\$rc" -eq 0 ] && [ -n "\${ARCMOCK_E795_DELETE_FILE:-}" ] \\
+       && [ -n "\${ARCMOCK_E795_ONCE:-}" ] && [ ! -e "\$ARCMOCK_E795_ONCE" ]; then
+        stage=\$(cd "\$ARCMOCK_PASSWD_HOME/.config/egresslock" 2>/dev/null && pwd -P) || stage=""
+        if [ -n "\$stage" ]; then
+            rm -f -- "\$stage/profiles/\$2/\$ARCMOCK_E795_DELETE_FILE"
+            : > "\$ARCMOCK_E795_ONCE"
+        fi
+    fi
+    exit "\$rc"
+fi
+exec "\$real" "\$@"
+EOF
+chmod 0755 "$E795_PREFIX/egresslock"
+E795_UNIT_DIR="$E795/units"; mkdir -p "$E795_UNIT_DIR"
+cp "$TREE_ROOT/systemd/egresslock-verify@.service" \
+    "$TREE_ROOT/systemd/egresslock-verify@.timer" "$E795_UNIT_DIR/"
+
+e795_v1_profile() { # <file> <subnet> <gwip>
+    cat > "$1" <<EOF
+schema = 1
+[network]
+subnet = $2
+gateway_ip = $3
+gateway_port = 3128
+[policy]
+EOF
+}
+e795_setup_run() { # <home> <setup args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$home" \
+        EGRESSLOCK_UNIT_DIR="$E795_UNIT_DIR" EGRESSLOCK_SHARE="$TREE_ROOT" \
+        ARCMOCK_DNS_BASE="$ARCMOCK_DNS_BASE" \
+        "$E795_SETUP" "$@" --prefix "$E795_PREFIX"
+}
+
+# --- R1: legacy top-level *.conf guards on setup verbs -------------------
+E795_R1="$E795/r1"; rm -rf "$E795_R1"
+E795_R1_HOME="$E795_R1/home"
+E795_R1_CD="$E795_R1_HOME/.config/egresslock"
+E795_R1_SRC="$E795_R1/src/main"
+mkdir -p "$E795_R1_CD" "$E795_R1_SRC"
+e795_v1_profile "$E795_R1_SRC/profile.conf" 10.97.0.0/24 10.97.0.2
+printf 'api.example.test:443\n' > "$E795_R1_SRC/proxy.allowlist"
+: > "$E795_R1_SRC/direct.allowlist"
+printf 'profile main 10.99.0.0/24\n' > "$E795_R1_CD/main.conf"
+ln -s "$E795_R1_CD/absent.conf" "$E795_R1_CD/dangling.conf"
+E795_R1_GUARD="Error: unmigrated v0.15 profile config(s) in '$E795_R1_CD': dangling.conf, main.conf"
+E795_R1_DETAIL="v0.16 stores profiles in '$E795_R1_CD/profiles/<name>/{profile.conf, proxy.allowlist, direct.allowlist}'."
+# EGRESSLOCK_SHARE=$TREE_ROOT is test mode: both installed hint files
+# exist there, so the guard emits their absolute paths (EGL-795 D4).
+E795_R1_SCRIPT="$TREE_ROOT/scripts/migrate-v015-to-v016.sh"
+E795_R1_DOC="$TREE_ROOT/docs/setup/upgrade.md"
+E795_R1_HINT="Run the migration script: $E795_R1_SCRIPT (see $E795_R1_DOC)"
+
+# setup import refuses rc 2 before staging or creating profiles/.
+o="$(e795_setup_run "$E795_R1_HOME" import e795r1 --from "$E795_R1_SRC" 2>"$E795_R1/import.err")"; rc=$?
+err="$(cat "$E795_R1/import.err")"
+if [[ "$rc" == 2 && -z "$o" \
+      && "$err" == *"$E795_R1_GUARD"* \
+      && "$err" == *"$E795_R1_DETAIL"* \
+      && "$err" == *"$E795_R1_HINT"* \
+      && "$err" == *"Nothing was changed (fail closed)."* \
+      && ! -e "$E795_R1_CD/profiles" \
+      && -z "$(find "$E795_R1_CD" -maxdepth 1 -name '.import*' -print -quit)" \
+      && -f "$E795_R1_CD/main.conf" && -L "$E795_R1_CD/dangling.conf" ]]; then
+    e795 pass
+else
+    e795 fail "R1 setup import legacy guard rc 2 with migration hint, nothing changed (rc=$rc, out: $o, err: $err)"
+fi
+
+# setup init --init-conf refuses rc 2 before writing the starter profile.
+o="$(e795_setup_run "$E795_R1_HOME" init e795r1 --init-conf 2>"$E795_R1/init.err")"; rc=$?
+err="$(cat "$E795_R1/init.err")"
+if [[ "$rc" == 2 && -z "$o" \
+      && "$err" == *"$E795_R1_GUARD"* \
+      && "$err" == *"$E795_R1_DETAIL"* \
+      && "$err" == *"$E795_R1_HINT"* \
+      && "$err" == *"Nothing was changed (fail closed)."* \
+      && ! -e "$E795_R1_CD/profiles" \
+      && -f "$E795_R1_CD/main.conf" && -L "$E795_R1_CD/dangling.conf" ]]; then
+    e795 pass
+else
+    e795 fail "R1 setup init --init-conf legacy guard rc 2, nothing changed (rc=$rc, out: $o, err: $err)"
+fi
+
+# plain setup init (no --from/--init-conf) refuses rc 2 before validation,
+# naming the legacy files and leaving the confdir untouched.
+o="$(e795_setup_run "$E795_R1_HOME" init e795r1 2>"$E795_R1/plain-init.err")"; rc=$?
+err="$(cat "$E795_R1/plain-init.err")"
+if [[ "$rc" == 2 && -z "$o" \
+      && "$err" == *"$E795_R1_GUARD"* \
+      && "$err" == *"$E795_R1_DETAIL"* \
+      && "$err" == *"$E795_R1_HINT"* \
+      && "$err" == *"Nothing was changed (fail closed)."* \
+      && ! -e "$E795_R1_CD/profiles" \
+      && -f "$E795_R1_CD/main.conf" && -L "$E795_R1_CD/dangling.conf" ]]; then
+    e795 pass
+else
+    e795 fail "R1 plain setup init legacy guard rc 2, nothing changed (rc=$rc, out: $o, err: $err)"
+fi
+
+# setup doctor reports the FAIL row and rejects usage rc 2, naming both
+# legacy entries and suppressing conf/policy scans, with no filesystem change.
+o="$(e795_setup_run "$E795_R1_HOME" doctor e795r1 2>"$E795_R1/doctor.err")"; rc=$?
+err="$(cat "$E795_R1/doctor.err")"
+if [[ "$rc" == 2 \
+      && "$o" == *"FAIL: legacy v0.15 layout detected (dangling.conf, main.conf) in '$E795_R1_CD' — run the migration script: $E795_R1_SCRIPT (see $E795_R1_DOC); nothing was changed (fail closed)"* \
+      && "$o" != *"OK: conf parse:"* \
+      && "$o" != *"OK: policy file modes:"* \
+      && "$o" == *"NOTE: profile networks: skipped (conf parse failed above)"* \
+      && -z "$err" \
+      && ! -e "$E795_R1_CD/profiles" \
+      && -f "$E795_R1_CD/main.conf" && -L "$E795_R1_CD/dangling.conf" ]]; then
+    e795 pass
+else
+    e795 fail "R1 setup doctor legacy FAIL row rc 2, profile scan suppressed (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R4: import --from DIR fresh atomic commit / regular file / --force --
+E795_R4="$E795/r4"; rm -rf "$E795_R4"; mkdir -p "$E795_R4"
+E795_R4_SRC="$E795_R4/src/main"
+mkdir -p "$E795_R4_SRC"
+e795_v1_profile "$E795_R4_SRC/profile.conf" 10.97.1.0/24 10.97.1.2
+printf 'api.example.test:443\n' > "$E795_R4_SRC/proxy.allowlist"
+# direct.allowlist is intentionally absent: fresh import materializes it empty.
+
+# A regular file at --from is a rc 2 usage refusal naming a profile directory.
+E795_R4_HOME="$E795_R4/home/regfile"
+o="$(e795_setup_run "$E795_R4_HOME" import e795r4 --from "$E795_R4_SRC/profile.conf" 2>"$E795_R4/regfile.err")"; rc=$?
+err="$(cat "$E795_R4/regfile.err")"
+if [[ "$rc" == 2 && -z "$o" \
+      && "$err" == *"egresslock-setup: import: --from expects a profile directory, got a regular file: $E795_R4_SRC/profile.conf"* \
+      && ! -e "$E795_R4_HOME/.config/egresslock/profiles" ]]; then
+    e795 pass
+else
+    e795 fail "R4 regular-file --from refused rc 2 naming profile directory (rc=$rc, out: $o, err: $err)"
+fi
+
+# Fresh import commits the whole profile dir atomically with 0700/0600 modes.
+E795_R4_FRESH_HOME="$E795_R4/home/fresh"
+o="$(e795_setup_run "$E795_R4_FRESH_HOME" import e795r4 --from "$E795_R4_SRC" 2>"$E795_R4/fresh.err")"; rc=$?
+err="$(cat "$E795_R4/fresh.err")"
+E795_R4_FRESH_CD="$E795_R4_FRESH_HOME/.config/egresslock"
+E795_R4_FRESH_DEST="$E795_R4_FRESH_CD/profiles/main"
+e795_fresh_ok=1
+[[ "$rc" == 0 && -z "$err" \
+   && "$o" == *"egresslock-setup: import: installed profile 'main' at $E795_R4_FRESH_DEST"* \
+   && -d "$E795_R4_FRESH_DEST" && ! -L "$E795_R4_FRESH_DEST" \
+   && "$(stat -c %a "$E795_R4_FRESH_DEST")" == 700 \
+   && "$(stat -c %a "$E795_R4_FRESH_CD/profiles")" == 700 \
+   && -f "$E795_R4_FRESH_DEST/direct.allowlist" \
+   && ! -s "$E795_R4_FRESH_DEST/direct.allowlist" \
+   && "$(stat -c %a "$E795_R4_FRESH_DEST/profile.conf")" == 600 \
+   && "$(stat -c %a "$E795_R4_FRESH_DEST/proxy.allowlist")" == 600 \
+   && "$(stat -c %a "$E795_R4_FRESH_DEST/direct.allowlist")" == 600 \
+   && -z "$(find "$E795_R4_FRESH_CD" -maxdepth 1 -name '.import*' -print -quit)" ]] || e795_fresh_ok=0
+cmp -s "$E795_R4_SRC/profile.conf" "$E795_R4_FRESH_DEST/profile.conf" || e795_fresh_ok=0
+cmp -s "$E795_R4_SRC/proxy.allowlist" "$E795_R4_FRESH_DEST/proxy.allowlist" || e795_fresh_ok=0
+if (( e795_fresh_ok )); then
+    e795 pass
+else
+    e795 fail "R4 fresh import installed profile dir atomically with modes and empty direct.allowlist (rc=$rc, out: $o, err: $err)"
+fi
+
+# --force mid-commit faults: delete one staged policy file after validation
+# succeeds, forcing rename failure at each commit step; all three preimages
+# must be restored and staging/backup dirs cleaned up.
+E795_R4_FORCE_SRC="$E795_R4/force-src/main"
+mkdir -p "$E795_R4_FORCE_SRC"
+e795_v1_profile "$E795_R4_FORCE_SRC/profile.conf" 10.97.2.0/24 10.97.2.2
+printf 'new.example.test:443\n' > "$E795_R4_FORCE_SRC/proxy.allowlist"
+printf 'new-direct.example.test:443\n' > "$E795_R4_FORCE_SRC/direct.allowlist"
+for e795_file in proxy.allowlist direct.allowlist profile.conf; do
+    E795_R4_FORCE_HOME="$E795_R4/home/force-$e795_file"
+    E795_R4_FORCE_CD="$E795_R4_FORCE_HOME/.config/egresslock"
+    E795_R4_FORCE_DEST="$E795_R4_FORCE_CD/profiles/main"
+    rm -rf "$E795_R4_FORCE_HOME"
+    mkdir -p "$E795_R4_FORCE_DEST"
+    e795_v1_profile "$E795_R4_FORCE_DEST/profile.conf" 10.97.3.0/24 10.97.3.2
+    printf 'old.example.test:443\n' > "$E795_R4_FORCE_DEST/proxy.allowlist"
+    printf 'old-direct.example.test:443\n' > "$E795_R4_FORCE_DEST/direct.allowlist"
+    chmod 700 "$E795_R4_FORCE_CD" "$E795_R4_FORCE_CD/profiles" "$E795_R4_FORCE_DEST"
+    chmod 600 "$E795_R4_FORCE_DEST/profile.conf" \
+        "$E795_R4_FORCE_DEST/proxy.allowlist" "$E795_R4_FORCE_DEST/direct.allowlist"
+    cp -p "$E795_R4_FORCE_DEST/profile.conf" "$E795_R4/pre-profile.conf"
+    cp -p "$E795_R4_FORCE_DEST/proxy.allowlist" "$E795_R4/pre-proxy.allowlist"
+    cp -p "$E795_R4_FORCE_DEST/direct.allowlist" "$E795_R4/pre-direct.allowlist"
+    E795_R4_FORCE_ONCE="$E795_R4/once-$e795_file"; rm -f "$E795_R4_FORCE_ONCE"
+    o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$E795_R4_FORCE_HOME" \
+        EGRESSLOCK_UNIT_DIR="$E795_UNIT_DIR" EGRESSLOCK_SHARE="$TREE_ROOT" \
+        ARCMOCK_DNS_BASE="$ARCMOCK_DNS_BASE" \
+        ARCMOCK_E795_DELETE_FILE="$e795_file" ARCMOCK_E795_ONCE="$E795_R4_FORCE_ONCE" \
+        "$E795_SETUP" import e795r4 --from "$E795_R4_FORCE_SRC" --force \
+        --prefix "$E795_PREFIX" 2>"$E795_R4/force-$e795_file.err")"; rc=$?
+    err="$(cat "$E795_R4/force-$e795_file.err")"
+    e795_force_ok=1
+    [[ "$rc" == 1 && -z "$o" \
+       && -f "$E795_R4_FORCE_ONCE" \
+       && "$err" == *"egresslock-setup: import: could not commit the profile; destination restored"* \
+       && "$(stat -c %a "$E795_R4_FORCE_DEST/profile.conf")" == 600 \
+       && "$(stat -c %a "$E795_R4_FORCE_DEST/proxy.allowlist")" == 600 \
+       && "$(stat -c %a "$E795_R4_FORCE_DEST/direct.allowlist")" == 600 \
+       && -z "$(find "$E795_R4_FORCE_CD" -maxdepth 1 -name '.import*' -print -quit)" ]] \
+        || e795_force_ok=0
+    cmp -s "$E795_R4/pre-profile.conf" "$E795_R4_FORCE_DEST/profile.conf" || e795_force_ok=0
+    cmp -s "$E795_R4/pre-proxy.allowlist" "$E795_R4_FORCE_DEST/proxy.allowlist" || e795_force_ok=0
+    cmp -s "$E795_R4/pre-direct.allowlist" "$E795_R4_FORCE_DEST/direct.allowlist" || e795_force_ok=0
+    if (( e795_force_ok )); then
+        e795 pass
+    else
+        e795 fail "R4 --force fault deleting staged $e795_file restored all preimages (rc=$rc, out: $o, err: $err)"
+    fi
+done
+# --- EGL-823: prefix upgrade drops obsolete v0.15 flat examples ---------
+E795_UPG="$E795/prefix-upgrade"
+E795_UPG_UNITS="$E795/upg-units"; mkdir -p "$E795_UPG_UNITS"
+rm -rf "$E795_UPG"; mkdir -p "$E795_UPG/examples"
+printf 'version: 0.15.0\n' > "$E795_UPG/VERSION"
+printf 'old-engine\n' > "$E795_UPG/egresslock"; chmod 0755 "$E795_UPG/egresslock"
+printf 'old flat conf\n' > "$E795_UPG/examples/main.conf"
+printf 'old flat allowlist\n' > "$E795_UPG/examples/main-allowlist"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$E795_UPG_UNITS" \
+    EGRESSLOCK_PATH_BINDIR="$E795/upg-wbin" EGRESSLOCK_PATH_SBINDIR="$E795/upg-wsbin" \
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$E795_UPG" 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && -f "$E795_UPG/examples/profiles/main/profile.conf" \
+      && -f "$E795_UPG/examples/profiles/main/proxy.allowlist" \
+      && -f "$E795_UPG/examples/profiles/main/direct.allowlist" \
+      && ! -e "$E795_UPG/examples/main.conf" \
+      && ! -e "$E795_UPG/examples/main-allowlist" ]]; then
+    e795 pass
+else
+    e795 fail "prefix upgrade deploys profiles/main and removes obsolete v0.15 flat examples (rc=$rc, out: $o)"
+fi
+
+# Symlink safety: a symlink at examples/main.conf (and its external target)
+# must stay untouched; the separate obsolete regular file is still removed.
+E795_UPG_SYM="$E795/prefix-upgrade-sym"
+E795_UPG_SYM_UNITS="$E795/upg-sym-units"; mkdir -p "$E795_UPG_SYM_UNITS"
+E795_UPG_TARGET="$E795/upg-sym-target"
+rm -rf "$E795_UPG_SYM"; mkdir -p "$E795_UPG_SYM/examples"
+printf 'version: 0.15.0\n' > "$E795_UPG_SYM/VERSION"
+printf 'old-engine\n' > "$E795_UPG_SYM/egresslock"; chmod 0755 "$E795_UPG_SYM/egresslock"
+printf 'sentinel\n' > "$E795_UPG_TARGET"
+ln -s "$E795_UPG_TARGET" "$E795_UPG_SYM/examples/main.conf"
+printf 'old flat allowlist\n' > "$E795_UPG_SYM/examples/main-allowlist"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$E795_UPG_SYM_UNITS" \
+    EGRESSLOCK_PATH_BINDIR="$E795/upg-sym-wbin" EGRESSLOCK_PATH_SBINDIR="$E795/upg-sym-wsbin" \
+    EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$TREE_ROOT/install-kit.sh" --prefix "$E795_UPG_SYM" 2>&1)"; rc=$?
+if [[ "$rc" == 0 \
+      && -L "$E795_UPG_SYM/examples/main.conf" \
+      && "$(readlink "$E795_UPG_SYM/examples/main.conf")" == "$E795_UPG_TARGET" \
+      && "$(cat "$E795_UPG_TARGET")" == "sentinel" \
+      && ! -e "$E795_UPG_SYM/examples/main-allowlist" \
+      && -f "$E795_UPG_SYM/examples/profiles/main/profile.conf" ]]; then
+    e795 pass
+else
+    e795 fail "prefix upgrade leaves a symlink at examples/main.conf and its target untouched (rc=$rc, out: $o)"
+fi
+rm -rf "$E795"
+section_end egl795
+
+# --- EGL-796: v0.15 -> v0.16 migration script (D1-D6 / R1-R3) -------------
+# Happy paths: single and multi-profile migration (canonicalized direct
+# ports, inline comments, pins/revoke-pending/gateway-build.log, 0700/0600
+# modes, live engine validation, idempotent re-run). Failure matrix:
+# R1 stage-all-before-commit refusal leaves the confdir untouched; R2
+# preserves a non-empty legacy pending record 0600 and refuses a
+# conflicting state record; R3 validation failure exits 1 naming the
+# intact .bak-v0.15 backup and rollback instructions.
+section_begin egl796 "EGL-796 v0.15 to v0.16 migration script"
+e796() { assert "$@"; }
+
+E796="$STATE/egl796"; rm -rf "$E796"; mkdir -p "$E796"
+E796_MIGRATE="$TREE_ROOT/scripts/migrate-v015-to-v016.sh"
+E796_ENGINE="$KIT_BIN_DIR/egresslock"
+e796_run() { # <home> [extra args...] — run the migration in test mode
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_BIN="$E796_ENGINE" "$E796_MIGRATE" "$@"
+}
+e796_engine() { # <home> <engine args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        "$E796_ENGINE" "$@"
+}
+
+e796_parse_refusal() { # <label> <conf-printf-fmt> <allow-printf-fmt> <want>
+    local label="$1" conf_fmt="$2" allow_fmt="$3" want="$4"
+    local base="$E796/r1-$label" mode home cd o rc err dry_clean
+    for mode in dry real; do
+        rm -rf "$base-$mode"; mkdir -p "$base-$mode/home/.config/egresslock"
+        home="$base-$mode/home"; cd="$home/.config/egresslock"
+        printf '%b' "$conf_fmt" > "$cd/main.conf"
+        printf '%b' "$allow_fmt" > "$cd/main-allowlist"
+        cp -p "$cd/main.conf" "$base-$mode/orig-main.conf"
+        cp -p "$cd/main-allowlist" "$base-$mode/orig-main-allowlist"
+        if [[ "$mode" == dry ]]; then
+            o="$(e796_run "$home" --dry-run 2>"$base-$mode/run.err")"; rc=$?
+        else
+            o="$(e796_run "$home" 2>"$base-$mode/run.err")"; rc=$?
+        fi
+        err="$(cat "$base-$mode/run.err")"
+        dry_clean=1
+        if [[ "$mode" == dry && -e "$home/.local" ]]; then
+            dry_clean=0
+        fi
+        if [[ "$rc" == 1 \
+              && "$o" != *"migrate: committing profile"* \
+              && "$err" == *"$want"* \
+              && ! -e "$cd/profiles" && ! -e "$cd/.bak-v0.15" \
+              && ! -e "$cd/.migrate-validating" \
+              && -z "$(find "$cd" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" \
+              && "$dry_clean" == 1 \
+              && "$(cmp -s "$base-$mode/orig-main.conf" "$cd/main.conf" && echo same)" == same \
+              && "$(cmp -s "$base-$mode/orig-main-allowlist" "$cd/main-allowlist" && echo same)" == same ]]; then
+            e796 pass
+        else
+            e796 fail "R1 $label ($mode) fails closed pre-commit with '$want' (rc=$rc, out: $o, err: $err)"
+        fi
+    done
+}
+
+e796_state_conflict() { # <label> <which> <kind> <mode> <want>
+    local label="$1" which="$2" kind="$3" mode="$4" want="$5"
+    local base="$E796/r4-$label" home cd state src dst o rc err dst_ok
+    rm -rf "$base"
+    mkdir -p "$base/home/.config/egresslock" "$base/home/.local/state/egresslock/profiles/main"
+    home="$base/home"; cd="$home/.config/egresslock"; state="$home/.local/state/egresslock"
+    printf 'profile main 10.97.112.0/24\ngateway 10.97.112.2 3128 main-allowlist\n' \
+        > "$cd/main.conf"
+    printf 'api.example.test:443\n' > "$cd/main-allowlist"
+    if [[ "$which" == pins ]]; then
+        src="$cd/main.pins"; dst="$state/profiles/main/pins"
+        printf 'svc.example.test|443 192.0.2.90\n' > "$src"
+        if [[ "$kind" == regular ]]; then
+            printf 'other.example.test|443 192.0.2.91\n' > "$dst"
+        else
+            printf 'other.example.test|443 192.0.2.91\n' > "$base/state-target"
+            ln -s "$base/state-target" "$dst"
+        fi
+    else
+        src="$cd/gateway-build.log"; dst="$state/gateway-build.log"
+        printf 'gateway build new\n' > "$src"
+        if [[ "$kind" == regular ]]; then
+            printf 'gateway build old\n' > "$dst"
+        else
+            printf 'gateway build old\n' > "$base/state-target"
+            ln -s "$base/state-target" "$dst"
+        fi
+    fi
+    cp -p "$src" "$base/orig-src"
+    if [[ "$kind" == regular ]]; then
+        cp -p "$dst" "$base/orig-dst"
+    else
+        cp -p "$base/state-target" "$base/orig-dst"
+    fi
+    if [[ "$mode" == dry ]]; then
+        o="$(e796_run "$home" --dry-run 2>"$base/run.err")"; rc=$?
+    else
+        o="$(e796_run "$home" 2>"$base/run.err")"; rc=$?
+    fi
+    err="$(cat "$base/run.err")"
+    dst_ok=1
+    if [[ "$kind" == regular ]]; then
+        cmp -s "$base/orig-dst" "$dst" || dst_ok=0
+    else
+        [[ -L "$dst" ]] || dst_ok=0
+        cmp -s "$base/orig-dst" "$base/state-target" || dst_ok=0
+    fi
+    if [[ "$rc" == 1 && -z "$o" \
+          && "$err" == *"$want"* \
+          && "$err" == *"$src"* && "$err" == *"$dst"* \
+          && ! -e "$cd/profiles" && ! -e "$cd/.bak-v0.15" \
+          && ! -e "$cd/.migrate-validating" \
+          && "$dst_ok" == 1 \
+          && "$(cmp -s "$base/orig-src" "$src" && echo same)" == same ]]; then
+        e796 pass
+    else
+        e796 fail "R4 $label ($which/$kind/$mode) conflict fails closed naming both paths (rc=$rc, out: $o, err: $err)"
+    fi
+}
+
+e796_marker_case() { # <label> <kind> <want>
+    local label="$1" kind="$2" want="$3"
+    local base="$E796/r3-$label" home cd marker spy o rc err marker_still
+    rm -rf "$base"; mkdir -p "$base/home/.config/egresslock"
+    home="$base/home"; cd="$home/.config/egresslock"; marker="$cd/.migrate-validating"
+    spy="$base/spy-engine"
+    printf '#!/bin/sh\n: > "%s"\nprintf "0.16.0\\n"\n' "$base/spy-invoked" > "$spy"
+    chmod 0755 "$spy"
+    case "$kind" in
+        symlink)
+            printf 'main\n' > "$base/marker-target"
+            ln -s "$base/marker-target" "$marker"
+            ;;
+        bad-token) printf '%s\n' '--bad' > "$marker" ;;
+        empty) : > "$marker" ;;
+        nul) printf 'main\0\n' > "$marker" ;;
+        reserved) printf 'all\n' > "$marker" ;;
+        overlong) printf '%064s\n' '' | tr ' ' p > "$marker" ;;
+    esac
+    o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_BIN="$spy" "$E796_MIGRATE" 2>"$base/run.err")"; rc=$?
+    err="$(cat "$base/run.err")"
+    marker_still=1
+    if [[ "$kind" == symlink ]]; then
+        [[ -L "$marker" ]] || marker_still=0
+    else
+        [[ -f "$marker" && ! -L "$marker" ]] || marker_still=0
+    fi
+    if [[ "$rc" == 1 && -z "$o" \
+          && "$err" == *"$want"* \
+          && "$err" == *"$marker"* \
+          && ! -e "$base/spy-invoked" \
+          && "$marker_still" == 1 ]]; then
+        e796 pass
+    else
+        e796 fail "R3 $label marker fails closed before invoking engine (rc=$rc, out: $o, err: $err)"
+    fi
+}
+
+if [[ -x "$E796_MIGRATE" && "$(stat -c %a "$E796_MIGRATE")" == 755 ]]; then
+    e796 pass
+else
+    e796 fail "migration script is executable 0755 at $E796_MIGRATE"
+fi
+
+# --- Happy path: single profile, every legacy artifact/mode/validation ---
+E796_SINGLE="$E796/single"; rm -rf "$E796_SINGLE"; mkdir -p "$E796_SINGLE"
+E796_SINGLE_HOME="$E796_SINGLE/home"
+E796_SINGLE_CD="$E796_SINGLE_HOME/.config/egresslock"
+E796_SINGLE_STATE="$E796_SINGLE_HOME/.local/state/egresslock"
+mkdir -p "$E796_SINGLE_CD"
+cat > "$E796_SINGLE_CD/main.conf" <<'EOF'
+# legacy v0.15 flat profile
+profile main 10.97.10.0/24
+gateway 10.97.10.2 3128 main-allowlist
+read-timeout 15
+rule allow-host git.example.test:0443 # ssh to repo
+rule allow-host plain.example.test:443
+rule allow-host alt.example.test:08443 # alternate https
+EOF
+printf 'api.example.test:443\ncdn.example.test:8443\n' > "$E796_SINGLE_CD/main-allowlist"
+printf 'git.example.test|443 192.0.2.10\nplain.example.test|443 192.0.2.11\nalt.example.test|8443 192.0.2.12\n' \
+    > "$E796_SINGLE_CD/main.pins"
+: > "$E796_SINGLE_CD/main.revoke-pending"
+printf 'gateway build 2026-12-01\n' > "$E796_SINGLE_CD/gateway-build.log"
+cp -p "$E796_SINGLE_CD/main.conf" "$E796_SINGLE/orig-main.conf"
+cp -p "$E796_SINGLE_CD/main-allowlist" "$E796_SINGLE/orig-main-allowlist"
+cp -p "$E796_SINGLE_CD/main.pins" "$E796_SINGLE/orig-main.pins"
+cp -p "$E796_SINGLE_CD/gateway-build.log" "$E796_SINGLE/orig-gateway-build.log"
+
+o="$(e796_run "$E796_SINGLE_HOME" 2>"$E796_SINGLE/run.err")"; rc=$?
+err="$(cat "$E796_SINGLE/run.err")"
+if [[ "$rc" == 0 \
+      && "$o" == *"migrate: migrated profile(s): main"* \
+      && "$o" == *"legacy v0.15 flat files archived at '$E796_SINGLE_CD/.bak-v0.15/'"* \
+      && "$o" == *"egresslock doctor"* && "$o" == *"egresslock verify all"* ]]; then
+    e796 pass
+else
+    e796 fail "single-profile migration succeeds with summary (rc=$rc, out: $o, err: $err)"
+fi
+
+cat > "$E796_SINGLE/expected-profile.conf" <<'EOF'
+schema = 1
+
+[network]
+subnet = 10.97.10.0/24
+gateway_ip = 10.97.10.2
+gateway_port = 3128
+
+[gateway]
+read_timeout = 15
+
+[policy]
+EOF
+cat > "$E796_SINGLE/expected-direct.allowlist" <<'EOF'
+git.example.test:443 # ssh to repo
+plain.example.test:443
+alt.example.test:8443 # alternate https
+EOF
+E796_SINGLE_DEST="$E796_SINGLE_CD/profiles/main"
+e796_single_ok=1
+[[ -d "$E796_SINGLE_CD/profiles" && ! -L "$E796_SINGLE_CD/profiles" \
+   && "$(stat -c %a "$E796_SINGLE_CD/profiles")" == 700 \
+   && -d "$E796_SINGLE_DEST" && ! -L "$E796_SINGLE_DEST" \
+   && "$(stat -c %a "$E796_SINGLE_DEST")" == 700 \
+   && -f "$E796_SINGLE_DEST/profile.conf" \
+   && -f "$E796_SINGLE_DEST/proxy.allowlist" \
+   && -f "$E796_SINGLE_DEST/direct.allowlist" \
+   && "$(stat -c %a "$E796_SINGLE_DEST/profile.conf")" == 600 \
+   && "$(stat -c %a "$E796_SINGLE_DEST/proxy.allowlist")" == 600 \
+   && "$(stat -c %a "$E796_SINGLE_DEST/direct.allowlist")" == 600 \
+   && ! -e "$E796_SINGLE_CD/.migrate-validating" ]] || e796_single_ok=0
+cmp -s "$E796_SINGLE/expected-profile.conf" "$E796_SINGLE_DEST/profile.conf" || e796_single_ok=0
+cmp -s "$E796_SINGLE/orig-main-allowlist" "$E796_SINGLE_DEST/proxy.allowlist" || e796_single_ok=0
+cmp -s "$E796_SINGLE/expected-direct.allowlist" "$E796_SINGLE_DEST/direct.allowlist" || e796_single_ok=0
+if (( e796_single_ok )); then
+    e796 pass
+else
+    e796 fail "single-profile emits v1 trio with 0700/0600 modes, canonical :0443 + comments"
+fi
+
+E796_SINGLE_BAK="$E796_SINGLE_CD/.bak-v0.15"
+e796_archive_ok=1
+[[ -d "$E796_SINGLE_BAK" && ! -L "$E796_SINGLE_BAK" \
+   && "$(stat -c %a "$E796_SINGLE_BAK")" == 700 \
+   && -f "$E796_SINGLE_BAK/main.conf" \
+   && -f "$E796_SINGLE_BAK/main-allowlist" \
+   && -f "$E796_SINGLE_BAK/main.pins" \
+   && -f "$E796_SINGLE_BAK/main.revoke-pending" \
+   && ! -s "$E796_SINGLE_BAK/main.revoke-pending" \
+   && -f "$E796_SINGLE_BAK/gateway-build.log" \
+   && ! -e "$E796_SINGLE_CD/main.conf" \
+   && ! -e "$E796_SINGLE_CD/main-allowlist" \
+   && ! -e "$E796_SINGLE_CD/main.pins" \
+   && ! -e "$E796_SINGLE_CD/main.revoke-pending" \
+   && ! -e "$E796_SINGLE_CD/gateway-build.log" ]] || e796_archive_ok=0
+cmp -s "$E796_SINGLE/orig-main.conf" "$E796_SINGLE_BAK/main.conf" || e796_archive_ok=0
+cmp -s "$E796_SINGLE/orig-main-allowlist" "$E796_SINGLE_BAK/main-allowlist" || e796_archive_ok=0
+cmp -s "$E796_SINGLE/orig-main.pins" "$E796_SINGLE_BAK/main.pins" || e796_archive_ok=0
+cmp -s "$E796_SINGLE/orig-gateway-build.log" "$E796_SINGLE_BAK/gateway-build.log" || e796_archive_ok=0
+if (( e796_archive_ok )); then
+    e796 pass
+else
+    e796 fail "single-profile archives every legacy flat file intact in 0700 .bak-v0.15"
+fi
+
+E796_SINGLE_SP="$E796_SINGLE_STATE/profiles/main"
+e796_state_ok=1
+[[ -d "$E796_SINGLE_STATE" \
+   && "$(stat -c %a "$E796_SINGLE_STATE/profiles")" == 700 \
+   && -d "$E796_SINGLE_SP" && "$(stat -c %a "$E796_SINGLE_SP")" == 700 \
+   && -f "$E796_SINGLE_SP/pins" && "$(stat -c %a "$E796_SINGLE_SP/pins")" == 600 \
+   && ! -e "$E796_SINGLE_SP/revoke-pending" \
+   && -f "$E796_SINGLE_STATE/gateway-build.log" \
+   && "$(stat -c %a "$E796_SINGLE_STATE/gateway-build.log")" == 600 ]] || e796_state_ok=0
+cmp -s "$E796_SINGLE/orig-main.pins" "$E796_SINGLE_SP/pins" || e796_state_ok=0
+cmp -s "$E796_SINGLE/orig-gateway-build.log" "$E796_SINGLE_STATE/gateway-build.log" || e796_state_ok=0
+if (( e796_state_ok )); then
+    e796 pass
+else
+    e796 fail "single-profile migrates pins + gateway-build.log 0600 and skips empty pending"
+fi
+
+if [[ -z "$(find "$E796_SINGLE_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "single-profile leaves no .migrate-stage.* directory"
+fi
+
+list_out="$(e796_engine "$E796_SINGLE_HOME" list 2>&1)"; list_rc=$?
+if [[ "$list_rc" == 0 && "$list_out" == *"main"* && "$list_out" == *"10.97.10.0/24"* ]]; then
+    e796 pass
+else
+    e796 fail "migrated single profile lists via live engine (rc=$list_rc, out: $list_out)"
+fi
+proxy_out="$(e796_engine "$E796_SINGLE_HOME" allowlist main 2>&1)"; proxy_rc=$?
+if [[ "$proxy_rc" == 0 && "$proxy_out" == *"api.example.test:443"* \
+      && "$proxy_out" == *"cdn.example.test:8443"* ]]; then
+    e796 pass
+else
+    e796 fail "migrated single profile proxy allowlist reads via live engine (rc=$proxy_rc, out: $proxy_out)"
+fi
+direct_out="$(e796_engine "$E796_SINGLE_HOME" allowlist main --direct 2>&1)"; direct_rc=$?
+if [[ "$direct_rc" == 0 && "$direct_out" == *"git.example.test:443"* \
+      && "$direct_out" == *"plain.example.test:443"* \
+      && "$direct_out" == *"alt.example.test:8443"* ]]; then
+    e796 pass
+else
+    e796 fail "migrated single profile direct allowlist reads via live engine (rc=$direct_rc, out: $direct_out)"
+fi
+
+o2="$(e796_run "$E796_SINGLE_HOME" 2>"$E796_SINGLE/rerun.err")"; rc2=$?
+err2="$(cat "$E796_SINGLE/rerun.err")"
+if [[ "$rc2" == 0 && -z "$err2" \
+      && "$o2" == *"migrate: no legacy v0.15 *.conf files found in '$E796_SINGLE_CD' — nothing to migrate"* \
+      && "$o2" == *"migrate: note: a backup from an earlier migration is present at '$E796_SINGLE_BAK/'"* \
+      && -d "$E796_SINGLE_BAK" \
+      && ! -e "$E796_SINGLE_CD/.migrate-validating" \
+      && -z "$(find "$E796_SINGLE_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "idempotent re-run exits 0 with no-legacy message + backup note (rc=$rc2, out: $o2, err: $err2)"
+fi
+
+# --- Happy path: multi-profile migration (both profiles, no direct rules) -
+E796_MULTI="$E796/multi"; rm -rf "$E796_MULTI"; mkdir -p "$E796_MULTI"
+E796_MULTI_HOME="$E796_MULTI/home"
+E796_MULTI_CD="$E796_MULTI_HOME/.config/egresslock"
+mkdir -p "$E796_MULTI_CD"
+cat > "$E796_MULTI_CD/alpha.conf" <<'EOF'
+profile alpha 10.97.20.0/24
+gateway 10.97.20.2 3128 alpha-allowlist
+EOF
+: > "$E796_MULTI_CD/alpha-allowlist"
+cat > "$E796_MULTI_CD/zeta.conf" <<'EOF'
+profile zeta 10.97.21.0/24
+gateway 10.97.21.2 3128 zeta-allowlist
+read-timeout 60
+rule allow-host svc.example.test:0443 # zeta comment
+EOF
+printf 'svc.example.test:443\n' > "$E796_MULTI_CD/zeta-allowlist"
+cp -p "$E796_MULTI_CD/zeta-allowlist" "$E796_MULTI/orig-zeta-allowlist"
+printf 'zeta.example.test|443 192.0.2.40\n' > "$E796_MULTI_CD/zeta.pins"
+o="$(e796_run "$E796_MULTI_HOME" 2>"$E796_MULTI/run.err")"; rc=$?
+err="$(cat "$E796_MULTI/run.err")"
+e796_multi_ok=1
+[[ "$rc" == 0 \
+   && "$o" == *"migrate: migrated profile(s): alpha zeta"* \
+   && -d "$E796_MULTI_CD/profiles/alpha" \
+   && -d "$E796_MULTI_CD/profiles/zeta" \
+   && "$(stat -c %a "$E796_MULTI_CD/profiles/alpha")" == 700 \
+   && "$(stat -c %a "$E796_MULTI_CD/profiles/zeta")" == 700 \
+   && ! -s "$E796_MULTI_CD/profiles/alpha/direct.allowlist" \
+   && "$(stat -c %a "$E796_MULTI_CD/profiles/alpha/direct.allowlist")" == 600 ]] \
+    || e796_multi_ok=0
+if grep -q '^\[gateway\]' "$E796_MULTI_CD/profiles/alpha/profile.conf"; then
+    e796_multi_ok=0
+fi
+grep -q '^read_timeout = 60$' "$E796_MULTI_CD/profiles/zeta/profile.conf" || e796_multi_ok=0
+cmp -s "$E796_MULTI/orig-zeta-allowlist" "$E796_MULTI_CD/profiles/zeta/proxy.allowlist" || e796_multi_ok=0
+[[ "$(cat "$E796_MULTI_CD/profiles/zeta/direct.allowlist")" == "svc.example.test:443 # zeta comment" ]] \
+    || e796_multi_ok=0
+[[ -f "$E796_MULTI_CD/.bak-v0.15/alpha.conf" \
+   && -f "$E796_MULTI_CD/.bak-v0.15/zeta.conf" \
+   && ! -e "$E796_MULTI_CD/alpha.conf" && ! -e "$E796_MULTI_CD/zeta.conf" ]] \
+    || e796_multi_ok=0
+list_out="$(e796_engine "$E796_MULTI_HOME" list 2>&1)"; list_rc=$?
+[[ "$list_rc" == 0 && "$list_out" == *"alpha"* && "$list_out" == *"zeta"* \
+   && "${list_out%%$'\n'*}" != "" ]] || e796_multi_ok=0
+if (( e796_multi_ok )); then
+    e796 pass
+else
+    e796 fail "multi-profile migration emits both profiles, empty direct, 0700/0600, live list (rc=$rc, err: $err, list rc=$list_rc)"
+fi
+
+# --- R1: unknown directive in profile #2 stages nothing (two-phase) ------
+E796_R1U="$E796/r1-unknown"; rm -rf "$E796_R1U"; mkdir -p "$E796_R1U"
+E796_R1U_HOME="$E796_R1U/home"
+E796_R1U_CD="$E796_R1U_HOME/.config/egresslock"
+mkdir -p "$E796_R1U_CD"
+printf 'profile alpha 10.97.30.0/24\ngateway 10.97.30.2 3128 alpha-allowlist\n' \
+    > "$E796_R1U_CD/alpha.conf"
+printf 'api.example.test:443\n' > "$E796_R1U_CD/alpha-allowlist"
+printf 'profile zeta 10.97.31.0/24\ngateway 10.97.31.2 3128 zeta-allowlist\nfrobnicate yes\n' \
+    > "$E796_R1U_CD/zeta.conf"
+printf 'svc.example.test:443\n' > "$E796_R1U_CD/zeta-allowlist"
+o="$(e796_run "$E796_R1U_HOME" 2>"$E796_R1U/run.err")"; rc=$?
+err="$(cat "$E796_R1U/run.err")"
+if [[ "$rc" == 1 \
+      && "$o" == *"migrate: validating and staging profile 'alpha'..."* \
+      && "$o" != *"migrate: committing profile"* \
+      && "$err" == *"Error: $E796_R1U_CD/zeta.conf:3: unknown directive"* \
+      && ! -e "$E796_R1U_CD/profiles" \
+      && ! -e "$E796_R1U_CD/.bak-v0.15" \
+      && -f "$E796_R1U_CD/alpha.conf" && -f "$E796_R1U_CD/zeta.conf" \
+      && -f "$E796_R1U_CD/alpha-allowlist" && -f "$E796_R1U_CD/zeta-allowlist" \
+      && -z "$(find "$E796_R1U_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "R1 unknown directive in second profile fails closed with zero live changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R1: symlinked legacy allowlist source refused before any change -----
+E796_R1S="$E796/r1-symlink"; rm -rf "$E796_R1S"; mkdir -p "$E796_R1S"
+E796_R1S_HOME="$E796_R1S/home"
+E796_R1S_CD="$E796_R1S_HOME/.config/egresslock"
+mkdir -p "$E796_R1S_CD"
+printf 'profile main 10.97.32.0/24\ngateway 10.97.32.2 3128 main-allowlist\n' \
+    > "$E796_R1S_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_R1S/real-allowlist"
+ln -s "$E796_R1S/real-allowlist" "$E796_R1S_CD/main-allowlist"
+o="$(e796_run "$E796_R1S_HOME" 2>"$E796_R1S/run.err")"; rc=$?
+err="$(cat "$E796_R1S/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"symbolic link"* \
+      && -L "$E796_R1S_CD/main-allowlist" \
+      && -f "$E796_R1S_CD/main.conf" \
+      && ! -e "$E796_R1S_CD/profiles" \
+      && ! -e "$E796_R1S_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "R1 symlinked allowlist source refused with zero live changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R1: pre-existing profiles/<p> destination refused --------------------
+E796_R1P="$E796/r1-dest"; rm -rf "$E796_R1P"; mkdir -p "$E796_R1P"
+E796_R1P_HOME="$E796_R1P/home"
+E796_R1P_CD="$E796_R1P_HOME/.config/egresslock"
+mkdir -p "$E796_R1P_CD/profiles/main"
+printf 'sentinel\n' > "$E796_R1P_CD/profiles/main/sentinel"
+printf 'profile main 10.97.33.0/24\ngateway 10.97.33.2 3128 main-allowlist\n' \
+    > "$E796_R1P_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_R1P_CD/main-allowlist"
+o="$(e796_run "$E796_R1P_HOME" 2>"$E796_R1P/run.err")"; rc=$?
+err="$(cat "$E796_R1P/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"destination profile directory"* \
+      && "$err" == *"already exists"* \
+      && "$(cat "$E796_R1P_CD/profiles/main/sentinel")" == "sentinel" \
+      && -f "$E796_R1P_CD/main.conf" \
+      && ! -e "$E796_R1P_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "R1 pre-existing profiles/<p> destination refused untouched (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R1: pre-existing .bak-v0.15 refused rather than clobbered ------------
+E796_R1B="$E796/r1-bak"; rm -rf "$E796_R1B"; mkdir -p "$E796_R1B"
+E796_R1B_HOME="$E796_R1B/home"
+E796_R1B_CD="$E796_R1B_HOME/.config/egresslock"
+mkdir -p "$E796_R1B_CD/.bak-v0.15"
+printf 'prior backup\n' > "$E796_R1B_CD/.bak-v0.15/prior"
+printf 'profile main 10.97.34.0/24\ngateway 10.97.34.2 3128 main-allowlist\n' \
+    > "$E796_R1B_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_R1B_CD/main-allowlist"
+o="$(e796_run "$E796_R1B_HOME" 2>"$E796_R1B/run.err")"; rc=$?
+err="$(cat "$E796_R1B/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"already exists"* && "$err" == *"backup"* \
+      && "$(cat "$E796_R1B_CD/.bak-v0.15/prior")" == "prior backup" \
+      && -f "$E796_R1B_CD/main.conf" \
+      && ! -e "$E796_R1B_CD/profiles" ]]; then
+    e796 pass
+else
+    e796 fail "R1 pre-existing .bak-v0.15 refused without clobber (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R1: root invocation refused by id -u shim before touching the home ----
+E796_R1R="$E796/r1-root"; rm -rf "$E796_R1R"; mkdir -p "$E796_R1R/bin"
+E796_R1R_HOME="$E796_R1R/home"
+E796_R1R_CD="$E796_R1R_HOME/.config/egresslock"
+mkdir -p "$E796_R1R_CD"
+printf 'profile main 10.97.35.0/24\ngateway 10.97.35.2 3128 main-allowlist\n' \
+    > "$E796_R1R_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_R1R_CD/main-allowlist"
+printf '#!/bin/sh\nprintf "0\\n"\n' > "$E796_R1R/bin/id"
+chmod 0755 "$E796_R1R/bin/id"
+o="$(env PATH="$E796_R1R/bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$E796_R1R_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" 2>"$E796_R1R/run.err")"; rc=$?
+err="$(cat "$E796_R1R/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == "Error: run this script as the egresslock account, not root (use: sudo -iu ACCOUNT -- ...)" \
+      && -f "$E796_R1R_CD/main.conf" \
+      && ! -e "$E796_R1R_HOME/.local" \
+      && ! -e "$E796_R1R_CD/profiles" && ! -e "$E796_R1R_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "R1 root invocation (id -u shim) refused before any home change (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R1: contended engine.lock refused non-blockingly --------------------
+E796_R1L="$E796/r1-lock"; rm -rf "$E796_R1L"; mkdir -p "$E796_R1L"
+E796_R1L_HOME="$E796_R1L/home"
+E796_R1L_CD="$E796_R1L_HOME/.config/egresslock"
+E796_R1L_STATE="$E796_R1L_HOME/.local/state/egresslock"
+mkdir -p "$E796_R1L_CD" "$E796_R1L_STATE"
+printf 'profile main 10.97.36.0/24\ngateway 10.97.36.2 3128 main-allowlist\n' \
+    > "$E796_R1L_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_R1L_CD/main-allowlist"
+: > "$E796_R1L_STATE/engine.lock"
+exec 8>>"$E796_R1L_STATE/engine.lock"
+flock -x 8
+o="$(e796_run "$E796_R1L_HOME" 2>"$E796_R1L/run.err")"; rc=$?
+err="$(cat "$E796_R1L/run.err")"
+flock -u 8
+exec 8>&-
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"lock contention"* \
+      && -f "$E796_R1L_CD/main.conf" \
+      && ! -e "$E796_R1L_CD/profiles" && ! -e "$E796_R1L_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "R1 contended engine.lock refused non-blockingly with zero live changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R2a: non-empty legacy revoke-pending preserved byte-identically ------
+E796_R2P="$E796/r2-preserve"; rm -rf "$E796_R2P"; mkdir -p "$E796_R2P"
+E796_R2P_HOME="$E796_R2P/home"
+E796_R2P_CD="$E796_R2P_HOME/.config/egresslock"
+mkdir -p "$E796_R2P_CD"
+cat > "$E796_R2P_CD/main.conf" <<'EOF'
+profile main 10.97.40.0/24
+gateway 10.97.40.2 3128 main-allowlist
+rule allow-host svc.example.test:443
+EOF
+printf 'api.example.test:443\n' > "$E796_R2P_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.50\n' > "$E796_R2P_CD/main.revoke-pending"
+cp -p "$E796_R2P_CD/main.revoke-pending" "$E796_R2P/orig-main.revoke-pending"
+o="$(e796_run "$E796_R2P_HOME" 2>"$E796_R2P/run.err")"; rc=$?
+err="$(cat "$E796_R2P/run.err")"
+E796_R2P_NEW="$E796_R2P_HOME/.local/state/egresslock/profiles/main/revoke-pending"
+E796_R2P_BAK="$E796_R2P_CD/.bak-v0.15/main.revoke-pending"
+if [[ "$rc" == 0 \
+      && -f "$E796_R2P_NEW" && ! -L "$E796_R2P_NEW" \
+      && "$(stat -c %a "$E796_R2P_NEW")" == 600 \
+      && -f "$E796_R2P_BAK" \
+      && ! -e "$E796_R2P_CD/main.revoke-pending" ]]; then
+    e796_r2p_ok=1
+else
+    e796_r2p_ok=0
+fi
+cmp -s "$E796_R2P/orig-main.revoke-pending" "$E796_R2P_NEW" || e796_r2p_ok=0
+cmp -s "$E796_R2P/orig-main.revoke-pending" "$E796_R2P_BAK" || e796_r2p_ok=0
+if (( e796_r2p_ok )); then
+    e796 pass
+else
+    e796 fail "R2a non-empty pending preserved byte-identically 0600 and archived (rc=$rc, err: $err)"
+fi
+
+# --- R2b: conflicting state-dir revoke-pending refuses fail-closed --------
+E796_R2C="$E796/r2-conflict"; rm -rf "$E796_R2C"; mkdir -p "$E796_R2C"
+E796_R2C_HOME="$E796_R2C/home"
+E796_R2C_CD="$E796_R2C_HOME/.config/egresslock"
+E796_R2C_SP="$E796_R2C_HOME/.local/state/egresslock/profiles/main"
+mkdir -p "$E796_R2C_CD" "$E796_R2C_SP"
+printf 'profile main 10.97.41.0/24\ngateway 10.97.41.2 3128 main-allowlist\n' \
+    > "$E796_R2C_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_R2C_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.60\n' > "$E796_R2C_CD/main.revoke-pending"
+printf 'other.example.test|443 192.0.2.61\n' > "$E796_R2C_SP/revoke-pending"
+o="$(e796_run "$E796_R2C_HOME" 2>"$E796_R2C/run.err")"; rc=$?
+err="$(cat "$E796_R2C/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"conflicts with existing state-dir pending record"* \
+      && "$err" == *"unfinished revocation"* \
+      && "$(cat "$E796_R2C_CD/main.revoke-pending")" == "svc.example.test|443 192.0.2.60" \
+      && "$(cat "$E796_R2C_SP/revoke-pending")" == "other.example.test|443 192.0.2.61" \
+      && -f "$E796_R2C_CD/main.conf" && -f "$E796_R2C_CD/main-allowlist" \
+      && ! -e "$E796_R2C_CD/profiles" && ! -e "$E796_R2C_CD/.bak-v0.15" \
+      && -z "$(find "$E796_R2C_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "R2b conflicting state-dir pending refuses fail-closed, both records intact (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R3: post-migration validation failure edits backup + rollback text ----
+E796_R3="$E796/r3"; rm -rf "$E796_R3"; mkdir -p "$E796_R3"
+E796_R3_HOME="$E796_R3/home"
+E796_R3_CD="$E796_R3_HOME/.config/egresslock"
+mkdir -p "$E796_R3_CD"
+cat > "$E796_R3/spy-engine" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    printf '0.16.0\n'
+    exit 0
+fi
+exit 1
+EOF
+chmod 0755 "$E796_R3/spy-engine"
+e796_r3_run() { # <home> [extra args...] — run with a validation-failing engine
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_BIN="$E796_R3/spy-engine" "$E796_MIGRATE" "$@"
+}
+cat > "$E796_R3_CD/main.conf" <<'EOF'
+profile main 10.97.50.0/24
+gateway 10.97.50.2 3128 main-allowlist
+rule allow-host svc.example.test:443
+EOF
+printf 'api.example.test:443\n' > "$E796_R3_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.70\n' > "$E796_R3_CD/main.pins"
+printf 'svc.example.test|443 192.0.2.71\n' > "$E796_R3_CD/main.revoke-pending"
+printf 'gateway build 2026-12-02\n' > "$E796_R3_CD/gateway-build.log"
+for f in main.conf main-allowlist main.pins main.revoke-pending gateway-build.log; do
+    cp -p "$E796_R3_CD/$f" "$E796_R3/orig-$f"
+done
+o="$(e796_r3_run "$E796_R3_HOME" 2>"$E796_R3/run.err")"; rc=$?
+err="$(cat "$E796_R3/run.err")"
+E796_R3_BAK="$E796_R3_CD/.bak-v0.15"
+e796_r3_ok=1
+[[ "$rc" == 1 \
+   && -d "$E796_R3_BAK" && "$(stat -c %a "$E796_R3_BAK")" == 700 \
+   && -f "$E796_R3_CD/profiles/main/profile.conf" \
+   && -f "$E796_R3_CD/.migrate-validating" \
+   && "$(stat -c %a "$E796_R3_CD/.migrate-validating")" == 600 \
+   && -z "$(find "$E796_R3_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]] \
+    || e796_r3_ok=0
+[[ "$err" == *"post-migration validation failed"* ]] || e796_r3_ok=0
+[[ "$err" == *"Rollback instructions:"* ]] || e796_r3_ok=0
+[[ "$err" == *"$E796_R3_BAK/"* ]] || e796_r3_ok=0
+for f in main.conf main-allowlist main.pins main.revoke-pending gateway-build.log; do
+    [[ -f "$E796_R3_BAK/$f" && ! -e "$E796_R3_CD/$f" ]] || e796_r3_ok=0
+    cmp -s "$E796_R3/orig-$f" "$E796_R3_BAK/$f" || e796_r3_ok=0
+done
+if (( e796_r3_ok )); then
+    e796 pass
+else
+    e796 fail "R3 validation failure exits 1, prints rollback guidance, leaves intact .bak-v0.15 (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F8/R2: failed validation leaves a marker; --dry-run is read-only,
+# --- a real re-run resumes validation and still fails closed ---------------
+cp -a "$E796_R3_HOME" "$E796_R3/ref-marker"
+o="$(e796_r3_run "$E796_R3_HOME" --dry-run 2>"$E796_R3/rerun-dry.err")"; rc=$?
+err="$(cat "$E796_R3/rerun-dry.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"a previous migration committed files but did not finish post-migration validation"* \
+      && "$err" == *"$E796_R3_CD/.migrate-validating"* \
+      && "$err" == *"re-run without --dry-run"* \
+      && "$err" == *"$E796_R3_BAK/"* \
+      && -f "$E796_R3_CD/.migrate-validating" \
+      && "$(diff -r "$E796_R3/ref-marker" "$E796_R3_HOME" >/dev/null 2>&1 && echo same)" == same ]]; then
+    e796 pass
+else
+    e796 fail "R2 --dry-run with leftover validation marker fails closed read-only (rc=$rc, out: $o, err: $err)"
+fi
+o="$(e796_r3_run "$E796_R3_HOME" 2>"$E796_R3/rerun.err")"; rc=$?
+err="$(cat "$E796_R3/rerun.err")"
+if [[ "$rc" == 1 \
+      && "$o" == *"migrate: resuming incomplete post-migration validation for profile(s): main"* \
+      && "$o" == *"migrate: validating migrated account with egresslock..."* \
+      && "$err" == *"post-migration validation failed"* \
+      && "$err" == *"Rollback instructions:"* \
+      && "$err" == *"$E796_R3_BAK/"* \
+      && -f "$E796_R3_CD/.migrate-validating" \
+      && "$(stat -c %a "$E796_R3_CD/.migrate-validating")" == 600 \
+      && -f "$E796_R3_BAK/main.conf" ]]; then
+    e796 pass
+else
+    e796 fail "F8 re-run after failed validation resumes and fails closed naming backup/marker (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F3/F4/F5: retired gateway-only, allowlist whitespace/CRLF, control comment sep
+E796_F3="$E796/f3-f4-f5"; rm -rf "$E796_F3"; mkdir -p "$E796_F3"
+E796_F3_HOME="$E796_F3/home"
+E796_F3_CD="$E796_F3_HOME/.config/egresslock"
+mkdir -p "$E796_F3_CD"
+printf 'profile main 10.97.60.0/24\ngateway 10.97.60.2 3128 main-allowlist\nrule gateway-only\nrule gateway-only # retired again\nrule allow-host svc.example.test:443\v# control separator\n' \
+    > "$E796_F3_CD/main.conf"
+printf '# keep comment\r\napi.example.test :443\r\ncdn.example.test:8443 \r\n' \
+    > "$E796_F3_CD/main-allowlist"
+printf '# keep comment\napi.example.test:443\ncdn.example.test:8443\n' > "$E796_F3/expected-proxy"
+printf 'svc.example.test:443 # control separator\n' > "$E796_F3/expected-direct"
+o="$(e796_run "$E796_F3_HOME" 2>"$E796_F3/run.err")"; rc=$?
+err="$(cat "$E796_F3/run.err")"
+E796_F3_DEST="$E796_F3_CD/profiles/main"
+e796_f3_ok=1
+[[ "$rc" == 0 && "$o" == *"dropped 2 retired 'rule gateway-only' line(s)"* ]] || e796_f3_ok=0
+cmp -s "$E796_F3/expected-proxy" "$E796_F3_DEST/proxy.allowlist" || e796_f3_ok=0
+cmp -s "$E796_F3/expected-direct" "$E796_F3_DEST/direct.allowlist" || e796_f3_ok=0
+[[ "$(stat -c %a "$E796_F3_DEST/proxy.allowlist")" == 600 ]] || e796_f3_ok=0
+[[ -f "$E796_F3_CD/.bak-v0.15/main.conf" ]] || e796_f3_ok=0
+direct_out="$(e796_engine "$E796_F3_HOME" allowlist main --direct 2>&1)"; direct_rc=$?
+[[ "$direct_rc" == 0 && "$direct_out" == *"svc.example.test:443"* ]] || e796_f3_ok=0
+if (( e796_f3_ok )); then
+    e796 pass
+else
+    e796 fail "F3/F4/F5 retired gateway-only dropped, proxy whitespace/CRLF normalized, comment separator normalized (rc=$rc, out: $o, err: $err, direct: $direct_out)"
+fi
+
+# F3 exactness: 'rule gateway-only extra' stays an unknown-rule refusal.
+E796_F3X="$E796/f3-extra"; rm -rf "$E796_F3X"; mkdir -p "$E796_F3X"
+E796_F3X_HOME="$E796_F3X/home"
+E796_F3X_CD="$E796_F3X_HOME/.config/egresslock"
+mkdir -p "$E796_F3X_CD"
+printf 'profile main 10.97.61.0/24\ngateway 10.97.61.2 3128 main-allowlist\nrule gateway-only extra\n' \
+    > "$E796_F3X_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F3X_CD/main-allowlist"
+o="$(e796_run "$E796_F3X_HOME" 2>"$E796_F3X/run.err")"; rc=$?
+err="$(cat "$E796_F3X/run.err")"
+if [[ "$rc" == 1 \
+      && "$o" == *"migrate: validating and staging profile 'main'..."* \
+      && "$o" != *"migrate: committing profile"* \
+      && "$err" == *"unknown rule kind"* \
+      && "$err" == *"gateway-only"* \
+      && -f "$E796_F3X_CD/main.conf" \
+      && ! -e "$E796_F3X_CD/profiles" && ! -e "$E796_F3X_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "F3 'rule gateway-only extra' still refuses fail-closed (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F7: orphan flat artifacts archived; non-empty orphan pending refuses -
+E796_F7="$E796/f7-orphans"; rm -rf "$E796_F7"; mkdir -p "$E796_F7"
+E796_F7_HOME="$E796_F7/home"
+E796_F7_CD="$E796_F7_HOME/.config/egresslock"
+mkdir -p "$E796_F7_CD"
+printf 'profile main 10.97.62.0/24\ngateway 10.97.62.2 3128 main-allowlist\n' \
+    > "$E796_F7_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F7_CD/main-allowlist"
+printf 'ghost.example.test|443 192.0.2.80\n' > "$E796_F7_CD/ghost.pins"
+printf 'orphan.example.test:443\n' > "$E796_F7_CD/ghost-allowlist"
+: > "$E796_F7_CD/ghost.revoke-pending"
+o="$(e796_run "$E796_F7_HOME" 2>"$E796_F7/run.err")"; rc=$?
+err="$(cat "$E796_F7/run.err")"
+E796_F7_BAK="$E796_F7_CD/.bak-v0.15"
+if [[ "$rc" == 0 && "$o" == *"orphan legacy file(s)"* \
+      && "$o" == *"ghost-allowlist"* && "$o" == *"ghost.pins"* && "$o" == *"ghost.revoke-pending"* \
+      && -f "$E796_F7_BAK/ghost.pins" && -f "$E796_F7_BAK/ghost-allowlist" \
+      && -f "$E796_F7_BAK/ghost.revoke-pending" \
+      && ! -e "$E796_F7_CD/ghost.pins" && ! -e "$E796_F7_CD/ghost-allowlist" \
+      && ! -e "$E796_F7_CD/ghost.revoke-pending" \
+      && "$(cat "$E796_F7_BAK/ghost.pins")" == "ghost.example.test|443 192.0.2.80" \
+      && -d "$E796_F7_CD/profiles/main" ]]; then
+    e796 pass
+else
+    e796 fail "F7 orphan flat artifacts archived into .bak-v0.15 and named on success (rc=$rc, out: $o, err: $err)"
+fi
+
+E796_F7P="$E796/f7-pending"; rm -rf "$E796_F7P"; mkdir -p "$E796_F7P"
+E796_F7P_HOME="$E796_F7P/home"
+E796_F7P_CD="$E796_F7P_HOME/.config/egresslock"
+mkdir -p "$E796_F7P_CD"
+printf 'profile main 10.97.63.0/24\ngateway 10.97.63.2 3128 main-allowlist\n' \
+    > "$E796_F7P_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F7P_CD/main-allowlist"
+printf 'orphan.example.test|443 192.0.2.81\n' > "$E796_F7P_CD/ghost.revoke-pending"
+o="$(e796_run "$E796_F7P_HOME" 2>"$E796_F7P/run.err")"; rc=$?
+err="$(cat "$E796_F7P/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"pending-revocation record"* \
+      && "$err" == *"no legacy v0.15 'ghost.conf' profile to migrate it with"* \
+      && "$(cat "$E796_F7P_CD/ghost.revoke-pending")" == "orphan.example.test|443 192.0.2.81" \
+      && -f "$E796_F7P_CD/main.conf" \
+      && ! -e "$E796_F7P_CD/profiles" && ! -e "$E796_F7P_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "F7 non-empty orphan pending refuses fail-closed with zero live changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F10: interrupted phase-2 commit identified with recovery steps ------
+E796_F10="$E796/f10-interrupted"; rm -rf "$E796_F10"; mkdir -p "$E796_F10"
+E796_F10_HOME="$E796_F10/home"
+E796_F10_CD="$E796_F10_HOME/.config/egresslock"
+mkdir -p "$E796_F10_CD/profiles/main" "$E796_F10_CD/.bak-v0.15"
+printf 'sentinel\n' > "$E796_F10_CD/profiles/main/sentinel"
+printf 'profile main 10.97.64.0/24\ngateway 10.97.64.2 3128 main-allowlist\n' \
+    > "$E796_F10_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F10_CD/main-allowlist"
+printf 'profile beta 10.97.65.0/24\ngateway 10.97.65.2 3128 beta-allowlist\n' \
+    > "$E796_F10_CD/beta.conf"
+printf 'beta.example.test:443\n' > "$E796_F10_CD/beta-allowlist"
+o="$(e796_run "$E796_F10_HOME" 2>"$E796_F10/run.err")"; rc=$?
+err="$(cat "$E796_F10/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"interrupted during commit"* \
+      && "$err" == *"Recovery:"* \
+      && "$err" == *"$E796_F10_CD/.bak-v0.15"* \
+      && "$err" == *"docs/setup/migrate-v015-to-v016.md"* \
+      && "$(cat "$E796_F10_CD/profiles/main/sentinel")" == "sentinel" \
+      && -f "$E796_F10_CD/main.conf" && -f "$E796_F10_CD/beta.conf" \
+      && -z "$(find "$E796_F10_CD/.bak-v0.15" -mindepth 1 -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "F10 interrupted phase-2 commit prints recovery steps, leaves state untouched (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F11: stale stage directory from an interrupted run is cleaned up -----
+E796_F11="$E796/f11-stale-stage"; rm -rf "$E796_F11"; mkdir -p "$E796_F11"
+E796_F11_HOME="$E796_F11/home"
+E796_F11_CD="$E796_F11_HOME/.config/egresslock"
+mkdir -p "$E796_F11_CD/.migrate-stage.99999"
+printf 'leftover\n' > "$E796_F11_CD/.migrate-stage.99999/leftover"
+printf 'profile main 10.97.66.0/24\ngateway 10.97.66.2 3128 main-allowlist\n' \
+    > "$E796_F11_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F11_CD/main-allowlist"
+o="$(e796_run "$E796_F11_HOME" 2>"$E796_F11/run.err")"; rc=$?
+err="$(cat "$E796_F11/run.err")"
+if [[ "$rc" == 0 && "$o" == *"migrated profile(s): main"* \
+      && "$err" == *"removing stale staging directory"* \
+      && "$err" == *".migrate-stage.99999"* \
+      && ! -e "$E796_F11_CD/.migrate-stage.99999" \
+      && -z "$(find "$E796_F11_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" \
+      && -d "$E796_F11_CD/profiles/main" ]]; then
+    e796 pass
+else
+    e796 fail "F11 stale .migrate-stage dir cleaned up and named (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F9: missing flock(1) is named, not misreported as lock contention --
+E796_F9="$E796/f9-no-flock"; rm -rf "$E796_F9"; mkdir -p "$E796_F9/bin"
+E796_F9_HOME="$E796_F9/home"
+E796_F9_CD="$E796_F9_HOME/.config/egresslock"
+mkdir -p "$E796_F9_CD"
+printf 'profile main 10.97.67.0/24\ngateway 10.97.67.2 3128 main-allowlist\n' \
+    > "$E796_F9_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F9_CD/main-allowlist"
+for t in bash id mkdir chmod; do
+    ln -s "$(command -v "$t")" "$E796_F9/bin/$t"
+done
+o="$(env PATH="$E796_F9/bin" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$E796_F9_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" 2>"$E796_F9/run.err")"; rc=$?
+err="$(cat "$E796_F9/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"required tool 'flock' was not found in PATH"* \
+      && "$err" != *"lock contention"* \
+      && -f "$E796_F9_CD/main.conf" \
+      && ! -e "$E796_F9_CD/profiles" && ! -e "$E796_F9_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "F9 missing flock named instead of lock contention (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F6: engine --version probe runs before any live change ---------------
+E796_F6="$E796/f6-engine-probe"; rm -rf "$E796_F6"; mkdir -p "$E796_F6"
+E796_F6_HOME="$E796_F6/home"
+E796_F6_CD="$E796_F6_HOME/.config/egresslock"
+mkdir -p "$E796_F6_CD"
+printf 'profile main 10.97.68.0/24\ngateway 10.97.68.2 3128 main-allowlist\n' \
+    > "$E796_F6_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F6_CD/main-allowlist"
+printf '#!/bin/sh\nexit 1\n' > "$E796_F6/false-engine"
+chmod 0755 "$E796_F6/false-engine"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_HOME" \
+    EGRESSLOCK_BIN="$E796_F6/false-engine" "$E796_MIGRATE" 2>"$E796_F6/false.err")"; rc=$?
+err="$(cat "$E796_F6/false.err")"
+e796_f6_ok=1
+[[ "$rc" == 1 && -z "$o" && "$err" == *"--version probe"* \
+   && -f "$E796_F6_CD/main.conf" \
+   && ! -e "$E796_F6_CD/profiles" && ! -e "$E796_F6_CD/.bak-v0.15" ]] || e796_f6_ok=0
+printf '#!/bin/sh\nprintf "0.15.0\\n"\n' > "$E796_F6/old-engine"
+chmod 0755 "$E796_F6/old-engine"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_HOME" \
+    EGRESSLOCK_BIN="$E796_F6/old-engine" "$E796_MIGRATE" 2>"$E796_F6/old.err")"; rc=$?
+err="$(cat "$E796_F6/old.err")"
+[[ "$rc" == 1 && -z "$o" && "$err" == *"v0.16 or newer"* && "$err" == *"0.15.0"* \
+   && ! -e "$E796_F6_CD/profiles" && ! -e "$E796_F6_CD/.bak-v0.15" ]] || e796_f6_ok=0
+printf '#!/bin/sh\nprintf "bogus\\n"\n' > "$E796_F6/bogus-engine"
+chmod 0755 "$E796_F6/bogus-engine"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_HOME" \
+    EGRESSLOCK_BIN="$E796_F6/bogus-engine" "$E796_MIGRATE" 2>"$E796_F6/bogus.err")"; rc=$?
+err="$(cat "$E796_F6/bogus.err")"
+[[ "$rc" == 1 && -z "$o" && "$err" == *"unrecognized --version stamp"* \
+   && ! -e "$E796_F6_CD/profiles" && ! -e "$E796_F6_CD/.bak-v0.15" ]] || e796_f6_ok=0
+printf '#!/bin/sh\nprintf "version: 0.15.0\\ncommit: abc\\ndeployed: 2026-12-19T00:00:00Z\\n"\n' \
+    > "$E796_F6/old-installed-engine"
+chmod 0755 "$E796_F6/old-installed-engine"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_HOME" \
+    EGRESSLOCK_BIN="$E796_F6/old-installed-engine" "$E796_MIGRATE" 2>"$E796_F6/old-installed.err")"; rc=$?
+err="$(cat "$E796_F6/old-installed.err")"
+[[ "$rc" == 1 && -z "$o" && "$err" == *"v0.16 or newer"* && "$err" == *"0.15.0"* \
+   && ! -e "$E796_F6_CD/profiles" && ! -e "$E796_F6_CD/.bak-v0.15" ]] || e796_f6_ok=0
+printf '#!/bin/sh\nprintf "commit: abc\\ndeployed: 2026-12-19T00:00:00Z\\n"\n' \
+    > "$E796_F6/no-version-engine"
+chmod 0755 "$E796_F6/no-version-engine"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_HOME" \
+    EGRESSLOCK_BIN="$E796_F6/no-version-engine" "$E796_MIGRATE" 2>"$E796_F6/no-version.err")"; rc=$?
+err="$(cat "$E796_F6/no-version.err")"
+[[ "$rc" == 1 && -z "$o" && "$err" == *"unrecognized --version stamp"* \
+   && ! -e "$E796_F6_CD/profiles" && ! -e "$E796_F6_CD/.bak-v0.15" ]] || e796_f6_ok=0
+if (( e796_f6_ok )); then
+    e796 pass
+else
+    e796 fail "F6 engine --version probe refuses broken/old/bogus/multi-line-invalid engines before any live change (last rc=$rc, err: $err)"
+fi
+
+# F6 installed-kit stamp: installed kit/deb VERSION is multi-line
+# (version:/commit:/deployed:); the probe parses the version: line and
+# still accepts single-line VERSION_BASE and dev engines.
+E796_F6_INST="$E796_F6/installed-bin"
+mkdir -p "$E796_F6_INST"
+cp -f "$E796_ENGINE" "$E796_F6_INST/egresslock"
+chmod 0755 "$E796_F6_INST/egresslock"
+printf 'version: 0.16.0~dev+git20261219225219.1de10e4d660a\ncommit: 1de10e4d660a\ndeployed: 2026-12-19T23:52:19Z\n' \
+    > "$E796_F6_INST/VERSION"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_HOME" \
+    EGRESSLOCK_BIN="$E796_F6_INST/egresslock" "$E796_MIGRATE" 2>"$E796_F6/installed.err")"; rc=$?
+err="$(cat "$E796_F6/installed.err")"
+e796_f6_inst_ok=1
+[[ "$rc" == 0 && "$o" == *"migrated profile(s): main"* \
+   && -f "$E796_F6_CD/profiles/main/profile.conf" \
+   && -f "$E796_F6_CD/.bak-v0.15/main.conf" ]] || e796_f6_inst_ok=0
+E796_F6_DEV="$E796_F6/dev-home"
+mkdir -p "$E796_F6_DEV/.config/egresslock"
+printf 'profile main 10.97.69.0/24\ngateway 10.97.69.2 3128 main-allowlist\n' \
+    > "$E796_F6_DEV/.config/egresslock/main.conf"
+printf 'api.example.test:443\n' > "$E796_F6_DEV/.config/egresslock/main-allowlist"
+printf '#!/bin/sh\nprintf "dev\\n"\n' > "$E796_F6/dev-engine"
+chmod 0755 "$E796_F6/dev-engine"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E796_F6_DEV" \
+    EGRESSLOCK_BIN="$E796_F6/dev-engine" "$E796_MIGRATE" --dry-run \
+    2>"$E796_F6/dev.err")"; rc=$?
+err="$(cat "$E796_F6/dev.err")"
+[[ "$rc" == 0 && -z "$err" && "$o" == *"dry-run complete"* \
+   && ! -e "$E796_F6_DEV/.config/egresslock/profiles" \
+   && ! -e "$E796_F6_DEV/.config/egresslock/.bak-v0.15" ]] || e796_f6_inst_ok=0
+if (( e796_f6_inst_ok )); then
+    e796 pass
+else
+    e796 fail "F6 installed multi-line --version stamp migrates; single-line dev still accepted (last rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F12: parser edge branches + confdir-symlink/FIFO refusals pinned -----
+E796_F12="$E796/f12-parser"; rm -rf "$E796_F12"; mkdir -p "$E796_F12"
+e796_f12_case() { # <label> <conf-basename> <conf-body> <expected-error>
+    local label="$1" base="$2" body="$3" want="$4"
+    local dir="$E796_F12/$label" home="$E796_F12/$label/home" cd err rc
+    rm -rf "$dir"; mkdir -p "$home/.config/egresslock"
+    cd="$home/.config/egresslock"
+    printf '%b' "$body" > "$cd/$base"
+    case "$base" in
+        *.conf) printf 'api.example.test:443\n' > "$cd/${base%.conf}-allowlist" ;;
+    esac
+    err="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_BIN="$E796_ENGINE" "$E796_MIGRATE" 2>&1 >/dev/null)"; rc=$?
+    if [[ "$rc" == 1 && "$err" == *"$want"* \
+          && ! -e "$cd/profiles" && ! -e "$cd/.bak-v0.15" ]]; then
+        e796 pass
+    else
+        e796 fail "F12 $label fails closed pre-commit with '$want' (rc=$rc, err: $err)"
+    fi
+}
+e796_f12_case "prefix-range" "main.conf" \
+    'profile main 10.97.70.0/7\ngateway 10.97.70.2 3128 main-allowlist\n' \
+    "prefix length must be between 8 and 29"
+e796_f12_case "host-bits" "main.conf" \
+    'profile main 10.97.70.1/24\ngateway 10.97.70.2 3128 main-allowlist\n' \
+    "not the canonical network address"
+e796_f12_case "leading-zero-octet" "main.conf" \
+    'profile main 10.097.70.0/24\ngateway 10.97.70.2 3128 main-allowlist\n' \
+    "invalid subnet"
+e796_f12_case "gateway-range" "main.conf" \
+    'profile main 10.97.70.0/24\ngateway 10.97.70.1 3128 main-allowlist\n' \
+    "outside the usable range"
+e796_f12_case "gateway-port" "main.conf" \
+    'profile main 10.97.70.0/24\ngateway 10.97.70.2 0 main-allowlist\n' \
+    "invalid port '0'"
+e796_f12_case "timeout-leading-zero" "main.conf" \
+    'profile main 10.97.70.0/24\ngateway 10.97.70.2 3128 main-allowlist\nread-timeout 01\n' \
+    "invalid read-timeout '01'"
+e796_f12_case "timeout-overflow" "main.conf" \
+    'profile main 10.97.70.0/24\ngateway 10.97.70.2 3128 main-allowlist\nread-timeout 4294967296\n' \
+    "invalid read-timeout '4294967296'"
+e796_f12_case "basename-mismatch" "main.conf" \
+    'profile other 10.97.70.0/24\ngateway 10.97.70.2 3128 other-allowlist\n' \
+    "does not match conf basename"
+e796_f12_case "reserved-name" "all.conf" \
+    'profile all 10.97.70.0/24\ngateway 10.97.70.2 3128 all-allowlist\n' \
+    "reserved"
+e796_f12_case "invalid-basename" "Bad.conf" \
+    'profile Bad 10.97.70.0/24\ngateway 10.97.70.2 3128 Bad-allowlist\n' \
+    "invalid profile basename"
+e796_f12_case "rule-outside-profile" "main.conf" \
+    'rule allow-host svc.example.test:443\nprofile main 10.97.70.0/24\ngateway 10.97.70.2 3128 main-allowlist\n' \
+    "'rule' outside a profile block"
+
+# confdir symlink refusal leaves the real target untouched.
+E796_F12S="$E796_F12-confdir-symlink"; rm -rf "$E796_F12S"; mkdir -p "$E796_F12S/real" "$E796_F12S/home/.config"
+E796_F12S_HOME="$E796_F12S/home"
+printf 'profile main 10.97.71.0/24\ngateway 10.97.71.2 3128 main-allowlist\n' \
+    > "$E796_F12S/real/main.conf"
+printf 'api.example.test:443\n' > "$E796_F12S/real/main-allowlist"
+ln -s "$E796_F12S/real" "$E796_F12S_HOME/.config/egresslock"
+o="$(e796_run "$E796_F12S_HOME" 2>"$E796_F12S/run.err")"; rc=$?
+err="$(cat "$E796_F12S/run.err")"
+if [[ "$rc" == 1 && -z "$o" && "$err" == *"symbolic link"* \
+      && -f "$E796_F12S/real/main.conf" && ! -e "$E796_F12S/real/profiles" \
+      && ! -e "$E796_F12S/real/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "F12 confdir symlink refused with zero live changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# FIFO *.conf refusal (not a regular file).
+E796_F12F="$E796_F12-fifo"; rm -rf "$E796_F12F"; mkdir -p "$E796_F12F/home/.config/egresslock"
+E796_F12F_HOME="$E796_F12F/home"
+E796_F12F_CD="$E796_F12F_HOME/.config/egresslock"
+mkfifo "$E796_F12F_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_F12F_CD/main-allowlist"
+o="$(e796_run "$E796_F12F_HOME" 2>"$E796_F12F/run.err")"; rc=$?
+err="$(cat "$E796_F12F/run.err")"
+if [[ "$rc" == 1 && -z "$o" && "$err" == *"not a regular file"* \
+      && -p "$E796_F12F_CD/main.conf" \
+      && ! -e "$E796_F12F_CD/profiles" && ! -e "$E796_F12F_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "F12 FIFO conf refused with zero live changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- R1 (EGL-818): NUL/control-byte refusals, F4/F5 legal shapes kept ----
+e796_parse_refusal "nul-conf" \
+    'profile main 10.97.110.0/24\ngateway 10.97.110.2 3128 main-allowlist\nrule allow-host svc.exa\0mple.test:443\n' \
+    'api.example.test:443\n' \
+    'main.conf:0: source file contains a NUL byte (fail closed)'
+e796_parse_refusal "nul-allow" \
+    'profile main 10.97.110.0/24\ngateway 10.97.110.2 3128 main-allowlist\n' \
+    'api.example.test:443\0\n' \
+    'main-allowlist:0: source file contains a NUL byte (fail closed)'
+e796_parse_refusal "vtab-allow" \
+    'profile main 10.97.110.0/24\ngateway 10.97.110.2 3128 main-allowlist\n' \
+    'a\vb.test:443\n' \
+    "main-allowlist:1: allowlist line's active text contains a control character (fail closed)"
+e796_parse_refusal "ctrl-conf" \
+    'profile main 10.97.110.0/24\ngateway 10.97.110.2 3128 main-allowlist\nrule allow-host svc.example.test:443\001\n' \
+    'api.example.test:443\n' \
+    "main.conf:3: profile config line's active text contains a control character (fail closed)"
+e796_parse_refusal "midcr-allow" \
+    'profile main 10.97.110.0/24\ngateway 10.97.110.2 3128 main-allowlist\n' \
+    'api.example.test:443\rmid\n' \
+    "main-allowlist:1: allowlist line's active text contains a control character (fail closed)"
+
+E796_R1L="$E796/r1-legal-ctrl-comments"; rm -rf "$E796_R1L"; mkdir -p "$E796_R1L"
+E796_R1L_HOME="$E796_R1L/home"
+E796_R1L_CD="$E796_R1L_HOME/.config/egresslock"
+mkdir -p "$E796_R1L_CD"
+printf 'profile main 10.97.111.0/24\ngateway 10.97.111.2 3128 main-allowlist\n# conf comment\001with ctrl\nrule allow-host svc.example.test:443\v# control\001separator\n' \
+    > "$E796_R1L_CD/main.conf"
+printf '# proxy comment\001ctrl\napi.example.test :443\r\ncdn.example.test:8443 \r\n# tail\002\n' \
+    > "$E796_R1L_CD/main-allowlist"
+printf '# proxy comment\001ctrl\napi.example.test:443\ncdn.example.test:8443\n# tail\002\n' \
+    > "$E796_R1L/expected-proxy"
+printf 'svc.example.test:443 # control\001separator\n' \
+    > "$E796_R1L/expected-direct"
+o="$(e796_run "$E796_R1L_HOME" 2>"$E796_R1L/run.err")"; rc=$?
+err="$(cat "$E796_R1L/run.err")"
+E796_R1L_DEST="$E796_R1L_CD/profiles/main"
+e796_r1l_ok=1
+[[ "$rc" == 0 && "$o" == *"migrated profile(s): main"* \
+   && ! -e "$E796_R1L_CD/.migrate-validating" ]] || e796_r1l_ok=0
+cmp -s "$E796_R1L/expected-proxy" "$E796_R1L_DEST/proxy.allowlist" || e796_r1l_ok=0
+cmp -s "$E796_R1L/expected-direct" "$E796_R1L_DEST/direct.allowlist" || e796_r1l_ok=0
+direct_out="$(e796_engine "$E796_R1L_HOME" allowlist main --direct 2>&1)"; direct_rc=$?
+[[ "$direct_rc" == 0 && "$direct_out" == *"svc.example.test:443"* ]] || e796_r1l_ok=0
+if (( e796_r1l_ok )); then
+    e796 pass
+else
+    e796 fail "R1 legal \\v/CRLF/space/comment-control shapes migrate rc 0 (rc=$rc, out: $o, err: $err, direct: $direct_out)"
+fi
+
+# --- R4 (EGL-818): pins and gateway-build.log state conflicts fail closed -
+e796_state_conflict "pins-real" pins regular real "conflicts with existing state-dir pin record"
+e796_state_conflict "pins-dry" pins regular dry "conflicts with existing state-dir pin record"
+e796_state_conflict "pins-symlink" pins symlink real "conflicts with existing state-dir pin record"
+e796_state_conflict "log-real" log regular real "conflicts with existing state-dir log"
+e796_state_conflict "log-dry" log regular dry "conflicts with existing state-dir log"
+e796_state_conflict "log-symlink" log symlink real "conflicts with existing state-dir log"
+
+# --- R3 (EGL-818): corrupt/unsafe validation markers refused before engine -
+e796_marker_case "symlink" symlink "refusing validation marker"
+e796_marker_case "bad-token" bad-token "invalid profile name '--bad' in validation marker"
+e796_marker_case "empty" empty "is empty; refusing to resume incomplete post-migration validation (fail closed)"
+e796_marker_case "nul" nul "source file contains a NUL byte (fail closed)"
+e796_marker_case "reserved" reserved "profile name 'all' in validation marker is reserved"
+e796_marker_case "overlong" overlong "in validation marker"
+
+# --- R3 resume: leftover .migrate-validating validates and clears marker --
+E796_R3S="$E796/r3-resume-ok"; rm -rf "$E796_R3S"
+E796_R3S_HOME="$E796_R3S/home"
+E796_R3S_CD="$E796_R3S_HOME/.config/egresslock"
+mkdir -p "$E796_R3S_CD/profiles/main" "$E796_R3S_CD/.bak-v0.15"
+cat > "$E796_R3S_CD/profiles/main/profile.conf" <<'EOF'
+schema = 1
+
+[network]
+subnet = 10.97.113.0/24
+gateway_ip = 10.97.113.2
+gateway_port = 3128
+
+[policy]
+EOF
+printf 'api.example.test:443\n' > "$E796_R3S_CD/profiles/main/proxy.allowlist"
+: > "$E796_R3S_CD/profiles/main/direct.allowlist"
+chmod 700 "$E796_R3S_CD/profiles" "$E796_R3S_CD/profiles/main"
+chmod 600 "$E796_R3S_CD/profiles/main/profile.conf" \
+    "$E796_R3S_CD/profiles/main/proxy.allowlist" \
+    "$E796_R3S_CD/profiles/main/direct.allowlist"
+printf 'profile main 10.97.113.0/24\ngateway 10.97.113.2 3128 main-allowlist\n' \
+    > "$E796_R3S_CD/.bak-v0.15/main.conf"
+printf 'api.example.test:443\n' > "$E796_R3S_CD/.bak-v0.15/main-allowlist"
+{
+    printf 'schema=1\n'
+    printf 'profile=main\n'
+    printf 'archive_file=main.conf\n'
+    printf 'archive_file=main-allowlist\n'
+    printf 'migrated_sha256=%s conf:profiles/main/profile.conf\n' \
+        "$(sha256sum -- "$E796_R3S_CD/profiles/main/profile.conf" | cut -d' ' -f1)"
+    printf 'migrated_sha256=%s conf:profiles/main/proxy.allowlist\n' \
+        "$(sha256sum -- "$E796_R3S_CD/profiles/main/proxy.allowlist" | cut -d' ' -f1)"
+    printf 'migrated_sha256=%s conf:profiles/main/direct.allowlist\n' \
+        "$(sha256sum -- "$E796_R3S_CD/profiles/main/direct.allowlist" | cut -d' ' -f1)"
+} > "$E796_R3S_CD/.bak-v0.15/.migrate-manifest"
+chmod 600 "$E796_R3S_CD/.bak-v0.15/.migrate-manifest"
+printf 'main\n' > "$E796_R3S_CD/.migrate-validating"
+chmod 600 "$E796_R3S_CD/.migrate-validating"
+o="$(e796_run "$E796_R3S_HOME" 2>"$E796_R3S/run.err")"; rc=$?
+err="$(cat "$E796_R3S/run.err")"
+if [[ "$rc" == 0 && "$err" != *"Error:"* \
+      && "$o" == *"migrate: resuming incomplete post-migration validation for profile(s): main"* \
+      && "$o" == *"migrate: validating migrated account with egresslock..."* \
+      && "$o" == *"migrate: validated migrated profile(s): main"* \
+      && "$o" == *"migrate: note: a backup from an earlier migration is present at '$E796_R3S_CD/.bak-v0.15/'"* \
+      && "$o" == *"migrate: next steps: run 'egresslock doctor' and 'egresslock verify all' as the account"* \
+      && ! -e "$E796_R3S_CD/.migrate-validating" \
+      && -d "$E796_R3S_CD/profiles/main" \
+      && -f "$E796_R3S_CD/.bak-v0.15/main.conf" ]]; then
+    e796 pass
+else
+    e796 fail "R3 leftover validation marker resumes, validates, prints summary/backup/next steps, clears marker (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- F13 (EGL-818): .bak-v0.15 refusal carries recovery + troubleshooting -
+E796_F13="$E796/f13-bak-guidance"; rm -rf "$E796_F13"
+E796_F13_HOME="$E796_F13/home"
+E796_F13_CD="$E796_F13_HOME/.config/egresslock"
+mkdir -p "$E796_F13_CD/profiles/main" "$E796_F13_CD/.bak-v0.15"
+printf 'sentinel\n' > "$E796_F13_CD/profiles/main/sentinel"
+printf 'old\n' > "$E796_F13_CD/.bak-v0.15/main.conf"
+printf 'profile beta 10.97.114.0/24\ngateway 10.97.114.2 3128 beta-allowlist\n' \
+    > "$E796_F13_CD/beta.conf"
+printf 'beta.example.test:443\n' > "$E796_F13_CD/beta-allowlist"
+o="$(e796_run "$E796_F13_HOME" 2>"$E796_F13/run.err")"; rc=$?
+err="$(cat "$E796_F13/run.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"Error: destination backup directory '$E796_F13_CD/.bak-v0.15' already exists; refusing to clobber an earlier backup (fail closed)"* \
+      && "$err" == *"Recovery: if an earlier migration succeeded and you added new legacy *.conf profile(s), first verify the existing account ('egresslock doctor' and 'egresslock verify all'), remove or rename '$E796_F13_CD/.bak-v0.15', and re-run this script — nothing was changed (fail closed)."* \
+      && "$err" == *"Troubleshooting: docs/setup/migrate-v015-to-v016.md (verify or roll back an earlier migration)."* \
+      && "$(cat "$E796_F13_CD/profiles/main/sentinel")" == "sentinel" \
+      && -f "$E796_F13_CD/.bak-v0.15/main.conf" \
+      && -f "$E796_F13_CD/beta.conf" && -f "$E796_F13_CD/beta-allowlist" \
+      && ! -e "$E796_F13_CD/profiles/beta" \
+      && ! -e "$E796_F13_CD/.migrate-validating" ]]; then
+    e796 pass
+else
+    e796 fail "F13 .bak-v0.15 refusal prints recovery + troubleshooting and touches nothing (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- D5 (EGL-818): production mode ignores ARCMOCK_PASSWD_HOME hermetically -
+E796_D5="$E796/d5-prod-seam"; rm -rf "$E796_D5"
+E796_D5_CLEAN="$E796_D5/clean-home"
+E796_D5_FAKE="$E796_D5/fake-home"
+mkdir -p "$E796_D5/bin" "$E796_D5_CLEAN" "$E796_D5_FAKE/.config/egresslock"
+printf '#!/bin/sh\nif [ "$1" = "passwd" ] && [ "$2" = "%s" ]; then\n    printf "%%s\\n" "egltest:x:%s:%s::%s:/bin/sh"\n    exit 0\nfi\nexit 1\n' \
+    "$(id -u)" "$(id -u)" "$(id -g)" "$E796_D5_CLEAN" > "$E796_D5/bin/getent"
+chmod 0755 "$E796_D5/bin/getent"
+printf 'profile main 10.97.115.0/24\ngateway 10.97.115.2 3128 main-allowlist\n' \
+    > "$E796_D5_FAKE/.config/egresslock/main.conf"
+printf 'api.example.test:443\n' > "$E796_D5_FAKE/.config/egresslock/main-allowlist"
+cp -a "$E796_D5_FAKE" "$E796_D5/ref-fake"
+o="$(env -u EGRESSLOCK_KIT_ALLOW_NON_ROOT ARCMOCK_PASSWD_HOME="$E796_D5_FAKE" \
+    PATH="$E796_D5/bin:$PATH" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" 2>"$E796_D5/run.err")"; rc=$?
+err="$(cat "$E796_D5/run.err")"
+if [[ "$rc" == 0 && -z "$err" \
+      && "$o" == *"migrate: no legacy v0.15 *.conf files found in '$E796_D5_CLEAN/.config/egresslock' — nothing to migrate"* \
+      && "$o" != *"$E796_D5_FAKE"* \
+      && "$(diff -r "$E796_D5/ref-fake" "$E796_D5_FAKE" >/dev/null 2>&1 && echo same)" == same ]]; then
+    e796 pass
+else
+    e796 fail "D5 production mode resolves getent home and ignores ARCMOCK_PASSWD_HOME fixture (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- EGL-822 R1: manifest-scoped --rollback preserves unrelated v0.16 state
+E796_822_R1="$E796/r822-r1"; rm -rf "$E796_822_R1"; mkdir -p "$E796_822_R1"
+E796_822_R1_HOME="$E796_822_R1/home"
+E796_822_R1_CD="$E796_822_R1_HOME/.config/egresslock"
+E796_822_R1_STATE="$E796_822_R1_HOME/.local/state/egresslock"
+E796_822_R1_BAK="$E796_822_R1_CD/.bak-v0.15"
+mkdir -p "$E796_822_R1_CD/profiles/other" "$E796_822_R1_STATE/profiles/other"
+cat > "$E796_822_R1_CD/other-v016-profile.conf" <<'EOF'
+schema = 1
+
+[network]
+subnet = 10.99.0.0/24
+gateway_ip = 10.99.0.2
+gateway_port = 3128
+
+[policy]
+EOF
+cp "$E796_822_R1_CD/other-v016-profile.conf" "$E796_822_R1_CD/profiles/other/profile.conf"
+rm -f "$E796_822_R1_CD/other-v016-profile.conf"
+printf 'other.example.test:443\n' > "$E796_822_R1_CD/profiles/other/proxy.allowlist"
+: > "$E796_822_R1_CD/profiles/other/direct.allowlist"
+chmod 700 "$E796_822_R1_CD/profiles" "$E796_822_R1_CD/profiles/other"
+chmod 600 "$E796_822_R1_CD/profiles/other/profile.conf" \
+    "$E796_822_R1_CD/profiles/other/proxy.allowlist" \
+    "$E796_822_R1_CD/profiles/other/direct.allowlist"
+printf 'other.example.test|443 192.0.2.20\n' > "$E796_822_R1_STATE/profiles/other/pins"
+printf 'other.example.test|443 192.0.2.21\n' > "$E796_822_R1_STATE/profiles/other/revoke-pending"
+printf 'unrelated gateway build log\n' > "$E796_822_R1_STATE/gateway-build.log"
+chmod 600 "$E796_822_R1_STATE/profiles/other/pins" \
+    "$E796_822_R1_STATE/profiles/other/revoke-pending" \
+    "$E796_822_R1_STATE/gateway-build.log"
+cp -p "$E796_822_R1_CD/profiles/other/profile.conf" "$E796_822_R1/orig-other-profile.conf"
+cp -p "$E796_822_R1_CD/profiles/other/proxy.allowlist" "$E796_822_R1/orig-other-proxy.allowlist"
+cp -p "$E796_822_R1_STATE/profiles/other/pins" "$E796_822_R1/orig-other-pins"
+cp -p "$E796_822_R1_STATE/profiles/other/revoke-pending" "$E796_822_R1/orig-other-revoke"
+cp -p "$E796_822_R1_STATE/gateway-build.log" "$E796_822_R1/orig-gateway-build.log"
+cat > "$E796_822_R1_CD/main.conf" <<'EOF'
+profile main 10.98.0.0/24
+gateway 10.98.0.2 3128 main-allowlist
+rule allow-host svc.example.test:443
+EOF
+printf 'api.example.test:443\n' > "$E796_822_R1_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.22\n' > "$E796_822_R1_CD/main.pins"
+cp -p "$E796_822_R1_CD/main.conf" "$E796_822_R1/orig-main.conf"
+cp -p "$E796_822_R1_CD/main-allowlist" "$E796_822_R1/orig-main-allowlist"
+cp -p "$E796_822_R1_CD/main.pins" "$E796_822_R1/orig-main.pins"
+o="$(e796_run "$E796_822_R1_HOME" 2>"$E796_822_R1/run.err")"; rc=$?
+err="$(cat "$E796_822_R1/run.err")"
+if [[ "$rc" == 0 && -f "$E796_822_R1_CD/profiles/main/profile.conf" \
+      && -f "$E796_822_R1_BAK/.migrate-manifest" ]]; then
+    e796 pass
+else
+    e796 fail "R1 setup migration succeeds alongside unrelated v0.16 profile (rc=$rc, err: $err)"
+fi
+cp -a "$E796_822_R1_HOME" "$E796_822_R1/pre-rollback"
+o="$(e796_run "$E796_822_R1_HOME" --rollback --dry-run 2>"$E796_822_R1/rollback-dry.err")"; rc=$?
+err="$(cat "$E796_822_R1/rollback-dry.err")"
+if [[ "$rc" == 0 && "$err" == "" \
+      && "$o" == *"rollback dry-run"* && "$o" == *".rollback-v0.16-"* \
+      && "$o" == *"dry-run complete — no files were changed"* \
+      && "$(diff -r "$E796_822_R1/pre-rollback" "$E796_822_R1_HOME" >/dev/null 2>&1 && echo same)" == same ]]; then
+    e796 pass
+else
+    e796 fail "R1 --rollback --dry-run prints plan and leaves home untouched (rc=$rc, out: $o, err: $err)"
+fi
+o="$(e796_run "$E796_822_R1_HOME" --rollback 2>"$E796_822_R1/rollback.err")"; rc=$?
+err="$(cat "$E796_822_R1/rollback.err")"
+e796_822_r1_ok=1
+[[ "$rc" == 0 && -z "$err" \
+   && "$o" == *"rollback: restored legacy v0.15 flat files"* \
+   && "$o" == *"Step 4"* && "$o" == *"Step 5"* \
+   && "$o" == *"egresslock verify all"* && "$o" == *"egresslock ensure all"* ]] || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-main.conf" "$E796_822_R1_CD/main.conf" || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-main-allowlist" "$E796_822_R1_CD/main-allowlist" || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-main.pins" "$E796_822_R1_CD/main.pins" || e796_822_r1_ok=0
+[[ ! -e "$E796_822_R1_CD/profiles/main" && ! -e "$E796_822_R1_CD/.bak-v0.15" \
+   && ! -e "$E796_822_R1_CD/.migrate-manifest" && ! -e "$E796_822_R1_CD/.migrate-validating" ]] || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-other-profile.conf" "$E796_822_R1_CD/profiles/other/profile.conf" || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-other-proxy.allowlist" "$E796_822_R1_CD/profiles/other/proxy.allowlist" || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-other-pins" "$E796_822_R1_STATE/profiles/other/pins" || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-other-revoke" "$E796_822_R1_STATE/profiles/other/revoke-pending" || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-gateway-build.log" "$E796_822_R1_STATE/gateway-build.log" || e796_822_r1_ok=0
+[[ ! -e "$E796_822_R1_STATE/profiles/main" ]] || e796_822_r1_ok=0
+E796_822_R1_CONF_PRESERVE=("$E796_822_R1_CD"/.rollback-v0.16-*)
+E796_822_R1_STATE_PRESERVE=("$E796_822_R1_STATE"/.rollback-v0.16-*)
+[[ ${#E796_822_R1_CONF_PRESERVE[@]} == 1 \
+   && -d "${E796_822_R1_CONF_PRESERVE[0]}/profiles/main" \
+   && -f "${E796_822_R1_CONF_PRESERVE[0]}/profiles/main/profile.conf" \
+   && -f "${E796_822_R1_CONF_PRESERVE[0]}/migrate-manifest" \
+   && ${#E796_822_R1_STATE_PRESERVE[@]} == 1 \
+   && -f "${E796_822_R1_STATE_PRESERVE[0]}/profiles/main/pins" ]] || e796_822_r1_ok=0
+cmp -s "$E796_822_R1/orig-main.pins" "${E796_822_R1_STATE_PRESERVE[0]}/profiles/main/pins" || e796_822_r1_ok=0
+if (( e796_822_r1_ok )); then
+    e796 pass
+else
+    e796 fail "R1 --rollback restores main, preserves main v0.16 aside, leaves unrelated other/gateway-build.log byte-identical (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- EGL-822 R2a: post-migration proxy edit refuses rollback until allowed -
+E796_822_R2A="$E796/r822-r2a"; rm -rf "$E796_822_R2A"; mkdir -p "$E796_822_R2A"
+E796_822_R2A_HOME="$E796_822_R2A/home"
+E796_822_R2A_CD="$E796_822_R2A_HOME/.config/egresslock"
+mkdir -p "$E796_822_R2A_CD"
+printf 'profile main 10.97.220.0/24\ngateway 10.97.220.2 3128 main-allowlist\n' \
+    > "$E796_822_R2A_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_R2A_CD/main-allowlist"
+cp -p "$E796_822_R2A_CD/main.conf" "$E796_822_R2A/orig-main.conf"
+cp -p "$E796_822_R2A_CD/main-allowlist" "$E796_822_R2A/orig-main-allowlist"
+o="$(e796_run "$E796_822_R2A_HOME" 2>"$E796_822_R2A/run.err")"; rc=$?
+printf 'edited.example.test:443\n' >> "$E796_822_R2A_CD/profiles/main/proxy.allowlist"
+cp -a "$E796_822_R2A_HOME" "$E796_822_R2A/before"
+o="$(e796_run "$E796_822_R2A_HOME" --rollback 2>"$E796_822_R2A/rollback.err")"; rc=$?
+err="$(cat "$E796_822_R2A/rollback.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"$E796_822_R2A_CD/profiles/main/proxy.allowlist"* \
+      && "$err" == *"post-migration policy change"* \
+      && "$err" == *"--rollback --allow-post-migration-changes"* \
+      && "$(diff -r "$E796_822_R2A/before" "$E796_822_R2A_HOME" >/dev/null 2>&1 && echo same)" == same \
+      && -z "$(find "$E796_822_R2A_CD" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "R2a edited proxy.allowlist refuses --rollback naming the file with zero changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- EGL-822 R2b: newer non-empty revoke-pending refuses rollback ----------
+E796_822_R2B="$E796/r822-r2b"; rm -rf "$E796_822_R2B"; mkdir -p "$E796_822_R2B"
+E796_822_R2B_HOME="$E796_822_R2B/home"
+E796_822_R2B_CD="$E796_822_R2B_HOME/.config/egresslock"
+E796_822_R2B_STATE="$E796_822_R2B_HOME/.local/state/egresslock"
+mkdir -p "$E796_822_R2B_CD"
+printf 'profile main 10.97.221.0/24\ngateway 10.97.221.2 3128 main-allowlist\n' \
+    > "$E796_822_R2B_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_R2B_CD/main-allowlist"
+cp -p "$E796_822_R2B_CD/main.conf" "$E796_822_R2B/orig-main.conf"
+cp -p "$E796_822_R2B_CD/main-allowlist" "$E796_822_R2B/orig-main-allowlist"
+o="$(e796_run "$E796_822_R2B_HOME" 2>"$E796_822_R2B/run.err")"; rc=$?
+mkdir -p "$E796_822_R2B_STATE/profiles/main"
+printf 'revoked.example.test|443 192.0.2.30\n' > "$E796_822_R2B_STATE/profiles/main/revoke-pending"
+chmod 600 "$E796_822_R2B_STATE/profiles/main/revoke-pending"
+cp -a "$E796_822_R2B_HOME" "$E796_822_R2B/before"
+o="$(e796_run "$E796_822_R2B_HOME" --rollback 2>"$E796_822_R2B/rollback.err")"; rc=$?
+err="$(cat "$E796_822_R2B/rollback.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"$E796_822_R2B_STATE/profiles/main/revoke-pending"* \
+      && "$err" == *"newer pending-revocation record"* \
+      && "$err" == *"--rollback --allow-post-migration-changes"* \
+      && "$(diff -r "$E796_822_R2B/before" "$E796_822_R2B_HOME" >/dev/null 2>&1 && echo same)" == same ]]; then
+    e796 pass
+else
+    e796 fail "R2b newer revoke-pending refuses --rollback naming the file with zero changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- EGL-822 R2d: modified migrated revoke-pending refuses rollback --------
+E796_822_R2D="$E796/r822-r2d"; rm -rf "$E796_822_R2D"; mkdir -p "$E796_822_R2D"
+E796_822_R2D_HOME="$E796_822_R2D/home"
+E796_822_R2D_CD="$E796_822_R2D_HOME/.config/egresslock"
+E796_822_R2D_STATE="$E796_822_R2D_HOME/.local/state/egresslock"
+mkdir -p "$E796_822_R2D_CD"
+printf 'profile main 10.97.223.0/24\ngateway 10.97.223.2 3128 main-allowlist\n' \
+    > "$E796_822_R2D_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_R2D_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.32\n' > "$E796_822_R2D_CD/main.revoke-pending"
+cp -p "$E796_822_R2D_CD/main.conf" "$E796_822_R2D/orig-main.conf"
+cp -p "$E796_822_R2D_CD/main-allowlist" "$E796_822_R2D/orig-main-allowlist"
+o="$(e796_run "$E796_822_R2D_HOME" 2>"$E796_822_R2D/run.err")"; rc=$?
+printf 'svc.example.test|443 192.0.2.33\n' >> "$E796_822_R2D_STATE/profiles/main/revoke-pending"
+cp -a "$E796_822_R2D_HOME" "$E796_822_R2D/before"
+o="$(e796_run "$E796_822_R2D_HOME" --rollback 2>"$E796_822_R2D/rollback.err")"; rc=$?
+err="$(cat "$E796_822_R2D/rollback.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"$E796_822_R2D_STATE/profiles/main/revoke-pending"* \
+      && "$err" == *"modified pending-revocation record"* \
+      && "$(diff -r "$E796_822_R2D/before" "$E796_822_R2D_HOME" >/dev/null 2>&1 && echo same)" == same \
+      && -z "$(find "$E796_822_R2D_CD" "$E796_822_R2D_STATE" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit)" ]]; then
+    e796 pass
+else
+    e796 fail "R2d modified migrated revoke-pending refuses --rollback naming the file with zero changes (rc=$rc, out: $o, err: $err)"
+fi
+
+# --- EGL-822 R2c: --allow-post-migration-changes preserves changed state ---
+E796_822_R2C="$E796/r822-r2c"; rm -rf "$E796_822_R2C"; mkdir -p "$E796_822_R2C"
+E796_822_R2C_HOME="$E796_822_R2C/home"
+E796_822_R2C_CD="$E796_822_R2C_HOME/.config/egresslock"
+E796_822_R2C_STATE="$E796_822_R2C_HOME/.local/state/egresslock"
+mkdir -p "$E796_822_R2C_CD"
+printf 'profile main 10.97.222.0/24\ngateway 10.97.222.2 3128 main-allowlist\n' \
+    > "$E796_822_R2C_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_R2C_CD/main-allowlist"
+cp -p "$E796_822_R2C_CD/main.conf" "$E796_822_R2C/orig-main.conf"
+cp -p "$E796_822_R2C_CD/main-allowlist" "$E796_822_R2C/orig-main-allowlist"
+o="$(e796_run "$E796_822_R2C_HOME" 2>"$E796_822_R2C/run.err")"; rc=$?
+printf 'edited.example.test:443\n' >> "$E796_822_R2C_CD/profiles/main/proxy.allowlist"
+printf 'api.example.test:443\nedited.example.test:443\n' > "$E796_822_R2C/expected-edited-proxy"
+mkdir -p "$E796_822_R2C_STATE/profiles/main"
+printf 'revoked.example.test|443 192.0.2.31\n' > "$E796_822_R2C_STATE/profiles/main/revoke-pending"
+chmod 600 "$E796_822_R2C_STATE/profiles/main/revoke-pending"
+o="$(e796_run "$E796_822_R2C_HOME" --rollback --allow-post-migration-changes 2>"$E796_822_R2C/rollback.err")"; rc=$?
+err="$(cat "$E796_822_R2C/rollback.err")"
+e796_822_r2c_ok=1
+[[ "$rc" == 0 && -z "$err" ]] || e796_822_r2c_ok=0
+cmp -s "$E796_822_R2C/orig-main.conf" "$E796_822_R2C_CD/main.conf" || e796_822_r2c_ok=0
+cmp -s "$E796_822_R2C/orig-main-allowlist" "$E796_822_R2C_CD/main-allowlist" || e796_822_r2c_ok=0
+E796_822_R2C_CONF_PRESERVE=("$E796_822_R2C_CD"/.rollback-v0.16-*)
+E796_822_R2C_STATE_PRESERVE=("$E796_822_R2C_STATE"/.rollback-v0.16-*)
+[[ ${#E796_822_R2C_CONF_PRESERVE[@]} == 1 \
+   && ${#E796_822_R2C_STATE_PRESERVE[@]} == 1 \
+   && -f "${E796_822_R2C_CONF_PRESERVE[0]}/profiles/main/proxy.allowlist" \
+   && -f "${E796_822_R2C_STATE_PRESERVE[0]}/profiles/main/revoke-pending" ]] || e796_822_r2c_ok=0
+cmp -s "$E796_822_R2C/expected-edited-proxy" "${E796_822_R2C_CONF_PRESERVE[0]}/profiles/main/proxy.allowlist" || e796_822_r2c_ok=0
+[[ "$(cat "${E796_822_R2C_STATE_PRESERVE[0]}/profiles/main/revoke-pending")" == "revoked.example.test|443 192.0.2.31" ]] || e796_822_r2c_ok=0
+if (( e796_822_r2c_ok )); then
+    e796 pass
+else
+    e796 fail "R2c --allow-post-migration-changes restores v0.15 and preserves edited profile + newer pending aside (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 R3: interrupted archival legs (allowlist/pins/pending) --------
+e796_822_r3_interrupted() { # <label> <remaining-leaf>
+    local label="$1" remaining="$2"
+    local base="$E796/r822-r3-$label" home cd state bak o rc err mode
+    local leaf preserve_conf preserve_state
+    rm -rf "$base"; mkdir -p "$base"
+    home="$base/home"; cd="$home/.config/egresslock"; state="$home/.local/state/egresslock"
+    bak="$cd/.bak-v0.15"
+    mkdir -p "$cd/profiles/main" "$bak" "$state/profiles/main"
+    cat > "$cd/main.conf" <<'EOF'
+profile main 10.97.230.0/24
+gateway 10.97.230.2 3128 main-allowlist
+rule allow-host svc.example.test:443
+EOF
+    printf 'api.example.test:443\n' > "$cd/main-allowlist"
+    printf 'svc.example.test|443 192.0.2.40\n' > "$cd/main.pins"
+    printf 'svc.example.test|443 192.0.2.41\n' > "$cd/main.revoke-pending"
+    cp -p "$cd/main.conf" "$base/orig-main.conf"
+    cp -p "$cd/main-allowlist" "$base/orig-main-allowlist"
+    cp -p "$cd/main.pins" "$base/orig-main.pins"
+    cp -p "$cd/main.revoke-pending" "$base/orig-main.revoke-pending"
+    cat > "$cd/profiles/main/profile.conf" <<'EOF'
+schema = 1
+
+[network]
+subnet = 10.97.230.0/24
+gateway_ip = 10.97.230.2
+gateway_port = 3128
+
+[policy]
+EOF
+    printf 'api.example.test:443\n' > "$cd/profiles/main/proxy.allowlist"
+    printf 'svc.example.test:443\n' > "$cd/profiles/main/direct.allowlist"
+    chmod 700 "$cd/profiles" "$cd/profiles/main"
+    chmod 600 "$cd/profiles/main/profile.conf" "$cd/profiles/main/proxy.allowlist" \
+        "$cd/profiles/main/direct.allowlist"
+    cp -p "$cd/main.pins" "$state/profiles/main/pins"
+    cp -p "$cd/main.revoke-pending" "$state/profiles/main/revoke-pending"
+    chmod 600 "$state/profiles/main/pins" "$state/profiles/main/revoke-pending"
+    {
+        printf 'schema=1\n'
+        printf 'profile=main\n'
+        printf 'state_file=profiles/main/pins\n'
+        printf 'state_file=profiles/main/revoke-pending\n'
+        for leaf in main.conf main-allowlist main.pins main.revoke-pending; do
+            printf 'archive_file=%s\n' "$leaf"
+        done
+        for fn in profile.conf proxy.allowlist direct.allowlist; do
+            printf 'migrated_sha256=%s conf:profiles/main/%s\n' \
+                "$(sha256sum -- "$cd/profiles/main/$fn" | cut -d' ' -f1)" "$fn"
+        done
+        printf 'migrated_sha256=%s state:profiles/main/pins\n' \
+            "$(sha256sum -- "$state/profiles/main/pins" | cut -d' ' -f1)"
+        printf 'migrated_sha256=%s state:profiles/main/revoke-pending\n' \
+            "$(sha256sum -- "$state/profiles/main/revoke-pending" | cut -d' ' -f1)"
+    } > "$bak/.migrate-manifest"
+    chmod 600 "$bak/.migrate-manifest"
+    for leaf in main.conf main-allowlist main.pins main.revoke-pending; do
+        if [[ "$leaf" != "$remaining" ]]; then
+            mv "$cd/$leaf" "$bak/$leaf"
+        fi
+    done
+    printf 'migration in progress\n' > "$cd/.migrate-in-progress"
+    chmod 600 "$cd/.migrate-in-progress"
+    local case_ok=1
+    for mode in dry real; do
+        if [[ "$mode" == dry ]]; then
+            o="$(e796_run "$home" --dry-run 2>"$base/$mode.err")"; rc=$?
+        else
+            o="$(e796_run "$home" 2>"$base/$mode.err")"; rc=$?
+        fi
+        err="$(cat "$base/$mode.err")"
+        if [[ "$rc" == 1 \
+              && "$err" == *"interrupted during commit/archival"* \
+              && "$err" == *"$cd/.migrate-in-progress"* \
+              && "$err" == *"--rollback"* \
+              && "$o" != *"validated migrated profile"* \
+              && "$o" != *"nothing to migrate"* \
+              && -f "$cd/.migrate-in-progress" \
+              && ! -e "$cd/.migrate-validating" \
+              && -d "$cd/profiles/main" \
+              && -e "$cd/$remaining" ]]; then
+            :
+        else
+            case_ok=0
+        fi
+    done
+    o="$(e796_run "$home" --rollback 2>"$base/rollback.err")"; rc=$?
+    err="$(cat "$base/rollback.err")"
+    [[ "$rc" == 0 && -z "$err" ]] || case_ok=0
+    cmp -s "$base/orig-main.conf" "$cd/main.conf" || case_ok=0
+    cmp -s "$base/orig-main-allowlist" "$cd/main-allowlist" || case_ok=0
+    cmp -s "$base/orig-main.pins" "$cd/main.pins" || case_ok=0
+    cmp -s "$base/orig-main.revoke-pending" "$cd/main.revoke-pending" || case_ok=0
+    [[ ! -e "$cd/profiles" && ! -e "$bak" && ! -e "$cd/.migrate-in-progress" \
+       && ! -e "$state/profiles/main" ]] || case_ok=0
+    preserve_conf=("$cd"/.rollback-v0.16-*)
+    preserve_state=("$state"/.rollback-v0.16-*)
+    [[ ${#preserve_conf[@]} == 1 && -f "${preserve_conf[0]}/profiles/main/profile.conf" \
+       && ${#preserve_state[@]} == 1 && -f "${preserve_state[0]}/profiles/main/pins" \
+       && -f "${preserve_state[0]}/profiles/main/revoke-pending" ]] || case_ok=0
+    if (( case_ok )); then
+        e796 pass
+    else
+        e796 fail "R3 interrupted archival ($label) refuses re-run dry+real and --rollback restores exact v0.15 state (last rc=$rc, err: $err)"
+    fi
+}
+e796_822_r3_interrupted "allowlist" "main-allowlist"
+e796_822_r3_interrupted "pins" "main.pins"
+e796_822_r3_interrupted "pending" "main.revoke-pending"
+
+# --- EGL-822 R3: .migrate-validating with incomplete backup refuses --------
+E796_822_R3V="$E796/r822-r3-validating"; rm -rf "$E796_822_R3V"; mkdir -p "$E796_822_R3V"
+E796_822_R3V_HOME="$E796_822_R3V/home"
+E796_822_R3V_CD="$E796_822_R3V_HOME/.config/egresslock"
+E796_822_R3V_BAK="$E796_822_R3V_CD/.bak-v0.15"
+mkdir -p "$E796_822_R3V_CD/profiles/main" "$E796_822_R3V_BAK"
+cat > "$E796_822_R3V_CD/profiles/main/profile.conf" <<'EOF'
+schema = 1
+
+[network]
+subnet = 10.97.231.0/24
+gateway_ip = 10.97.231.2
+gateway_port = 3128
+
+[policy]
+EOF
+printf 'api.example.test:443\n' > "$E796_822_R3V_CD/profiles/main/proxy.allowlist"
+: > "$E796_822_R3V_CD/profiles/main/direct.allowlist"
+chmod 700 "$E796_822_R3V_CD/profiles" "$E796_822_R3V_CD/profiles/main"
+chmod 600 "$E796_822_R3V_CD/profiles/main/profile.conf" \
+    "$E796_822_R3V_CD/profiles/main/proxy.allowlist" \
+    "$E796_822_R3V_CD/profiles/main/direct.allowlist"
+printf 'profile main 10.97.231.0/24\ngateway 10.97.231.2 3128 main-allowlist\n' \
+    > "$E796_822_R3V/orig-main.conf"
+printf 'api.example.test:443\n' > "$E796_822_R3V/orig-main-allowlist"
+cp -p "$E796_822_R3V/orig-main.conf" "$E796_822_R3V_BAK/main.conf"
+cp -p "$E796_822_R3V/orig-main-allowlist" "$E796_822_R3V_CD/main-allowlist"
+{
+    printf 'schema=1\n'
+    printf 'profile=main\n'
+    printf 'archive_file=main.conf\n'
+    printf 'archive_file=main-allowlist\n'
+    for fn in profile.conf proxy.allowlist direct.allowlist; do
+        printf 'migrated_sha256=%s conf:profiles/main/%s\n' \
+            "$(sha256sum -- "$E796_822_R3V_CD/profiles/main/$fn" | cut -d' ' -f1)" "$fn"
+    done
+} > "$E796_822_R3V_BAK/.migrate-manifest"
+chmod 600 "$E796_822_R3V_BAK/.migrate-manifest"
+printf 'main\n' > "$E796_822_R3V_CD/.migrate-validating"
+chmod 600 "$E796_822_R3V_CD/.migrate-validating"
+E796_822_R3V_OK=1
+o="$(e796_run "$E796_822_R3V_HOME" --dry-run 2>"$E796_822_R3V/dry.err")"; rc=$?
+err="$(cat "$E796_822_R3V/dry.err")"
+[[ "$rc" == 1 && -f "$E796_822_R3V_CD/.migrate-validating" \
+   && "$err" == *".migrate-validating"* && "$err" == *"--rollback"* ]] || E796_822_R3V_OK=0
+o="$(e796_run "$E796_822_R3V_HOME" 2>"$E796_822_R3V/real.err")"; rc=$?
+err="$(cat "$E796_822_R3V/real.err")"
+[[ "$rc" == 1 && -f "$E796_822_R3V_CD/.migrate-validating" \
+   && "$err" == *"incomplete "* && "$err" == *"--rollback"* \
+   && "$o" != *"validated migrated profile"* ]] || E796_822_R3V_OK=0
+if (( E796_822_R3V_OK )); then
+    e796 pass
+else
+    e796 fail "R3 .migrate-validating with incomplete backup refuses dry+real and keeps marker (last rc=$rc, err: $err)"
+fi
+o="$(e796_run "$E796_822_R3V_HOME" --rollback 2>"$E796_822_R3V/rollback.err")"; rc=$?
+err="$(cat "$E796_822_R3V/rollback.err")"
+E796_822_R3V_OK=1
+[[ "$rc" == 0 && -z "$err" ]] || E796_822_R3V_OK=0
+cmp -s "$E796_822_R3V/orig-main.conf" "$E796_822_R3V_CD/main.conf" || E796_822_R3V_OK=0
+cmp -s "$E796_822_R3V/orig-main-allowlist" "$E796_822_R3V_CD/main-allowlist" || E796_822_R3V_OK=0
+[[ ! -e "$E796_822_R3V_CD/profiles/main" && ! -e "$E796_822_R3V_BAK" \
+   && ! -e "$E796_822_R3V_CD/.migrate-validating" ]] || E796_822_R3V_OK=0
+if (( E796_822_R3V_OK )); then
+    e796 pass
+else
+    e796 fail "R3 --rollback recovers .migrate-validating incomplete backup state cleanly (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 R3/D3: *.conf files archive LAST and manifest is 0600/complete -
+E796_822_ORD="$E796/r822-r3-order"; rm -rf "$E796_822_ORD"; mkdir -p "$E796_822_ORD/bin"
+E796_822_ORD_HOME="$E796_822_ORD/home"
+E796_822_ORD_CD="$E796_822_ORD_HOME/.config/egresslock"
+E796_822_ORD_BAK="$E796_822_ORD_CD/.bak-v0.15"
+mkdir -p "$E796_822_ORD_CD"
+printf 'profile main 10.97.232.0/24\ngateway 10.97.232.2 3128 main-allowlist\nrule allow-host svc.example.test:443\n' \
+    > "$E796_822_ORD_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_ORD_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.42\n' > "$E796_822_ORD_CD/main.pins"
+printf 'svc.example.test|443 192.0.2.43\n' > "$E796_822_ORD_CD/main.revoke-pending"
+E796_822_ORD_MV="$(command -v mv)"
+{
+    printf '#!/bin/sh\n'
+    printf 'printf "%%s\\n" "$*" >> "%s"\n' "$E796_822_ORD/mv.log"
+    printf 'exec "%s" "$@"\n' "$E796_822_ORD_MV"
+} > "$E796_822_ORD/bin/mv"
+chmod 0755 "$E796_822_ORD/bin/mv"
+o="$(env PATH="$E796_822_ORD/bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$E796_822_ORD_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" 2>"$E796_822_ORD/run.err")"; rc=$?
+err="$(cat "$E796_822_ORD/run.err")"
+e796_822_ord_ok=1
+[[ "$rc" == 0 ]] || e796_822_ord_ok=0
+conf_seen=0
+ord_seen=0
+while IFS= read -r leaf; do
+    [[ -n "$leaf" ]] || continue
+    ord_seen=$((ord_seen + 1))
+    case "$leaf" in
+        *.conf) conf_seen=1 ;;
+        *) if (( conf_seen )); then e796_822_ord_ok=0; fi ;;
+    esac
+done < <(grep -F ".bak-v0.15/" "$E796_822_ORD/mv.log" | sed 's#.*\.bak-v0\.15/##' | grep -v '^\.migrate-manifest$')
+[[ "$conf_seen" == 1 && "$ord_seen" == 4 ]] || e796_822_ord_ok=0
+[[ -f "$E796_822_ORD_BAK/.migrate-manifest" \
+   && "$(stat -c %a "$E796_822_ORD_BAK/.migrate-manifest")" == 600 \
+   && "$(grep -c '^schema=1$' "$E796_822_ORD_BAK/.migrate-manifest")" == 1 \
+   && "$(grep -c '^profile=main$' "$E796_822_ORD_BAK/.migrate-manifest")" == 1 \
+   && "$(grep -c '^archive_file=main\.conf$' "$E796_822_ORD_BAK/.migrate-manifest")" == 1 \
+   && "$(grep -c '^state_file=profiles/main/pins$' "$E796_822_ORD_BAK/.migrate-manifest")" == 1 \
+   && "$(grep -c '^state_file=profiles/main/revoke-pending$' "$E796_822_ORD_BAK/.migrate-manifest")" == 1 \
+   && "$(grep -c '^migrated_sha256=' "$E796_822_ORD_BAK/.migrate-manifest")" == 5 ]] || e796_822_ord_ok=0
+if (( e796_822_ord_ok )); then
+    e796 pass
+else
+    e796 fail "R3/D3 *.conf archived last (order entries=$ord_seen) and 0600 complete manifest with 5 sha records (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 R4: unreadable/unsearchable confdir and .config fail closed ---
+e796_822_r4_perm_case() { # <label> <target:confdir|config> <mode> <want>
+    local label="$1" target="$2" mode="$3" want="$4"
+    local base="$E796/r822-r4-$label" home cd o rc err runmode path
+    rm -rf "$base"; mkdir -p "$base/home/.config/egresslock"
+    home="$base/home"; cd="$home/.config/egresslock"
+    printf 'profile main 10.97.240.0/24\ngateway 10.97.240.2 3128 main-allowlist\n' \
+        > "$cd/main.conf"
+    printf 'api.example.test:443\n' > "$cd/main-allowlist"
+    cp -p "$cd/main.conf" "$base/orig-main.conf"
+    cp -p "$cd/main-allowlist" "$base/orig-main-allowlist"
+    if [[ "$target" == confdir ]]; then path="$cd"; else path="$home/.config"; fi
+    chmod "$mode" "$path"
+    local case_ok=1
+    for runmode in real dry rollback; do
+        case "$runmode" in
+            real) o="$(e796_run "$home" 2>"$base/$runmode.err")"; rc=$? ;;
+            dry) o="$(e796_run "$home" --dry-run 2>"$base/$runmode.err")"; rc=$? ;;
+            rollback) o="$(e796_run "$home" --rollback 2>"$base/$runmode.err")"; rc=$? ;;
+        esac
+        err="$(cat "$base/$runmode.err")"
+        if [[ "$rc" == 1 && -z "$o" && "$err" == *"$want"* && "$err" == *"permissions"* ]]; then
+            :
+        else
+            case_ok=0
+        fi
+    done
+    chmod 0700 "$path"
+    cmp -s "$base/orig-main.conf" "$cd/main.conf" || case_ok=0
+    cmp -s "$base/orig-main-allowlist" "$cd/main-allowlist" || case_ok=0
+    if (( case_ok )); then
+        e796 pass
+    else
+        e796 fail "R4 $label ($target/$mode real+dry+rollback) fails closed naming permissions with zero changes (last rc=$rc, err: $err)"
+    fi
+}
+e796_822_r4_perm_case "conf-0400" confdir 0400 "not readable and searchable"
+e796_822_r4_perm_case "conf-0100" confdir 0100 "not readable and searchable"
+e796_822_r4_perm_case "conf-0000" confdir 0000 "not readable and searchable"
+e796_822_r4_perm_case "config-0000" config 0000 "not a searchable directory"
+e796_822_r4_perm_case "config-0400" config 0400 "not a searchable directory"
+
+E796_822_R4A="$E796/r822-r4-absent"; rm -rf "$E796_822_R4A"
+mkdir -p "$E796_822_R4A/home"
+o="$(e796_run "$E796_822_R4A/home" 2>"$E796_822_R4A/run.err")"; rc=$?
+err="$(cat "$E796_822_R4A/run.err")"
+o2="$(e796_run "$E796_822_R4A/home" --dry-run 2>"$E796_822_R4A/dry.err")"; rc2=$?
+err2="$(cat "$E796_822_R4A/dry.err")"
+if [[ "$rc" == 0 && -z "$err" && "$o" == *"nothing to migrate"* \
+      && "$rc2" == 0 && -z "$err2" && "$o2" == *"nothing to migrate"* ]]; then
+    e796 pass
+else
+    e796 fail "R4 genuinely absent confdir still exits 0 nothing to migrate (real rc=$rc/$err, dry rc=$rc2/$err2)"
+fi
+
+# --- EGL-822 R5: pre-publish proxy validation + UTF-8 BOM refusal ----------
+e796_parse_refusal "822-ipv4-port" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    '203.0.113.7:443\n' \
+    "allowlist entry '203.0.113.7:443' is an IPv4 literal; the proxy path cannot carry it"
+e796_parse_refusal "822-ipv4-bare" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    '203.0.113.7\n' \
+    "allowlist entry '203.0.113.7' is an IPv4 literal; the proxy path cannot carry it"
+e796_parse_refusal "822-ipv4-leading-dot" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    '.10.1.2.3:443\n' \
+    "allowlist entry '.10.1.2.3:443' is an IPv4 literal; the proxy path cannot carry it"
+e796_parse_refusal "822-bad-port-zero" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api.example.test:0\n' \
+    "invalid port '0' (expected 1-65535)"
+e796_parse_refusal "822-bad-port-range" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api.example.test:65536\n' \
+    "invalid port '65536' (expected 1-65535)"
+e796_parse_refusal "822-bad-target-syntax" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api.example.test:https\n' \
+    "invalid proxy allowlist target 'api.example.test:https' (expected HOST or HOST:PORT)"
+e796_parse_refusal "822-double-colon" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api.example.test:443:80\n' \
+    "invalid proxy allowlist target 'api.example.test:443:80'"
+e796_parse_refusal "822-trailing-dot" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api.example.test.:443\n' \
+    "trailing dot"
+e796_parse_refusal "822-env-var" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    '${PROXY_HOST}:443\n' \
+    "env-var interpolation is not supported"
+e796_parse_refusal "822-non-ascii" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api-\303\251.example.test:443\n' \
+    "invalid proxy allowlist host"
+e796_parse_refusal "822-bom-allowlist" \
+    'profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    '\357\273\277api.example.test:443\n' \
+    "file starts with a UTF-8 BOM (EF BB BF)"
+e796_parse_refusal "822-bom-conf" \
+    '\357\273\277profile main 10.97.250.0/24\ngateway 10.97.250.2 3128 main-allowlist\n' \
+    'api.example.test:443\n' \
+    "file starts with a UTF-8 BOM (EF BB BF)"
+
+E796_822_R5H="$E796/r822-r5-hint"; rm -rf "$E796_822_R5H"
+mkdir -p "$E796_822_R5H/home/.config/egresslock"
+E796_822_R5H_CD="$E796_822_R5H/home/.config/egresslock"
+printf 'profile main 10.97.251.0/24\ngateway 10.97.251.2 3128 main-allowlist\nrule allow-host svc.example.test:443\n' \
+    > "$E796_822_R5H_CD/main.conf"
+printf '203.0.113.9:8443\n' > "$E796_822_R5H_CD/main-allowlist"
+o="$(e796_run "$E796_822_R5H/home" --dry-run 2>"$E796_822_R5H/run.err")"; rc=$?
+err="$(cat "$E796_822_R5H/run.err")"
+if [[ "$rc" == 1 \
+      && "$err" == *"egresslock allow main 203.0.113.9:8443 --direct"* \
+      && ! -e "$E796_822_R5H_CD/profiles" \
+      && ! -e "$E796_822_R5H_CD/.bak-v0.15" ]]; then
+    e796 pass
+else
+    e796 fail "R5 IPv4 literal refusal prints direct-lane hint naming profile/host/port (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 R6: symlinked/forged migration manifest fails closed ----------
+e796_822_r6_case() { # <label> <kind>
+    local label="$1" kind="$2"
+    local base="$E796/r822-r6-$label" home cd bak o rc err ok=1
+    rm -rf "$base"; mkdir -p "$base/home/.config/egresslock/.bak-v0.15"
+    home="$base/home"; cd="$home/.config/egresslock"; bak="$cd/.bak-v0.15"
+    printf 'victim sentinel\n' > "$base/victim"
+    printf 'escape sentinel\n' > "$base/escape"
+    printf 'profile main 10.97.255.0/24\ngateway 10.97.255.2 3128 main-allowlist\n' \
+        > "$cd/main.conf"
+    printf 'api.example.test:443\n' > "$cd/main-allowlist"
+    case "$kind" in
+        symlink)
+            printf 'schema=1\nprofile=main\narchive_file=main.conf\n' > "$base/manifest-target"
+            ln -s "$base/manifest-target" "$bak/.migrate-manifest"
+            ;;
+        archive-traversal)
+            printf 'schema=1\nprofile=main\narchive_file=../escape\n' > "$bak/.migrate-manifest"
+            ;;
+        state-traversal)
+            printf 'schema=1\nprofile=main\nstate_file=../../escape\n' > "$bak/.migrate-manifest"
+            ;;
+        nul)
+            printf 'schema=1\0\nprofile=main\narchive_file=main.conf\n' > "$bak/.migrate-manifest"
+            ;;
+    esac
+    o="$(e796_run "$home" --rollback 2>"$base/run.err")"; rc=$?
+    err="$(cat "$base/run.err")"
+    [[ "$rc" == 1 && -z "$o" ]] || ok=0
+    [[ "$err" == *"manifest"* || "$err" == *"symbolic link"* || "$err" == *"NUL"* ]] || ok=0
+    [[ "$(cat "$base/victim")" == "victim sentinel" && "$(cat "$base/escape")" == "escape sentinel" ]] || ok=0
+    [[ -z "$(find "$cd" "$home/.local" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit 2>/dev/null)" ]] || ok=0
+    [[ ! -e "$home/.local" ]] || ok=0
+    if (( ok )); then
+        e796 pass
+    else
+        e796 fail "R6 $label malicious manifest fails closed with zero file moves (rc=$rc, out: $o, err: $err)"
+    fi
+}
+e796_822_r6_case "symlink" symlink
+e796_822_r6_case "archive-traversal" archive-traversal
+e796_822_r6_case "state-traversal" state-traversal
+e796_822_r6_case "nul" nul
+
+E796_822_USAGE="$E796/r822-usage"; rm -rf "$E796_822_USAGE"; mkdir -p "$E796_822_USAGE/home"
+o="$(e796_run "$E796_822_USAGE/home" --allow-post-migration-changes 2>"$E796_822_USAGE/run.err")"; rc=$?
+err="$(cat "$E796_822_USAGE/run.err")"
+if [[ "$rc" == 2 && "$err" == *"requires --rollback"* ]]; then
+    e796 pass
+else
+    e796 fail "EGL-822 --allow-post-migration-changes without --rollback is a usage error rc 2 (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 F4: rollback drift/revocation gate runs under engine lock -----
+# A flock wrapper mutates policy+revocation state before the real flock
+# acquires the lock. Because the gate now runs after taking the lock, the
+# mutation is observed and rollback refuses instead of rolling past it.
+E796_822_F4="$E796/r822-f4-lock"; rm -rf "$E796_822_F4"; mkdir -p "$E796_822_F4/bin"
+E796_822_F4_HOME="$E796_822_F4/home"
+E796_822_F4_CD="$E796_822_F4_HOME/.config/egresslock"
+E796_822_F4_STATE="$E796_822_F4_HOME/.local/state/egresslock"
+mkdir -p "$E796_822_F4_CD"
+printf 'profile main 10.97.44.0/24\ngateway 10.97.44.2 3128 main-allowlist\n' \
+    > "$E796_822_F4_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_F4_CD/main-allowlist"
+cp -p "$E796_822_F4_CD/main.conf" "$E796_822_F4/orig-main.conf"
+cp -p "$E796_822_F4_CD/main-allowlist" "$E796_822_F4/orig-main-allowlist"
+o="$(e796_run "$E796_822_F4_HOME" 2>"$E796_822_F4/run.err")"; rc=$?
+E796_822_F4_OK=1
+[[ "$rc" == 0 ]] || E796_822_F4_OK=0
+E796_822_F4_FLOCK="$(command -v flock)"
+cat > "$E796_822_F4/bin/flock" <<EOF
+#!/bin/sh
+printf 'edited.example.test:443\n' >> "$E796_822_F4_CD/profiles/main/proxy.allowlist"
+mkdir -p "$E796_822_F4_STATE/profiles/main"
+printf 'revoked.example.test|443 192.0.2.44\n' > "$E796_822_F4_STATE/profiles/main/revoke-pending"
+chmod 600 "$E796_822_F4_STATE/profiles/main/revoke-pending"
+exec "$E796_822_F4_FLOCK" "\$@"
+EOF
+chmod 0755 "$E796_822_F4/bin/flock"
+o="$(env PATH="$E796_822_F4/bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$E796_822_F4_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" --rollback 2>"$E796_822_F4/rollback.err")"; rc=$?
+err="$(cat "$E796_822_F4/rollback.err")"
+[[ "$rc" == 1 && -z "$o" ]] || E796_822_F4_OK=0
+[[ "$err" == *"$E796_822_F4_CD/profiles/main/proxy.allowlist"* \
+   && "$err" == *"post-migration policy change"* \
+   && "$err" == *"$E796_822_F4_STATE/profiles/main/revoke-pending"* \
+   && "$err" == *"newer pending-revocation record not migrated by this run"* ]] || E796_822_F4_OK=0
+[[ -f "$E796_822_F4_CD/.bak-v0.15/main.conf" \
+   && ! -e "$E796_822_F4_CD/main.conf" \
+   && -z "$(find "$E796_822_F4_CD" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit)" ]] || E796_822_F4_OK=0
+if (( E796_822_F4_OK )); then
+    e796 pass
+else
+    e796 fail "F4 rollback takes the engine lock before drift/revocation checks and refuses concurrent changes (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 F5/F8: interrupted --rollback is resumable (profile, state, manifest) ---
+e796_822_f5_case() { # <label> <trigger: profile|state|manifest>
+    local label="$1" trigger="$2"
+    local base="$E796/r822-f5-$label" home cd state bak bin real_mv pattern
+    local o rc err ok=1 preserve_conf preserve_state
+    rm -rf "$base"; mkdir -p "$base/bin"
+    home="$base/home"; cd="$home/.config/egresslock"
+    state="$home/.local/state/egresslock"; bak="$cd/.bak-v0.15"
+    mkdir -p "$cd"
+    printf 'profile main 10.97.45.0/24\ngateway 10.97.45.2 3128 main-allowlist\nrule allow-host svc.example.test:443\n' \
+        > "$cd/main.conf"
+    printf 'api.example.test:443\n' > "$cd/main-allowlist"
+    printf 'svc.example.test|443 192.0.2.45\n' > "$cd/main.pins"
+    cp -p "$cd/main.conf" "$base/orig-main.conf"
+    cp -p "$cd/main-allowlist" "$base/orig-main-allowlist"
+    cp -p "$cd/main.pins" "$base/orig-main.pins"
+    o="$(e796_run "$home" 2>"$base/run.err")"; rc=$?
+    [[ "$rc" == 0 ]] || ok=0
+    real_mv="$(command -v mv)"
+    case "$trigger" in
+        profile) pattern='*/.rollback-v0.16-*/profiles/main' ;;
+        state) pattern='*/.rollback-v0.16-*/profiles/main/pins' ;;
+        manifest) pattern='*/.rollback-v0.16-*/migrate-manifest' ;;
+    esac
+    cat > "$base/bin/mv" <<EOF
+#!/bin/sh
+"$real_mv" "\$@" || exit \$?
+for last in "\$@"; do :; done
+case "\$last" in
+    $pattern) kill -TERM "\$PPID" ;;
+esac
+exit 0
+EOF
+    chmod 0755 "$base/bin/mv"
+    o="$(env PATH="$base/bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        ARCMOCK_PASSWD_HOME="$home" EGRESSLOCK_BIN="$E796_ENGINE" \
+        "$E796_MIGRATE" --rollback 2>"$base/crash.err")"; rc=$?
+    [[ "$rc" != 0 && -f "$cd/.rollback-in-progress" ]] || ok=0
+    if [[ "$trigger" == profile ]]; then
+        [[ ! -e "$cd/profiles/main" && -f "$cd/.bak-v0.15/main.conf" ]] || ok=0
+    elif [[ "$trigger" == state ]]; then
+        [[ ! -e "$cd/profiles/main" && ! -e "$cd/main.conf" \
+           && -f "$cd/.bak-v0.15/main.conf" \
+           && -n "$(find "$state" -maxdepth 4 -path "$state/.rollback-v0.16-*/profiles/main/pins" -type f -print -quit)" ]] || ok=0
+    else
+        [[ -f "$cd/main.conf" && ! -e "$cd/profiles/main" \
+           && -n "$(find "$cd" -maxdepth 2 -path "$cd/.rollback-v0.16-*/migrate-manifest" -type f -print -quit)" ]] || ok=0
+    fi
+    cp -a "$home" "$base/after-crash"
+    # Forward migration refuses while a rollback is interrupted.
+    o="$(e796_run "$home" 2>"$base/forward.err")"; rc=$?
+    err="$(cat "$base/forward.err")"
+    [[ "$rc" == 1 && -z "$o" \
+       && "$err" == *"previous --rollback was interrupted"* \
+       && "$err" == *"$cd/.rollback-in-progress"* \
+       && "$err" == *"--rollback"* \
+       && "$(diff -r "$base/after-crash" "$home" >/dev/null 2>&1 && echo same)" == same ]] || ok=0
+    # Dry-run is read-only and names the resume.
+    o="$(e796_run "$home" --rollback --dry-run 2>"$base/dry.err")"; rc=$?
+    err="$(cat "$base/dry.err")"
+    [[ "$rc" == 0 && -z "$err" \
+       && "$o" == *"resuming interrupted rollback"* \
+       && "$o" == *"dry-run complete — no files were changed"* \
+       && "$(diff -r "$base/after-crash" "$home" >/dev/null 2>&1 && echo same)" == same ]] || ok=0
+    # Re-running --rollback resumes with the same stamp and finishes cleanup.
+    o="$(e796_run "$home" --rollback 2>"$base/resume.err")"; rc=$?
+    err="$(cat "$base/resume.err")"
+    preserve_conf=("$cd"/.rollback-v0.16-*)
+    preserve_state=("$state"/.rollback-v0.16-*)
+    [[ "$rc" == 0 && -z "$err" \
+       && "$o" == *"rollback: restored legacy v0.15 flat files"* \
+       && "$o" == *"preserved migrated v0.16 config under '${preserve_conf[0]}/'"* \
+       && "$o" == *"preserved migrated v0.16 state under '${preserve_state[0]}/'"* \
+       && "$o" == *"Step 4"* && "$o" == *"Step 5"* ]] || ok=0
+    cmp -s "$base/orig-main.conf" "$cd/main.conf" || ok=0
+    cmp -s "$base/orig-main-allowlist" "$cd/main-allowlist" || ok=0
+    cmp -s "$base/orig-main.pins" "$cd/main.pins" || ok=0
+    [[ ! -e "$cd/profiles/main" && ! -e "$cd/.bak-v0.15" \
+       && ! -e "$cd/.rollback-in-progress" && ! -e "$cd/.migrate-in-progress" \
+       && ! -e "$cd/.migrate-validating" && ! -e "$state/profiles/main" ]] || ok=0
+    [[ ${#preserve_conf[@]} == 1 \
+       && -f "${preserve_conf[0]}/profiles/main/profile.conf" \
+       && -f "${preserve_conf[0]}/migrate-manifest" \
+       && ${#preserve_state[@]} == 1 \
+       && -f "${preserve_state[0]}/profiles/main/pins" ]] || ok=0
+    if (( ok )); then
+        e796 pass
+    else
+        e796 fail "F5/F8 interrupted --rollback ($trigger) refuses forward, previews read-only, resumes with one preserve dir and prints both preserve paths (rc=$rc, err: $err)"
+    fi
+}
+e796_822_f5_case "after-profile-move" profile
+e796_822_f5_case "after-state-move" state
+e796_822_f5_case "after-manifest-move" manifest
+
+# --- EGL-822 F9: interrupted-forward rollback resume keeps interrupted mode -
+E796_822_F9="$E796/r822-f9-intfwd"; rm -rf "$E796_822_F9"
+E796_822_F9_HOME="$E796_822_F9/home"
+E796_822_F9_CD="$E796_822_F9_HOME/.config/egresslock"
+E796_822_F9_STATE="$E796_822_F9_HOME/.local/state/egresslock"
+mkdir -p "$E796_822_F9_CD" "$E796_822_F9/fwd-bin" "$E796_822_F9/rb-bin"
+printf 'profile main 10.97.48.0/24\ngateway 10.97.48.2 3128 main-allowlist\n' \
+    > "$E796_822_F9_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_F9_CD/main-allowlist"
+printf 'svc.example.test|443 192.0.2.46\n' > "$E796_822_F9_CD/main.pins"
+cp -p "$E796_822_F9_CD/main.conf" "$E796_822_F9/orig-main.conf"
+cp -p "$E796_822_F9_CD/main-allowlist" "$E796_822_F9/orig-main-allowlist"
+cp -p "$E796_822_F9_CD/main.pins" "$E796_822_F9/orig-main.pins"
+# Phase A: kill the forward run after .migrate-in-progress is written and
+# before the first profile is committed.
+real_mv="$(command -v mv)"
+cat > "$E796_822_F9/fwd-bin/mv" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+if [ "\$last" = "$E796_822_F9_CD/profiles/main" ]; then
+    kill -TERM "\$PPID"
+    exit 0
+fi
+exec "$real_mv" "\$@"
+EOF
+chmod 0755 "$E796_822_F9/fwd-bin/mv"
+o="$(env PATH="$E796_822_F9/fwd-bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$E796_822_F9_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" 2>"$E796_822_F9/fwd-crash.err")"; rc=$?
+E796_822_F9_OK=1
+[[ "$rc" != 0 \
+   && -f "$E796_822_F9_CD/.migrate-in-progress" \
+   && ! -e "$E796_822_F9_CD/profiles/main" \
+   && -f "$E796_822_F9_CD/.bak-v0.15/.migrate-manifest" ]] || E796_822_F9_OK=0
+cmp -s "$E796_822_F9/orig-main.conf" "$E796_822_F9_CD/main.conf" || E796_822_F9_OK=0
+cmp -s "$E796_822_F9/orig-main-allowlist" "$E796_822_F9_CD/main-allowlist" || E796_822_F9_OK=0
+cmp -s "$E796_822_F9/orig-main.pins" "$E796_822_F9_CD/main.pins" || E796_822_F9_OK=0
+# Phase B: kill the rollback after it deletes .migrate-in-progress and before
+# it removes its own .rollback-in-progress marker.
+real_rm="$(command -v rm)"
+cat > "$E796_822_F9/rb-bin/rm" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+"$real_rm" "\$@" || exit \$?
+if [ "\$last" = "$E796_822_F9_CD/.migrate-in-progress" ]; then
+    kill -TERM "\$PPID"
+fi
+exit 0
+EOF
+chmod 0755 "$E796_822_F9/rb-bin/rm"
+o="$(env PATH="$E796_822_F9/rb-bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$E796_822_F9_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" --rollback 2>"$E796_822_F9/rb-crash.err")"; rc=$?
+[[ "$rc" != 0 \
+   && -f "$E796_822_F9_CD/.rollback-in-progress" \
+   && ! -e "$E796_822_F9_CD/.migrate-in-progress" ]] || E796_822_F9_OK=0
+cp -a "$E796_822_F9_HOME" "$E796_822_F9/after-crash"
+# Dry-run resume is read-only and must not re-arm drift on the never-committed
+# profile; the real resume restores the exact v0.15 originals.
+o="$(e796_run "$E796_822_F9_HOME" --rollback --dry-run 2>"$E796_822_F9/dry.err")"; rc=$?
+err="$(cat "$E796_822_F9/dry.err")"
+[[ "$rc" == 0 && -z "$err" \
+   && "$o" == *"resuming interrupted rollback"* \
+   && "$o" == *"dry-run complete — no files were changed"* \
+   && "$(diff -r "$E796_822_F9/after-crash" "$E796_822_F9_HOME" >/dev/null 2>&1 && echo same)" == same ]] || E796_822_F9_OK=0
+o="$(e796_run "$E796_822_F9_HOME" --rollback 2>"$E796_822_F9/resume.err")"; rc=$?
+err="$(cat "$E796_822_F9/resume.err")"
+E796_822_F9_PRESERVE=("$E796_822_F9_CD"/.rollback-v0.16-*)
+[[ "$rc" == 0 && -z "$err" \
+   && "$o" == *"rollback: restored legacy v0.15 flat files"* \
+   && "$o" == *"preserved migrated v0.16 config under '${E796_822_F9_PRESERVE[0]}/'"* \
+   && "$o" == *"Step 4"* && "$o" == *"Step 5"* \
+   && "$o" != *"post-migration policy change"* ]] || E796_822_F9_OK=0
+cmp -s "$E796_822_F9/orig-main.conf" "$E796_822_F9_CD/main.conf" || E796_822_F9_OK=0
+cmp -s "$E796_822_F9/orig-main-allowlist" "$E796_822_F9_CD/main-allowlist" || E796_822_F9_OK=0
+cmp -s "$E796_822_F9/orig-main.pins" "$E796_822_F9_CD/main.pins" || E796_822_F9_OK=0
+[[ ! -e "$E796_822_F9_CD/profiles/main" && ! -e "$E796_822_F9_CD/.bak-v0.15" \
+   && ! -e "$E796_822_F9_CD/.rollback-in-progress" \
+   && ! -e "$E796_822_F9_CD/.migrate-in-progress" \
+   && -z "$(find "$E796_822_F9_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" \
+   && ${#E796_822_F9_PRESERVE[@]} == 1 \
+   && -f "${E796_822_F9_PRESERVE[0]}/migrate-manifest" \
+   && ! -e "${E796_822_F9_PRESERVE[0]}/profiles/main" \
+   && -z "$(find "$E796_822_F9_STATE" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit 2>/dev/null)" ]] || E796_822_F9_OK=0
+if (( E796_822_F9_OK )); then
+    e796 pass
+else
+    e796 fail "F9 interrupted-forward rollback resume keeps interrupted mode (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 F14: late-interrupted forward keeps committed policy gated ---
+# A forward crash after the final *.conf archive leaves committed profiles
+# while .migrate-in-progress remains. Those profiles are already live in the
+# engine, so a post-migration policy edit must still refuse rollback (plain
+# and resumed) with zero moves; only never-committed profiles are exempt
+# (F9 above).
+e796_822_f14_prepare() { # <base> <profile>
+    local base="$1" p="$2" home cd real_mv
+    rm -rf "$base"
+    mkdir -p "$base/home/.config/egresslock" "$base/fwd-bin" "$base/rb-bin"
+    home="$base/home"; cd="$home/.config/egresslock"
+    printf 'profile %s 10.97.49.0/24\ngateway 10.97.49.2 3128 %s-allowlist\n' \
+        "$p" "$p" > "$cd/$p.conf"
+    printf 'api.example.test:443\nrevoked.example.test:443\n' > "$cd/$p-allowlist"
+    printf 'svc.example.test|443 192.0.2.49\n' > "$cd/$p.pins"
+    cp -p "$cd/$p.conf" "$base/orig-$p.conf"
+    cp -p "$cd/$p-allowlist" "$base/orig-$p-allowlist"
+    cp -p "$cd/$p.pins" "$base/orig-$p.pins"
+    real_mv="$(command -v mv)"
+    cat > "$base/fwd-bin/mv" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+"$real_mv" "\$@" || exit \$?
+if [ "\$last" = "$cd/.bak-v0.15/$p.conf" ]; then
+    kill -TERM "\$PPID"
+fi
+exit 0
+EOF
+    chmod 0755 "$base/fwd-bin/mv"
+}
+e796_822_f14_late_crash() { # <base> — sets E796_822_F14_RC
+    local base="$1"
+    E796_822_F14_OUT="$(env PATH="$base/fwd-bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        ARCMOCK_PASSWD_HOME="$base/home" EGRESSLOCK_BIN="$E796_ENGINE" \
+        "$E796_MIGRATE" 2>"$base/fwd-crash.err")"
+    E796_822_F14_RC=$?
+}
+
+E796_822_F14="$E796/r822-f14-late"; rm -rf "$E796_822_F14"
+F14P="$E796_822_F14/plain"
+e796_822_f14_prepare "$F14P" f14p
+e796_822_f14_late_crash "$F14P"
+F14P_HOME="$F14P/home"
+F14P_CD="$F14P_HOME/.config/egresslock"
+F14P_STATE="$F14P_HOME/.local/state/egresslock"
+F14P_OK=1
+[[ "$E796_822_F14_RC" != 0 \
+   && -f "$F14P_CD/.migrate-in-progress" \
+   && -f "$F14P_CD/profiles/f14p/profile.conf" \
+   && ! -e "$F14P_CD/f14p.conf" \
+   && -f "$F14P_CD/.bak-v0.15/f14p.conf" \
+   && -f "$F14P_CD/.bak-v0.15/f14p-allowlist" \
+   && -f "$F14P_STATE/profiles/f14p/pins" ]] || F14P_OK=0
+# Real engine mutation in the late-interrupted window (flat .conf archived).
+o="$(e796_engine "$F14P_HOME" ensure f14p 2>&1)"; rc_ensure=$?
+o="$(e796_engine "$F14P_HOME" disallow f14p revoked.example.test:443 2>&1)"; rc_disallow=$?
+[[ "$rc_ensure" == 0 && "$rc_disallow" == 0 \
+   && "$(cat "$F14P_CD/profiles/f14p/proxy.allowlist")" == "api.example.test:443" \
+   && -f "$F14P_CD/.migrate-in-progress" ]] || F14P_OK=0
+cp -a "$F14P_HOME" "$F14P/before-rollback"
+for runmode in dry real; do
+    if [[ "$runmode" == dry ]]; then
+        o="$(e796_run "$F14P_HOME" --rollback --dry-run 2>"$F14P/$runmode.err")"; rc=$?
+    else
+        o="$(e796_run "$F14P_HOME" --rollback 2>"$F14P/$runmode.err")"; rc=$?
+    fi
+    err="$(cat "$F14P/$runmode.err")"
+    [[ "$rc" == 1 && -z "$o" \
+       && "$err" == *"$F14P_CD/profiles/f14p/proxy.allowlist"* \
+       && "$err" == *"post-migration policy change"* \
+       && "$err" == *"--allow-post-migration-changes"* \
+       && "$(diff -r "$F14P/before-rollback" "$F14P_HOME" >/dev/null 2>&1 && echo same)" == same \
+       && -z "$(find "$F14P_CD" "$F14P_STATE" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit 2>/dev/null)" \
+       && ! -e "$F14P_CD/.rollback-in-progress" \
+       && -f "$F14P_CD/.migrate-in-progress" \
+       && ! -e "$F14P_CD/f14p.conf" \
+       && -f "$F14P_CD/.bak-v0.15/f14p.conf" ]] || F14P_OK=0
+done
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$F14P_HOME" \
+    "$E796_ENGINE" teardown f14p >/dev/null 2>&1 || true
+if (( F14P_OK )); then
+    e796 pass
+else
+    e796 fail "F14 late-interrupted committed policy edit refuses plain rollback dry+real with zero moves (rc=$rc, err: $err)"
+fi
+
+F14R="$E796_822_F14/resume"
+e796_822_f14_prepare "$F14R" f14r
+e796_822_f14_late_crash "$F14R"
+F14R_HOME="$F14R/home"
+F14R_CD="$F14R_HOME/.config/egresslock"
+F14R_STATE="$F14R_HOME/.local/state/egresslock"
+F14R_OK=1
+[[ "$E796_822_F14_RC" != 0 \
+   && -f "$F14R_CD/.migrate-in-progress" \
+   && -f "$F14R_CD/profiles/f14r/profile.conf" \
+   && ! -e "$F14R_CD/f14r.conf" \
+   && -f "$F14R_CD/.bak-v0.15/f14r.conf" ]] || F14R_OK=0
+# Start rollback clean, then kill it after it records .rollback-in-progress
+# (before any move), mutate committed policy, and resume.
+real_mv="$(command -v mv)"
+cat > "$F14R/rb-bin/mv" <<EOF
+#!/bin/sh
+for last in "\$@"; do :; done
+"$real_mv" "\$@" || exit \$?
+if [ "\$last" = "$F14R_CD/.rollback-in-progress" ]; then
+    kill -TERM "\$PPID"
+fi
+exit 0
+EOF
+chmod 0755 "$F14R/rb-bin/mv"
+o="$(env PATH="$F14R/rb-bin:$PATH" EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+    ARCMOCK_PASSWD_HOME="$F14R_HOME" EGRESSLOCK_BIN="$E796_ENGINE" \
+    "$E796_MIGRATE" --rollback 2>"$F14R/rb-crash.err")"; rc=$?
+[[ "$rc" != 0 \
+   && -f "$F14R_CD/.rollback-in-progress" \
+   && "$(grep -c '^forward_interrupted=1$' "$F14R_CD/.rollback-in-progress")" == 1 \
+   && -f "$F14R_CD/.migrate-in-progress" \
+   && -d "$F14R_CD/profiles/f14r" \
+   && ! -e "$F14R_CD/f14r.conf" \
+   && -f "$F14R_CD/.bak-v0.15/f14r.conf" ]] || F14R_OK=0
+o="$(e796_engine "$F14R_HOME" ensure f14r 2>&1)"; rc_ensure=$?
+o="$(e796_engine "$F14R_HOME" disallow f14r revoked.example.test:443 2>&1)"; rc_disallow=$?
+[[ "$rc_ensure" == 0 && "$rc_disallow" == 0 \
+   && "$(cat "$F14R_CD/profiles/f14r/proxy.allowlist")" == "api.example.test:443" \
+   && -f "$F14R_CD/.rollback-in-progress" ]] || F14R_OK=0
+cp -a "$F14R_HOME" "$F14R/before-resume"
+for runmode in dry real; do
+    if [[ "$runmode" == dry ]]; then
+        o="$(e796_run "$F14R_HOME" --rollback --dry-run 2>"$F14R/$runmode.err")"; rc=$?
+    else
+        o="$(e796_run "$F14R_HOME" --rollback 2>"$F14R/$runmode.err")"; rc=$?
+    fi
+    err="$(cat "$F14R/$runmode.err")"
+    [[ "$rc" == 1 && -z "$o" \
+       && "$err" == *"$F14R_CD/profiles/f14r/proxy.allowlist"* \
+       && "$err" == *"post-migration policy change"* \
+       && "$err" == *"--allow-post-migration-changes"* \
+       && "$(diff -r "$F14R/before-resume" "$F14R_HOME" >/dev/null 2>&1 && echo same)" == same \
+       && -f "$F14R_CD/.rollback-in-progress" \
+       && -f "$F14R_CD/.migrate-in-progress" \
+       && -z "$(find "$F14R_CD" "$F14R_STATE" -maxdepth 1 -name '.rollback-v0.16-*' -print -quit 2>/dev/null)" \
+       && ! -e "$F14R_CD/f14r.conf" \
+       && -f "$F14R_CD/.bak-v0.15/f14r.conf" ]] || F14R_OK=0
+done
+env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$F14R_HOME" \
+    "$E796_ENGINE" teardown f14r >/dev/null 2>&1 || true
+if (( F14R_OK )); then
+    e796 pass
+else
+    e796 fail "F14 late-interrupted committed policy edit refuses resumed rollback dry+real with zero moves (rc=$rc, err: $err)"
+fi
+
+# --- EGL-822 F6: orphan leaf outside manifest grammar refuses pre-mutation -
+e796_822_f6_case() { # <label> <orphan-leaf>
+    local label="$1" leaf="$2"
+    local base="$E796/r822-f6-$label" home cd o rc err runmode ok=1
+    rm -rf "$base"; mkdir -p "$base/home/.config/egresslock"
+    home="$base/home"; cd="$home/.config/egresslock"
+    printf 'profile main 10.97.46.0/24\ngateway 10.97.46.2 3128 main-allowlist\n' \
+        > "$cd/main.conf"
+    printf 'api.example.test:443\n' > "$cd/main-allowlist"
+    printf 'orphan.example.test:443\n' > "$cd/$leaf"
+    cp -p "$cd/main.conf" "$base/orig-main.conf"
+    cp -p "$cd/main-allowlist" "$base/orig-main-allowlist"
+    cp -p "$cd/$leaf" "$base/orig-orphan"
+    for runmode in dry real; do
+        if [[ "$runmode" == dry ]]; then
+            o="$(e796_run "$home" --dry-run 2>"$base/$runmode.err")"; rc=$?
+        else
+            o="$(e796_run "$home" 2>"$base/$runmode.err")"; rc=$?
+        fi
+        err="$(cat "$base/$runmode.err")"
+        [[ "$rc" == 1 && -z "$o" \
+           && "$err" == *"orphan legacy artifact name"* \
+           && "$err" == *"$leaf"* \
+           && "$err" == *"rename or remove"* ]] || ok=0
+        cmp -s "$base/orig-main.conf" "$cd/main.conf" || ok=0
+        cmp -s "$base/orig-main-allowlist" "$cd/main-allowlist" || ok=0
+        cmp -s "$base/orig-orphan" "$cd/$leaf" || ok=0
+        [[ ! -e "$cd/profiles" && ! -e "$cd/.bak-v0.15" \
+           && -z "$(find "$cd" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]] || ok=0
+    done
+    if (( ok )); then
+        e796 pass
+    else
+        e796 fail "F6 orphan leaf '$leaf' refuses pre-mutation in dry+real with zero changes (rc=$rc, err: $err)"
+    fi
+}
+e796_822_f6_case "space" "old profile-allowlist"
+e796_822_f6_case "dotdot" "odd..name-allowlist"
+
+# --- EGL-822 F7: empty pre-manifest .bak-v0.15 recovers safely --------------
+E796_822_F7="$E796/r822-f7-empty-bak"; rm -rf "$E796_822_F7"
+E796_822_F7_HOME="$E796_822_F7/home"
+E796_822_F7_CD="$E796_822_F7_HOME/.config/egresslock"
+E796_822_F7_BAK="$E796_822_F7_CD/.bak-v0.15"
+mkdir -p "$E796_822_F7_BAK"
+printf 'profile main 10.97.47.0/24\ngateway 10.97.47.2 3128 main-allowlist\n' \
+    > "$E796_822_F7_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_F7_CD/main-allowlist"
+cp -p "$E796_822_F7_CD/main.conf" "$E796_822_F7/orig-main.conf"
+cp -p "$E796_822_F7_CD/main-allowlist" "$E796_822_F7/orig-main-allowlist"
+cp -a "$E796_822_F7_HOME" "$E796_822_F7/before-dry"
+o="$(e796_run "$E796_822_F7_HOME" --dry-run 2>"$E796_822_F7/dry.err")"; rc=$?
+err="$(cat "$E796_822_F7/dry.err")"
+E796_822_F7_OK=1
+[[ "$rc" == 0 && -z "$err" \
+   && "$o" == *"would remove empty pre-commit backup directory"* \
+   && -d "$E796_822_F7_BAK" \
+   && "$(diff -r "$E796_822_F7/before-dry" "$E796_822_F7_HOME" >/dev/null 2>&1 && echo same)" == same ]] || E796_822_F7_OK=0
+o="$(e796_run "$E796_822_F7_HOME" 2>"$E796_822_F7/run.err")"; rc=$?
+err="$(cat "$E796_822_F7/run.err")"
+[[ "$rc" == 0 && "$o" == *"migrated profile(s): main"* \
+   && "$err" == *"removing empty pre-commit backup directory"* \
+   && "$err" != *"Error:"* \
+   && -f "$E796_822_F7_CD/profiles/main/profile.conf" \
+   && -f "$E796_822_F7_BAK/main.conf" \
+   && -f "$E796_822_F7_BAK/.migrate-manifest" ]] || E796_822_F7_OK=0
+if (( E796_822_F7_OK )); then
+    e796 pass
+else
+    e796 fail "F7 empty pre-manifest .bak-v0.15 is previewed read-only and cleaned up safely by real run (rc=$rc, out: $o, err: $err)"
+fi
+# Rollback on an empty manifest-less backup names the empty state, no loop.
+E796_822_F7R="$E796/r822-f7-rollback-empty"; rm -rf "$E796_822_F7R"
+E796_822_F7R_HOME="$E796_822_F7R/home"
+E796_822_F7R_CD="$E796_822_F7R_HOME/.config/egresslock"
+E796_822_F7R_BAK="$E796_822_F7R_CD/.bak-v0.15"
+mkdir -p "$E796_822_F7R_BAK"
+printf 'profile main 10.97.48.0/24\ngateway 10.97.48.2 3128 main-allowlist\n' \
+    > "$E796_822_F7R_CD/main.conf"
+printf 'api.example.test:443\n' > "$E796_822_F7R_CD/main-allowlist"
+o="$(e796_run "$E796_822_F7R_HOME" --rollback 2>"$E796_822_F7R/rollback.err")"; rc=$?
+err="$(cat "$E796_822_F7R/rollback.err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"is empty and has no migration manifest"* \
+      && "$err" == *"nothing to roll back"* \
+      && -d "$E796_822_F7R_BAK" \
+      && -f "$E796_822_F7R_CD/main.conf" \
+      && ! -e "$E796_822_F7R_HOME/.local" ]]; then
+    e796 pass
+else
+    e796 fail "F7 --rollback on empty manifest-less backup names empty state with zero changes (rc=$rc, out: $o, err: $err)"
+fi
+
+rm -rf "$E796"
+section_end egl796
+
+# --- EGL-807: v0.16 upgrade UX polish (installer notices, dry-run/progress)
+section_begin egl807 "EGL-807 v0.16 upgrade UX polish"
+e807() { assert "$@"; }
+
+E807="$STATE/egl807"; rm -rf "$E807"; mkdir -p "$E807/tmp"
+E807_MIGRATE="$TREE_ROOT/scripts/migrate-v015-to-v016.sh"
+E807_ENGINE="$KIT_BIN_DIR/egresslock"
+e807_migrate_run() { # <home> [args...] — migration in test mode
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_BIN="$E807_ENGINE" TMPDIR="$E807/tmp" \
+        "$E807_MIGRATE" "$@"
+}
+e807_kit_run() { # <prefix> <tag> — install-kit with isolated hooks
+    local prefix="$1" tag="$2"
+    mkdir -p "$E807/$tag-units" "$E807/$tag-wbin" "$E807/$tag-wsbin"
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 \
+        EGRESSLOCK_UNIT_DIR="$E807/$tag-units" \
+        EGRESSLOCK_PATH_BINDIR="$E807/$tag-wbin" \
+        EGRESSLOCK_PATH_SBINDIR="$E807/$tag-wsbin" \
+        EGRESSLOCK_BIN="$EGRESSLOCK_BIN" "$KIT" --prefix "$prefix" 2>&1
+}
+
+# D4: install-kit 0.15 -> 0.16 advisory; 0.16 dev and fresh stay silent.
+e807_p015="$E807/prefix-015"; mkdir -p "$e807_p015"
+printf 'version: 0.15.0\ncommit: abc\ndeployed: 2026-12-15T00:00:00Z\n' \
+    > "$e807_p015/VERSION"
+o="$(e807_kit_run "$e807_p015" upgrade015)"; rc=$?
+if [[ "$rc" == 0 \
+      && "$o" == *"NOTE: upgraded egresslock from 0.15.0 to v0.16+ (breaking profile layout change)."* \
+      && "$o" == *"$e807_p015/scripts/migrate-v015-to-v016.sh"* \
+      && "$o" == *"$e807_p015/docs/setup/migrate-v015-to-v016.md"* ]]; then
+    e807 pass
+else
+    e807 fail "install-kit 0.15.0 upgrade prints migration advisory naming script + doc (rc=$rc, out: $o)"
+fi
+e807_p016="$E807/prefix-016"; mkdir -p "$e807_p016"
+printf 'version: 0.16.0~dev+git20261219.abcdef012345\ncommit: abc\ndeployed: 2026-12-16T00:00:00Z\n' \
+    > "$e807_p016/VERSION"
+o="$(e807_kit_run "$e807_p016" upgrade016)"; rc=$?
+if [[ "$rc" == 0 && "$o" != *"NOTE: upgraded egresslock"* ]]; then
+    e807 pass
+else
+    e807 fail "install-kit 0.16 dev upgrade is silent (rc=$rc, out: $o)"
+fi
+e807_pfresh="$E807/prefix-fresh"
+o="$(e807_kit_run "$e807_pfresh" fresh)"; rc=$?
+if [[ "$rc" == 0 && "$o" != *"NOTE: upgraded egresslock"* && -f "$e807_pfresh/VERSION" ]]; then
+    e807 pass
+else
+    e807 fail "install-kit fresh install is silent (rc=$rc, out: $o)"
+fi
+
+# D4: .deb postinst configure threshold legs (DPKG_ROOT scratch).
+if [[ "$HAVE_BUILD_DEB" == 1 ]]; then
+    s_out="$(env EGRESSLOCK_DEB_KEEP_STAGE="$E807/deb-stage" \
+        EGRESSLOCK_DEB_OUT="$E807/deb" EGRESSLOCK_BIN="$EGRESSLOCK_BIN" \
+        "$TREE_ROOT/packaging/build-deb.sh" 2>&1)"; s_rc=$?
+    if [[ "$s_rc" != 0 || ! -f "$E807/deb-stage/DEBIAN/postinst" ]]; then
+        e807 fail "deb stage for postinst threshold (rc=$s_rc, out: $s_out)"
+    else
+        e807_postinst_run() { # <root> <args...>
+            local root="$1"; shift
+            mkdir -p "$root"
+            env DPKG_ROOT="$root" PATH="$TESTROOT/bin:$PATH" \
+                sh "$E807/deb-stage/DEBIAN/postinst" "$@" 2>&1
+        }
+        o="$(e807_postinst_run "$E807/dpkg015" configure 0.15.0)"; rc=$?
+        if [[ "$rc" == 0 \
+              && "$o" == *"NOTE: upgraded egresslock from 0.15.0 to v0.16+ (breaking profile layout change)."* \
+              && "$o" == *"/usr/share/egresslock/scripts/migrate-v015-to-v016.sh"* \
+              && "$o" == *"migrate-v015-to-v016.md"* ]]; then
+            e807 pass
+        else
+            e807 fail "deb postinst configure 0.15.0 prints migration advisory (rc=$rc, out: $o)"
+        fi
+        o="$(e807_postinst_run "$E807/dpkg016" configure \
+            '0.16.0~dev+git20261219.444444444444')"; rc=$?
+        if [[ "$rc" == 0 && "$o" != *"NOTE: upgraded egresslock"* ]]; then
+            e807 pass
+        else
+            e807 fail "deb postinst configure 0.16 dev is silent (rc=$rc, out: $o)"
+        fi
+        o="$(e807_postinst_run "$E807/dpkgfresh" configure "")"; rc=$?
+        if [[ "$rc" == 0 && "$o" != *"NOTE: upgraded egresslock"* ]]; then
+            e807 pass
+        else
+            e807 fail "deb postinst configure with empty prior version is silent (rc=$rc, out: $o)"
+        fi
+    fi
+else
+    skip "$PKG_SKIP_TAG" "EGL-807 deb postinst threshold legs — packaging/build-deb.sh is not on this tree (extracted kit)"
+fi
+
+# D6: --help documents --dry-run; unknown flags still exit 2.
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E807" \
+    EGRESSLOCK_BIN="$E807_ENGINE" TMPDIR="$E807/tmp" \
+    "$E807_MIGRATE" --help 2>&1)"; rc=$?
+if [[ "$rc" == 0 && "$o" == *"--dry-run"* ]]; then
+    e807 pass
+else
+    e807 fail "migrate --help documents --dry-run (rc=$rc, out: $o)"
+fi
+o="$(e807_migrate_run "$E807" --bogus 2>&1)"; rc=$?
+if [[ "$rc" == 2 && "$o" == *"unknown argument: --bogus"* ]]; then
+    e807 pass
+else
+    e807 fail "migrate unknown flag exits 2 (rc=$rc, out: $o)"
+fi
+if ! grep -q 'docs/setup/upgrade.md' "$E807_MIGRATE"; then
+    e807 pass
+else
+    e807 fail "migration script doc pointers name docs/setup/migrate-v015-to-v016.md, not upgrade.md"
+fi
+
+# D6: dry-run on a valid v0.15 account is read-only and prints the plan.
+E807_DRY="$E807/dryrun"
+E807_HOME="$E807_DRY/home"
+E807_CD="$E807_HOME/.config/egresslock"
+mkdir -p "$E807_CD"
+cat > "$E807_CD/main.conf" <<'EOF'
+profile main 10.97.80.0/24
+gateway 10.97.80.2 3128 main-allowlist
+rule gateway-only
+rule allow-host git.example.test:443 # ssh
+EOF
+printf 'api.example.test:443\n' > "$E807_CD/main-allowlist"
+printf 'git.example.test|443 192.0.2.10\n' > "$E807_CD/main.pins"
+printf 'git.example.test|443 192.0.2.11\n' > "$E807_CD/main.revoke-pending"
+printf 'gateway build\n' > "$E807_CD/gateway-build.log"
+printf 'ghost.example.test:443\n' > "$E807_CD/ghost-allowlist"
+cp -a "$E807_HOME" "$E807_DRY/ref"
+o="$(e807_migrate_run "$E807_HOME" --dry-run 2>"$E807_DRY/dry.err")"; rc=$?
+err="$(cat "$E807_DRY/dry.err")"
+e807_dry_ok=1
+[[ "$rc" == 0 && -z "$err" \
+   && "$o" == *"migrate: validating and staging profile 'main'..."* \
+   && "$o" == *"migrate: dry-run: would create profile 'main' at '$E807_CD/profiles/main/'"* \
+   && "$o" == *"migrate: dry-run: would migrate state for profile 'main' -> '$E807_HOME/.local/state/egresslock/profiles/main/'"* \
+   && "$o" == *"migrate: dry-run: would migrate gateway-build.log -> '$E807_HOME/.local/state/egresslock/gateway-build.log'"* \
+   && "$o" == *"migrate: dry-run: would drop 1 retired 'rule gateway-only' line(s) (no effect in v0.15)"* \
+   && "$o" == *"migrate: dry-run: would archive orphan legacy file(s) with no profile conf: ghost-allowlist"* \
+   && "$o" == *"migrate: dry-run: would archive legacy v0.15 flat files at '$E807_CD/.bak-v0.15/'"* \
+   && "$o" == *"migrate: dry-run complete — no files were changed."* \
+   && "$o" != *"migrate: committing profile"* \
+   && "$o" != *"migrate: archiving legacy"* ]] || e807_dry_ok=0
+[[ ! -e "$E807_HOME/.local" && ! -e "$E807_CD/profiles" \
+   && ! -e "$E807_CD/.bak-v0.15" \
+   && -z "$(find "$E807/tmp" -mindepth 1 -print -quit)" \
+   && -z "$(find "$E807_CD" -maxdepth 1 -name '.migrate-stage.*' -print -quit)" ]] || e807_dry_ok=0
+diff -r "$E807_DRY/ref" "$E807_HOME" >/dev/null 2>&1 || e807_dry_ok=0
+if (( e807_dry_ok )); then
+    e807 pass
+else
+    e807 fail "dry-run prints planned profiles/state/backup and changes nothing in account_home (rc=$rc, out: $o, err: $err)"
+fi
+
+# EGL-796 F6 cross-ref: dry-run accepts the installed multi-line
+# --version stamp (version:/commit:/deployed:).
+E807_INST="$E807/installed-bin"
+mkdir -p "$E807_INST"
+cp -f "$E807_ENGINE" "$E807_INST/egresslock"
+chmod 0755 "$E807_INST/egresslock"
+printf 'version: 0.16.0~dev+git20261219225219.1de10e4d660a\ncommit: 1de10e4d660a\ndeployed: 2026-12-19T23:52:19Z\n' \
+    > "$E807_INST/VERSION"
+E807_STAMPED="$E807/dryrun-installed-stamp"
+E807_STAMPED_HOME="$E807_STAMPED/home"
+E807_STAMPED_CD="$E807_STAMPED_HOME/.config/egresslock"
+mkdir -p "$E807_STAMPED_CD"
+printf 'profile main 10.97.83.0/24\ngateway 10.97.83.2 3128 main-allowlist\n' \
+    > "$E807_STAMPED_CD/main.conf"
+printf 'api.example.test:443\n' > "$E807_STAMPED_CD/main-allowlist"
+o="$(env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$E807_STAMPED_HOME" \
+    EGRESSLOCK_BIN="$E807_INST/egresslock" TMPDIR="$E807/tmp" \
+    "$E807_MIGRATE" --dry-run 2>"$E807_STAMPED/dry.err")"; rc=$?
+err="$(cat "$E807_STAMPED/dry.err")"
+if [[ "$rc" == 0 && -z "$err" \
+      && "$o" == *"migrate: dry-run complete — no files were changed."* \
+      && ! -e "$E807_STAMPED_HOME/.local" \
+      && ! -e "$E807_STAMPED_CD/profiles" \
+      && ! -e "$E807_STAMPED_CD/.bak-v0.15" \
+      && -z "$(find "$E807/tmp" -mindepth 1 -print -quit)" ]]; then
+    e807 pass
+else
+    e807 fail "dry-run accepts the installed multi-line --version stamp (rc=$rc, out: $o, err: $err)"
+fi
+
+# D6: normal run on the same account prints step-by-step progress lines.
+o="$(e807_migrate_run "$E807_HOME" 2>"$E807_DRY/normal.err")"; rc=$?
+err="$(cat "$E807_DRY/normal.err")"
+if [[ "$rc" == 0 \
+      && "$err" != *"Error:"* \
+      && "$o" == *"migrate: validating and staging profile 'main'..."* \
+      && "$o" == *"migrate: committing profile 'main' -> '$E807_CD/profiles/main/'"* \
+      && "$o" == *"migrate: migrating state for profile 'main' -> '$E807_HOME/.local/state/egresslock/profiles/main/'"* \
+      && "$o" == *"migrate: migrating gateway-build.log -> '$E807_HOME/.local/state/egresslock/gateway-build.log'"* \
+      && "$o" == *"migrate: archiving legacy v0.15 files -> '$E807_CD/.bak-v0.15/'"* \
+      && "$o" == *"migrate: validating migrated account with egresslock..."* \
+      && "$o" == *"migrate: migrated profile(s): main"* \
+      && -f "$E807_CD/profiles/main/profile.conf" ]]; then
+    e807 pass
+else
+    e807 fail "normal migration prints step-by-step progress lines (rc=$rc, out: $o, err: $err)"
+fi
+
+# D6: dry-run on an invalid conf fails rc 1 with the same Error: line and no writes.
+E807_BAD="$E807/dryrun-bad"
+E807_BAD_HOME="$E807_BAD/home"
+E807_BAD_CD="$E807_BAD_HOME/.config/egresslock"
+mkdir -p "$E807_BAD_CD"
+printf 'profile alpha 10.97.81.0/24\ngateway 10.97.81.2 3128 alpha-allowlist\n' \
+    > "$E807_BAD_CD/alpha.conf"
+printf 'api.example.test:443\n' > "$E807_BAD_CD/alpha-allowlist"
+printf 'profile zeta 10.97.82.0/24\ngateway 10.97.82.2 3128 zeta-allowlist\nfrobnicate yes\n' \
+    > "$E807_BAD_CD/zeta.conf"
+printf 'svc.example.test:443\n' > "$E807_BAD_CD/zeta-allowlist"
+o="$(e807_migrate_run "$E807_BAD_HOME" --dry-run 2>"$E807_BAD/dry.err")"; rc=$?
+err_dry="$(cat "$E807_BAD/dry.err")"
+line_dry="$(grep -m1 '^Error:' "$E807_BAD/dry.err" || true)"
+e807_bad_dry_ok=1
+[[ "$rc" == 1 && "$err_dry" == *"unknown directive"* \
+   && "$line_dry" == "Error: $E807_BAD_CD/zeta.conf:3: unknown directive" ]] || e807_bad_dry_ok=0
+[[ ! -e "$E807_BAD_HOME/.local" && ! -e "$E807_BAD_CD/profiles" \
+   && ! -e "$E807_BAD_CD/.bak-v0.15" \
+   && -z "$(find "$E807/tmp" -mindepth 1 -print -quit)" ]] || e807_bad_dry_ok=0
+o_norm="$(e807_migrate_run "$E807_BAD_HOME" 2>"$E807_BAD/norm.err")"; rc_norm=$?
+line_norm="$(grep -m1 '^Error:' "$E807_BAD/norm.err" || true)"
+if (( e807_bad_dry_ok )) && [[ "$rc_norm" == 1 \
+      && "$line_dry" == "$line_norm" \
+      && ! -e "$E807_BAD_CD/profiles" \
+      && ! -e "$E807_BAD_CD/.bak-v0.15" ]]; then
+    e807 pass
+else
+    e807 fail "dry-run invalid conf fails rc 1 with same Error: line and zero writes (rc=$rc, norm rc=$rc_norm, line dry='$line_dry', norm='$line_norm')"
+fi
+
+section_end egl807
+
+# --- EGL-811: 63-character profile-name cap in the migration script --------
+section_begin egl811 "EGL-811 migration 63-char profile-name cap"
+e811() { assert "$@"; }
+
+E811="$STATE/egl811"; rm -rf "$E811"; mkdir -p "$E811"
+E811_MIGRATE="$TREE_ROOT/scripts/migrate-v015-to-v016.sh"
+E811_ENGINE="$KIT_BIN_DIR/egresslock"
+e811_migrate_run() { # <home> [args...]
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 ARCMOCK_PASSWD_HOME="$home" \
+        EGRESSLOCK_BIN="$E811_ENGINE" "$E811_MIGRATE" "$@"
+}
+n811_63="$(printf '%063s' '' | tr ' ' p)"
+n811_64="$(printf '%064s' '' | tr ' ' p)"
+
+# 1. A valid-charset 64-byte legacy basename is refused rc 1 (real run and
+#    --dry-run), zero live changes, canonical refusal + teardown/rename hint.
+E811_BASE="$E811/base64"; rm -rf "$E811_BASE"
+E811_BASE_HOME="$E811_BASE/home"
+E811_BASE_CD="$E811_BASE_HOME/.config/egresslock"
+mkdir -p "$E811_BASE_CD"
+printf 'profile %s 10.97.90.0/24\ngateway 10.97.90.2 3128 %s-allowlist\n' \
+    "$n811_64" "$n811_64" > "$E811_BASE_CD/$n811_64.conf"
+printf 'api.example.test:443\n' > "$E811_BASE_CD/$n811_64-allowlist"
+cp -p "$E811_BASE_CD/$n811_64.conf" "$E811_BASE/orig.conf"
+cp -p "$E811_BASE_CD/$n811_64-allowlist" "$E811_BASE/orig-allowlist"
+E811_BASE_WANT="Error: $E811_BASE_CD/$n811_64.conf:0: invalid profile basename '$n811_64' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
+for e811_mode in dry real; do
+    if [[ "$e811_mode" == dry ]]; then
+        o="$(e811_migrate_run "$E811_BASE_HOME" --dry-run 2>"$E811_BASE/$e811_mode.err")"; rc=$?
+        e811_no_local=1
+        [[ ! -e "$E811_BASE_HOME/.local" ]] || e811_no_local=0
+    else
+        o="$(e811_migrate_run "$E811_BASE_HOME" 2>"$E811_BASE/$e811_mode.err")"; rc=$?
+        e811_no_local=1
+    fi
+    err="$(cat "$E811_BASE/$e811_mode.err")"
+    if [[ "$rc" == 1 && "$e811_no_local" == 1 \
+          && "$o" != *"Error:"* \
+          && "$err" == *"$E811_BASE_WANT"* \
+          && "$err" == *"Hint: v0.16 caps profile names at 63 characters"* \
+          && "$err" == *"egresslock teardown $n811_64"* \
+          && "$err" == *"$n811_64.conf"* \
+          && "$err" == *"$n811_64-allowlist"* \
+          && "$err" == *"$n811_64.pins"* \
+          && "$err" == *"$n811_64.revoke-pending"* \
+          && "$err" == *"1-63-character name"* \
+          && "$err" == *"re-run this migration script"* \
+          && ! -e "$E811_BASE_CD/profiles" && ! -e "$E811_BASE_CD/.bak-v0.15" \
+          && "$(cmp -s "$E811_BASE/orig.conf" "$E811_BASE_CD/$n811_64.conf" && echo same)" == same \
+          && "$(cmp -s "$E811_BASE/orig-allowlist" "$E811_BASE_CD/$n811_64-allowlist" && echo same)" == same ]]; then
+        e811 pass
+    else
+        e811 fail "EGL-811 migration refuses 64-byte basename ($e811_mode) with teardown/rename hint and zero live changes (rc=$rc, out: $o, err: $err)"
+    fi
+done
+
+# 2. A valid basename with a 64-byte `profile` directive is refused the same
+#    way (real run and --dry-run) at the directive line.
+E811_DIR="$E811/dir64"; rm -rf "$E811_DIR"
+E811_DIR_HOME="$E811_DIR/home"
+E811_DIR_CD="$E811_DIR_HOME/.config/egresslock"
+mkdir -p "$E811_DIR_CD"
+printf 'profile %s 10.97.91.0/24\ngateway 10.97.91.2 3128 main-allowlist\n' \
+    "$n811_64" > "$E811_DIR_CD/main.conf"
+printf 'api.example.test:443\n' > "$E811_DIR_CD/main-allowlist"
+cp -p "$E811_DIR_CD/main.conf" "$E811_DIR/orig.conf"
+cp -p "$E811_DIR_CD/main-allowlist" "$E811_DIR/orig-allowlist"
+E811_DIR_WANT="Error: $E811_DIR_CD/main.conf:1: invalid profile name '$n811_64' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')"
+for e811_mode in dry real; do
+    if [[ "$e811_mode" == dry ]]; then
+        o="$(e811_migrate_run "$E811_DIR_HOME" --dry-run 2>"$E811_DIR/$e811_mode.err")"; rc=$?
+        e811_no_local=1
+        [[ ! -e "$E811_DIR_HOME/.local" ]] || e811_no_local=0
+    else
+        o="$(e811_migrate_run "$E811_DIR_HOME" 2>"$E811_DIR/$e811_mode.err")"; rc=$?
+        e811_no_local=1
+    fi
+    err="$(cat "$E811_DIR/$e811_mode.err")"
+    if [[ "$rc" == 1 && "$e811_no_local" == 1 \
+          && "$o" != *"Error:"* \
+          && "$err" == *"$E811_DIR_WANT"* \
+          && "$err" == *"offending line: profile $n811_64 10.97.91.0/24"* \
+          && "$err" == *"egresslock teardown $n811_64"* \
+          && "$err" == *"1-63-character name"* \
+          && "$err" == *"re-run this migration script"* \
+          && ! -e "$E811_DIR_CD/profiles" && ! -e "$E811_DIR_CD/.bak-v0.15" \
+          && "$(cmp -s "$E811_DIR/orig.conf" "$E811_DIR_CD/main.conf" && echo same)" == same \
+          && "$(cmp -s "$E811_DIR/orig-allowlist" "$E811_DIR_CD/main-allowlist" && echo same)" == same ]]; then
+        e811 pass
+    else
+        e811 fail "EGL-811 migration refuses 64-byte profile directive ($e811_mode) with teardown/rename hint and zero live changes (rc=$rc, out: $o, err: $err)"
+    fi
+done
+
+# 3. A 63-byte legacy profile migrates cleanly rc 0.
+E811_OK="$E811/ok63"; rm -rf "$E811_OK"
+E811_OK_HOME="$E811_OK/home"
+E811_OK_CD="$E811_OK_HOME/.config/egresslock"
+mkdir -p "$E811_OK_CD"
+printf 'profile %s 10.97.92.0/24\ngateway 10.97.92.2 3128 %s-allowlist\n' \
+    "$n811_63" "$n811_63" > "$E811_OK_CD/$n811_63.conf"
+printf 'api.example.test:443\n' > "$E811_OK_CD/$n811_63-allowlist"
+o="$(e811_migrate_run "$E811_OK_HOME" 2>"$E811_OK/run.err")"; rc=$?
+err="$(cat "$E811_OK/run.err")"
+if [[ "$rc" == 0 && "$err" != *"Error:"* \
+      && "$o" == *"migrated profile(s): $n811_63"* \
+      && -f "$E811_OK_CD/profiles/$n811_63/profile.conf" \
+      && -f "$E811_OK_CD/profiles/$n811_63/proxy.allowlist" \
+      && -f "$E811_OK_CD/.bak-v0.15/$n811_63.conf" ]]; then
+    e811 pass
+else
+    e811 fail "EGL-811 migration accepts a 63-byte legacy profile (rc=$rc, out: $o, err: $err)"
+fi
+
+section_end egl811
+
+# --- EGL-824: setup import future-syntax refusal ---------------------------
+# egresslock-setup import --from refuses pre-commit (rc 1, destination
+# untouched) on a newer schema, unknown [policy] keys, and future/until
+# allowlist attributes.
+section_begin egl824 "EGL-824 v1 schema compatibility import refusal"
+e824() { assert "$@"; }
+
+E824="$STATE/egl824"; rm -rf "$E824"; mkdir -p "$E824"
+E824_SETUP="$KIT_BIN_DIR/egresslock-setup"
+E824_UNIT_DIR="$E824/units"; mkdir -p "$E824_UNIT_DIR"
+e824_kit_setup_run() { # <home> <args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$home" \
+        EGRESSLOCK_UNIT_DIR="$E824_UNIT_DIR" EGRESSLOCK_SHARE="$TREE_ROOT" \
+        ARCMOCK_DNS_BASE="$ARCMOCK_DNS_BASE" \
+        "$E824_SETUP" "$@" --prefix "$KIT_BIN_DIR"
+}
+e824_kit_source() { # <srcdir> <conf> <proxy> <direct>
+    local src="$1" conf="$2" proxy="$3" direct="$4"
+    rm -rf "$src"; mkdir -p "$src"
+    printf '%s' "$conf" > "$src/profile.conf"
+    printf '%s' "$proxy" > "$src/proxy.allowlist"
+    printf '%s' "$direct" > "$src/direct.allowlist"
+}
+e824_kit_conf() { # <schema> [extra [policy] lines]
+    printf 'schema = %s\n[network]\nsubnet = 10.199.245.0/24\ngateway_ip = 10.199.245.2\ngateway_port = 3128\n[policy]\n%s' \
+        "$1" "${2:-}"
+}
+e824_kit_expect_import_refused() { # <label> <src> <needle>
+    local label="$1" src="$2" needle="$3"
+    local home="$E824/home/$label" out rc=0 err
+    rm -rf "$home"
+    out="$(e824_kit_setup_run "$home" import u824 --from "$src" 2>"$E824/err")" || rc=$?
+    err="$(cat "$E824/err")"
+    if [[ "$rc" == 1 && -z "$out" \
+          && "$err" == *"staged profile failed validation as u824:"* \
+          && "$err" == *"$needle"* \
+          && "$err" == *"fix: edit the source profile directory $src (profile.conf and its allowlists), then re-run this import; the destination was not changed."* \
+          && ! -e "$home/.config/egresslock/profiles/main" \
+          && -z "$(find "$home/.config/egresslock" -maxdepth 1 \( -name '.import*' -o -name '.import-backup.*' \) -print -quit 2>/dev/null)" ]]; then
+        e824 pass
+    else
+        e824 fail "EGL-824 import $label refused pre-commit rc 1 (rc=$rc, out: $out, err: $err)"
+    fi
+}
+
+e824_kit_source "$E824/src/schema2/main" \
+    "$(e824_kit_conf 2 $'private_destinations = deny\n')" "" ""
+e824_kit_expect_import_refused "schema2" "$E824/src/schema2/main" \
+    "unsupported profile.conf schema '2' (expected schema = 1)"
+
+e824_kit_source "$E824/src/policy/main" \
+    "$(e824_kit_conf 1 $'private_destinations = deny\n')" "" ""
+e824_kit_expect_import_refused "policy" "$E824/src/policy/main" \
+    "unknown key 'private_destinations' in section [policy]"
+
+e824_kit_source "$E824/src/proxy-until/main" "$(e824_kit_conf 1)" \
+    $'api.example.com until=2027-01-15\n' ""
+e824_kit_expect_import_refused "proxy-until" "$E824/src/proxy-until/main" \
+    "unknown allowlist attribute 'until'"
+
+e824_kit_source "$E824/src/proxy-trust/main" "$(e824_kit_conf 1)" \
+    $'api.example.com trust=private\n' ""
+e824_kit_expect_import_refused "proxy-trust" "$E824/src/proxy-trust/main" \
+    "unknown allowlist attribute 'trust'"
+
+e824_kit_source "$E824/src/direct-until/main" "$(e824_kit_conf 1)" \
+    $'api.example.com\n' $'db.internal:5432 until=2027-01-15\n'
+e824_kit_expect_import_refused "direct-until" "$E824/src/direct-until/main" \
+    "unknown allowlist attribute 'until'"
+
+e824_kit_source "$E824/src/direct-trust/main" "$(e824_kit_conf 1)" \
+    $'api.example.com\n' $'db.internal:5432 trust=private\n'
+e824_kit_expect_import_refused "direct-trust" "$E824/src/direct-trust/main" \
+    "unknown allowlist attribute 'trust'"
+
+rm -rf "$E824"
+section_end egl824
+
+# --- EGL-825: policy/runtime state ownership guards (kit legs) -------------
+section_begin egl825 "EGL-825 runtime-state recreation guards + disclosure"
+e825() { assert "$@"; }
+
+E825="$STATE/egl825"; rm -rf "$E825"; mkdir -p "$E825"
+E825_SETUP="$KIT_BIN_DIR/egresslock-setup"
+E825_UNIT_DIR="$E825/units"; mkdir -p "$E825_UNIT_DIR"
+e825_setup_run() { # <home> <setup args...>
+    local home="$1"; shift
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_ACCOUNT_HOME="$home" \
+        EGRESSLOCK_UNIT_DIR="$E825_UNIT_DIR" EGRESSLOCK_SHARE="$TREE_ROOT" \
+        ARCMOCK_DNS_BASE="$ARCMOCK_DNS_BASE" \
+        "$E825_SETUP" "$@" --prefix "$KIT_BIN_DIR"
+}
+e825_source() { # <srcdir> <conf> <proxy> <direct>
+    local src="$1" conf="$2" proxy="$3" direct="$4"
+    rm -rf "$src"; mkdir -p "$src"
+    printf '%s' "$conf" > "$src/profile.conf"
+    printf '%s' "$proxy" > "$src/proxy.allowlist"
+    printf '%s' "$direct" > "$src/direct.allowlist"
+}
+e825_conf() { # <subnet> <gwip>
+    printf 'schema = 1\n[network]\nsubnet = %s\ngateway_ip = %s\ngateway_port = 3128\n[policy]\n' \
+        "$1" "$2"
+}
+
+E825_SRC_MAIN="$E825/src/main"
+E825_PROXY_MAIN=$'api.example.test:443\n'
+E825_DIRECT_MAIN=$'git.example.test:2222\n'
+e825_source "$E825_SRC_MAIN" "$(e825_conf 10.199.246.0/24 10.199.246.2)" \
+    "$E825_PROXY_MAIN" "$E825_DIRECT_MAIN"
+
+# 1. Fresh import (with and without --force) over surviving state refuses
+#    rc 1, names the exact state path(s) + remediation, creates nothing,
+#    and leaves the state bytes untouched.
+for e825_case in pending pins pending-force pins-force; do
+    e825_home="$E825/home/fresh-$e825_case"
+    rm -rf "$e825_home"
+    e825_state="$e825_home/.local/state/egresslock/profiles/main"
+    mkdir -p "$e825_state"
+    e825_force=()
+    case "$e825_case" in
+        *-force) e825_force=(--force) ;;
+    esac
+    if [[ "$e825_case" == pending* ]]; then
+        printf 'git.example.test|2222 192.0.2.10\n' > "$e825_state/revoke-pending"
+        e825_file="$e825_state/revoke-pending"
+    else
+        printf 'git.example.test|2222 192.0.2.10\n' > "$e825_state/pins"
+        e825_file="$e825_state/pins"
+    fi
+    cp -p "$e825_file" "$E825/state.pre"
+    o="$(e825_setup_run "$e825_home" import u825 --from "$E825_SRC_MAIN" \
+        "${e825_force[@]}" 2>"$E825/err")"; rc=$?
+    err="$(cat "$E825/err")"
+    e825_ok=1
+    [[ "$rc" == 1 && -z "$o" ]] || e825_ok=0
+    [[ "$err" == *"egresslock-setup: import: refusing: existing runtime state found for profile 'main'"* ]] || e825_ok=0
+    [[ "$err" == *"$e825_file"* ]] || e825_ok=0
+    [[ "$err" == *"sudo -u u825 egresslock teardown main"* ]] || e825_ok=0
+    [[ "$err" == *"the destination was not changed (fail closed)"* ]] || e825_ok=0
+    if [[ "$e825_case" == pending* ]]; then
+        [[ "$err" == *"confirm previous workloads/flows are gone via sudo -u u825 egresslock teardown main and archive or remove the resolved pending-revocation record '$e825_file' before recreating 'main'"* ]] || e825_ok=0
+    else
+        [[ "$err" == *"run sudo -u u825 egresslock teardown main to sweep leftover runtime objects and remove stale pins '$e825_file'"* ]] || e825_ok=0
+    fi
+    [[ ! -e "$e825_home/.config/egresslock/profiles/main" ]] || e825_ok=0
+    cmp -s "$e825_file" "$E825/state.pre" || e825_ok=0
+    if (( e825_ok )); then
+        e825 pass
+    else
+        e825 fail "EGL-825 fresh import $e825_case refused over existing runtime state (rc=$rc, out: $o, err: $err)"
+    fi
+done
+
+# 2. Fresh import over a symlinked state path fails closed without
+#    dereferencing the target.
+e825_link_home="$E825/home/fresh-link"
+rm -rf "$e825_link_home"
+mkdir -p "$e825_link_home/.local/state/egresslock" "$E825/victim"
+printf 'keep\n' > "$E825/victim/revoke-pending"
+ln -s "$E825/victim" "$e825_link_home/.local/state/egresslock/profiles"
+o="$(e825_setup_run "$e825_link_home" import u825 --from "$E825_SRC_MAIN" \
+    2>"$E825/err")"; rc=$?
+err="$(cat "$E825/err")"
+if [[ "$rc" == 1 && -z "$o" \
+      && "$err" == *"egresslock-setup: import: refusing: cannot verify runtime state for profile 'main':"* \
+      && "$err" == *"symlink"* \
+      && ! -e "$e825_link_home/.config/egresslock/profiles/main" \
+      && "$(cat "$E825/victim/revoke-pending")" == "keep" ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 fresh import symlinked state path refused fail-closed (rc=$rc, out: $o, err: $err)"
+fi
+
+# 3. import --force over an existing profile preserves pins and
+#    revoke-pending byte-for-byte and emits the stdout preservation note.
+E825_FORCE_HOME="$E825/home/force"
+rm -rf "$E825_FORCE_HOME"
+o="$(e825_setup_run "$E825_FORCE_HOME" import u825 --from "$E825_SRC_MAIN" \
+    2>"$E825/err")"; rc=$?
+[[ "$rc" == 0 ]] || e825 fail "EGL-825 import --force seed import (rc=$rc, err: $(cat "$E825/err"))"
+E825_FORCE_STATE="$E825_FORCE_HOME/.local/state/egresslock/profiles/main"
+mkdir -p "$E825_FORCE_STATE"
+printf 'git.example.test|2222 192.0.2.10\n' > "$E825_FORCE_STATE/revoke-pending"
+printf 'git.example.test|2222 192.0.2.10\n' > "$E825_FORCE_STATE/pins"
+cp -p "$E825_FORCE_STATE/revoke-pending" "$E825/pending.pre"
+cp -p "$E825_FORCE_STATE/pins" "$E825/pins.pre"
+E825_SRC_NEW="$E825/src/new/main"
+E825_PROXY_NEW=$'new.example.test:443\n'
+E825_DIRECT_NEW=$'new.example.test:2222\n'
+e825_source "$E825_SRC_NEW" "$(e825_conf 10.199.247.0/24 10.199.247.2)" \
+    "$E825_PROXY_NEW" "$E825_DIRECT_NEW"
+o="$(e825_setup_run "$E825_FORCE_HOME" import u825 --from "$E825_SRC_NEW" --force \
+    2>"$E825/err")"; rc=$?
+err="$(cat "$E825/err")"
+e825_note="egresslock-setup: import: note: preserved pending-revocation record $E825_FORCE_STATE/revoke-pending for profile 'main' — run as u825: egresslock ensure main to apply the replaced policy and complete unfinished revocations"
+E825_FORCE_DEST="$E825_FORCE_HOME/.config/egresslock/profiles/main"
+e825_ok=1
+[[ "$rc" == 0 && -z "$err" ]] || e825_ok=0
+[[ "$o" == *"egresslock-setup: import: installed profile 'main' at $E825_FORCE_DEST"* ]] || e825_ok=0
+[[ "$o" == *"$e825_note"* ]] || e825_ok=0
+cmp -s "$E825_SRC_NEW/profile.conf" "$E825_FORCE_DEST/profile.conf" || e825_ok=0
+cmp -s "$E825_SRC_NEW/proxy.allowlist" "$E825_FORCE_DEST/proxy.allowlist" || e825_ok=0
+cmp -s "$E825_SRC_NEW/direct.allowlist" "$E825_FORCE_DEST/direct.allowlist" || e825_ok=0
+cmp -s "$E825_FORCE_STATE/revoke-pending" "$E825/pending.pre" || e825_ok=0
+cmp -s "$E825_FORCE_STATE/pins" "$E825/pins.pre" || e825_ok=0
+if (( e825_ok )); then
+    e825 pass
+else
+    e825 fail "EGL-825 import --force preserves pins/revoke-pending and emits note (rc=$rc, out: $o, err: $err)"
+fi
+
+# Empty regular revoke-pending is preserved without a note.
+: > "$E825_FORCE_STATE/revoke-pending"
+o="$(e825_setup_run "$E825_FORCE_HOME" import u825 --from "$E825_SRC_NEW" --force \
+    2>"$E825/err")"; rc=$?
+err="$(cat "$E825/err")"
+if [[ "$rc" == 0 && -z "$err" && "$o" != *"preserved pending-revocation record"* \
+      && ! -s "$E825_FORCE_STATE/revoke-pending" \
+      && "$(cat "$E825_FORCE_STATE/pins")" == "git.example.test|2222 192.0.2.10" ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 import --force empty revoke-pending emits no note (rc=$rc, out: $o, err: $err)"
+fi
+
+# 4. --init-conf idempotent re-run on a complete profile stays rc 0
+#    untouched even when runtime state (pins + revoke-pending) exists.
+E825_IDEM_HOME="$E825/home/idem"
+rm -rf "$E825_IDEM_HOME"
+E825_IDEM_DIR="$E825_IDEM_HOME/.config/egresslock/profiles/main"
+mkdir -p "$E825_IDEM_DIR"
+printf 'schema = 1\n[network]\nsubnet = 10.199.248.0/24\ngateway_ip = 10.199.248.2\ngateway_port = 3128\n[policy]\n' \
+    > "$E825_IDEM_DIR/profile.conf"
+printf 'custom.example.test:443\n' > "$E825_IDEM_DIR/proxy.allowlist"
+printf 'custom-direct.example.test:2222\n' > "$E825_IDEM_DIR/direct.allowlist"
+cp -p "$E825_IDEM_DIR/profile.conf" "$E825/idem-conf.pre"
+cp -p "$E825_IDEM_DIR/proxy.allowlist" "$E825/idem-proxy.pre"
+E825_IDEM_STATE="$E825_IDEM_HOME/.local/state/egresslock/profiles/main"
+mkdir -p "$E825_IDEM_STATE"
+printf 'stale\n' > "$E825_IDEM_STATE/pins"
+printf 'git.example.test|2222 192.0.2.10\n' > "$E825_IDEM_STATE/revoke-pending"
+o="$(e825_setup_run "$E825_IDEM_HOME" init u825 --init-conf 2>"$E825/err")"; rc=$?
+err="$(cat "$E825/err")"
+e825_ok=1
+[[ "$rc" == 0 && -z "$err" ]] || e825_ok=0
+[[ "$o" == *"egresslock-setup: --init-conf: conf exists ($E825_IDEM_DIR/profile.conf); leaving conf and allowlist untouched"* ]] || e825_ok=0
+cmp -s "$E825_IDEM_DIR/profile.conf" "$E825/idem-conf.pre" || e825_ok=0
+cmp -s "$E825_IDEM_DIR/proxy.allowlist" "$E825/idem-proxy.pre" || e825_ok=0
+[[ "$(cat "$E825_IDEM_STATE/pins")" == "stale" ]] || e825_ok=0
+[[ "$(cat "$E825_IDEM_STATE/revoke-pending")" == "git.example.test|2222 192.0.2.10" ]] || e825_ok=0
+if (( e825_ok )); then
+    e825 pass
+else
+    e825 fail "EGL-825 --init-conf idempotent re-run ignores existing pins (rc=$rc, out: $o, err: $err)"
+fi
+
+# 5. Fresh --init-conf over surviving pins / revoke-pending fails closed,
+#    writes no starter, and leaves state untouched.
+for e825_case in pending pins; do
+    e825_home="$E825/home/initconf-$e825_case"
+    rm -rf "$e825_home"
+    e825_state="$e825_home/.local/state/egresslock/profiles/main"
+    mkdir -p "$e825_state"
+    if [[ "$e825_case" == pending ]]; then
+        printf 'git.example.test|2222 192.0.2.10\n' > "$e825_state/revoke-pending"
+        e825_file="$e825_state/revoke-pending"
+    else
+        printf 'git.example.test|2222 192.0.2.10\n' > "$e825_state/pins"
+        e825_file="$e825_state/pins"
+    fi
+    cp -p "$e825_file" "$E825/state.pre"
+    o="$(e825_setup_run "$e825_home" init u825 --init-conf 2>"$E825/err")"; rc=$?
+    err="$(cat "$E825/err")"
+    e825_ok=1
+    [[ "$rc" == 1 && -z "$o" ]] || e825_ok=0
+    [[ "$err" == *"egresslock-setup: --init-conf: refusing: existing runtime state found for profile 'main'"* ]] || e825_ok=0
+    [[ "$err" == *"$e825_file"* ]] || e825_ok=0
+    [[ "$err" == *"sudo -u u825 egresslock teardown main"* ]] || e825_ok=0
+    [[ "$err" == *"nothing was written (fail closed)"* ]] || e825_ok=0
+    [[ ! -e "$e825_home/.config/egresslock/profiles/main" ]] || e825_ok=0
+    cmp -s "$e825_file" "$E825/state.pre" || e825_ok=0
+    if (( e825_ok )); then
+        e825 pass
+    else
+        e825 fail "EGL-825 fresh --init-conf $e825_case refused over existing runtime state (rc=$rc, out: $o, err: $err)"
+    fi
+done
+
+# 6. uninstall-kit.sh --purge-account-data discloses destroyed non-empty
+#    revoke-pending records on stderr and warns that connections may survive.
+e825_make_kit() { # <prefix>
+    local p="$1"
+    rm -rf "$p"; mkdir -p "$p/gateway"
+    cp -f "$KIT_BIN_DIR/egresslock" "$p/egresslock"
+    chmod 0755 "$p/egresslock"
+    : > "$p/egresslock-verify"
+    : > "$p/VERSION"
+    : > "$p/gateway/Containerfile"
+}
+e825_uninstall() { # <home> <prefix> <stderr-file>
+    local home="$1" p="$2" errf="$3"
+    env EGRESSLOCK_KIT_ALLOW_NON_ROOT=1 EGRESSLOCK_UNIT_DIR="$E825_UNIT_DIR" \
+        EGRESSLOCK_ACCOUNT_HOME="$home" \
+        EGRESSLOCK_PATH_BINDIR="$E825/wbin" EGRESSLOCK_PATH_SBINDIR="$E825/wsbin" \
+        "$TREE_ROOT/uninstall-kit.sh" --prefix "$p" --account root \
+        --purge-account-data 2>"$errf"
+}
+
+E825_PURGE_HOME="$E825/home/purge"
+rm -rf "$E825_PURGE_HOME"
+E825_PURGE_PREFIX="$E825/prefix/purge"
+e825_make_kit "$E825_PURGE_PREFIX"
+mkdir -p "$E825_PURGE_HOME/.local/state/egresslock/profiles/main"
+printf 'git.example.test|2222 192.0.2.10\n' \
+    > "$E825_PURGE_HOME/.local/state/egresslock/profiles/main/revoke-pending"
+o="$(e825_uninstall "$E825_PURGE_HOME" "$E825_PURGE_PREFIX" "$E825/purge.err")"; rc=$?
+err="$(cat "$E825/purge.err")"
+E825_PURGE_SPEC="$E825_PURGE_HOME/.local/state/egresslock/profiles/main/revoke-pending"
+if [[ "$rc" == 0 \
+      && ! -e "$E825_PURGE_HOME/.local/state/egresslock" \
+      && "$err" == *"uninstall-kit: warning: purging unfinished pending-revocation record $E825_PURGE_SPEC — previously authorized connections may survive until torn down or rebooted"* \
+      && "$o" == *"uninstall-kit: purged $E825_PURGE_HOME/.local/state/egresslock (account state)"* ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 uninstall --purge-account-data discloses destroyed revoke-pending (rc=$rc, out: $o, err: $err)"
+fi
+
+# Clean purge (pins + empty revoke-pending only) emits no revocation warning.
+E825_CLEAN_HOME="$E825/home/clean"
+rm -rf "$E825_CLEAN_HOME"
+E825_CLEAN_PREFIX="$E825/prefix/clean"
+e825_make_kit "$E825_CLEAN_PREFIX"
+mkdir -p "$E825_CLEAN_HOME/.local/state/egresslock/profiles/main"
+: > "$E825_CLEAN_HOME/.local/state/egresslock/profiles/main/pins"
+: > "$E825_CLEAN_HOME/.local/state/egresslock/profiles/main/revoke-pending"
+o="$(e825_uninstall "$E825_CLEAN_HOME" "$E825_CLEAN_PREFIX" "$E825/clean.err")"; rc=$?
+err="$(cat "$E825/clean.err")"
+if [[ "$rc" == 0 \
+      && ! -e "$E825_CLEAN_HOME/.local/state/egresslock" \
+      && "$err" != *"warning: purging unfinished pending-revocation record"* \
+      && "$err" != *"previously authorized connections may survive"* ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 clean uninstall purge emits no revocation warning (rc=$rc, out: $o, err: $err)"
+fi
+
+# Zero-size non-regular revoke-pending entries (FIFO and Unix socket)
+# are still disclosed: -s is false for both, so the type check must
+# warn for any present non-regular entry (EGL-825 F1).
+for e825_kind in fifo socket; do
+    e825_nr_home="$E825/home/nonregular-$e825_kind"
+    rm -rf "$e825_nr_home"
+    e825_nr_prefix="$E825/prefix/nonregular-$e825_kind"
+    e825_make_kit "$e825_nr_prefix"
+    e825_nr_dir="$e825_nr_home/.local/state/egresslock/profiles/main"
+    mkdir -p "$e825_nr_dir"
+    e825_nr_path="$e825_nr_dir/revoke-pending"
+    if [[ "$e825_kind" == fifo ]]; then
+        mkfifo "$e825_nr_path"
+    else
+        if ! command -v python3 >/dev/null 2>&1; then
+            skip "egl825-nonregular-socket" "EGL-825 uninstall purge socket disclosure — python3 unavailable"
+            continue
+        fi
+        # AF_UNIX paths are limited to ~108 bytes; bind under the short
+        # E825 root, then move the socket inode into the long state tree.
+        python3 - "$E825/egl825-s.sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+PY
+        mv -f "$E825/egl825-s.sock" "$e825_nr_path"
+    fi
+    o="$(e825_uninstall "$e825_nr_home" "$e825_nr_prefix" \
+        "$E825/nonregular-$e825_kind.err")"; rc=$?
+    err="$(cat "$E825/nonregular-$e825_kind.err")"
+    if [[ "$rc" == 0 \
+          && ! -e "$e825_nr_home/.local/state/egresslock" \
+          && "$err" == *"uninstall-kit: warning: purging unfinished pending-revocation record $e825_nr_path — previously authorized connections may survive until torn down or rebooted"* \
+          && "$o" == *"uninstall-kit: purged $e825_nr_home/.local/state/egresslock (account state)"* ]]; then
+        e825 pass
+    else
+        e825 fail "EGL-825 uninstall --purge-account-data discloses zero-size non-regular revoke-pending ($e825_kind) (rc=$rc, out: $o, err: $err)"
+    fi
+done
+
+# Symlinked profiles/main is skipped without dereferencing its target:
+# the external revoke-pending survives and no warning is emitted.
+E825_LINK_PURGE_HOME="$E825/home/purge-link"
+rm -rf "$E825_LINK_PURGE_HOME"
+E825_LINK_PURGE_PREFIX="$E825/prefix/purge-link"
+e825_make_kit "$E825_LINK_PURGE_PREFIX"
+mkdir -p "$E825_LINK_PURGE_HOME/.local/state/egresslock/profiles" \
+    "$E825/purge-victim"
+printf 'git.example.test|2222 192.0.2.10\n' > "$E825/purge-victim/revoke-pending"
+ln -s "$E825/purge-victim" "$E825_LINK_PURGE_HOME/.local/state/egresslock/profiles/main"
+o="$(e825_uninstall "$E825_LINK_PURGE_HOME" "$E825_LINK_PURGE_PREFIX" "$E825/purge-link.err")"; rc=$?
+err="$(cat "$E825/purge-link.err")"
+if [[ "$rc" == 0 \
+      && "$err" != *"warning: purging unfinished pending-revocation record"* \
+      && "$(cat "$E825/purge-victim/revoke-pending")" == "git.example.test|2222 192.0.2.10" ]]; then
+    e825 pass
+else
+    e825 fail "EGL-825 uninstall purge skips symlinked profiles/main without dereference (rc=$rc, out: $o, err: $err)"
+fi
+
+rm -rf "$E825"
+section_end egl825
+
 echo
 results_emit arc16
 results_emit egl85
@@ -12218,6 +16504,12 @@ results_emit egl491
 results_emit egl558
 results_emit egl759
 results_emit egl786
+results_emit egl795
+results_emit egl796
+results_emit egl807
+results_emit egl811
+results_emit egl824
+results_emit egl825
 # EGL-352: unconditional tail check — a leak books a fail-only counted
 # egl352_guard section and reds TOTAL without moving a green count.
 harness_stderr_guard_check

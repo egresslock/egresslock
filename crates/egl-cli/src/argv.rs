@@ -30,6 +30,7 @@
 //!   wording.
 
 use egl_model::net::Port;
+use egl_model::policy::ProfileName;
 
 /// A usage-class argv rejection: the exact stderr lines, in order, rc 2
 /// (every `argv_shape_check` arm exits 2 in the frozen engine).
@@ -206,13 +207,28 @@ pub struct DirectDest {
 
 // --- shared grammar predicates (Bash parity, zero subprocesses) ------
 
-/// `^[a-z0-9][a-z0-9-]*$` — the profile token grammar the conf
-/// resolver also enforces pre-join (EGL-325 n4) and `teardown` names
-/// must satisfy (EGL-519-D11).
+/// The canonical profile token grammar (`^[a-z0-9][a-z0-9-]*$`,
+/// 1..=63 bytes): delegates to [`ProfileName::is_valid_syntax`]
+/// (EGL-811 D1) so the CLI/conf resolver, init, and setup boundaries
+/// share one predicate and cannot drift.
 #[must_use]
 pub fn profile_token_ok(s: &str) -> bool {
+    ProfileName::is_valid_syntax(s)
+}
+
+/// Pre-cap cleanup profile token grammar for explicit
+/// `egresslock teardown <name>` (EGL-811 D3): `^[a-z0-9][a-z0-9-]*$`,
+/// 1..=255 bytes (Linux `NAME_MAX`).
+///
+/// This deliberate escape hatch lets `teardown <name>` remove every
+/// possible pre-v0.16 profile name (a v0.15 flat `<name>.conf` could be
+/// up to 250 bytes) even though creation/load boundaries now cap names
+/// at 63 bytes. It still rejects bad syntax, `v6deny`, and impossible
+/// `>=256`-byte `ENAMETOOLONG` tokens at the CLI edge (rc 2).
+#[must_use]
+pub fn teardown_profile_token_ok(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.is_empty() {
+    if b.is_empty() || b.len() > 255 {
         return false;
     }
     let first_ok = b[0].is_ascii_lowercase() || b[0].is_ascii_digit();
@@ -1054,9 +1070,9 @@ fn parse_teardown(rest: &[String]) -> Result<VerbArgs, ShapeError> {
             "Error: 'v6deny' is reserved for the shared IPv6-deny chain and cannot be torn down as a profile; nothing was removed.",
         );
     }
-    if !profile_token_ok(first) {
+    if !teardown_profile_token_ok(first) {
         return Err(ShapeError::new([format!(
-            "Error: invalid profile name '{first}' (expected [a-z0-9][a-z0-9-]*, must not start with '-')."
+            "Error: invalid profile name '{first}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-')."
         )]));
     }
     Ok(VerbArgs::Teardown(TeardownTarget::Profile(
@@ -1929,7 +1945,24 @@ mod tests {
         expect_lines(
             "teardown",
             &["Bad_Name"],
-            "Error: invalid profile name 'Bad_Name' (expected [a-z0-9][a-z0-9-]*, must not start with '-').\n",
+            "Error: invalid profile name 'Bad_Name' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n",
+        );
+        // EGL-811 D3: explicit teardown keeps the pre-cap cleanup escape
+        // hatch (1..=255 bytes); 256 is an impossible NAME_MAX token.
+        for len in [64usize, 250] {
+            let name = "p".repeat(len);
+            assert_eq!(
+                shape("teardown", &[&name]).unwrap(),
+                VerbArgs::Teardown(TeardownTarget::Profile(name))
+            );
+        }
+        let too_long = "p".repeat(256);
+        expect_lines(
+            "teardown",
+            &[too_long.as_str()],
+            &format!(
+                "Error: invalid profile name '{too_long}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n"
+            ),
         );
     }
 
@@ -1943,6 +1976,16 @@ mod tests {
         assert!(!profile_token_ok("Main"));
         assert!(!profile_token_ok(""));
         assert!(!profile_token_ok("a_b"));
+        // EGL-811: shared syntax cap at 63; teardown cleanup allows 255.
+        assert!(profile_token_ok(&"p".repeat(63)));
+        assert!(!profile_token_ok(&"p".repeat(64)));
+        assert!(!profile_token_ok(&"p".repeat(256)));
+        assert!(teardown_profile_token_ok(&"p".repeat(64)));
+        assert!(teardown_profile_token_ok(&"p".repeat(250)));
+        assert!(!teardown_profile_token_ok(&"p".repeat(256)));
+        assert!(!teardown_profile_token_ok("-main"));
+        assert!(!teardown_profile_token_ok(""));
+        assert!(!teardown_profile_token_ok("a_b"));
 
         assert!(cfg_is_port("443"));
         assert!(cfg_is_port("0443"));

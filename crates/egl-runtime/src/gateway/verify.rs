@@ -888,7 +888,6 @@ mod tests {
             gateway: GatewayConfig {
                 ip: StrictIpv4::from_str("10.87.0.250").unwrap(),
                 port: Port::try_from(3128u16).unwrap(),
-                allowlist_filename: "main-allowlist".to_owned(),
             },
             read_timeout_secs: 900,
             direct_rules: Vec::new(),

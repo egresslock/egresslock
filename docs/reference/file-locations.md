@@ -1,8 +1,8 @@
 # File locations — where egresslock keeps its files
 
-This page answers: **"where does X live?"** — the profile conf and
-allowlist, the pin record, the engine lock, the proxy env file, the
-build log, and the temp files a killed run can leave behind. Everything
+This page answers: **"where does X live?"** — the profile conf and its
+proxy/direct allowlists, the pin record, the engine lock, the proxy env
+file, the build log, and the temp files a killed run can leave behind. Everything
 here is owned by the container-owner account
 (`egl-runner` in the guides); run the listed commands as that
 account. The files the kit installs for the whole host (prefix,
@@ -16,25 +16,29 @@ logs](../troubleshooting/gateway-logs.md).
 The confdir is created `0700` on first write (`egresslock init`,
 `egresslock-setup --init-conf`, or `egresslock-setup import`); a
 missing `~/.config` is created under your umask, and an existing
-confdir keeps its mode. It holds one small file family per profile.
-The policy files (`<profile>.conf`, `<profile>-allowlist`) are produced
-`0600`; `gateway-build.log` is `0644` by design. `0600` is the policy:
+confdir keeps its mode. It holds one `profiles/<name>/` directory per
+profile with `profile.conf`, `proxy.allowlist`, and `direct.allowlist`,
+plus `lists/` reserved for future shared fragments (not read by code
+today). The `profiles/` directory and each profile directory are
+`0700`; the policy files are produced `0600`. The profile name is the
+directory name, never a file-content field. Engine-managed state
+records (the pin record, pending-revocation record, and build log) live
+under `~/.local/state/egresslock/` — see
+[Runtime and state](#runtime-and-state). `0600` is the policy:
 `egresslock-setup doctor ACCOUNT` reports any policy file that is not
-`0600` and any confdir writable by other users (the fix runs as the
-account). One deliberate exception: a proxy-path `disallow` rewrite
-preserves an existing regular file whose group class equals its other
-class (e.g.
+`0600`, any `profiles/` or profile directory that is not `0700`, and
+any confdir writable by other users (the fix runs as the account). One
+deliberate exception: a proxy-path `disallow` rewrite preserves an
+existing regular file whose group class equals its other class (e.g.
 `0600`, `0444`, `0644`) rather than tightening it — see
 [How proxy disallow writes the allowlist](#how-proxy-disallow-writes-the-allowlist);
 such a file remains a doctor finding until you `chmod 600` it.
 
 | File | What it is | Mode | Written by | Removed by |
 |---|---|---|---|---|
-| `<profile>.conf` | the profile conf — profiles, subnets, rules, `allow-host` entries; the engine's input. The configured direct-path entries are listed by `egresslock allowlist PROFILE --direct` | 0600 from `egresslock init`; `egresslock-setup import` stages the source as 0600; `--init-conf` stages the starter with umask 077 and renames it into place (0600) | `egresslock init`; `egresslock-setup import --from`; `egresslock-setup init --init-conf` (first create); `allow … --direct` / `disallow … --direct` (atomic rewrite of a regular file, keeping the mode; a symbolic link is refused — edit the file it points to by hand while no egresslock command is running, then `ensure <profile>`); your editor | archiving it ([Delete a profile](policy-reference.md#delete-a-profile)); `uninstall-kit.sh --purge-account-data`; `rm` by hand |
-| `<profile>-allowlist` | the gateway allowlist — one `host[:port]` per line, matched by Squid's `dstdomain`; the profile's `gateway` line must name exactly this file | 0600 from `egresslock init`; `egresslock-setup import` stages the `<profile>-allowlist` half as 0600; `--init-conf` stages a missing starter sibling with umask 077 (0600; no entries, `EMPTY by design`) and leaves a pre-existing allowlist untouched, keeping its mode | `egresslock allow` (atomic replacement, only for a regular 0600 source; keeps 0600 and uid/gid) / `disallow` (atomic rewrite of a regular file whose group permissions equal its other permissions; keeps the exact mode and uid/gid); `egresslock init` (empty); `egresslock-setup import`; the kit starter | same as the conf |
-| `<profile>.pins` | the pin record — the addresses `ensure` installed for the profile's `allow-host` entries; `verify` compares the live chain against it and fails closed on divergence. It is the ensure-time witness, not the configured-entry list (`egresslock allowlist PROFILE --direct`) | 0600 | `egresslock ensure PROFILE` | `ensure` also removes it when the profile has no `allow-host` entries; remove it with the conf pair when archiving; `--purge-account-data`. To regenerate: re-run `ensure` |
-| `<profile>.revoke-pending` | the pending-revocation record — `host\|port <addresses>` entries for `disallow … --direct` runs that did not prove severance (interrupted mid-command, or a committed partial state). `ensure` finishes the recorded revocations and removes the record; `verify` fails closed with `unfinished revocation` (rc 1) while a committed entry is reported | 0600 | `egresslock disallow PROFILE HOST:PORT --direct` (atomic write, before the conf line is removed) | the same `disallow` run after a clean confirmation; `egresslock ensure PROFILE` (after the revocation is proven); `--purge-account-data`; archive it with the conf pair. It is not regenerable — the captured addresses may no longer be recomputable |
-| `gateway-build.log` | the full output of the last gateway image build (the terminal shows one line; on failure, the last 20 lines) | 0644 (created by the build's output redirect) | `egresslock-setup` when it builds the gateway image | the next build overwrites it; `--purge-account-data`; safe to delete any time |
+| `profiles/<name>/profile.conf` | the v1 INI profile conf — `schema = 1`, required `[network]` (`subnet`, `gateway_ip`, `gateway_port`), optional `[gateway] read_timeout`, optional `[policy]`; the engine's input. Profile name is the directory name | 0600 from `egresslock init`; `egresslock-setup import` stages the source as 0600; `--init-conf` stages an account-owned temp (forced `fchmod 0600`) and publishes the starter no-clobber with `link(2)` (rename fallback only when `link(2)` is unsupported and the target is absent; 0600) | `egresslock init`; `egresslock-setup import --from`; `egresslock-setup init --init-conf` (first create); `egresslock-setup import --force`; the v0.15 migration script; your editor. The proxy/direct `allow`/`disallow` writers never rewrite `profile.conf` | archiving it ([Delete a profile](policy-reference.md#delete-a-profile)); `uninstall-kit.sh --purge-account-data`; `rm` by hand |
+| `profiles/<name>/proxy.allowlist` | the gateway allowlist — unified `<target> [key=value ...]` lines (`HOST` or `HOST:PORT`, matched by Squid's `dstdomain`); required on read — a missing file fails closed | 0600 from `egresslock init`; `egresslock-setup import` stages the source `proxy.allowlist` as 0600; `--init-conf` stages a missing starter as an account-owned temp (forced `fchmod 0600`) and publishes it no-clobber with `link(2)` (rename fallback only when `link(2)` is unsupported and the target is absent; 0600; no entries, `EMPTY by design`) and leaves a pre-existing allowlist untouched, keeping its mode | `egresslock allow` (atomic replacement, only for a regular 0600 source; keeps 0600 and uid/gid) / `disallow` (atomic rewrite of a regular file whose group permissions equal its other permissions; keeps the exact mode and uid/gid); `egresslock init` (empty); `egresslock-setup import`; the v0.15 migration script; the kit starter | same as the profile directory |
+| `profiles/<name>/direct.allowlist` | configured direct `host:port` rules and their optional `key=value` metadata, resolved/pinned at `ensure`; absent on read means zero direct rules, while a present symlink/non-regular/unparseable file fails closed. Listed by `egresslock allowlist PROFILE --direct` | 0600; `egresslock init`, `--init-conf`, `import`, and the v0.15 migration script materialize an empty file (deny all direct) | `egresslock allow … --direct` / `disallow … --direct` (atomic rewrite of a regular file, keeping the mode; a symbolic link or non-directory profile path is refused — edit the file by hand while no egresslock command is running, then `ensure <profile>`); `egresslock-setup import --force`; the migration script; your editor | same as the profile directory |
 
 ### How proxy allow writes the allowlist
 
@@ -217,7 +221,7 @@ names the state and then dies by that signal (rc `128 + signal`,
   `ensure: a signal stopped this run — container '<name>' (started or
   replaced by this run) may still be running; next action: re-run
   egresslock ensure <profile> to converge the profile`;
-- after the `nft` swap but before the `.pins` record commit, the pin
+- after the `nft` swap but before the pin-record commit, the pin
   line: `ensure: this run applied new firewall rules for profile '<p>'
   but was stopped by a signal before it updated the pin record (the
   stored list of allowed addresses) — state: not probed (the run was
@@ -241,15 +245,24 @@ same on-disk state, so the same next `ensure` is the recovery; a
 
 ## Runtime and state
 
+Account state lives under `~/.local/state/egresslock/` (created `0700`
+through symlink-refusing components; each profile's state directory is
+`~/.local/state/egresslock/profiles/<profile>/`, also `0700`). Writers
+create the profile state directory before any policy swap; read-only
+`verify` never creates it.
+
 | File | What it is | Mode | Written by | Removed by |
 |---|---|---|---|---|
+| `~/.local/state/egresslock/profiles/<profile>/pins` | the pin record — the addresses `ensure` installed for the profile's direct rules; `verify` compares the live chain against it and fails closed on divergence. It is the ensure-time witness, not the configured-entry list (`egresslock allowlist PROFILE --direct`) | 0600 | `egresslock ensure PROFILE` | `ensure` also removes it when the profile has no direct rules; `egresslock teardown PROFILE` removes it on a clean teardown; `--purge-account-data`. To regenerate: re-run `ensure` |
+| `~/.local/state/egresslock/profiles/<profile>/revoke-pending` | the pending-revocation record — `host\|port <addresses>` entries for `disallow … --direct` runs that did not prove severance (interrupted mid-command, or a committed partial state). `ensure` finishes the recorded revocations and removes the record; `verify` fails closed with `unfinished revocation` (rc 1) while a committed entry is reported | 0600 | `egresslock disallow PROFILE HOST:PORT --direct` (atomic write, before the `direct.allowlist` line is removed) | the same `disallow` run after a clean confirmation; `egresslock ensure PROFILE` (after the revocation is proven); `--purge-account-data`. `egresslock teardown PROFILE` keeps a present record in place (it prints a note naming the record) and removes only the profile state directory when empty. It is not regenerable — the captured addresses may no longer be recomputable |
+| `~/.local/state/egresslock/gateway-build.log` | the full output of the last gateway image build (the terminal shows one line; on failure, the last 20 lines) | 0644 (created by the build's output redirect) | `egresslock-setup` when it builds the gateway image | the next build overwrites it; `--purge-account-data`; safe to delete any time |
 | `~/.local/state/egresslock/engine.lock` | the account-wide lock that serializes `ensure`, `allow`, `disallow` (either path), `drop-unauthorized`, `teardown`, and `init`; the file records the current holder (`pid=… mode=… started=…`); a writer truncates it on acquire, so it stays tiny. The path is anchored to the account's home directory as the system account database records it, not the `HOME` variable. | directory `0700`; the lock file is opened `0600` (your umask can only narrow that, never widen it), and a run as root for an account normalizes an existing file to `0600` — the directory is still what keeps it private in practice | the writer commands; `verify` shares the lock when it can | nothing — leave it in place. The kernel releases the lock when the holder exits; deleting the file while commands run would let two writers past the lock. The full story: [A concurrent command is in progress](../troubleshooting/concurrent-commands.md) |
 | `egresslock-proxy-<profile>.env` | the six proxy assignments (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, both cases) for a profile's gateway | 0600 | `egresslock proxy-env PROFILE --out` (the recommended form; prints the path; `--out=<path>` is a backup that writes elsewhere) | nothing automatic. The default lives under the account's runtime directory (`${XDG_RUNTIME_DIR:-/run/user/<uid>}`), which goes away at reboot — and at logout without linger; regenerate with `--out` after any policy or env change, then recreate the container — [Proxy clients](proxy-clients.md) |
 
 ## Logs
 
-`gateway-build.log` (above) is the one log egresslock keeps in the
-confdir. The gateway's request and error logs (Squid `access.log` /
+`gateway-build.log` (above) is the one log egresslock keeps under
+`~/.local/state/egresslock/`. The gateway's request and error logs (Squid `access.log` /
 `cache.log`) live inside the gateway container — read them with
 `egresslock denied` or `podman exec`:
 [Inspecting the gateway (Squid) logs](../troubleshooting/gateway-logs.md).
@@ -292,25 +305,29 @@ oversized write is a checked `EFBIG` error, not a signal death).
 | `/tmp/egresslock-allowlist.*/` | the staging directory for the generated gateway allowlist files |
 | `<allowlist>.egresslock-stage.*/` | the private staging directory beside a proxy-path allowlist while `allow` or `disallow` builds its replacement; contains the staged `candidate` (and, for `disallow`, the `snapshot` it filters from). A handled signal (see above) during staging removes it; a `SIGKILL`, a job-control stop, one of the four trap-less signals, or a signal before the handler is armed can leave it inert with the source unchanged. A run that cannot remove it prints a warning naming this directory and the source state it can prove — `the allowlist was replaced, but …` (committed `allow`), `the allowlist was not changed, but …` (a pre-commit refusal), `the source may or may not have been replaced — inspect it before retrying …` (a failed rename), or `inspect the allowlist before retrying` (a committed `disallow`); deleting it does not change the live allowlist |
 | `<allowlist>.egresslock-disallow-backup.*` | the hard-link pre-image proxy `disallow` keeps when the final rename returns nonzero (the S4 error names it), when a failed reinstall cannot put the pre-image back (the could-not-put-back text names it), or a run is killed before the source commit (the recovery artifact; in that killed-run case no message names it). A handled signal (see above) after the source commit but before the apply commits restores the pre-image and prints the S-P restore line instead; a `SIGKILL`, a job-control stop, one of the four trap-less signals, or a signal before the handler is armed leaves the backup as the recovery artifact. The frozen engine uses `<pid>`; the Rust port adds a random suffix. Inspect the allowlist: if the revoked entry is still there, retry the same command; if it is gone, apply the removal with `egresslock ensure --replace-gateway PROFILE` (it drops every proxied session on the profile) before deleting the backup. Delete the backup once no egresslock command is running |
-| `<file>.XXXXXX` beside a file being replaced | atomic-write temps beside the conf, pin record, pending-revocation record, and proxy env file (`XXXXXX` is mktemp's random suffix) |
+| `.<name>.egl-tmp.*` beside a file being replaced | atomic-write temps beside policy/state files (`direct.allowlist`, pin record, pending-revocation record, and proxy env file); the suffix is random and the temp is removed on failure |
 
 ## Backing up, moving, or removing these files
 
 To back up an account's policy, copy `~/.config/egresslock/` — the
-confs, allowlists, pin records, and pending-revocation records are all
-small; `gateway-build.log` is a log, skip it.
+profile directories (`profile.conf`, `proxy.allowlist`,
+`direct.allowlist`). Engine state lives under
+`~/.local/state/egresslock/`; the profile state directories hold the
+pin records and pending-revocation records (all small), and
+`gateway-build.log` is a log, skip it.
 Regenerable (no backup needed): the pin records (re-run `ensure`), the
 lock, and every transient above. The pending-revocation record is not
 regenerable — the
 addresses captured by the interrupted revocation may no longer be
-recomputable — so archive it with the conf pair.
-
+recomputable — so archive it with the profile directory.
 Removal follows the account's own lifecycle: one profile —
-[Delete a profile](policy-reference.md#delete-a-profile) (teardown,
-then archive the files); the whole kit —
+[Delete a profile](policy-reference.md#delete-a-profile) (teardown
+removes `pins` and an empty profile state directory, keeping any
+`revoke-pending` record and naming it; archive the profile directory
+and any kept record); the whole kit —
 [Uninstall the kit](../setup/uninstall.md)
-(`--purge-account-data` deletes the confdir; the state directory and
-the account's Podman state stay behind).
+(`--purge-account-data` deletes the confdir and the account state
+directory; the account's Podman state stays behind).
 
 Not listed here: Podman's own state — the account's container and
 image store, networks, and the netns under

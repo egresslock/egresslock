@@ -18,6 +18,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use egl_model::allowlist_v1::parse_proxy_allowlist;
 use egl_model::compiler::NFT_V6DENY_CHAIN;
 use egl_model::env::KIT_ALLOW_NON_ROOT;
 use egl_model::net::StrictIpv4;
@@ -25,19 +26,363 @@ use egl_model::pins::{PinRecord, RevokePendingRecord, RevokePendingScan};
 use egl_model::policy::{DirectHost, ProfileConfig};
 use egl_runtime::backend::RuntimeBackend;
 use egl_runtime::bins::{resolve_netns_tool, NetnsTool, ToolResolveError};
-use egl_runtime::context::{probe_rootless_netns, NetnsProbeError, ScopePrefix};
+use egl_runtime::context::{
+    probe_rootless_netns, IgnoredHookTracker, NetnsProbeError, ScopePrefix,
+};
 use egl_runtime::firewall::{bridge_failure_lines, VerifyFailure};
 use egl_runtime::gateway::{parse_nonneg_digits, LogCapError};
+use egl_sys::lock::validate_profile_state_dir;
+use egl_sys::process::{pin_record_path, revoke_pending_path, AccountIdentity};
 
 use crate::preflight::EnvSource;
 use crate::stdio::VerbBudgets;
 
-/// How a confdir entry qualifies (the two frozen Bash predicates).
+/// The per-profile policy directory root (`<confdir>/profiles`,
+/// EGL-795 D1).
+#[must_use]
+pub(crate) fn profiles_dir(confdir: &Path) -> PathBuf {
+    confdir.join("profiles")
+}
+
+/// One profile's policy directory (`<confdir>/profiles/<name>`).
+#[must_use]
+pub(crate) fn profile_dir(confdir: &Path, profile: &str) -> PathBuf {
+    profiles_dir(confdir).join(profile)
+}
+
+/// One profile's v1 INI config (`<profile_dir>/profile.conf`).
+#[must_use]
+pub(crate) fn profile_conf_path(confdir: &Path, profile: &str) -> PathBuf {
+    profile_dir(confdir, profile).join("profile.conf")
+}
+
+/// One profile's proxy allowlist (`<profile_dir>/proxy.allowlist`).
+#[must_use]
+pub(crate) fn proxy_allowlist_path(confdir: &Path, profile: &str) -> PathBuf {
+    profile_dir(confdir, profile).join("proxy.allowlist")
+}
+
+/// One profile's direct allowlist (`<profile_dir>/direct.allowlist`).
+#[must_use]
+pub(crate) fn direct_allowlist_path(confdir: &Path, profile: &str) -> PathBuf {
+    profile_dir(confdir, profile).join("direct.allowlist")
+}
+
+/// EGL-825 D2: why a profile cannot be created/recreated at the requested
+/// name because runtime state from an earlier incarnation may survive.
+#[derive(Debug)]
+pub(crate) enum ProfileStateConflict {
+    /// [`validate_profile_state_dir`] refused the profile state path
+    /// (symlink, non-directory component, or unreadable component).
+    InvalidStatePath {
+        /// The rendered validation failure (names the exact path and why).
+        detail: String,
+    },
+    /// A runtime state entry exists but could not be inspected (e.g.
+    /// `EACCES` on an unreadable profile state directory).
+    Unreadable {
+        /// The state entry whose metadata read failed.
+        path: PathBuf,
+        /// The underlying metadata error.
+        err: io::Error,
+    },
+    /// At least one of `revoke-pending` / `pins` is present under
+    /// `<home>/.local/state/egresslock/profiles/<profile>/`.
+    ExistingState {
+        /// The surviving `revoke-pending` entry, if present.
+        pending_path: Option<PathBuf>,
+        /// The surviving `pins` entry, if present.
+        pin_path: Option<PathBuf>,
+    },
+}
+
+/// EGL-825 D2: fail-closed preflight for creating a brand-new profile
+/// (or recreating a deleted one) at `profile`. Refuses when the previous
+/// incarnation left `revoke-pending` or stale `pins` behind, when the
+/// per-profile state path is a symlink/non-directory, or when a state
+/// entry cannot be inspected. An absent state directory or an empty
+/// `profiles/<profile>/` directory with neither entry is allowed — and
+/// nothing is created.
+///
+/// Every present entry counts (regular file, empty or non-empty, symlink,
+/// directory, special file): unfinished or corrupt revocation state must
+/// never be silently inherited by a brand-new profile.
+///
+/// # Errors
+/// [`ProfileStateConflict`] naming the exact path(s) and the failure class.
+pub(crate) fn check_absent_profile_runtime_state(
+    account: &AccountIdentity,
+    profile: &str,
+) -> Result<(), ProfileStateConflict> {
+    if let Err(err) = validate_profile_state_dir(account, profile) {
+        return Err(ProfileStateConflict::InvalidStatePath {
+            detail: err.to_string(),
+        });
+    }
+
+    let mut has_revoke_pending = false;
+    let pending = revoke_pending_path(&account.home, profile);
+    match fs::symlink_metadata(&pending) {
+        Ok(_) => has_revoke_pending = true,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
+        Err(err) => {
+            return Err(ProfileStateConflict::Unreadable { path: pending, err });
+        }
+    }
+
+    let mut has_pins = false;
+    let pins = pin_record_path(&account.home, profile);
+    match fs::symlink_metadata(&pins) {
+        Ok(_) => has_pins = true,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
+        Err(err) => {
+            return Err(ProfileStateConflict::Unreadable { path: pins, err });
+        }
+    }
+
+    if has_revoke_pending || has_pins {
+        return Err(ProfileStateConflict::ExistingState {
+            pending_path: has_revoke_pending.then_some(pending),
+            pin_path: has_pins.then_some(pins),
+        });
+    }
+    Ok(())
+}
+
+/// The relative fallback forms of the D4 migration hint paths.
+const LEGACY_MIGRATION_SCRIPT_REL: &str = "scripts/migrate-v015-to-v016.sh";
+const LEGACY_UPGRADE_DOC_REL: &str = "docs/setup/upgrade.md";
+
+/// Resolved D4 migration-hint paths (EGL-795 D4 installed-path update):
+/// an installed absolute path only when the target is a regular file on
+/// disk, else the repository-relative spelling (never emit a path the
+/// operator cannot open).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyHintPaths {
+    /// The migration script path shown in the refusal.
+    pub script: String,
+    /// The upgrade guide path shown in the refusal.
+    pub doc: String,
+}
+
+impl LegacyHintPaths {
+    /// The repository-relative fallback pair (no resolvable share tree).
+    pub(crate) fn relative() -> Self {
+        Self {
+            script: LEGACY_MIGRATION_SCRIPT_REL.to_owned(),
+            doc: LEGACY_UPGRADE_DOC_REL.to_owned(),
+        }
+    }
+
+    /// Resolve against one already-selected share root (`egresslock-setup`
+    /// computes `share_dir` in [`crate::setup::SetupContext`]).
+    pub(crate) fn from_share_dir(share: &Path) -> Self {
+        Self::from_candidates(std::slice::from_ref(&share.to_path_buf()))
+    }
+
+    /// Resolve against an ordered share-root candidate list (the EGL-556
+    /// chain): for each target, the first candidate carrying that regular
+    /// file wins; otherwise the relative fallback.
+    pub(crate) fn from_candidates(candidates: &[PathBuf]) -> Self {
+        let resolve = |relative: &str| {
+            candidates
+                .iter()
+                .find_map(|share| {
+                    let candidate = share.join(relative);
+                    candidate.is_file().then(|| candidate.display().to_string())
+                })
+                .unwrap_or_else(|| relative.to_owned())
+        };
+        Self {
+            script: resolve(LEGACY_MIGRATION_SCRIPT_REL),
+            doc: resolve(LEGACY_UPGRADE_DOC_REL),
+        }
+    }
+
+    /// Resolve the engine-side EGL-556 share-root chain. Returns the
+    /// EGL-491 `EGRESSLOCK_SHARE` discard warning alongside the paths;
+    /// the caller emits it through the shared per-invocation tracker
+    /// (so paths that already check the hook do not warn twice).
+    pub(crate) fn from_engine(
+        env: &dyn EnvSource,
+        kit_dir: Option<&Path>,
+        tracker: &mut IgnoredHookTracker,
+    ) -> (Self, Option<String>) {
+        let share_override = env.lookup("EGRESSLOCK_SHARE");
+        let test_mode = kit_test_mode(env);
+        let warning = tracker.check_var(test_mode, "EGRESSLOCK_SHARE", share_override.as_deref());
+        let candidates =
+            egl_runtime::context::share_candidates(kit_dir, test_mode, share_override.as_deref());
+        (Self::from_candidates(&candidates), warning)
+    }
+}
+
+/// One D4 legacy-guard refusal: an optional EGL-491 hook warning from
+/// the lazy hint-path resolution plus the exact refusal lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyRefusal {
+    /// The `Warning: ...` line to emit before the refusal, if any.
+    pub warning: Option<String>,
+    /// The D4 refusal lines.
+    pub lines: Vec<String>,
+}
+
+/// Write a [`LegacyRefusal`] to `stderr` (warning first, then refusal).
+pub(crate) fn write_legacy_refusal(
+    refusal: &LegacyRefusal,
+    stderr: &mut dyn Write,
+) -> io::Result<()> {
+    if let Some(warning) = &refusal.warning {
+        writeln!(stderr, "{warning}")?;
+    }
+    for line in &refusal.lines {
+        writeln!(stderr, "{line}")?;
+    }
+    Ok(())
+}
+
+/// The D4 legacy-guard entry point with lazy hint-path resolution: the
+/// hint paths (and any EGL-491 `EGRESSLOCK_SHARE` discard warning) are
+/// resolved only when a legacy `*.conf` entry actually exists, so
+/// ordinary commands never consult the hook through the guard.
+pub(crate) enum LegacyGuard<'a> {
+    /// Repository-relative fallback only (unit wrappers / tests).
+    Relative,
+    /// One already-resolved setup share tree.
+    ShareDir(&'a Path),
+    /// The engine's EGL-556 share-root chain.
+    Engine {
+        env: &'a dyn EnvSource,
+        kit_dir: Option<&'a Path>,
+        tracker: &'a mut IgnoredHookTracker,
+    },
+}
+
+impl LegacyGuard<'_> {
+    /// Detect top-level legacy `*.conf` entries and build the refusal.
+    ///
+    /// # Errors
+    /// Any non-`NotFound` directory listing or entry metadata error.
+    pub(crate) fn check(&mut self, confdir: &Path) -> io::Result<Option<LegacyRefusal>> {
+        let Some(basenames) = legacy_conf_basenames(confdir)? else {
+            return Ok(None);
+        };
+        let (hints, warning) = match self {
+            Self::Relative => (LegacyHintPaths::relative(), None),
+            Self::ShareDir(share) => (LegacyHintPaths::from_share_dir(share), None),
+            Self::Engine {
+                env,
+                kit_dir,
+                tracker,
+            } => LegacyHintPaths::from_engine(*env, *kit_dir, tracker),
+        };
+        let shown = if basenames.len() > 3 {
+            format!(
+                "{} (and {} more)",
+                basenames[..3].join(", "),
+                basenames.len() - 3
+            )
+        } else {
+            basenames.join(", ")
+        };
+        let confdir_display = confdir.display();
+        let lines = vec![
+            format!("Error: unmigrated v0.15 profile config(s) in '{confdir_display}': {shown}"),
+            format!(
+                "  v0.16 stores profiles in '{confdir_display}/profiles/<name>/{{profile.conf, proxy.allowlist, direct.allowlist}}'."
+            ),
+            format!(
+                "  Run the migration script: {} (see {})",
+                hints.script, hints.doc
+            ),
+            "  Nothing was changed (fail closed).".to_owned(),
+        ];
+        Ok(Some(LegacyRefusal { warning, lines }))
+    }
+}
+
+/// The sorted legacy `*.conf` basenames, or `None` when none exist /
+/// the confdir is absent (`NotFound`). Any other read_dir or lstat
+/// error is returned so the caller fails closed.
+fn legacy_conf_basenames(confdir: &Path) -> io::Result<Option<Vec<String>>> {
+    let paths = match confdir_entries(confdir, ConfdirEntry::PresentNonDir) {
+        Ok(paths) => paths,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        paths
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect(),
+    ))
+}
+
+/// EGL-795 D4: fail-closed guard against an unmigrated v0.15 confdir,
+/// returning the exact refusal lines (repository-relative hint paths).
+/// `NotFound` on the confdir itself is the legitimate zero-conf case;
+/// any other read_dir or lstat error is returned so the caller fails
+/// closed (absence of legacy configs cannot be proved).
+///
+/// # Errors
+/// Any non-`NotFound` directory listing or entry metadata error.
+#[allow(dead_code)]
+pub(crate) fn legacy_flat_conf_refusal(confdir: &Path) -> io::Result<Option<Vec<String>>> {
+    Ok(LegacyGuard::Relative
+        .check(confdir)?
+        .map(|refusal| refusal.lines))
+}
+
+/// [`legacy_flat_conf_refusal`] with explicit resolved hint paths (the
+/// setup share tree / setup doctor rows).
+pub(crate) fn legacy_flat_conf_refusal_with_paths(
+    confdir: &Path,
+    hints: &LegacyHintPaths,
+) -> io::Result<Option<Vec<String>>> {
+    let Some(basenames) = legacy_conf_basenames(confdir)? else {
+        return Ok(None);
+    };
+    let shown = if basenames.len() > 3 {
+        format!(
+            "{} (and {} more)",
+            basenames[..3].join(", "),
+            basenames.len() - 3
+        )
+    } else {
+        basenames.join(", ")
+    };
+    let confdir_display = confdir.display();
+    Ok(Some(vec![
+        format!("Error: unmigrated v0.15 profile config(s) in '{confdir_display}': {shown}"),
+        format!(
+            "  v0.16 stores profiles in '{confdir_display}/profiles/<name>/{{profile.conf, proxy.allowlist, direct.allowlist}}'."
+        ),
+        format!(
+            "  Run the migration script: {} (see {})",
+            hints.script, hints.doc
+        ),
+        "  Nothing was changed (fail closed).".to_owned(),
+    ]))
+}
+
+/// How a confdir entry qualifies (the D4 legacy guard predicate).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ConfdirEntry {
-    /// `[[ -f ]]` — regular file, symlinks followed; a dangling
-    /// symlink or a directory never matches.
-    RegularFile,
     /// `[[ -e || -L ]] && ! [[ -d ]]` — present (a BROKEN SYMLINK
     /// owns, EGL-519-D8); a directory never matches.
     PresentNonDir,
@@ -66,11 +411,6 @@ pub(crate) fn confdir_entries(confdir: &Path, kind: ConfdirEntry) -> io::Result<
         }
         let path = entry.path();
         let keep = match kind {
-            // `[[ -f "$conf" ]]` follows symlinks; every stat failure
-            // is "not a conf".
-            ConfdirEntry::RegularFile => fs::metadata(&path)
-                .map(|meta| meta.is_file())
-                .unwrap_or(false),
             // `[[ -e || -L ]] && ! [[ -d ]]`: a broken link counts,
             // a directory (following) does not. EGL-784 F5: a
             // non-`NotFound` lstat error (e.g. a readable-but-not-
@@ -102,35 +442,87 @@ pub(crate) fn confdir_entries(confdir: &Path, kind: ConfdirEntry) -> io::Result<
     Ok(paths)
 }
 
-/// The EGL-481 expected-chain set (`unexpected_chains` `:4911-4929`):
-/// the shared `p_v6deny` chain plus the derived chain name of every
-/// non-dotfile `*.conf` regular file in the confdir — RAW basenames
-/// (including `all.conf` and names `ProfileName` cannot express), in
-/// LC_ALL=C order — so a sibling profile's chain is never foreign and
-/// a deleted conf's leftover is.
+/// The EGL-481 expected-chain set (EGL-795 D3, hardened by F11): the
+/// shared `p_v6deny` chain plus the derived chain name of every
+/// non-dotfile profile directory in `<confdir>/profiles/` containing a
+/// `profile.conf` regular file, in LC_ALL=C order — so a deleted profile
+/// directory's leftover chain is unexpected while active siblings are
+/// retained.
 ///
-/// `[[ -f ]]` parity: a symlink to a regular file owns (the metadata
-/// read follows it); a directory ending `.conf` does not.
-pub(crate) fn expected_table_chains(confdir: &Path) -> Vec<String> {
+/// EGL-795 F11: this set feeds destructive unexpected-chain cleanup, so
+/// listing/entry/metadata uncertainty fails closed instead of reading a
+/// damaged or unreadable sibling as absent (which would let `ensure`
+/// flush/delete its live chain and drop set). Every non-dotfile entry
+/// must be a directory (matching `aggregate_configs`' profile-entry
+/// validation); a profile directory whose `profile.conf` is missing is
+/// not a profile, while any other metadata error fails closed.
+///
+/// # Errors
+/// A fully framed `Error: ...` line for any listing error, per-entry
+/// error, non-directory entry, or non-`NotFound` `profile.conf`
+/// metadata failure.
+pub(crate) fn expected_table_chains(confdir: &Path) -> Result<Vec<String>, String> {
     let mut chains = vec![NFT_V6DENY_CHAIN.to_owned()];
-    let basenames: Vec<String> = confdir_entries(confdir, ConfdirEntry::RegularFile)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".conf"))
-                .map(str::to_owned)
-        })
-        .collect();
-    for base in &basenames {
-        // `chain_of` parity: `p_<base with - → _>`, raw bytes.
-        let chain = format!("p_{}", base.replace('-', "_"));
+    let profiles = profiles_dir(confdir);
+    let profiles_display = profiles.display();
+    let raw_entries = fs::read_dir(&profiles).map_err(|err| {
+        format!(
+            "Error: cannot list the profiles directory '{profiles_display}': {err}; cannot \
+             determine which firewall chains belong to configured profiles (fail closed)"
+        )
+    })?;
+    let mut entries: Vec<_> = Vec::new();
+    for entry in raw_entries {
+        entries.push(entry.map_err(|err| {
+            format!(
+                "Error: cannot read an entry in the profiles directory '{profiles_display}': \
+                 {err}; cannot determine which firewall chains belong to configured profiles \
+                 (fail closed)"
+            )
+        })?);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_name = entry.file_name();
+        if file_name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let path = entry.path();
+        let path_display = path.display();
+        let metadata = fs::metadata(&path).map_err(|err| {
+            format!(
+                "Error: cannot inspect the profile entry '{path_display}': {err}; cannot \
+                 determine which firewall chains belong to configured profiles (fail closed)"
+            )
+        })?;
+        if !metadata.is_dir() {
+            return Err(format!(
+                "Error: profile entry '{path_display}' is not a directory; cannot determine \
+                 which firewall chains belong to configured profiles (fail closed)"
+            ));
+        }
+        let conf = path.join("profile.conf");
+        let conf_display = conf.display();
+        let conf_metadata = match fs::metadata(&conf) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Error: cannot inspect the profile config '{conf_display}': {err}; cannot \
+                     determine which firewall chains belong to configured profiles (fail closed)"
+                ));
+            }
+        };
+        if !conf_metadata.is_file() {
+            continue;
+        }
+        let name = file_name.to_string_lossy();
+        let chain = format!("p_{}", name.replace('-', "_"));
         if !chains.contains(&chain) {
             chains.push(chain);
         }
     }
-    chains
+    Ok(chains)
 }
 
 /// The `.revoke-pending` file trichotomy (`revoke_pending_scan`
@@ -153,7 +545,11 @@ pub(crate) enum PendingScan {
 pub(crate) fn scan_revoke_pending_file(path: &Path) -> PendingScan {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(_) => return PendingScan::Absent,
+        // Only ENOENT proves the record absent. A non-directory path
+        // component (ENOTDIR) or any other metadata error (EACCES on an
+        // unreadable state parent, …) fails closed (EGL-793 F11).
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return PendingScan::Absent,
+        Err(_) => return PendingScan::Corrupt,
     };
     let ftype = meta.file_type();
     if ftype.is_symlink() || !ftype.is_file() {
@@ -168,6 +564,59 @@ pub(crate) fn scan_revoke_pending_file(path: &Path) -> PendingScan {
         RevokePendingScan::Absent => PendingScan::Absent,
         RevokePendingScan::Corrupt(_) => PendingScan::Corrupt,
     }
+}
+
+/// EGL-793 F12: detect an unmigrated pre-0.16 pending-revocation
+/// record at `<confdir>/<p>.revoke-pending` and return the fail-closed
+/// refusal detail. A present regular file with bytes (or any symlink /
+/// non-regular object, or a metadata/read error) is refused with a
+/// migration hint; a missing file or an empty regular file (the
+/// crashed-clear shape, matching [`PendingScan::Absent`]) passes.
+///
+/// The legacy bytes are never parsed or dual-read — only the fact that
+/// an unmigrated record is present is reported.
+pub(crate) fn legacy_revoke_pending_refusal(
+    confdir: &Path,
+    profile: &str,
+    pending_path: &Path,
+) -> Option<String> {
+    let legacy = confdir.join(format!("{profile}.revoke-pending"));
+    let meta = match fs::symlink_metadata(&legacy) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(format!(
+                "cannot inspect the legacy pending-revocation record {} for profile \
+                 '{profile}': {e}; this version reads only {} — refusing to continue \
+                 (fail closed)",
+                legacy.display(),
+                pending_path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_file() {
+        match fs::read(&legacy) {
+            Ok(bytes) if bytes.is_empty() => return None,
+            Ok(_) => {}
+            Err(e) => {
+                return Some(format!(
+                    "cannot read the legacy pending-revocation record {} for profile \
+                     '{profile}': {e}; this version reads only {} — refusing to continue \
+                     (fail closed)",
+                    legacy.display(),
+                    pending_path.display()
+                ));
+            }
+        }
+    }
+    Some(format!(
+        "the legacy pending-revocation record {} for profile '{profile}' is present; \
+         engine state moved to {} (this version does not read the old location) — migrate \
+         the record to the new path (or finish the revoked connections), then retry \
+         (fail closed)",
+        legacy.display(),
+        pending_path.display()
+    ))
 }
 
 /// The ARC-26 netns preflight step (`netns_probe` `:1505-1528`):
@@ -293,23 +742,23 @@ pub(crate) fn resolve_tool(
     resolve_netns_tool(tool, &cwd, |name| env.lookup(name))
 }
 
-/// The ensure-time allowlist read (`gw_allowlist_scan` `:5444-5446`):
-/// the `<profile>-allowlist` sibling of the conf, resolved against
-/// the confdir (EGL-381-D2). A missing file names the `gateway`
-/// directive; an unreadable one names the mode — both exact frozen
-/// `Error:` lines, returned as the `Err` line for the caller to print.
+/// The ensure-time proxy allowlist read (EGL-795 D1/D2): the
+/// `profiles/<profile>/proxy.allowlist` file. A missing or unreadable
+/// file fails closed naming the v1 path; returned as the `Err` line for
+/// the caller to print.
 ///
-/// Shared by `cmd_allowlist` (the read verb) and `ensure` (the apply
-/// path) so the pair cannot drift.
+/// Shared by `cmd_allowlist` (the read verb), `denied`, and `ensure`
+/// (the apply path) so the trio cannot drift.
 pub(crate) fn read_allowlist_bytes(
     confdir: &Path,
     profile: &ProfileConfig,
 ) -> Result<Vec<u8>, String> {
-    let src = confdir.join(&profile.gateway.allowlist_filename);
+    let name = profile.name.as_str();
+    let src = proxy_allowlist_path(confdir, name);
     let display = src.display();
     if !src.is_file() {
         return Err(format!(
-            "Error: allowlist file missing: {display} (check the profile's 'gateway' directive)"
+            "Error: allowlist file missing: {display} (expected profiles/{name}/proxy.allowlist)"
         ));
     }
     match fs::read(&src) {
@@ -321,6 +770,23 @@ pub(crate) fn read_allowlist_bytes(
              mode; the account must be able to read it"
         )),
     }
+}
+
+/// EGL-826 D1: read-only `proxy.allowlist` validation (presence,
+/// readability, and v1 syntax) shared by `verify` and the
+/// direct-mutation lanes. Fails closed with the existing
+/// `read_allowlist_bytes` / `parse_proxy_allowlist` rendered error
+/// strings; silent `Ok(())` on success.
+pub(crate) fn validate_proxy_allowlist(
+    confdir: &Path,
+    profile: &ProfileConfig,
+) -> Result<(), String> {
+    let bytes = read_allowlist_bytes(confdir, profile)?;
+    let path = proxy_allowlist_path(confdir, profile.name.as_str());
+    let display = path.display().to_string();
+    parse_proxy_allowlist(&bytes, &profile.name, &display)
+        .map(|_| ())
+        .map_err(|err| err.render())
 }
 
 /// The healed-DNS-drift announcement (`ensure_announce_refreshed`
@@ -475,6 +941,7 @@ pub(crate) fn apply_scope_hints(text: &str, scope: &ScopePrefix) -> String {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     fn tempdir(tag: &str) -> PathBuf {
@@ -485,29 +952,69 @@ mod tests {
     }
 
     #[test]
-    fn expected_chains_take_v6deny_and_every_conf_basename() {
+    fn expected_chains_take_v6deny_and_every_profile_dir_with_profile_conf() {
         let dir = tempdir("expected");
-        fs::write(dir.join("main.conf"), b"profile main 10.0.0.0/24\n").unwrap();
-        fs::write(dir.join("web-app.conf"), b"profile web-app 10.0.1.0/24\n").unwrap();
-        fs::write(dir.join(".hidden.conf"), b"x\n").unwrap();
-        fs::create_dir(dir.join("dir.conf")).unwrap();
-        fs::write(dir.join("other.txt"), b"x\n").unwrap();
-        // A symlink to a regular file owns ([[ -f ]] follows it).
-        fs::write(dir.join("target.conf"), b"profile target 10.0.2.0/24\n").unwrap();
-        std::os::unix::fs::symlink(dir.join("target.conf"), dir.join("link.conf")).unwrap();
-        let mut chains = expected_table_chains(&dir);
+        for name in ["main", "web-app"] {
+            let pdir = dir.join("profiles").join(name);
+            fs::create_dir_all(&pdir).unwrap();
+            fs::write(pdir.join("profile.conf"), b"schema = 1\n").unwrap();
+        }
+        fs::write(dir.join("main.conf"), b"legacy\n").unwrap();
+        fs::create_dir_all(dir.join("profiles/.hidden")).unwrap();
+        fs::write(dir.join("profiles/.hidden/profile.conf"), b"x\n").unwrap();
+        let mut chains = expected_table_chains(&dir).unwrap();
         chains.sort();
-        assert_eq!(
-            chains,
-            ["p_link", "p_main", "p_target", "p_v6deny", "p_web_app"]
-        );
+        assert_eq!(chains, ["p_main", "p_v6deny", "p_web_app"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_missing_confdir_is_just_v6deny() {
-        let chains = expected_table_chains(Path::new("/nonexistent-egl685"));
+    fn expected_table_chains_fails_closed_on_listing_entry_and_metadata_uncertainty() {
+        // Missing profiles directory: no proof of absence, fail closed.
+        let missing = expected_table_chains(Path::new("/nonexistent-egl685"));
+        assert!(
+            missing
+                .unwrap_err()
+                .contains("cannot list the profiles directory"),
+            "expected fail-closed missing-dir refusal"
+        );
+
+        // A non-directory entry inside profiles/ fails closed (a stray
+        // object cannot make the directory listing trustworthy).
+        let dir = tempdir("expected-stray");
+        fs::create_dir_all(dir.join("profiles")).unwrap();
+        fs::write(dir.join("profiles/stray"), b"x\n").unwrap();
+        let err = expected_table_chains(&dir).unwrap_err();
+        assert!(err.contains("profiles/stray"), "{err}");
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(err.contains("fail closed"), "{err}");
+
+        // A dangling symlink entry is an unreadable profile entry.
+        fs::remove_file(dir.join("profiles/stray")).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("profiles/dangling")).unwrap();
+        let err = expected_table_chains(&dir).unwrap_err();
+        assert!(err.contains("profiles/dangling"), "{err}");
+        assert!(err.contains("fail closed"), "{err}");
+        fs::remove_file(dir.join("profiles/dangling")).unwrap();
+
+        // A profile directory with no profile.conf is not a profile (it
+        // contributes no chain); an unreadable sibling directory cannot
+        // silently drop its chain expectation.
+        fs::create_dir_all(dir.join("profiles/noconf")).unwrap();
+        let chains = expected_table_chains(&dir).unwrap();
         assert_eq!(chains, ["p_v6deny"]);
+        fs::remove_dir(dir.join("profiles/noconf")).unwrap();
+        if egl_sys::process::effective_uid() != 0 {
+            let pdir = dir.join("profiles/other");
+            fs::create_dir_all(&pdir).unwrap();
+            fs::write(pdir.join("profile.conf"), b"schema = 1\n").unwrap();
+            fs::set_permissions(&pdir, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = expected_table_chains(&dir).unwrap_err();
+            fs::set_permissions(&pdir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(err.contains("profiles/other/profile.conf"), "{err}");
+            assert!(err.contains("fail closed"), "{err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -533,22 +1040,6 @@ mod tests {
         let non_utf8 = dir.join(OsString::from_vec(b"bad\xff.conf".to_vec()));
         fs::write(&non_utf8, b"x\n").unwrap();
 
-        let regular = confdir_entries(&dir, ConfdirEntry::RegularFile).unwrap();
-        let names: Vec<String> = regular
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "bad\u{fffd}.conf",
-                "link.conf",
-                "main.conf",
-                "target.conf",
-                "web-app.conf"
-            ]
-        );
-
         let present = confdir_entries(&dir, ConfdirEntry::PresentNonDir).unwrap();
         let names: Vec<String> = present
             .iter()
@@ -567,9 +1058,9 @@ mod tests {
         );
 
         // Unlistable (nonexistent) confdir -> the failed-glob Err.
-        assert!(confdir_entries(&dir.join("missing"), ConfdirEntry::RegularFile).is_err());
+        assert!(confdir_entries(&dir.join("missing"), ConfdirEntry::PresentNonDir).is_err());
         // A regular file is not a directory: read_dir fails.
-        assert!(confdir_entries(&dir.join("main.conf"), ConfdirEntry::RegularFile).is_err());
+        assert!(confdir_entries(&dir.join("main.conf"), ConfdirEntry::PresentNonDir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -717,6 +1208,191 @@ mod tests {
             scan_revoke_pending_file(&pending),
             PendingScan::Corrupt
         ));
+
+        // A missing parent (ENOENT) is absent; an obstructed parent
+        // (ENOTDIR) is fail-closed Corrupt, never Absent (EGL-793 F11).
+        assert!(matches!(
+            scan_revoke_pending_file(&dir.join("missing/main.revoke-pending")),
+            PendingScan::Absent
+        ));
+        let file_parent = dir.join("a-file");
+        fs::write(&file_parent, b"x").unwrap();
+        assert!(matches!(
+            scan_revoke_pending_file(&file_parent.join("main.revoke-pending")),
+            PendingScan::Corrupt
+        ));
+        if egl_sys::process::effective_uid() != 0 {
+            let private = dir.join("private");
+            fs::create_dir(&private).unwrap();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(
+                scan_revoke_pending_file(&private.join("main.revoke-pending")),
+                PendingScan::Corrupt
+            ));
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_revoke_pending_detection_refuses_present_or_nonempty_only() {
+        let dir = tempdir("legacy-pending");
+        let confdir = dir.join("conf");
+        fs::create_dir_all(&confdir).unwrap();
+        let new_pending = dir.join("state/profiles/main/revoke-pending");
+        let legacy = confdir.join("main.revoke-pending");
+
+        // Missing legacy record: ordinary green path.
+        assert!(legacy_revoke_pending_refusal(&confdir, "main", &new_pending).is_none());
+
+        // Empty regular file (crashed clear): not an unfinished record.
+        fs::write(&legacy, b"").unwrap();
+        assert!(legacy_revoke_pending_refusal(&confdir, "main", &new_pending).is_none());
+
+        // A present non-empty legacy record: refused with a migration hint.
+        fs::write(&legacy, b"example.com|443 192.0.2.1\n").unwrap();
+        let refusal = legacy_revoke_pending_refusal(&confdir, "main", &new_pending)
+            .expect("non-empty legacy record must be refused");
+        assert!(
+            refusal.contains("legacy pending-revocation record"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&legacy.display().to_string()), "{refusal}");
+        assert!(
+            refusal.contains(&new_pending.display().to_string()),
+            "{refusal}"
+        );
+        assert!(refusal.contains("migrate"), "{refusal}");
+
+        // Any non-regular legacy object fails closed too.
+        fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &legacy).unwrap();
+        assert!(legacy_revoke_pending_refusal(&confdir, "main", &new_pending).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_absent_profile_runtime_state_refuses_present_state_and_invalid_paths() {
+        let dir = tempdir("absent-state");
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let account = AccountIdentity {
+            name: "testuser".to_owned(),
+            uid: egl_sys::process::effective_uid(),
+            gid: egl_sys::process::effective_gid(),
+            home: home.clone(),
+        };
+        let state_dir = home.join(".local/state/egresslock/profiles/main");
+        let pending = state_dir.join("revoke-pending");
+        let pins = state_dir.join("pins");
+
+        // Absent state directory and an empty profile state directory are
+        // both allowed, and neither check creates anything.
+        check_absent_profile_runtime_state(&account, "main").unwrap();
+        assert!(!home.join(".local").exists());
+        fs::create_dir_all(&state_dir).unwrap();
+        check_absent_profile_runtime_state(&account, "main").unwrap();
+        assert!(!pending.exists() && !pins.exists());
+
+        // Any present entry counts: non-empty, empty, or non-regular.
+        fs::write(&pending, b"git.example.test|2222 192.0.2.10\n").unwrap();
+        let conflict = check_absent_profile_runtime_state(&account, "main").unwrap_err();
+        match conflict {
+            ProfileStateConflict::ExistingState {
+                pending_path,
+                pin_path,
+            } => {
+                assert_eq!(pending_path.as_deref(), Some(pending.as_path()));
+                assert_eq!(pin_path, None);
+            }
+            other => panic!("expected ExistingState, got {other:?}"),
+        }
+        fs::write(&pending, b"").unwrap();
+        assert!(matches!(
+            check_absent_profile_runtime_state(&account, "main"),
+            Err(ProfileStateConflict::ExistingState {
+                pending_path: Some(_),
+                pin_path: None
+            })
+        ));
+        fs::remove_file(&pending).unwrap();
+        fs::write(&pins, b"").unwrap();
+        assert!(matches!(
+            check_absent_profile_runtime_state(&account, "main"),
+            Err(ProfileStateConflict::ExistingState {
+                pending_path: None,
+                pin_path: Some(_)
+            })
+        ));
+        fs::write(&pending, b"pending\n").unwrap();
+        let conflict = check_absent_profile_runtime_state(&account, "main").unwrap_err();
+        match conflict {
+            ProfileStateConflict::ExistingState {
+                pending_path,
+                pin_path,
+            } => {
+                assert_eq!(pending_path.as_deref(), Some(pending.as_path()));
+                assert_eq!(pin_path.as_deref(), Some(pins.as_path()));
+            }
+            other => panic!("expected ExistingState, got {other:?}"),
+        }
+        // A directory or symlink at an entry also conflicts.
+        fs::remove_file(&pending).unwrap();
+        fs::create_dir(&pending).unwrap();
+        assert!(matches!(
+            check_absent_profile_runtime_state(&account, "main"),
+            Err(ProfileStateConflict::ExistingState { .. })
+        ));
+        fs::remove_dir(&pending).unwrap();
+        std::os::unix::fs::symlink(&pins, &pending).unwrap();
+        assert!(matches!(
+            check_absent_profile_runtime_state(&account, "main"),
+            Err(ProfileStateConflict::ExistingState { .. })
+        ));
+        fs::remove_file(&pending).unwrap();
+
+        // A symlinked/non-directory state path fails closed as invalid,
+        // without following it or creating anything.
+        let profiles = home.join(".local/state/egresslock/profiles");
+        let saved = dir.join("saved-profiles");
+        fs::rename(&profiles, &saved).unwrap();
+        let victim = dir.join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("revoke-pending"), b"keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &profiles).unwrap();
+        let conflict = check_absent_profile_runtime_state(&account, "main").unwrap_err();
+        match conflict {
+            ProfileStateConflict::InvalidStatePath { detail } => {
+                assert!(detail.contains("symlink"), "{detail}");
+                assert!(detail.contains(&profiles.display().to_string()), "{detail}");
+            }
+            other => panic!("expected InvalidStatePath, got {other:?}"),
+        }
+        assert_eq!(fs::read(victim.join("revoke-pending")).unwrap(), b"keep\n");
+        fs::remove_file(&profiles).unwrap();
+
+        // A regular file where a state directory belongs is invalid too.
+        fs::write(&profiles, b"not a dir").unwrap();
+        assert!(matches!(
+            check_absent_profile_runtime_state(&account, "main"),
+            Err(ProfileStateConflict::InvalidStatePath { .. })
+        ));
+        fs::remove_file(&profiles).unwrap();
+
+        // An unreadable profile state directory fails closed as Unreadable.
+        fs::create_dir_all(&state_dir).unwrap();
+        if egl_sys::process::effective_uid() != 0 {
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let conflict = check_absent_profile_runtime_state(&account, "main").unwrap_err();
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            match conflict {
+                ProfileStateConflict::Unreadable { path, .. } => {
+                    assert_eq!(path, pending);
+                }
+                other => panic!("expected Unreadable, got {other:?}"),
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -850,6 +1526,56 @@ mod tests {
     }
 
     #[test]
+    fn legacy_hint_paths_warn_once_only_when_a_legacy_conf_exists() {
+        use crate::preflight::MapEnv;
+        let dir = tempdir("legacy-hints");
+        let confdir = dir.join("conf");
+
+        // No legacy entries: the guard does not consult EGRESSLOCK_SHARE
+        // (the tracker stays untouched for later docs/image resolutions).
+        let env_clean = MapEnv::new(1000).set("EGRESSLOCK_SHARE", "/tmp/ignored-share");
+        let mut tracker = IgnoredHookTracker::default();
+        {
+            let mut guard = LegacyGuard::Engine {
+                env: &env_clean,
+                kit_dir: None,
+                tracker: &mut tracker,
+            };
+            assert!(guard.check(&confdir).unwrap().is_none());
+        }
+        assert!(tracker
+            .check_var(
+                false,
+                "EGRESSLOCK_SHARE",
+                Some(std::ffi::OsStr::new("/tmp/ignored-share"))
+            )
+            .is_some());
+
+        // A legacy config makes the production-mode guard resolve the
+        // chain and emit the EGL-491 warning once per invocation; the
+        // share is ignored so the hint falls back to the relative pair.
+        fs::create_dir_all(&confdir).unwrap();
+        fs::write(confdir.join("main.conf"), b"legacy\n").unwrap();
+        let env_legacy = MapEnv::new(1000).set("EGRESSLOCK_SHARE", "/tmp/ignored-share");
+        let mut tracker = IgnoredHookTracker::default();
+        let mut guard = LegacyGuard::Engine {
+            env: &env_legacy,
+            kit_dir: None,
+            tracker: &mut tracker,
+        };
+        let first = guard.check(&confdir).unwrap().unwrap();
+        assert!(first.warning.is_some());
+        assert!(
+            first.lines[2].ends_with("scripts/migrate-v015-to-v016.sh (see docs/setup/upgrade.md)"),
+            "{:?}",
+            first.lines
+        );
+        let second = guard.check(&confdir).unwrap().unwrap();
+        assert!(second.warning.is_none(), "warn once per invocation");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_allowlist_read_carries_the_two_frozen_dies() {
         let dir = tempdir("allowlist");
         let profile = egl_model::policy::ProfileConfig::new(
@@ -858,17 +1584,17 @@ mod tests {
             egl_model::policy::GatewayConfig {
                 ip: "10.100.0.2".parse().unwrap(),
                 port: "3128".parse().unwrap(),
-                allowlist_filename: "main-allowlist".to_owned(),
             },
         );
         assert_eq!(
             read_allowlist_bytes(&dir, &profile),
             Err(format!(
-                "Error: allowlist file missing: {} (check the profile's 'gateway' directive)",
-                dir.join("main-allowlist").display()
+                "Error: allowlist file missing: {} (expected profiles/main/proxy.allowlist)",
+                dir.join("profiles/main/proxy.allowlist").display()
             ))
         );
-        fs::write(dir.join("main-allowlist"), b"example.com\n").unwrap();
+        fs::create_dir_all(dir.join("profiles/main")).unwrap();
+        fs::write(dir.join("profiles/main/proxy.allowlist"), b"example.com\n").unwrap();
         assert_eq!(
             read_allowlist_bytes(&dir, &profile),
             Ok(b"example.com\n".to_vec())

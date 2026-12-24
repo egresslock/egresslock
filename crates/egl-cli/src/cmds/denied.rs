@@ -33,9 +33,9 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::Path;
 
-use egl_model::allowlist::scan_allowlist_bytes;
+use crate::preflight::ParsedConf;
+use egl_model::allowlist_v1::parse_proxy_allowlist;
 use egl_model::compiler::{nft_drop_set_name, GW_LIVE_PROBE_DOMAIN, NFT_TABLE};
-use egl_model::conf::ParsedConf;
 use egl_model::diag::ExitCode;
 use egl_model::nft::parse_denied_direct_set;
 use egl_model::policy::{AllowEntry, ProfileName};
@@ -155,7 +155,8 @@ pub fn cmd_denied<B: RuntimeBackend>(
     // ARC-31 (port-aware, ARC-41-D3): omit only entries the
     // allowlist covers ON THE SAME PORT; a 443 entry never hides a
     // `:80` denial. The shared read helper carries the missing /
-    // unreadable dies; the scan carries the invalid-entry die.
+    // unreadable dies; the v1 parser carries the invalid-entry die
+    // (EGL-795 D3: rc 1 with the line-attributed render).
     let allowlist_bytes = match read_allowlist_bytes(confdir, &conf.profile) {
         Ok(bytes) => bytes,
         Err(line) => {
@@ -163,22 +164,18 @@ pub fn cmd_denied<B: RuntimeBackend>(
             return Ok(ExitCode::FailClosed);
         }
     };
-    let scanned = match scan_allowlist_bytes(&allowlist_bytes) {
-        Ok(scanned) => scanned,
+    let src_display = super::common::proxy_allowlist_path(confdir, conf.profile.name.as_str())
+        .display()
+        .to_string();
+    let parsed = match parse_proxy_allowlist(&allowlist_bytes, &conf.profile.name, &src_display) {
+        Ok(entries) => entries,
         Err(err) => {
-            let src_display = confdir
-                .join(&conf.profile.gateway.allowlist_filename)
-                .display()
-                .to_string();
-            writeln!(
-                ctx.stderr,
-                "{}",
-                err.render_for_ensure(&conf.profile.name, &src_display)
-            )?;
+            writeln!(ctx.stderr, "{}", err.render())?;
             return Ok(ExitCode::FailClosed);
         }
     };
-    let uncovered = omit_covered(&entries, &scanned.folded_entries);
+    let folded: Vec<AllowEntry> = parsed.into_iter().map(|entry| entry.entry).collect();
+    let uncovered = omit_covered(&entries, &folded);
     for entry in &uncovered {
         writeln!(ctx.stdout, "{entry}")?;
     }
@@ -866,8 +863,15 @@ mod tests {
     #[test]
     fn coverage_is_port_aware_and_suffix_aware() {
         let entry = |raw: &str| -> AllowEntry {
-            let scanned = scan_allowlist_bytes(raw.as_bytes()).unwrap();
-            scanned.folded_entries[0].clone()
+            let profile: ProfileName = "main".parse().unwrap();
+            parse_proxy_allowlist(
+                format!("{raw}\n").as_bytes(),
+                &profile,
+                "/profiles/main/proxy.allowlist",
+            )
+            .unwrap()[0]
+                .entry
+                .clone()
         };
         let allowlist = vec![
             entry("example.com"),      // the folded 443 group

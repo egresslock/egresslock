@@ -341,9 +341,9 @@ AppArmor: podman labeled; confirm pasta compatibility: sudo /opt/egresslock/egre
 
 next step — per-account setup (from the installed kit):
   sudo /opt/egresslock/egresslock-setup init <acct> --init-conf --enable
-  (or --from <conf> to import a pair; import never overwrites a
-  differing/torn dest — use import --force deliberately; the starter
-  ships from examples/ only when the dest conf is missing)
+  (or --from PROFILE_DIR to import a profile directory; import never overwrites a
+  differing/torn destination — use import --force deliberately; the starter
+  ships from examples/ only when the dest profile directory is missing)
 
 or try the engine directly:  /opt/egresslock/egresslock --help
 </pre>
@@ -430,15 +430,18 @@ AppArmor: pasta profile reloaded (/etc/apparmor.d/usr.bin.pasta). Confirm with: 
 
 `egresslock-setup` (root) is the one-command per-account bootstrap. It:
 
-- ships the starter conf (`profile main` + empty allowlist) when
-  missing; on a fresh account it denies application connections,
+- ships the starter profile directory
+  (`profiles/main/{profile.conf, proxy.allowlist, direct.allowlist}`)
+  when missing; on a fresh account the empty proxy/direct allowlists
+  deny application connections,
 - builds the gateway image,
 - arms the 15-minute verify timer and enables linger (`--enable`).
 
-Existing confs and allowlists are preserved, not reset — the starter
-is shipped only when the conf is missing. DNS queries to the bridge
-resolver remain allowed even with an empty allowlist and can carry data
-out — see the [threat model](../reference/threat-model.md).
+Existing profiles and allowlists are preserved, not reset — the
+starter is shipped only when the profile's `profile.conf` is missing.
+DNS queries to the bridge resolver remain allowed even with an empty
+allowlist and can carry data out — see the
+[threat model](../reference/threat-model.md).
 
 Every flag and the step-by-step run map: the
 [scripts and environment reference](../reference/scripts-and-environment.md#egresslock-setup--per-account-bootstrap).
@@ -453,16 +456,16 @@ sudo egresslock-setup init ACCOUNT --init-conf --enable
 <details><summary>Expected output:</summary>
 the five-step run map — each step `OK`, then the next-step block (the
 gateway build stream goes to the account's
-`~/.config/egresslock/gateway-build.log`; details below):
+`~/.local/state/egresslock/gateway-build.log`; details below):
 
 <pre>
 $ sudo egresslock-setup init <account> --init-conf --enable
-egresslock-setup: --init-conf: wrote starter /home/<account>/.config/egresslock/main.conf (+ /home/<account>/.config/egresslock/main-allowlist)
+egresslock-setup: --init-conf: wrote starter /home/<account>/.config/egresslock/profiles/main/profile.conf (+ /home/<account>/.config/egresslock/profiles/main/proxy.allowlist and /home/<account>/.config/egresslock/profiles/main/direct.allowlist)
 1) validate conf … OK
 enabling linger for <account>
 2) linger … OK
 3) user manager … OK
-egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: /home/<account>/.config/egresslock/gateway-build.log
+egresslock-setup: building the gateway image — first run downloads the base image and packages; a few minutes. Build log: /home/<account>/.local/state/egresslock/gateway-build.log
 4) gateway image … OK
 enabling verify timer for <account> (egresslock-verify@<account>.timer)
 5) timer … OK
@@ -487,11 +490,11 @@ Troubleshooting:
 
 <details><summary>Prefer to watch the gateway build instead?</summary>
 The build stream (image pull, package installs, `debconf` lines) goes to
-the account's `~/.config/egresslock/gateway-build.log`; the terminal
+the account's `~/.local/state/egresslock/gateway-build.log`; the terminal
 shows one `building the gateway image` line. Follow the build live:
 
 <pre>
-$ tail -f /home/<account>/.config/egresslock/gateway-build.log
+$ tail -f /home/<account>/.local/state/egresslock/gateway-build.log
 </pre>
 
 If the build fails, the last 20 lines are shown on the terminal and the
@@ -506,23 +509,26 @@ distributed by deploy tooling — same bundle, no starter shipped:
 # root — via sudo from your own shell
 # prompt: $ (your own prompt)
 
-sudo egresslock-setup import ACCOUNT --from PINNED-CONF
+sudo egresslock-setup import ACCOUNT --from /srv/egress/ci-profile
 sudo egresslock-setup init ACCOUNT --enable
 ```
 
-`import` copies the conf+allowlist pair into the account's
-`~/.config/egresslock/` and stops; `init` then validates it as the
-account and prints the same five-step map. A destination pair that
-differs from the source, or a torn one, is refused unless you pass
-`--force`, which replaces only a regular-file pair — a destination
-directory, symbolic link, or special file is refused (rc 1, nothing
-changed) even with it; the exhaustive rules are in the
+`import` copies the profile directory (`profile.conf`, required
+`proxy.allowlist`, optional `direct.allowlist`) into the account's
+`~/.config/egresslock/profiles/<name>/` and stops; the destination
+name defaults to the `--from` directory basename and can be overridden
+with `--profile NAME`. `init` then validates it as the account and
+prints the same five-step map. A destination profile that differs from
+the source, or is torn, is refused unless you pass `--force`, which
+replaces only regular files in the existing profile directory — a
+destination directory, symbolic link, or special file is refused
+(rc 1, nothing changed) even with it; the exhaustive rules are in the
 [scripts and environment reference](../reference/scripts-and-environment.md#egresslock-setup--per-account-bootstrap).
 
 This is the form for service accounts (CI runners, per-service
 daemons) — see [the CI runner recipe](../../examples/recipes/ci-runner.md).
-For the same form at fleet scale — one pair pushed to N hosts, plus the
-account-side `ensure` a re-pin needs — see
+For the same form at fleet scale — one profile directory pushed to N
+hosts, plus the account-side `ensure` a re-pin needs — see
 [the fleet deploy recipe](../../examples/recipes/fleet-deploy.md).
 </details>
 
@@ -680,27 +686,31 @@ profile 'main' policy and gateway verified
 </pre>
 </details>
 
-### 9. (Optional) Look at the conf files
+### 9. (Optional) Look at the profile files
 
 ```sh
 # account — you are still in the account shell
 # prompt: <account>@host:~$
 
-ls -la ~/.config/egresslock/          # main.conf, main-allowlist, gateway-build.log
+ls -la ~/.config/egresslock/profiles/main/  # profile.conf, proxy.allowlist, direct.allowlist
 ```
 
 <details><summary>Expected output:</summary>
 
 <pre>
-<account>@host:~$ ls -la ~/.config/egresslock/
-total 20
+<account>@host:~$ ls -la ~/.config/egresslock/profiles/main/
+total 12
 drwx------ 2 <account> <account> 4096 Oct  9 12:00 .
-drwxr-xr-x 4 <account> <account> 4096 Oct  9 12:00 ..
--rw-r--r-- 1 <account> <account> 1234 Oct  9 12:00 gateway-build.log
--rw------- 1 <account> <account> 1065 Oct  9 12:00 main.conf
--rw------- 1 <account> <account>  644 Oct  9 12:00 main-allowlist
+drwx------ 3 <account> <account> 4096 Oct  9 12:00 ..
+-rw------- 1 <account> <account>    0 Oct  9 12:00 direct.allowlist
+-rw------- 1 <account> <account> 1065 Oct  9 12:00 profile.conf
+-rw------- 1 <account> <account>    0 Oct  9 12:00 proxy.allowlist
 </pre>
 </details>
+
+The gateway build log lives with the account's engine state under
+`~/.local/state/egresslock/` (`gateway-build.log`; profile pin and
+pending-revocation records are in `profiles/<name>/`).
 
 What these files mean and the profile conf grammar: the
 [scripts and environment reference](../reference/scripts-and-environment.md)

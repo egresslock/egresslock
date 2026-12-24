@@ -28,7 +28,7 @@ use std::rc::Rc;
 use std::str::FromStr;
 use std::time::Duration;
 
-use egl_model::allowlist::scan_allowlist_bytes;
+use egl_model::allowlist_v1::parse_proxy_allowlist;
 use egl_model::compiler::{compile_squid_bundle, SquidBundle};
 use egl_model::net::{Port, StrictIpv4};
 use egl_model::policy::{GatewayConfig, ProfileConfig, ProfileName};
@@ -725,7 +725,6 @@ fn profile() -> ProfileConfig {
         gateway: GatewayConfig {
             ip: StrictIpv4::from_str("10.87.0.250").unwrap(),
             port: Port::try_from(3128u16).unwrap(),
-            allowlist_filename: "main-allowlist".to_owned(),
         },
         read_timeout_secs: 900,
         direct_rules: Vec::new(),
@@ -746,12 +745,16 @@ struct Fixture {
 impl Fixture {
     fn new(tag: &str, cfgdir: &str, layout_rc: i32) -> Self {
         let profile = profile();
-        let scanned = scan_allowlist_bytes(ALLOWLIST).expect("allowlist fixture scans");
+        let parsed =
+            parse_proxy_allowlist(ALLOWLIST, &profile.name, "profiles/main/proxy.allowlist")
+                .expect("allowlist fixture parses");
+        let folded: Vec<egl_model::policy::AllowEntry> =
+            parsed.into_iter().map(|entry| entry.entry).collect();
         let bundle = compile_squid_bundle(
             &profile,
-            "main-allowlist",
+            "profiles/main/proxy.allowlist",
             cfgdir,
-            &scanned.folded_entries,
+            &folded,
             &[],
         )
         .expect("allowlist fixture compiles");
@@ -782,7 +785,7 @@ impl Fixture {
         GatewayApplyRequest {
             profile: &self.profile,
             allowlist_bytes: ALLOWLIST,
-            allowlist_src_display: "main-allowlist",
+            allowlist_src_display: "profiles/main/proxy.allowlist",
             gw_dns: &[],
             force_restart,
             state_dir: &self.state_dir,

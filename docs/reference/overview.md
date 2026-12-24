@@ -51,8 +51,9 @@ operator must ensure that:
 Under these assumptions, a workload has no direct route around
 the gateway. This is not a sandbox, host isolation, or a general-purpose
 multi-tenant boundary. Same-profile peers share L2, and an explicit
-`allow-host` direct-access rule authorizes a separate nftables-enforced path
-for protocols the HTTP gateway does not handle. The full list is in the
+direct rule in the profile's `direct.allowlist` authorizes a separate
+nftables-enforced path for protocols the HTTP gateway does not handle.
+The full list is in the
 [Non-goals section of the threat model](threat-model.md#non-goals--accepted-risks).
 
 ## Architecture
@@ -87,9 +88,9 @@ For every profile, the right-hand path is the only outbound path for
 destinations not covered by an explicitly configured direct rule. The workload
 may connect to the gateway's proxy port, but the nftables chain drops direct
 connections. The gateway's own egress is separately permitted so it can
-resolve and connect to an allowlisted destination. `allow-host` is an explicit
-non-HTTP/direct-access rule, not a gateway bypass accidentally created by
-proxy configuration.
+resolve and connect to an allowlisted destination. A direct allowlist
+entry is an explicit non-HTTP/direct-access rule, not a gateway bypass
+accidentally created by proxy configuration.
 
 ## Where enforcement happens
 
@@ -191,9 +192,10 @@ The safety default is no usable egress, not best-effort connectivity:
 - DNS drift is reported by `verify` rather than silently repaired. Re-run
   `ensure` to resolve and install fresh direct-address pins.
 
-The gateway allowlist controls HTTP(S) requests by hostname. Direct
-`allow-host` rules are intentionally outside that proxy path and are enforced
-as pinned IPv4 address-and-port rules by nftables.
+The gateway allowlist (`proxy.allowlist`) controls HTTP(S) requests by
+hostname. Direct rules in `direct.allowlist` are intentionally outside
+that proxy path and are enforced as pinned IPv4 address-and-port rules
+by nftables.
 
 ## Security model summary
 
@@ -268,9 +270,9 @@ Scoped to the dated dogfood captures in the
   each other and the gateway's proxy port directly);
 - IPv4-only — forwarded IPv6 is dropped, not proxied;
 - an allowlisted hostname that re-resolves to a private address is
-  connected *through the proxy* (open by design), and
-  `allow-host` pins drift with DNS until the next `ensure` (a set
-  change only — a resolver reorder of the same addresses is not drift);
+  connected *through the proxy* (open by design), and direct hostname
+  pins drift with DNS until the next `ensure` (a set change only — a
+  resolver reorder of the same addresses is not drift);
 - The pinned set is capped at the first 16 sorted distinct addresses
   (`DNS_SET_MAX`); a larger answer truncates with a named `note:`.
 - **DNS is not gated on either path.** Workload queries to the bridge

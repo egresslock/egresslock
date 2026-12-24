@@ -30,8 +30,8 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::preflight::ParsedConf;
 use egl_model::compiler::{nft_chain_name, parse_gw_dns_nameservers};
-use egl_model::conf::ParsedConf;
 use egl_model::diag::ExitCode;
 use egl_model::net::Port;
 use egl_model::nft::{canonicalize_nft_chain, extract_chain_pin_accepts_excluding_gateway_hop};
@@ -60,7 +60,8 @@ use egl_runtime::kit::KitObjectNames;
 use egl_runtime::network::{ensure_profile_network, NetworkEnsureOutcome, NetworkError};
 use egl_runtime::unwind::{DisallowLane, EnsureUnwindTracker};
 use egl_sys::fs::{atomic_write, AtomicWriteSpec};
-use egl_sys::process::engine_state_dir;
+use egl_sys::lock::{ensure_profile_state_dir, validate_profile_state_dir};
+use egl_sys::process::{engine_state_dir, pin_record_path, revoke_pending_path};
 
 use super::common::{
     self, announce_refreshed_lines, apply_scope_hints, expected_table_chains, kit_test_mode,
@@ -336,10 +337,14 @@ fn ensure_profile_body<B: RuntimeBackend>(
     let net = kit.network_name();
     let gwname = kit.gateway_name();
     let state_dir = engine_state_dir(&account.home);
-    let pin_path = confdir.join(format!("{name}.pins"));
-    let pending_path = confdir.join(format!("{name}.revoke-pending"));
+    let pin_path = pin_record_path(&account.home, name);
+    let pending_path = revoke_pending_path(&account.home, name);
     let confdir_display = confdir.display().to_string();
-    let expected_chains = expected_table_chains(confdir);
+    // EGL-795 F11: compute the expected-chain set fail-closed BEFORE any
+    // mutation — listing/entry/metadata uncertainty must never let the
+    // unexpected-chain cleanup treat a damaged/unreadable sibling as
+    // absent and sweep its live chain + drop set.
+    let expected_chains = expected_table_chains(confdir).map_err(|line| vec![line])?;
     let mut hooks = IgnoredHookTracker::default();
     let test_mode = kit_test_mode(env);
     let conntrack_scope = ConntrackScope {
@@ -353,6 +358,21 @@ fn ensure_profile_body<B: RuntimeBackend>(
     // converged, verified profile); the run reports it after
     // convergence instead.
     let mut deferred_io: Option<io::Error> = None;
+
+    // EGL-793 F9: validate the account/profile state path without
+    // creating anything before any mutation — this covers the
+    // zero-rule profile (which never calls ensure_profile_state_dir)
+    // and the pending heal/clear reads below (never follow a symlink
+    // into another profile's state).
+    if let Err(err) = validate_profile_state_dir(account, name) {
+        return Err(vec![err.to_string()].into());
+    }
+    // EGL-793 F12: an unmigrated legacy `<confdir>/<p>.revoke-pending`
+    // is never silently ignored — fail closed with the migration hint
+    // before any mutation (no dual-read).
+    if let Some(refusal) = common::legacy_revoke_pending_refusal(confdir, name, &pending_path) {
+        return Err(vec![format!("Error: {}", apply_scope_hints(&refusal, scope))].into());
+    }
 
     // (1) `ensure_network` (`:1713-1780`): create or bless the
     // profile network; the create is announced, the reuse is silent.
@@ -424,7 +444,19 @@ fn ensure_profile_body<B: RuntimeBackend>(
         PinRecord::default()
     };
 
-    // (4) EGL-391-D5: refuse a non-writable witness target BEFORE
+    // (4) EGL-793 D2: writers create the 0700 per-profile state
+    // directory (symlink-refusing, and refusing an existing profile
+    // directory the account cannot traverse/write — F10) before the
+    // pre-swap target check and any pin-record write. Zero-rule
+    // profiles do not create an empty directory (F9 validation ran at
+    // the top of this body): they only clean a stale record if one
+    // exists.
+    if !profile.direct_rules.is_empty() {
+        if let Err(err) = ensure_profile_state_dir(account, name) {
+            return Err(vec![err.to_string()].into());
+        }
+    }
+    // EGL-391-D5: refuse a non-writable witness target BEFORE
     // the atomic apply — the firewall must stay untouched when the
     // record cannot be committed (Bash order `:8362-8363`; the
     // install re-checks internally, harmless).
@@ -523,7 +555,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
             // recovery hint every time (ensure is not paste-safe).
             if let FirewallError::UnresolvedHost { host } = &err {
                 lines.extend(allow_host_resolve_hint_lines(
-                    backend, nft_bin, confdir, profile, host,
+                    backend, nft_bin, confdir, &pin_path, profile, host,
                 ));
             }
             return Err(lines.into());
@@ -686,8 +718,7 @@ fn ensure_profile_body<B: RuntimeBackend>(
     }
     // `gw_apply_allowlist` (`:6662-7271`): read + scan + apply.
     let allowlist_bytes = read_allowlist_bytes(confdir, profile).map_err(|line| vec![line])?;
-    let allowlist_src_display = confdir
-        .join(&profile.gateway.allowlist_filename)
+    let allowlist_src_display = super::common::proxy_allowlist_path(confdir, profile.name.as_str())
         .display()
         .to_string();
     let gw_dns_raw = env
@@ -1114,19 +1145,17 @@ enum ResolveHintState {
 fn resolve_hint_state<B: RuntimeBackend>(
     backend: &B,
     nft_bin: &Path,
-    confdir: &Path,
+    pin_path: &Path,
     profile: &ProfileConfig,
     host: &DirectHost,
     port: Port,
 ) -> ResolveHintState {
-    let name = profile.name.as_str();
-    let pin_path = confdir.join(format!("{name}.pins"));
-    let record = match std::fs::symlink_metadata(&pin_path) {
+    let record = match std::fs::symlink_metadata(pin_path) {
         Err(_) => None,
         Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
             return ResolveHintState::Unknown;
         }
-        Ok(_) => match std::fs::read(&pin_path) {
+        Ok(_) => match std::fs::read(pin_path) {
             Ok(bytes) => match PinRecord::parse_and_verify(&bytes, &profile.direct_rules) {
                 Ok(record) => Some(record),
                 Err(_) => return ResolveHintState::Unknown,
@@ -1187,46 +1216,24 @@ fn resolve_hint_state<B: RuntimeBackend>(
     ResolveHintState::Installed
 }
 
-/// The raw `rule allow-host` directive exactly as the conf file spells
-/// it (`conf_allow_host_raw_line` parity, `egresslock:4235-4260`):
-/// leading indentation and a trailing comment dropped, the canonical
+/// The raw `direct.allowlist` line exactly as the file spells it
+/// (EGL-795 D6): parsed through the v1 direct parser, the canonical
 /// host:port matched numerically. `None` when no line matches.
-fn raw_allow_host_line(
-    conf: &Path,
-    profile: &str,
-    host: &DirectHost,
-    port: Port,
-) -> Option<String> {
-    let text = std::fs::read_to_string(conf).ok()?;
-    let target = host.to_string();
-    let mut in_block = false;
+fn raw_allow_host_line(direct_allowlist: &Path, host: &DirectHost, port: Port) -> Option<String> {
+    let text = std::fs::read_to_string(direct_allowlist).ok()?;
+    let display = direct_allowlist.display().to_string();
     for raw in text.lines() {
-        let Some(before_comment) = raw.split('#').next() else {
+        let candidate = format!("{raw}\n");
+        let Ok(entries) =
+            egl_model::allowlist_v1::parse_direct_allowlist(candidate.as_bytes(), &display)
+        else {
             continue;
         };
-        let line = before_comment.trim();
-        if let Some(rest) = line.strip_prefix("profile ") {
-            in_block = rest.split_whitespace().next() == Some(profile);
-            continue;
-        }
-        if !in_block {
-            continue;
-        }
-        let Some(hp) = line.strip_prefix("rule allow-host ") else {
-            continue;
-        };
-        let hp = hp.trim();
-        if hp.split_whitespace().count() != 1 {
-            continue;
-        }
-        let Some((h, p)) = hp.rsplit_once(':') else {
-            continue;
-        };
-        let Ok(parsed_port) = p.parse::<Port>() else {
-            continue;
-        };
-        if h == target && parsed_port == port {
-            return Some(line.to_owned());
+        if entries
+            .iter()
+            .any(|entry| entry.rule.host == *host && entry.rule.port == port)
+        {
+            return Some(raw.trim().to_owned());
         }
     }
     None
@@ -1239,6 +1246,7 @@ fn allow_host_resolve_hint_lines<B: RuntimeBackend>(
     backend: &B,
     nft_bin: &Path,
     confdir: &Path,
+    pin_path: &Path,
     profile: &ProfileConfig,
     host: &DirectHost,
 ) -> Vec<String> {
@@ -1247,19 +1255,17 @@ fn allow_host_resolve_hint_lines<B: RuntimeBackend>(
     };
     let name = profile.name.as_str();
     let port = rule.port;
-    let conf = confdir.join(format!("{name}.conf"));
-    let conf_display = conf.display().to_string();
-    match resolve_hint_state(backend, nft_bin, confdir, profile, host, port) {
+    let direct = super::common::direct_allowlist_path(confdir, name);
+    let direct_display = direct.display().to_string();
+    match resolve_hint_state(backend, nft_bin, pin_path, profile, host, port) {
         ResolveHintState::NeverInstalled => {
-            let rule_ref = match raw_allow_host_line(&conf, name, host, port) {
-                Some(line) => format!("delete the line '{line}' from {conf_display}"),
-                None => format!(
-                    "delete the 'rule allow-host' line for {host}:{port} from {conf_display}"
-                ),
+            let rule_ref = match raw_allow_host_line(&direct, host, port) {
+                Some(line) => format!("delete the line '{line}' from {direct_display}"),
+                None => format!("delete the '{host}:{port}' line from {direct_display}"),
             };
             vec![
                 format!(
-                    "hint: this rule is in {conf_display} but was not installed — no live \
+                    "hint: this rule is in {direct_display} but was not installed — no live \
                      flows were opened; {rule_ref}"
                 ),
                 format!(
@@ -1282,9 +1288,9 @@ fn allow_host_resolve_hint_lines<B: RuntimeBackend>(
              live is not proved."
                 .to_owned(),
             format!("hint: inspect: egresslock verify {name}"),
-            "hint: do not delete the conf line and re-ensure — that can drop a live grant \
-             without ending its flows. Do not run disallow --direct unless verify shows a \
-             matching pin record."
+            "hint: do not delete the direct.allowlist line and re-ensure — that can drop a \
+             live grant without ending its flows. Do not run disallow --direct unless verify \
+             shows a matching pin record."
                 .to_owned(),
         ],
     }

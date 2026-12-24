@@ -14,21 +14,45 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use egl_model::diag::ExitCode;
-use egl_model::net::{AddressRange, ProfileSubnet, StrictIpv4};
+use egl_model::net::{AddressRange, Port, ProfileSubnet, StrictIpv4};
+use egl_model::policy::{ProfileName, DEFAULT_READ_TIMEOUT_SECS};
+use egl_model::profile_conf::{render_starter_profile_conf, ProfileConfV1};
 use egl_runtime::backend::RuntimeBackend;
 use egl_runtime::network::{failure_detail, parse_podman_network_inspect};
 
 use egl_sys::fs::publish_no_clobber;
+use egl_sys::process::AccountIdentity;
 
 /// `cmd_init` (`egresslock:10845-10963`): parse the starter argv
 /// (under the lock — the frozen engine locks before `cmd_init`
 /// parses), then write a fail-closed starter conf + empty allowlist
 /// pair for a NEW profile into the account confdir.
+#[allow(dead_code)]
 pub fn cmd_init<B: RuntimeBackend>(
     rest: &[String],
+    account: &AccountIdentity,
     confdir: &Path,
     backend: &B,
     scope: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> io::Result<ExitCode> {
+    let mut guard = super::common::LegacyGuard::Relative;
+    cmd_init_with_guard(
+        rest, account, confdir, backend, scope, &mut guard, stdout, stderr,
+    )
+}
+
+/// [`cmd_init`] with an explicit D4 legacy-guard context (the engine
+/// threads its EGL-556 share-root chain here).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_init_with_guard<B: RuntimeBackend>(
+    rest: &[String],
+    account: &AccountIdentity,
+    confdir: &Path,
+    backend: &B,
+    scope: &str,
+    guard: &mut super::common::LegacyGuard<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> io::Result<ExitCode> {
@@ -79,11 +103,11 @@ pub fn cmd_init<B: RuntimeBackend>(
         writeln!(stderr, "usage: egresslock init NAME [--subnet CIDR]")?;
         return Ok(ExitCode::Usage);
     }
-    if !crate::argv::profile_token_ok(&name) {
+    if !ProfileName::is_valid_syntax(&name) {
         writeln!(
             stderr,
-            "Error: invalid profile name '{name}' (expected [a-z0-9][a-z0-9-]*, must not start \
-             with '-')."
+            "Error: invalid profile name '{name}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must \
+             not start with '-')."
         )?;
         return Ok(ExitCode::Usage);
     }
@@ -106,33 +130,8 @@ pub fn cmd_init<B: RuntimeBackend>(
         return Ok(ExitCode::Usage);
     }
 
-    // --- dest: the account confdir (EGL-325), 0700, no overwrite ---
-    if mkdir_p_0700(confdir).is_err() {
-        writeln!(stderr, "Error: cannot create {}", confdir.display())?;
-        return Ok(ExitCode::FailClosed);
-    }
-    let conf_path = confdir.join(format!("{name}.conf"));
-    let al_path = confdir.join(format!("{name}-allowlist"));
-    // `[[ -e || -e ]]` parity plus the broken-symlink case: any path
-    // that exists (a dangling symlink included) refuses — the
-    // publish seam's link(2) would refuse it anyway, and `init`
-    // never overwrites (ticket EGL-684 R3).
-    if std::fs::symlink_metadata(&conf_path).is_ok() || std::fs::symlink_metadata(&al_path).is_ok()
-    {
-        writeln!(
-            stderr,
-            "Error: '{name}' already exists ({} or {}); init never overwrites.",
-            conf_path.display(),
-            al_path.display()
-        )?;
-        writeln!(
-            stderr,
-            "  to replace it, teardown + archive the pair first (see the policy reference's \
-             profile lifecycle)."
-        )?;
-        return Ok(ExitCode::FailClosed);
-    }
-
+    // Validate an explicit subnet before any filesystem side effect so
+    // an invalid `init` vector reads neither the confdir nor writes it.
     // --- subnet: explicit (strict) or auto-picked ---------------
     let strict_subnet = match &subnet_raw {
         Some(raw) => match ProfileSubnet::from_str(raw) {
@@ -148,6 +147,61 @@ pub fn cmd_init<B: RuntimeBackend>(
         },
         None => None,
     };
+
+    // EGL-795 D4: fail closed on an unmigrated v0.15 confdir before
+    // scanning profiles or writing anything.
+    match guard.check(confdir) {
+        Ok(Some(refusal)) => {
+            super::common::write_legacy_refusal(&refusal, stderr)?;
+            return Ok(ExitCode::Usage);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            writeln!(
+                stderr,
+                "Error: cannot inspect the config directory '{}' for legacy v0.15 profile \
+                 configs: {err}; refusing to continue (fail closed)",
+                confdir.display()
+            )?;
+            return Ok(ExitCode::FailClosed);
+        }
+    }
+
+    // --- dest: the account confdir (EGL-325), 0700, no overwrite ---
+    if mkdir_p_0700(confdir).is_err() {
+        writeln!(stderr, "Error: cannot create {}", confdir.display())?;
+        return Ok(ExitCode::FailClosed);
+    }
+    let profiles_dir = super::common::profiles_dir(confdir);
+    if let Err(line) = ensure_profiles_dir_0700(&profiles_dir) {
+        writeln!(stderr, "{line}")?;
+        return Ok(ExitCode::FailClosed);
+    }
+    let profile_dir = super::common::profile_dir(confdir, &name);
+    // Any entry at `profiles/<name>` — including a broken symlink or
+    // a file — refuses; `init` never overwrites (EGL-684 R3/D7).
+    if std::fs::symlink_metadata(&profile_dir).is_ok() {
+        writeln!(
+            stderr,
+            "Error: profile '{name}' already exists ({}); init never overwrites.",
+            profile_dir.display()
+        )?;
+        writeln!(
+            stderr,
+            "  to replace it, teardown + archive the profile directory first (see the policy \
+             reference's profile lifecycle)."
+        )?;
+        return Ok(ExitCode::FailClosed);
+    }
+
+    // EGL-825 D2: a deleted profile directory can leave runtime state
+    // behind (`revoke-pending` / `pins`); creating a new profile over it
+    // would silently alias the prior incarnation's obligations. Fail
+    // closed before any network lookup or profile directory write.
+    if let Err(conflict) = super::common::check_absent_profile_runtime_state(account, &name) {
+        write_profile_state_conflict(&conflict, &name, scope, stderr)?;
+        return Ok(ExitCode::FailClosed);
+    }
 
     // EGL-383 / ARC-67-D3: list Podman networks ONCE. A failed list
     // refuses with the same diagnosis `ensure` gives, before any
@@ -206,28 +260,200 @@ pub fn cmd_init<B: RuntimeBackend>(
     // The starter gateway: `cidr_ip $(( CIDR_FIRST + 1 ))` — one above
     // the bridge gateway (`:10936-10937`), i.e. `.2` on a /24.
     let gw = StrictIpv4::from_bits(subnet.network().bits() + 2);
+    let profile_name = ProfileName::from_str(&name).expect("validated profile name");
+    let starter_conf = ProfileConfV1 {
+        name: profile_name,
+        subnet,
+        gateway_ip: gw,
+        gateway_port: Port::from_str("3128").expect("constant gateway port"),
+        read_timeout_secs: DEFAULT_READ_TIMEOUT_SECS,
+    };
 
-    // --- write the pair at 0600, never observable at 0644 --------
-    // (Bash writes under `umask 077`; the publish seam stages at
-    // 0600 and refuses any existing target, R-035-1 note 3.)
-    let conf_content = format!("# {name}.conf — starter for profile '{name}' (egresslock init).\n# Fail-closed: empty allowlist.\n# Grow with: egresslock allow {name} HOST[:PORT]\nprofile {name} {cidr}\n    gateway {gw} 3128 {name}-allowlist\n");
-    for (target, bytes) in [
-        (conf_path.as_path(), conf_content.as_bytes()),
-        (al_path.as_path(), b""),
+    // --- atomic no-clobber profile directory (0700) --------------
+    let profile_conf = super::common::profile_conf_path(confdir, &name);
+    let proxy_path = super::common::proxy_allowlist_path(confdir, &name);
+    let direct_path = super::common::direct_allowlist_path(confdir, &name);
+    if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&profile_dir) {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            writeln!(
+                stderr,
+                "Error: profile '{name}' already exists ({}); init never overwrites.",
+                profile_dir.display()
+            )?;
+            writeln!(
+                stderr,
+                "  to replace it, teardown + archive the profile directory first (see the \
+                 policy reference's profile lifecycle)."
+            )?;
+            return Ok(ExitCode::FailClosed);
+        }
+        writeln!(
+            stderr,
+            "Error: cannot create {}: {err}",
+            profile_dir.display()
+        )?;
+        return Ok(ExitCode::FailClosed);
+    }
+
+    // --- publish proxy.allowlist, direct.allowlist, then
+    //     profile.conf LAST at 0600 (D7 / EGL-788 P1) -------------
+    for (target, bytes, label) in [
+        (proxy_path.as_path(), b"".as_slice(), "proxy.allowlist"),
+        (direct_path.as_path(), b"".as_slice(), "direct.allowlist"),
     ] {
         if let Err(err) = publish_no_clobber(target, bytes, 0o600, true) {
             writeln!(stderr, "Error: {err}")?;
+            writeln!(
+                stderr,
+                "init: failed to publish {label} in {}",
+                profile_dir.display()
+            )?;
             return Ok(ExitCode::FailClosed);
         }
     }
-    writeln!(stdout, "init: wrote {}", conf_path.display())?;
+    let conf_bytes = render_starter_profile_conf(&starter_conf);
+    if let Err(err) = publish_no_clobber(&profile_conf, conf_bytes.as_bytes(), 0o600, true) {
+        writeln!(stderr, "Error: {err}")?;
+        writeln!(
+            stderr,
+            "init: profile.conf could not be published in {}; the starter allowlists were left \
+             in place:",
+            profile_dir.display()
+        )?;
+        writeln!(
+            stderr,
+            "  retained proxy allowlist: {}",
+            proxy_path.display()
+        )?;
+        writeln!(
+            stderr,
+            "  retained direct allowlist: {}",
+            direct_path.display()
+        )?;
+        writeln!(
+            stderr,
+            "  inspect them, then either finish profile.conf by hand or remove the retained \
+             allowlists and re-run: {scope}egresslock init {name}"
+        )?;
+        return Ok(ExitCode::FailClosed);
+    }
+    writeln!(stdout, "init: wrote {}", profile_conf.display())?;
     writeln!(
         stdout,
-        "init: wrote {} (empty allowlist — deny all)",
-        al_path.display()
+        "init: wrote {} (empty proxy allowlist — deny all)",
+        proxy_path.display()
+    )?;
+    writeln!(
+        stdout,
+        "init: wrote {} (empty direct allowlist — deny all)",
+        direct_path.display()
     )?;
     writeln!(stdout, "init: next: run {scope}egresslock ensure {name}")?;
     Ok(ExitCode::Ok)
+}
+
+/// EGL-825 D2: render a profile-recreation conflict as crisp fail-closed
+/// `Error:` lines naming the exact state path(s) and next steps.
+fn write_profile_state_conflict(
+    conflict: &super::common::ProfileStateConflict,
+    name: &str,
+    scope: &str,
+    stderr: &mut dyn Write,
+) -> io::Result<()> {
+    match conflict {
+        super::common::ProfileStateConflict::InvalidStatePath { detail } => {
+            writeln!(
+                stderr,
+                "Error: refusing to create profile '{name}': cannot verify runtime state for \
+                 profile '{name}': {detail}"
+            )?;
+            writeln!(
+                stderr,
+                "  move the symlink or non-directory aside (only that path moves) or fix its \
+                 permissions, then re-run: {scope}egresslock init {name}"
+            )?;
+        }
+        super::common::ProfileStateConflict::Unreadable { path, err } => {
+            writeln!(
+                stderr,
+                "Error: refusing to create profile '{name}': cannot inspect runtime state '{}' \
+                 for profile '{name}': {err}",
+                path.display()
+            )?;
+            writeln!(
+                stderr,
+                "  fix the permissions so the account can inspect the profile state directory, \
+                 then re-run: {scope}egresslock init {name}"
+            )?;
+        }
+        super::common::ProfileStateConflict::ExistingState {
+            pending_path,
+            pin_path,
+        } => {
+            let mut found = Vec::new();
+            if let Some(pending) = pending_path {
+                found.push(format!("revoke-pending: '{}'", pending.display()));
+            }
+            if let Some(pins) = pin_path {
+                found.push(format!("pins: '{}'", pins.display()));
+            }
+            writeln!(
+                stderr,
+                "Error: refusing to create profile '{name}': existing runtime state found for \
+                 profile '{name}' ({})",
+                found.join("; ")
+            )?;
+            if let Some(pending) = pending_path {
+                writeln!(
+                    stderr,
+                    "  unfinished revocation obligations remain from a previous '{name}' \
+                     profile (confirm previous workloads/flows are gone via {scope}egresslock \
+                     teardown {name} and archive/remove the pending record '{}' before \
+                     recreating '{name}')",
+                    pending.display()
+                )?;
+            }
+            if let Some(pins) = pin_path {
+                writeln!(
+                    stderr,
+                    "  run {scope}egresslock teardown {name} to sweep leftover runtime objects \
+                     and remove stale pins ('{}')",
+                    pins.display()
+                )?;
+            }
+        }
+    }
+    writeln!(stderr, "  Nothing was changed (fail closed).")
+}
+
+/// Ensure `<confdir>/profiles` exists as a real `0700` directory,
+/// refusing a symlink or non-directory (EGL-795 D7).
+fn ensure_profiles_dir_0700(profiles: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(profiles) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Error: {} is a symbolic link; refusing (fail closed)",
+                    profiles.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Error: cannot create {}: exists and is not a directory",
+                    profiles.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(profiles)
+            .map_err(|err| format!("Error: cannot create {}: {err}", profiles.display())),
+        Err(err) => Err(format!(
+            "Error: cannot inspect {}: {err}",
+            profiles.display()
+        )),
+    }
 }
 
 /// `init_cidr_taken` (`egresslock:10814-10844`, ARC-35-D3): is the
@@ -249,16 +475,13 @@ fn init_cidr_taken<B: RuntimeBackend>(
     let taken_by = |foreign: &AddressRange| {
         want_first <= foreign.last().bits() && foreign.first().bits() <= want_last
     };
-    for conf in sorted_conf_files(confdir) {
-        // Bash's `while IFS= read -r` loop never sees a final line
-        // without its newline — neither does the scan.
+    for conf in sibling_profile_confs(confdir) {
         let Ok(bytes) = std::fs::read(&conf) else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        let lines = text.split('\n');
-        for line in lines {
-            if let Some(cidr) = line_profile_cidr(line) {
+        for line in text.split('\n') {
+            if let Some(cidr) = line_subnet_cidr(line) {
                 if let Ok(foreign) = AddressRange::from_str(&cidr) {
                     if taken_by(&foreign) {
                         return true;
@@ -286,44 +509,52 @@ fn init_cidr_taken<B: RuntimeBackend>(
     false
 }
 
-/// The confdir's `*.conf` files in `LC_ALL=C` byte order, regular
-/// files only (the aggregate glob parity, no dotfiles).
-fn sorted_conf_files(confdir: &Path) -> Vec<PathBuf> {
-    super::common::confdir_entries(confdir, super::common::ConfdirEntry::RegularFile)
-        .unwrap_or_default()
+/// Sibling `profiles/<name>/profile.conf` regular files in
+/// `LC_ALL=C` byte order (EGL-795 D7): non-dotfile directories under
+/// `<confdir>/profiles` whose `profile.conf` is a regular file.
+fn sibling_profile_confs(confdir: &Path) -> Vec<PathBuf> {
+    let profiles = super::common::profiles_dir(confdir);
+    let Ok(entries) = std::fs::read_dir(&profiles) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        let dir = entry.path();
+        if !std::fs::metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let conf = dir.join("profile.conf");
+        if std::fs::metadata(&conf).is_ok_and(|meta| meta.is_file()) {
+            dirs.push((name, conf));
+        }
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    dirs.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Match the frozen scan regex
-/// `^[[:space:]]*profile[[:space:]]+([a-z0-9][a-z0-9-]*)[[:space:]]+([0-9.]+/[0-9]+)`
-/// (`egresslock:10828-10831`) on one line and return the CIDR token
-/// — a PREFIX of the third field, exactly like the unanchored tail
-/// (`10.0.0.0/24extra` still yields `10.0.0.0/24`).
-fn line_profile_cidr(line: &str) -> Option<String> {
-    let ws = |c: char| c.is_ascii_whitespace();
-    let rest = line.trim_start_matches(ws).strip_prefix("profile")?;
-    if !rest.starts_with(ws) {
+/// Extract `subnet = <cidr>` tolerantly from one `profile.conf` line
+/// (EGL-795 D7): comment/whitespace tolerant and unanchored on the
+/// CIDR tail so malformed sibling keys cannot hide a real subnet
+/// collision. Returns a PREFIX-shaped CIDR token for the tolerant
+/// [`AddressRange`] parse.
+fn line_subnet_cidr(line: &str) -> Option<String> {
+    let active = line.split('#').next().unwrap_or(line).trim();
+    let (key, value) = active.split_once('=')?;
+    if key.trim() != "subnet" {
         return None;
     }
-    let rest = rest.trim_start_matches(ws);
-    // The name head is `[a-z0-9]`; the body may also carry `-`.
-    let head = rest.chars().next()?;
-    if !(head.is_ascii_lowercase() || head.is_ascii_digit()) {
-        return None;
-    }
-    let name_class = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-    let name_end = rest.find(|c: char| !name_class(c)).unwrap_or(rest.len());
-    let after_name = &rest[name_end..];
-    if !after_name.starts_with(ws) {
-        return None;
-    }
-    let after_ws = after_name.trim_start_matches(ws);
-    let addr_end = after_ws
+    let value = value.trim();
+    let addr_end = value
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(after_ws.len());
+        .unwrap_or(value.len());
     if addr_end == 0 {
         return None;
     }
-    let after_addr = &after_ws[addr_end..];
+    let after_addr = &value[addr_end..];
     let digits = after_addr.strip_prefix('/')?;
     let plen_end = digits
         .find(|c: char| !c.is_ascii_digit())
@@ -333,7 +564,7 @@ fn line_profile_cidr(line: &str) -> Option<String> {
     }
     Some(format!(
         "{}{}",
-        &after_ws[..addr_end],
+        &value[..addr_end],
         &after_addr[..=plen_end]
     ))
 }
@@ -391,14 +622,18 @@ mod tests {
         dir
     }
 
-    /// One `cmd_init` run: typed argv, the confdir, the backend, and
-    /// the collected sinks.
-    fn run(rest: &[&str], confdir: &Path, backend: &MockBackend) -> (ExitCode, String, String) {
+    fn run_with_account(
+        rest: &[&str],
+        account: &AccountIdentity,
+        confdir: &Path,
+        backend: &MockBackend,
+    ) -> (ExitCode, String, String) {
         let typed: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = cmd_init(
             &typed,
+            account,
             confdir,
             backend,
             "as testuser: ",
@@ -411,6 +646,36 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    fn run(rest: &[&str], confdir: &Path, backend: &MockBackend) -> (ExitCode, String, String) {
+        let account = AccountIdentity {
+            name: "testuser".to_owned(),
+            uid: egl_sys::process::effective_uid(),
+            gid: egl_sys::process::effective_gid(),
+            home: confdir.to_path_buf(),
+        };
+        run_with_account(rest, &account, confdir, backend)
+    }
+
+    fn home_fixture(tag: &str) -> (AccountIdentity, PathBuf, PathBuf) {
+        let dir = tempdir(tag);
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let account = AccountIdentity {
+            name: "testuser".to_owned(),
+            uid: egl_sys::process::effective_uid(),
+            gid: egl_sys::process::effective_gid(),
+            home: home.clone(),
+        };
+        let confdir = home.join(".config/egresslock");
+        (account, home, confdir)
+    }
+
+    fn write_sibling_conf(confdir: &Path, profile: &str, body: &str) {
+        let dir = confdir.join("profiles").join(profile);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("profile.conf"), body).unwrap();
     }
 
     // --- argv and refusal parity -----------------------------------
@@ -430,8 +695,8 @@ mod tests {
             (&["a", "b"], "Error: init takes one profile name.\n"),
             (
                 &["Bad"],
-                "Error: invalid profile name 'Bad' (expected [a-z0-9][a-z0-9-]*, must not start \
-                 with '-').\n",
+                "Error: invalid profile name 'Bad' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must \
+                 not start with '-').\n",
             ),
             (
                 &["all"],
@@ -449,15 +714,45 @@ mod tests {
             assert!(stdout.is_empty(), "stdout for {rest:?}");
             assert_eq!(stderr, want, "stderr for {rest:?}");
         }
-        // No parse refusal created anything.
         assert!(!confdir.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_empty_subnet_value_auto_picks_like_the_frozen_engine() {
-        // EGL-684 F5: `--subnet ""` / `--subnet=` are "unset" in Bash,
-        // not an invalid CIDR; the pair is written with the auto-pick.
+    fn init_enforces_the_63_byte_profile_name_cap() {
+        let dir = tempdir("cap");
+        let max = "p".repeat(63);
+        let over = "p".repeat(64);
+        let huge = "p".repeat(256);
+        let backend = MockBackend::new();
+        for bad in [&over, &huge] {
+            let confdir = dir.join("confs-bad");
+            let (code, stdout, stderr) =
+                run(&[bad, "--subnet", "10.199.250.0/24"], &confdir, &backend);
+            assert_eq!(code, ExitCode::Usage, "len {}", bad.len());
+            assert!(stdout.is_empty());
+            assert_eq!(
+                stderr,
+                format!(
+                    "Error: invalid profile name '{bad}' (expected [a-z0-9][a-z0-9-]*, 1-63 chars, must not start with '-').\n"
+                )
+            );
+            assert!(!confdir.exists(), "refusal before any write");
+        }
+        let confdir = dir.join("confs-ok");
+        let (code, _stdout, stderr) =
+            run(&[&max, "--subnet", "10.199.250.0/24"], &confdir, &backend);
+        assert_eq!(code, ExitCode::Ok, "63-byte name accepted: {stderr}");
+        assert!(confdir
+            .join("profiles")
+            .join(&max)
+            .join("profile.conf")
+            .is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_subnet_value_auto_picks() {
         for rest in [
             vec!["p", "--subnet", ""],
             vec!["--subnet", "", "p"],
@@ -473,15 +768,31 @@ mod tests {
                 stdout.contains("init: wrote"),
                 "stdout for {rest:?}: {stdout}"
             );
-            assert!(
-                fs::read_to_string(confdir.join("p.conf"))
+            let conf = fs::read_to_string(confdir.join("profiles/p/profile.conf")).unwrap();
+            assert!(conf.contains("subnet = 10.199.0.0/24"), "{conf}");
+            assert!(conf.contains("gateway_ip = 10.199.0.2"), "{conf}");
+            assert!(conf.contains("gateway_port = 3128"), "{conf}");
+            assert_eq!(
+                fs::metadata(confdir.join("profiles/p"))
                     .unwrap()
-                    .contains("profile p 10.199.0.0/24"),
-                "auto-picked /24 for {rest:?}"
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
             );
+            for name in ["profile.conf", "proxy.allowlist", "direct.allowlist"] {
+                assert_eq!(
+                    fs::metadata(confdir.join("profiles/p").join(name))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600,
+                    "{name}"
+                );
+            }
             let _ = fs::remove_dir_all(&dir);
         }
-        // A *missing* value token is still the usage error.
         let dir = tempdir("missing-subnet");
         let confdir = dir.join("confs");
         let (code, _, stderr) = run(&["p", "--subnet"], &confdir, &MockBackend::new());
@@ -511,32 +822,69 @@ mod tests {
                 "stderr for {raw}"
             );
         }
-        // Nothing was written by any of them.
-        assert!(fs::read_dir(&confdir).unwrap().count() == 0);
+        assert!(!confdir.join("profiles/p").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_broken_symlink_dest_refuses_like_an_existing_pair() {
-        let dir = tempdir("dangling");
+    fn the_legacy_flat_guard_refuses_rc2_and_writes_nothing() {
+        let dir = tempdir("legacy");
         let confdir = dir.join("confs");
         fs::create_dir_all(&confdir).unwrap();
-        // A dangling symlink is `[[ -e ]]`-invisible but still exists:
-        // `init` refuses it (the publish seam would too).
-        std::os::unix::fs::symlink("/nonexistent/target", confdir.join("p.conf")).unwrap();
+        fs::write(confdir.join("main.conf"), "profile main 10.100.0.0/24\n").unwrap();
+        let (code, stdout, stderr) = run(&["p"], &confdir, &MockBackend::new());
+        assert_eq!(code, ExitCode::Usage);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr,
+            format!(
+                "Error: unmigrated v0.15 profile config(s) in '{}': main.conf\n  \
+                 v0.16 stores profiles in '{}/profiles/<name>/{{profile.conf, proxy.allowlist, \
+                 direct.allowlist}}'.\n  \
+                 Run the migration script: scripts/migrate-v015-to-v016.sh (see \
+                 docs/setup/upgrade.md)\n  \
+                 Nothing was changed (fail closed).\n",
+                confdir.display(),
+                confdir.display()
+            )
+        );
+        assert!(!confdir.join("profiles").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_symlink_profile_dir_refuses_like_existing() {
+        let dir = tempdir("dangling");
+        let confdir = dir.join("confs");
+        fs::create_dir_all(confdir.join("profiles")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", confdir.join("profiles/p")).unwrap();
         let (code, stdout, stderr) = run(&["p"], &confdir, &MockBackend::new());
         assert_eq!(code, ExitCode::FailClosed);
         assert!(stdout.is_empty());
         assert_eq!(
             stderr,
             format!(
-                "Error: 'p' already exists ({} or {}); init never overwrites.\n  \
-                 to replace it, teardown + archive the pair first (see the policy reference's \
-                 profile lifecycle).\n",
-                confdir.join("p.conf").display(),
-                confdir.join("p-allowlist").display()
+                "Error: profile 'p' already exists ({}); init never overwrites.\n  \
+                 to replace it, teardown + archive the profile directory first (see the policy \
+                 reference's profile lifecycle).\n",
+                confdir.join("profiles/p").display()
             )
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_profiles_symlink_refuses_fail_closed() {
+        let dir = tempdir("profiles-link");
+        let confdir = dir.join("confs");
+        fs::create_dir_all(&confdir).unwrap();
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, confdir.join("profiles")).unwrap();
+        let (code, stdout, stderr) = run(&["p"], &confdir, &MockBackend::new());
+        assert_eq!(code, ExitCode::FailClosed);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("symbolic link"), "{stderr}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -550,15 +898,17 @@ mod tests {
         assert!(stdout.is_empty());
         assert_eq!(
             stderr,
-            format!("Error: cannot create {}\n", confdir.display())
+            format!(
+                "Error: cannot inspect the config directory '{}' for legacy v0.15 profile \
+                 configs: Not a directory (os error 20); refusing to continue (fail closed)\n",
+                confdir.display()
+            )
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- the single upfront network listing (EGL-383) ---------------
-
     #[test]
-    fn a_failed_network_ls_refuses_before_any_file_is_written() {
+    fn a_failed_network_ls_refuses_before_any_profile_is_written() {
         let dir = tempdir("ls-fail");
         let confdir = dir.join("confs");
         let backend = MockBackend::new();
@@ -579,28 +929,31 @@ mod tests {
              (fail closed): cannot connect to the Podman socket; check that Podman works \
              for this account: podman network ls; then re-run this command\n"
         );
-        // The confdir exists (mkdir ran) but holds zero files.
-        assert_eq!(fs::read_dir(&confdir).unwrap().count(), 0);
+        assert!(!confdir.join("profiles/p").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- the overlap scan and the auto-pick --------------------------
-
     #[test]
-    fn the_auto_pick_skips_sibling_confs_and_podman_networks() {
+    fn the_auto_pick_skips_sibling_profiles_and_podman_networks() {
         let dir = tempdir("autopick");
         let confdir = dir.join("confs");
         fs::create_dir_all(&confdir).unwrap();
-        // Sibling conf lines, plain text — the frozen scan greps the
-        // `profile <name> <cidr>` shape, valid conf or not.
-        fs::write(confdir.join("a.conf"), "profile a 10.199.0.0/24\n").unwrap();
-        // A /25 whose occupied range (.128-.255) still meets the
-        // candidate's usable range (.1-.254).
-        fs::write(confdir.join("b.conf"), "profile b 10.199.1.128/25\n").unwrap();
-        // A final line without its newline is invisible to Bash's
-        // `while read` loop — and to the port.
-        fs::write(confdir.join("c.conf"), "profile c 10.199.2.0/24").unwrap();
-        // One Podman network occupying the next candidate.
+        write_sibling_conf(
+            &confdir,
+            "a",
+            "schema = 1\n[network]\nsubnet = 10.199.0.0/24\n",
+        );
+        write_sibling_conf(
+            &confdir,
+            "b",
+            "schema = 1\n[network]\nsubnet = 10.199.1.128/25\n",
+        );
+        // Malformed sibling keys must not hide the real subnet line.
+        write_sibling_conf(
+            &confdir,
+            "c",
+            "schema = 2\nbogus\n[network]\nsubnet = 10.199.2.0/24\nsubnet = 10.199.2.0/24\n",
+        );
         let backend = MockBackend::new();
         backend.set_op_responder(Box::new(|op| match op {
             MockOp::NetworkLs { .. } => Some(MockValue::StrList(vec!["foreign-net".to_owned()])),
@@ -611,24 +964,17 @@ mod tests {
         }));
         let (code, stdout, stderr) = run(&["p"], &confdir, &backend);
         assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert!(stdout.contains("init: wrote"), "{stdout}");
+        let conf = fs::read_to_string(confdir.join("profiles/p/profile.conf")).unwrap();
+        assert!(conf.contains("subnet = 10.199.4.0/24"), "{conf}");
+        assert!(conf.contains("gateway_ip = 10.199.4.2"), "{conf}");
         assert_eq!(
-            stdout,
-            format!(
-                "init: wrote {}\ninit: wrote {} (empty allowlist — deny all)\n\
-                 init: next: run as testuser: egresslock ensure p\n",
-                confdir.join("p.conf").display(),
-                confdir.join("p-allowlist").display()
-            )
+            fs::read(confdir.join("profiles/p/proxy.allowlist")).unwrap(),
+            Vec::<u8>::new()
         );
-        // .0 sibling, .1 /25 sibling, .2 (unterminated final line —
-        // skipped), .3 podman subnet → .4 is the first free /24.
         assert_eq!(
-            fs::read_to_string(confdir.join("p.conf")).unwrap(),
-            "# p.conf — starter for profile 'p' (egresslock init).\n\
-             # Fail-closed: empty allowlist.\n\
-             # Grow with: egresslock allow p HOST[:PORT]\n\
-             profile p 10.199.4.0/24\n    \
-             gateway 10.199.4.2 3128 p-allowlist\n"
+            fs::read(confdir.join("profiles/p/direct.allowlist")).unwrap(),
+            Vec::<u8>::new()
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -638,8 +984,11 @@ mod tests {
         let dir = tempdir("exhausted");
         let confdir = dir.join("confs");
         fs::create_dir_all(&confdir).unwrap();
-        // One foreign /16 covers every auto-pick candidate.
-        fs::write(confdir.join("big.conf"), "profile big 10.199.0.0/16\n").unwrap();
+        write_sibling_conf(
+            &confdir,
+            "big",
+            "schema = 1\n[network]\nsubnet = 10.199.0.0/16\n",
+        );
         let (code, stdout, stderr) = run(&["p"], &confdir, &MockBackend::new());
         assert_eq!(code, ExitCode::FailClosed);
         assert!(stdout.is_empty());
@@ -647,9 +996,8 @@ mod tests {
             stderr,
             "Error: no free /24 in 10.199.0.0/16; pass --subnet explicitly.\n"
         );
-        assert!(!confdir.join("p.conf").exists());
+        assert!(!confdir.join("profiles/p").exists());
 
-        // An explicit --subnet that overlaps is a fail-closed refusal.
         let (code, _, stderr) = run(
             &["--subnet", "10.199.200.0/24", "p"],
             &confdir,
@@ -661,117 +1009,72 @@ mod tests {
             stderr,
             "Error: --subnet 10.199.200.0/24 overlaps an existing profile/network.\n"
         );
-        assert!(!confdir.join("p.conf").exists());
+        assert!(!confdir.join("profiles/p").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_explicit_free_subnet_writes_the_pair_with_its_gateway() {
+    fn an_explicit_free_subnet_writes_the_profile_directory() {
         let dir = tempdir("explicit");
         let confdir = dir.join("confs");
         fs::create_dir_all(&confdir).unwrap();
-        fs::write(confdir.join("other.conf"), "profile other 10.199.0.0/24\n").unwrap();
+        write_sibling_conf(
+            &confdir,
+            "other",
+            "schema = 1\n[network]\nsubnet = 10.199.0.0/24\n",
+        );
         let (code, _, stderr) = run(
             &["--subnet=10.50.0.0/24", "p"],
             &confdir,
             &MockBackend::new(),
         );
         assert_eq!(code, ExitCode::Ok, "{stderr}");
+        let conf = fs::read_to_string(confdir.join("profiles/p/profile.conf")).unwrap();
+        assert!(conf.contains("schema = 1"), "{conf}");
+        assert!(conf.contains("subnet = 10.50.0.0/24"), "{conf}");
+        assert!(conf.contains("gateway_ip = 10.50.0.2"), "{conf}");
+        assert!(conf.contains("gateway_port = 3128"), "{conf}");
+        assert!(conf.contains("read_timeout = 900"), "{conf}");
         assert_eq!(
-            fs::read_to_string(confdir.join("p.conf")).unwrap(),
-            "# p.conf — starter for profile 'p' (egresslock init).\n\
-             # Fail-closed: empty allowlist.\n\
-             # Grow with: egresslock allow p HOST[:PORT]\n\
-             profile p 10.50.0.0/24\n    \
-             gateway 10.50.0.2 3128 p-allowlist\n"
-        );
-        assert_eq!(
-            fs::read(confdir.join("p-allowlist")).unwrap(),
+            fs::read(confdir.join("profiles/p/proxy.allowlist")).unwrap(),
             Vec::<u8>::new()
         );
-        for path in ["p.conf", "p-allowlist"] {
-            assert_eq!(
-                fs::metadata(confdir.join(path))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600,
-                "{path}"
-            );
-        }
+        assert_eq!(
+            fs::read(confdir.join("profiles/p/direct.allowlist")).unwrap(),
+            Vec::<u8>::new()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // --- the scan regex, byte parity --------------------------------
-
     #[test]
-    fn line_profile_cidr_matches_the_frozen_regex_shape() {
+    fn line_subnet_cidr_is_tolerant_and_unanchored() {
         for (line, want) in [
-            ("profile x 10.0.0.0/24", Some("10.0.0.0/24".to_owned())),
+            ("subnet = 10.0.0.0/24", Some("10.0.0.0/24".to_owned())),
             (
-                "   profile  x   10.0.0.0/24",
+                "   subnet=10.0.0.0/24   # comment",
                 Some("10.0.0.0/24".to_owned()),
             ),
-            (
-                "profile x-y 10.199.4.0/24 # comment",
-                Some("10.199.4.0/24".to_owned()),
-            ),
-            // Unanchored tail: the CIDR is a PREFIX of field three.
-            ("profile x 10.0.0.0/24extra", Some("10.0.0.0/24".to_owned())),
-            // No whitespace after `profile`: not the directive.
-            ("profilex 10.0.0.0/24", None),
-            // The name head must be [a-z0-9].
-            ("profile X 10.0.0.0/24", None),
-            // No address digits, no slash digits.
-            ("profile x 10.0.0.0/", None),
-            ("profile x 10.0.0.0", None),
-            ("profile x /24", None),
-            // Comments and other directives are invisible.
-            ("# profile x 10.0.0.0/24", None),
-            ("rule allow-host x:443", None),
-            // The name class stops at `_`; whitespace must follow.
-            ("profile x_y 10.0.0.0/24", None),
+            ("subnet = 10.0.0.0/24extra", Some("10.0.0.0/24".to_owned())),
+            ("# subnet = 10.0.0.0/24", None),
+            ("subnet = ", None),
+            ("subnet = 10.0.0.0", None),
+            ("gateway_ip = 10.0.0.2", None),
+            ("subnet_x = 10.0.0.0/24", None),
         ] {
-            assert_eq!(line_profile_cidr(line), want, "{line:?}");
+            assert_eq!(line_subnet_cidr(line), want, "{line:?}");
         }
     }
 
     #[test]
-    fn a_final_unterminated_line_is_invisible_to_the_scan() {
-        let dir = tempdir("read-loop");
-        let confdir = dir.join("confs");
-        fs::create_dir_all(&confdir).unwrap();
-        // `10.199.0.0/24` has no trailing newline: Bash's
-        // `while IFS= read -r` never sees it.
-        fs::write(confdir.join("x.conf"), "profile x 10.199.0.0/24").unwrap();
-        let taken = init_cidr_taken(
-            &ProfileSubnet::from_str("10.199.1.0/24").unwrap(),
-            &confdir,
-            &[],
-            &MockBackend::new(),
-        );
-        assert!(!taken, "the unterminated final line must not count");
-        // With its newline it does.
-        fs::write(confdir.join("x.conf"), "profile x 10.199.1.0/24\n").unwrap();
-        let taken = init_cidr_taken(
-            &ProfileSubnet::from_str("10.199.1.0/24").unwrap(),
-            &confdir,
-            &[],
-            &MockBackend::new(),
-        );
-        assert!(taken);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_want_operand_is_the_usable_range_and_the_foreign_side_is_tolerant() {
+    fn the_want_operand_is_the_usable_range_and_malformed_siblings_still_count() {
         let dir = tempdir("want-range");
         let confdir = dir.join("confs");
         fs::create_dir_all(&confdir).unwrap();
-        // A foreign /25 at the top of the candidate block overlaps
-        // the usable range .1-.254 → taken.
-        fs::write(confdir.join("x.conf"), "profile x 10.199.0.128/25\n").unwrap();
+        write_sibling_conf(
+            &confdir,
+            "x",
+            "schema = 1\n[network]\nsubnet = 10.199.0.128/25\n",
+        );
         let candidate = ProfileSubnet::from_str("10.199.0.0/24").unwrap();
         assert!(init_cidr_taken(
             &candidate,
@@ -779,6 +1082,170 @@ mod tests {
             &[],
             &MockBackend::new()
         ));
+        // A missing profiles directory is zero siblings (no collision).
+        assert!(!init_cidr_taken(
+            &candidate,
+            &dir.join("none"),
+            &[],
+            &MockBackend::new()
+        ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- EGL-825 D2: profile-recreation runtime-state guard ----------
+
+    #[test]
+    fn init_refuses_recreation_over_revoke_pending_or_stale_pins() {
+        for (tag, pending_bytes, pins_bytes) in [
+            (
+                "pending",
+                Some(&b"git.example.test|2222 192.0.2.10\n"[..]),
+                None,
+            ),
+            (
+                "pins",
+                None,
+                Some(&b"git.example.test|2222 192.0.2.10\n"[..]),
+            ),
+            (
+                "both",
+                Some(&b"cache.example.test|8080 192.0.2.11\n"[..]),
+                Some(&b"git.example.test|2222 192.0.2.10\n"[..]),
+            ),
+        ] {
+            let (account, home, confdir) = home_fixture(tag);
+            let state_dir = home.join(".local/state/egresslock/profiles/p");
+            fs::create_dir_all(&state_dir).unwrap();
+            let pending = state_dir.join("revoke-pending");
+            let pins = state_dir.join("pins");
+            if let Some(bytes) = pending_bytes {
+                fs::write(&pending, bytes).unwrap();
+            }
+            if let Some(bytes) = pins_bytes {
+                fs::write(&pins, bytes).unwrap();
+            }
+            let (code, stdout, stderr) =
+                run_with_account(&["p"], &account, &confdir, &MockBackend::new());
+            assert_eq!(code, ExitCode::FailClosed, "{tag}: {stderr}");
+            assert!(stdout.is_empty(), "{tag}: {stdout}");
+            assert!(
+                stderr.contains(
+                    "Error: refusing to create profile 'p': existing runtime state found for \
+                     profile 'p'"
+                ),
+                "{tag}: {stderr}"
+            );
+            assert!(
+                stderr.contains("Nothing was changed (fail closed)."),
+                "{tag}: {stderr}"
+            );
+            if let Some(bytes) = pending_bytes {
+                assert!(
+                    stderr.contains(&pending.display().to_string()),
+                    "{tag}: {stderr}"
+                );
+                assert!(
+                    stderr.contains(
+                        "unfinished revocation obligations remain from a previous 'p' profile \
+                         (confirm previous workloads/flows are gone via as testuser: egresslock \
+                         teardown p and archive/remove the pending record"
+                    ),
+                    "{tag}: {stderr}"
+                );
+                assert_eq!(fs::read(&pending).unwrap(), bytes);
+            }
+            if let Some(bytes) = pins_bytes {
+                assert!(
+                    stderr.contains(&pins.display().to_string()),
+                    "{tag}: {stderr}"
+                );
+                assert!(
+                    stderr.contains(
+                        "run as testuser: egresslock teardown p to sweep leftover runtime \
+                         objects and remove stale pins"
+                    ),
+                    "{tag}: {stderr}"
+                );
+                assert_eq!(fs::read(&pins).unwrap(), bytes);
+            }
+            assert!(
+                !confdir.join("profiles/p").exists(),
+                "{tag}: no profile directory created"
+            );
+            assert!(!confdir.join("profiles/p/profile.conf").exists());
+            let _ = fs::remove_dir_all(home.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn init_refuses_recreation_over_symlinked_or_unreadable_state_path() {
+        // Symlinked profiles component: fail closed without following it.
+        let (account, home, confdir) = home_fixture("state-symlink");
+        let victim = home.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(
+            victim.join("revoke-pending"),
+            b"git.example.test|2222 192.0.2.10\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".local/state/egresslock")).unwrap();
+        std::os::unix::fs::symlink(&victim, home.join(".local/state/egresslock/profiles")).unwrap();
+        let (code, stdout, stderr) =
+            run_with_account(&["p"], &account, &confdir, &MockBackend::new());
+        assert_eq!(code, ExitCode::FailClosed, "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(
+            stderr.contains(
+                "Error: refusing to create profile 'p': cannot verify runtime state for \
+                 profile 'p':"
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains("symlink"), "{stderr}");
+        assert!(
+            stderr.contains("move the symlink or non-directory aside"),
+            "{stderr}"
+        );
+        assert!(!confdir.join("profiles/p").exists());
+        assert_eq!(
+            fs::read(victim.join("revoke-pending")).unwrap(),
+            b"git.example.test|2222 192.0.2.10\n"
+        );
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+
+        // Unreadable profile state directory: fail closed as Unreadable.
+        if egl_sys::process::effective_uid() != 0 {
+            let (account, home, confdir) = home_fixture("state-unreadable");
+            let state_dir = home.join(".local/state/egresslock/profiles/p");
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let (code, stdout, stderr) =
+                run_with_account(&["p"], &account, &confdir, &MockBackend::new());
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(code, ExitCode::FailClosed, "{stderr}");
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(
+                stderr.contains("cannot inspect runtime state")
+                    && stderr.contains(&state_dir.join("revoke-pending").display().to_string()),
+                "{stderr}"
+            );
+            assert!(!confdir.join("profiles/p").exists());
+            let _ = fs::remove_dir_all(home.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn init_allows_recreation_over_an_empty_profile_state_dir() {
+        let (account, home, confdir) = home_fixture("state-empty");
+        let state_dir = home.join(".local/state/egresslock/profiles/p");
+        fs::create_dir_all(&state_dir).unwrap();
+        let (code, stdout, stderr) =
+            run_with_account(&["p"], &account, &confdir, &MockBackend::new());
+        assert_eq!(code, ExitCode::Ok, "{stderr}");
+        assert!(stdout.contains("init: wrote"), "{stdout}");
+        assert!(confdir.join("profiles/p/profile.conf").is_file());
+        assert!(!state_dir.join("pins").exists());
+        assert!(!state_dir.join("revoke-pending").exists());
+        let _ = fs::remove_dir_all(home.parent().unwrap());
     }
 }

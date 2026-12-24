@@ -213,10 +213,15 @@ fn invalid_lock_wait(raw: &std::ffi::OsStr) -> DiagError {
 /// closed (the caller never proceeds unserialized).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LockError {
-    /// `<home>/.local/state/egresslock` could not be created, or an
-    /// existing component of it is a symlink / not a directory
-    /// (refused without following it — D4).
+    /// `<home>/.local/state/egresslock` (or one of its profile state
+    /// directories) could not be created, or an existing component of
+    /// it is a symlink / not a directory (refused without following it
+    /// — D4).
     StateDirCreate { path: PathBuf, reason: String },
+    /// A read/cleanup path found an existing state component that is a
+    /// symlink or not a directory (EGL-793 F9) — refused without
+    /// creating or deleting anything.
+    StateDirInvalid { path: PathBuf, reason: String },
     /// The lock file could not be opened, or its root-for-account
     /// ownership fixup failed (EGL-316) — including `ELOOP` when
     /// `engine.lock` itself is a symlink (`O_NOFOLLOW`).
@@ -239,7 +244,12 @@ impl LockError {
     pub fn to_diag_error(&self) -> DiagError {
         match self {
             Self::StateDirCreate { path, reason } => DiagError::fail_closed(format!(
-                "cannot create the account lock directory {} ({}) (fail closed)",
+                "cannot create the account state directory {} ({}) (fail closed)",
+                path.display(),
+                reason
+            )),
+            Self::StateDirInvalid { path, reason } => DiagError::fail_closed(format!(
+                "refusing the account state path {} ({}) (fail closed)",
                 path.display(),
                 reason
             )),
@@ -461,8 +471,152 @@ fn fixup_lock_ownership_for_root(
 /// running as root for another account (EGL-316 / EGL-673 F10): a
 /// deeper `mkdir` failure can never strand an earlier component as
 /// `root:root`.
-fn ensure_state_dir_for_account(account: &AccountIdentity) -> Result<PathBuf, LockError> {
+///
+/// Public for the root-safe `gateway-build.log` directory validation
+/// (EGL-793 D4) and the per-profile state directory helper.
+pub fn ensure_state_dir_for_account(account: &AccountIdentity) -> Result<PathBuf, LockError> {
     ensure_state_dir_with_euid(account, process::effective_uid())
+}
+
+/// Create `<home>/.local/state/egresslock/profiles/<profile>` (`0700`),
+/// refusing symlinked or non-directory components without following
+/// them (EGL-793 D2). The account-level state directory must already
+/// validate through [`ensure_state_dir_for_account`]; the `profiles`
+/// and `<profile>` components then get the same symlink refusal,
+/// account-traversal check, and root-for-account ownership fixup.
+pub fn ensure_profile_state_dir(
+    account: &AccountIdentity,
+    profile: &str,
+) -> Result<PathBuf, LockError> {
+    ensure_profile_state_dir_with_euid(account, profile, process::effective_uid())
+}
+
+/// Validate the per-profile state path without creating anything
+/// (EGL-793 F9): every existing component from `.local` through
+/// `profiles/<profile>` must be a real directory, never a symlink or
+/// another file type. A missing component is the ordinary absent
+/// shape (the read/cleanup paths create nothing).
+pub fn validate_profile_state_dir(
+    account: &AccountIdentity,
+    profile: &str,
+) -> Result<(), LockError> {
+    if profile.is_empty() || profile == "." || profile == ".." || profile.contains('/') {
+        return Err(LockError::StateDirInvalid {
+            path: process::profile_state_dir(&account.home, profile),
+            reason: "profile name is not a single path component".to_owned(),
+        });
+    }
+    let mut current = account.home.clone();
+    for component in [".local", "state", "egresslock", "profiles", profile] {
+        current = current.join(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(LockError::StateDirInvalid {
+                    path: current,
+                    reason: "refusing to follow a symlink in the account state path".to_owned(),
+                });
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(LockError::StateDirInvalid {
+                    path: current,
+                    reason: "exists but is not a directory".to_owned(),
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(LockError::StateDirInvalid {
+                    path: current,
+                    reason: format!("cannot inspect it: {e}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The euid-parameterized body of [`ensure_profile_state_dir`].
+fn ensure_profile_state_dir_with_euid(
+    account: &AccountIdentity,
+    profile: &str,
+    euid: u32,
+) -> Result<PathBuf, LockError> {
+    if profile.is_empty() || profile == "." || profile == ".." || profile.contains('/') {
+        return Err(LockError::StateDirCreate {
+            path: process::profile_state_dir(&account.home, profile),
+            reason: "profile name is not a single path component".to_owned(),
+        });
+    }
+    let state_dir = ensure_state_dir_with_euid(account, euid)?;
+    let mut current = state_dir;
+    for (component, require_write) in [("profiles", false), (profile, true)] {
+        current = current.join(component);
+        ensure_state_child_dir_with_euid(account, &current, euid, require_write)?;
+    }
+    Ok(current)
+}
+
+/// Validate or create one child state directory (`0700`) with the same
+/// symlink/non-directory refusal and root-for-account fixup as the
+/// account state path itself (EGL-793 D2). An existing directory must
+/// also be traversable by the account, and (for the per-profile leaf,
+/// `require_write`) writable — otherwise a pin commit would fail only
+/// after the policy swap (EGL-793 F10).
+fn ensure_state_child_dir_with_euid(
+    account: &AccountIdentity,
+    current: &Path,
+    euid: u32,
+    require_write: bool,
+) -> Result<(), LockError> {
+    match std::fs::symlink_metadata(current) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(LockError::StateDirCreate {
+            path: current.to_owned(),
+            reason: "refusing to follow a symlink in the account state path".to_owned(),
+        }),
+        Ok(meta) if meta.is_dir() => {
+            if account.uid != 0 {
+                if !process::account_can_traverse(current, account) {
+                    return Err(LockError::StateDirCreate {
+                        path: current.to_owned(),
+                        reason: format!(
+                            "exists but {} cannot traverse it (check its ownership and \
+                             permissions)",
+                            account.name
+                        ),
+                    });
+                }
+                if require_write && !process::account_can_write(current, account) {
+                    return Err(LockError::StateDirCreate {
+                        path: current.to_owned(),
+                        reason: format!(
+                            "exists but {} cannot write it (check its ownership and \
+                             permissions)",
+                            account.name
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        Ok(_) => Err(LockError::StateDirCreate {
+            path: current.to_owned(),
+            reason: "exists but is not a directory".to_owned(),
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(current)
+                .map_err(|e| LockError::StateDirCreate {
+                    path: current.to_owned(),
+                    reason: e.to_string(),
+                })?;
+            fixup_created_dir_for_root(euid, current, account)
+        }
+        Err(e) => Err(LockError::StateDirCreate {
+            path: current.to_owned(),
+            reason: e.to_string(),
+        }),
+    }
 }
 
 // Test-only failure injection after a component's immediate fixup
@@ -1635,6 +1789,184 @@ message may show \"holder: unknown\" or a stale record",
             e.to_diag_error().exit_code(),
             egl_model::diag::ExitCode::FailClosed
         );
+    }
+
+    #[test]
+    fn profile_state_dir_creates_0700_components_and_refuses_symlinks() {
+        let account = scratch_account("profile-state");
+        let profile_dir =
+            ensure_profile_state_dir(&account, "main").expect("create profile state dir");
+        assert_eq!(
+            profile_dir,
+            process::profile_state_dir(&account.home, "main")
+        );
+        for path in [
+            profile_dir.parent().expect("profiles dir").to_path_buf(),
+            profile_dir.clone(),
+        ] {
+            let meta = std::fs::symlink_metadata(&path).expect("state component stat");
+            assert!(meta.is_dir(), "{} is a directory", path.display());
+            assert_eq!(meta.mode() & 0o777, 0o700, "{} is 0700", path.display());
+        }
+
+        // An already-existing profile state dir is accepted.
+        assert_eq!(
+            ensure_profile_state_dir(&account, "main").expect("idempotent"),
+            profile_dir
+        );
+
+        // A symlinked `profiles` component is refused, never followed.
+        let home2 = account.home.parent().unwrap().join("home2");
+        std::fs::create_dir_all(&home2).unwrap();
+        std::fs::create_dir_all(home2.join(".local/state/egresslock")).unwrap();
+        let victim = home2.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("keep"), "kept").unwrap();
+        std::os::unix::fs::symlink(&victim, home2.join(".local/state/egresslock/profiles"))
+            .unwrap();
+        let account2 = AccountIdentity {
+            home: home2.clone(),
+            ..account.clone()
+        };
+        let err = ensure_profile_state_dir(&account2, "main").unwrap_err();
+        assert!(matches!(err, LockError::StateDirCreate { .. }), "{err:?}");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep")).unwrap(),
+            "kept"
+        );
+        assert!(
+            !victim.join("main").exists(),
+            "nothing created through link"
+        );
+
+        // A symlinked per-profile component is refused too.
+        let home3 = account.home.parent().unwrap().join("home3");
+        std::fs::create_dir_all(home3.join(".local/state/egresslock/profiles")).unwrap();
+        let victim3 = home3.join("victim3");
+        std::fs::create_dir(&victim3).unwrap();
+        std::os::unix::fs::symlink(
+            &victim3,
+            home3.join(".local/state/egresslock/profiles/main"),
+        )
+        .unwrap();
+        let account3 = AccountIdentity {
+            home: home3.clone(),
+            ..account.clone()
+        };
+        let err = ensure_profile_state_dir(&account3, "main").unwrap_err();
+        assert!(matches!(err, LockError::StateDirCreate { .. }), "{err:?}");
+
+        // A non-directory component is refused, and a profile name that
+        // is not a single path component is rejected before any write.
+        std::fs::write(home3.join(".local/state/egresslock/profiles/other"), "file").unwrap();
+        let err = ensure_profile_state_dir(&account3, "other").unwrap_err();
+        assert!(matches!(err, LockError::StateDirCreate { .. }), "{err:?}");
+        let err = ensure_profile_state_dir(&account3, "../escape").unwrap_err();
+        assert!(matches!(err, LockError::StateDirCreate { .. }), "{err:?}");
+        assert!(!home3
+            .join(".local/state/egresslock/profiles/escape")
+            .exists());
+
+        // The root-for-account traversal guard applies to the child
+        // components (simulated euid 0, no privileges needed).
+        let home4 = account.home.parent().unwrap().join("home4");
+        std::fs::create_dir_all(home4.join(".local/state/egresslock/profiles")).unwrap();
+        std::fs::set_permissions(
+            home4.join(".local/state/egresslock/profiles"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        let account4 = root_view(
+            &AccountIdentity {
+                home: home4.clone(),
+                ..account.clone()
+            },
+            12_345,
+        );
+        let err = ensure_profile_state_dir_with_euid(&account4, "main", 0).unwrap_err();
+        assert!(matches!(err, LockError::StateDirCreate { .. }), "{err:?}");
+        assert!(err.to_string().contains("cannot traverse it"), "{err}");
+        std::fs::set_permissions(
+            home4.join(".local/state/egresslock/profiles"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(account.home.parent().unwrap());
+    }
+
+    #[test]
+    fn validate_profile_state_dir_refuses_symlinks_and_non_dirs_without_creating() {
+        let account = scratch_account("validate-profile");
+        let dir = account.home.parent().unwrap().to_path_buf();
+
+        // Missing state: valid, and nothing is created.
+        validate_profile_state_dir(&account, "main").expect("missing state path is absent");
+        assert!(!account.home.join(".local").exists());
+
+        // Symlinked `.local`: refused with StateDirInvalid.
+        let victim = dir.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("pins"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, account.home.join(".local")).unwrap();
+        let err = validate_profile_state_dir(&account, "main").unwrap_err();
+        assert!(matches!(err, LockError::StateDirInvalid { .. }), "{err:?}");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        std::fs::remove_file(account.home.join(".local")).unwrap();
+
+        // Symlinked `profiles` component: refused.
+        std::fs::create_dir_all(account.home.join(".local/state/egresslock")).unwrap();
+        std::os::unix::fs::symlink(
+            &victim,
+            account.home.join(".local/state/egresslock/profiles"),
+        )
+        .unwrap();
+        let err = validate_profile_state_dir(&account, "main").unwrap_err();
+        assert!(matches!(err, LockError::StateDirInvalid { .. }), "{err:?}");
+        std::fs::remove_file(account.home.join(".local/state/egresslock/profiles")).unwrap();
+
+        // A regular file at `profiles/<p>`: refused (not a directory).
+        let profiles = account.home.join(".local/state/egresslock/profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        let profile_path = profiles.join("main");
+        std::fs::write(&profile_path, b"file").unwrap();
+        let err = validate_profile_state_dir(&account, "main").unwrap_err();
+        assert!(matches!(err, LockError::StateDirInvalid { .. }), "{err:?}");
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        std::fs::remove_file(&profile_path).unwrap();
+
+        // Real directories validate and still create nothing new.
+        std::fs::create_dir(&profile_path).unwrap();
+        validate_profile_state_dir(&account, "main").expect("real chain validates");
+        assert!(!profile_path.join("pins").exists());
+
+        // EGL-793 F10: an existing profile directory the account
+        // cannot write is refused by the writer helper.
+        std::fs::set_permissions(&profile_path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let check_account = if process::effective_uid() == 0 {
+            if !a_second_uid_is_mapped() {
+                std::fs::set_permissions(&profile_path, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            let mut account = root_view(&account, 12_345);
+            account.name = process::lookup_account_by_uid(process::effective_uid())
+                .expect("self account name")
+                .name;
+            std::os::unix::fs::chown(&profile_path, Some(12_345), Some(account.gid))
+                .expect("chown fixture profile dir");
+            account
+        } else {
+            account.clone()
+        };
+        let err = ensure_profile_state_dir(&check_account, "main").unwrap_err();
+        assert!(matches!(err, LockError::StateDirCreate { .. }), "{err:?}");
+        assert!(err.to_string().contains("cannot write it"), "{err}");
+        std::fs::set_permissions(&profile_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,7 +22,7 @@ Signal semantics (learned the hard way — check for these):
   a `disallow <p> <host:port> --direct` was interrupted after the conf
   rule was removed and the ruleset swapped but before its connections
   were proven ended; the durable record is
-  `<confdir>/<p>.revoke-pending`. The flow may still be up until the
+  `~/.local/state/egresslock/profiles/<p>/revoke-pending`. The flow may still be up until the
   heal: run `egresslock ensure PROFILE` as the account — it ends the
   recorded connections and clears the record. `verify` and the timer
   never repair; the `--ensured` sweep adds `verify: profile '<p>'
@@ -149,8 +149,9 @@ Signal semantics (learned the hard way — check for these):
   only the one answer it saw, so a later cycle that resolves another
   member warns again, and re-`ensure` only swaps which member is
   pinned. Replace the name with one IPv4-literal
-  `allow-host` line per member (literals never resolve, so they never
-  drift), or tunnel the connection through the gateway by name — see
+  direct entry per member in `profiles/<profile>/direct.allowlist`
+  (literals never resolve, so they never drift), or tunnel the
+  connection through the gateway by name — see
   [Rotating names](../reference/rotating-names.md).
 - `verify: network exists but policy does not — run as <account>:
   egresslock ensure <profile>` / exit 1: the post-reboot stale

@@ -1499,6 +1499,7 @@ mod tests {
     use crate::backend::RuntimeError;
     use crate::mock::{MockBackend, MockOp, MockValue};
     use egl_model::pins::{union_pending_entry, PinKey};
+    use egl_model::policy::{ProfileNameError, PROFILE_NAME_MAX_LEN};
     use egl_sys::fs::{set_dirsync_fail_for_path, set_dirsync_fails, HardLinkBackup};
     use egl_sys::signal::MAX_SIGNAL_MESSAGE;
     use std::os::unix::fs::PermissionsExt;
@@ -1739,40 +1740,37 @@ mod tests {
         );
     }
 
-    /// EGL-707 F4 / EGL-751 P1 / EGL-782: the pin line grows three
-    /// bytes per profile byte (`473 + 3*|profile|`), so derive the
-    /// longest name whose line still fits the fixed signal slot after
-    /// EGL-782 raised `MSG_LEN` to 1024. Pin that boundary: a later
-    /// line edit that pushed it over would silently start cutting the
-    /// honesty tail for names that fit today. Longer names are the
-    /// pre-existing `encode_msg` truncation the F4 row records (no
-    /// profile-name cap is added).
+    /// EGL-811 D4 / EGL-707 F4 / EGL-751 P1 / EGL-782: profile names
+    /// are capped at `PROFILE_NAME_MAX_LEN` (63 bytes), so pin the
+    /// signal-line budget at the longest supported name. The pin line
+    /// grows three bytes per profile byte (`473 + 3*63 = 662`); the
+    /// container line is 314 bytes; both stay strictly inside the
+    /// 1023-byte signal message with the full honesty tail intact.
     #[test]
     fn signal_lines_fit_the_longest_supported_profile_name() {
-        let one = ProfileName::from_str("p").unwrap();
-        let fixed = pin_signal_line(&one, false).len() - 3;
-        let name_len = (MAX_SIGNAL_MESSAGE - fixed) / 3;
-        let name = "p".repeat(name_len);
+        assert_eq!(PROFILE_NAME_MAX_LEN, 63);
+        assert_eq!(MAX_SIGNAL_MESSAGE, 1023);
+        let name = "p".repeat(PROFILE_NAME_MAX_LEN);
         let maximal = ProfileName::from_str(&name).unwrap();
-        let pin = pin_signal_line(&maximal, false);
+        let over = "p".repeat(PROFILE_NAME_MAX_LEN + 1);
         assert_eq!(
-            pin.len(),
-            fixed + 3 * name_len,
-            "the pin line grows three bytes per profile byte"
+            ProfileName::from_str(&over).unwrap_err(),
+            ProfileNameError::Syntax,
+            "64-byte profile name is refused by syntax"
         );
+        let pin = pin_signal_line(&maximal, false);
+        assert_eq!(pin.len(), 662, "473 + 3*|profile|");
         assert!(pin.len() <= MAX_SIGNAL_MESSAGE);
         assert!(
-            pin.len() + 3 > MAX_SIGNAL_MESSAGE,
-            "this is the longest profile name whose pin line still fits"
-        );
-        assert!(
             pin.ends_with(&format!("next action: re-run egresslock ensure {name}\n")),
-            "the longest fitting line keeps its full honesty tail: {pin}"
+            "the longest supported line keeps its full honesty tail: {pin}"
         );
         let lane = pin_signal_line(&maximal, true);
         assert!(lane.len() <= MAX_SIGNAL_MESSAGE);
+        assert!(!lane.contains("next action"));
         let anchor = format!("egresslock-anchor-{name}");
         let container = container_signal_line(&maximal, &anchor);
+        assert_eq!(container.len(), 314);
         assert!(container.len() <= MAX_SIGNAL_MESSAGE);
         assert!(container.ends_with(&format!(
             "re-run egresslock ensure {name} to converge the profile\n"

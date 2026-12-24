@@ -12,7 +12,7 @@
 use std::io::{self, Write};
 use std::str::FromStr;
 
-use egl_model::conf::ParsedConf;
+use crate::preflight::ParsedConf;
 use egl_model::diag::ExitCode;
 use egl_model::net::Port;
 use egl_runtime::backend::RuntimeBackend;

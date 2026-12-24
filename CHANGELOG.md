@@ -4,6 +4,190 @@ All notable changes between egresslock releases. The public repository
 ships without history (each release is a fresh snapshot tree), so this
 file is the record of what changed since the previous release.
 
+## 0.16.0 - 2026-12-23
+
+> **Operator-important changes:**
+>
+> **Action required:**
+>
+> 1. **Required: any existing account installed on `v0.15.0` or earlier must run the one-shot profile migration after upgrading the kit; fresh `v0.16` installs need no action.** Profiles now live in per-profile directories, so until you migrate, every profile-reading command refuses with exit 2. For each account:
+>    ```sh
+>    sudo -iu ACCOUNT -- /usr/share/egresslock/scripts/migrate-v015-to-v016.sh
+>    ```
+>    Prefix installs use `$PREFIX/scripts/migrate-v015-to-v016.sh`. See [Migrating from v0.15 to v0.16](docs/setup/migrate-v015-to-v016.md) for the full procedure, verification, and rollback. Downgrading is safe before migrating; after migrating, run the script's `--rollback` (preview with `--dry-run`) before downgrading — it refuses over post-migration policy or revocation changes until you reconcile them.
+> 2. **Rebuild the gateway image from the new base pin to pick up Debian security fixes for zstd (DSA-6657-1), shadow (DSA-6661-1), openssl (DSA-6682-1) and glibc (DSA-6693-1).** The gateway image is built from a digest-pinned Debian base, and a rebuild does not update a package frozen in that base; a same-pin `--force` rebuild before this release does not carry the fixes. This release moves the pin to the 2026-12-18 image carrying `libzstd1 1.5.7+dfsg-1+deb13u1` (`CVE-2026-124851`), `login.defs`/`passwd 1:4.17.5-0+deb13u1` (`CVE-2026-135901`), `libssl3t64`/`openssl-provider-legacy 3.5.10-1~deb13u1` and `libc6`/`libc-bin 2.41-12+deb13u6`; a plain rebuild takes them. None of the four is on the gateway's request path, so this is not an emergency. As each workload account (not root; the image is per-account), rebuild once and replace every gateway profile in it:
+>    ```sh
+>    egresslock build-gateway && egresslock ensure --replace-gateway <profile>
+>    ```
+>    If `build-gateway` reports `already built from deployed pin …`, the image already carries the fixes; no rebuild is needed. Each replace drops that profile's proxied sessions while the new gateway starts; until then running gateways keep the image they were built from, and `egresslock doctor` shows `stale: base pin moved` for that profile. Steps and pitfalls: [The gateway image](docs/reference/gateway-image.md#rebuild-and-replace-the-gateway).
+> 3. **If you use the `egl-base` example image, rebuild it to pick up the same four Debian security fixes.** It shares the gateway's base pin, so a plain rebuild takes them:
+>    ```sh
+>    /usr/share/egresslock/examples/egl-base/build-egl-base
+>    ```
+>    If it reports `already built from deployed pin …`, the image already carries the fixes. Background: [the egl-base example image](examples/egl-base/README.md).
+>
+> **Important but no action required:**
+> 1. **Allowlist entries now accept optional same-line `key=value` metadata attributes — `added`, `review_by=YYYY-MM-DD`, `project`, `why` — and unknown attributes are refused fail-closed.** The closed metadata schema is validated on both `proxy.allowlist` and `direct.allowlist`; attributes never expire an entry or change compiled policy, and reserved future-enforcement keys (`until`, `trust`, `methods`, `upload`) are refused. The schema compatibility and downgrade contract is in [Policy reference](docs/reference/policy-reference.md#schema-compatibility-and-downgrades).
+> 2. **`verify` now validates `proxy.allowlist` on disk.** `verify PROFILE`, `verify all`, and `verify --ensured` (`egresslock-verify`) exit 1 fail-closed when a profile's `proxy.allowlist` is missing, unreadable, or invalid (including unknown attributes such as `until=`/`trust=`) instead of reporting the profile healthy until the next `ensure`.
+> 3. **Recreating a profile refuses surviving runtime state, and purge discloses `revoke-pending` destruction.** `init`, fresh `import` (with or without `--force`), and fresh `--init-conf` refuse exit 1 when stale `pins` or an unfinished `revoke-pending` remains for that name under `~/.local/state/egresslock/profiles/<name>/` (or the state path is a symlink, non-directory, or unreadable), naming the paths and remediation. `import --force` over an existing profile still preserves `pins` and `revoke-pending` and prints a `note:` when a preserved `revoke-pending` is non-empty or non-regular; `uninstall-kit.sh --purge-account-data` warns on stderr before deleting each such record.
+> 4. **`--init-conf` names every retained allowlist, and prefix upgrades remove obsolete flat examples.** `egresslock-setup init ACCOUNT --init-conf` discloses retained `proxy.allowlist`/`direct.allowlist` files in its success output and names a retained `direct.allowlist` on partial `profile.conf` failure; `install-kit.sh` prefix upgrades remove obsolete regular `examples/main.conf` and `examples/main-allowlist` files (symlinks and directories untouched).
+
+### Security
+
+- **Gateway and egl-base base refreshed for zstd (DSA-6657-1, CVE-2026-124851), shadow (DSA-6661-1, CVE-2026-135901), openssl (DSA-6682-1) and glibc (DSA-6693-1).** The pinned `debian:13-slim` digest now carries `libzstd1 1.5.7+dfsg-1+deb13u1`, `login.defs`/`passwd 1:4.17.5-0+deb13u1`, `libssl3t64`/`openssl-provider-legacy 3.5.10-1~deb13u1` and `libc6`/`libc-bin 2.41-12+deb13u6`. None of the four is on the gateway's request path, so the exposure was hygiene rather than a fail-closed gap; the fixes arrive with the image rebuild from the new pin — see action-required item 2. The `egl-base` example shares the pin (item 3).
+
+### Changed
+- **Profiles now live in per-profile directories.**
+  - The flat `~/.config/egresslock/<profile>.conf` plus
+    `<profile>-allowlist` pair is replaced by
+    `~/.config/egresslock/profiles/<name>/{profile.conf,
+    proxy.allowlist, direct.allowlist}` (`0700` profile directories,
+    `0600` files).
+  - `profile.conf` is the v1 INI format (`schema = 1`,
+    `[network]`/`[gateway]`/`[policy]` sections); the profile name comes
+    from the directory name.
+  - `proxy.allowlist` is required; `direct.allowlist` is optional on
+    read (absent means zero direct rules), is materialized empty
+    (`0600`) by `init`, `--init-conf`, `import`, and the migration
+    script, and is created on demand by `allow --direct` if absent.
+    Direct lanes edit `direct.allowlist` — `profile.conf` is never
+    rewritten.
+- **Unmigrated legacy `*.conf` files fail closed.**
+  - Every profile-reading command (`teardown all`/`--orphans`,
+    `ensure`, `list`, `init`, `import`, `doctor`, and the rest) refuses
+    with an exit 2 naming any top-level `~/.config/egresslock/*.conf`
+    and pointing at the migration script.
+  - Run `scripts/migrate-v015-to-v016.sh` (see
+    [Migrating from v0.15 to v0.16](docs/setup/migrate-v015-to-v016.md))
+    after upgrading the kit on an existing account. Explicit single-profile
+    `egresslock teardown <name>` remains available as an escape hatch.
+- **The standalone v0.15 → v0.16 migration script ships with the kit.**
+  - `scripts/migrate-v015-to-v016.sh` (prefix install, `.deb` share
+    tree, and tarball; run as the account, never root) validates and
+    stages all profiles before committing, preserves
+    `pins`/`revoke-pending`/`gateway-build.log` under
+    `~/.local/state/egresslock/`, archives the old flat files in
+    `~/.config/egresslock/.bak-v0.15/`, and validates the migrated
+    account with `egresslock list`/`allowlist`.
+  - It accepts and drops v0.15's retired `rule gateway-only` line,
+    normalizes v0.15-stripped proxy-allowlist whitespace/CRLF, archives
+    orphan flat artifacts with no profile conf, probes the engine
+    version before committing, and prints recovery steps for an
+    interrupted commit.
+  - It prints step-by-step `migrate:` progress lines, and `--dry-run`
+    runs the same preflight and staging pass with zero writes to the
+    account home and prints the planned layout.
+  - Before touching live files it checks account/confdir permissions,
+    refuses UTF-8 BOMs and invalid proxy entries (including IPv4
+    literals), writes a durable manifest, commits with
+    `.migrate-in-progress` and `.migrate-validating` phase markers,
+    archives non-`.conf` flat files before `*.conf` last, verifies backup
+    completeness, and copies state atomically with explicit sync.
+  - `--rollback [--dry-run] [--allow-post-migration-changes]` restores
+    only the manifest-listed v0.15 flat files, preserves migrated v0.16
+    profiles/state and any post-migration changes aside under
+    `.rollback-v0.16-<stamp>/` (never deletes them), leaves unrelated
+    v0.16 profiles/state untouched, and resumes an interrupted rollback
+    from `.rollback-in-progress`. It refuses when post-migration policy
+    edits or a newer/modified `revoke-pending` record exists (unless
+    `--allow-post-migration-changes` preserves them aside).
+- **`egresslock-setup --init-conf` discloses retained allowlists, and
+  prefix upgrades remove obsolete flat examples.**
+  - `egresslock-setup init ACCOUNT --init-conf` names every pre-existing
+    `proxy.allowlist`/`direct.allowlist` it retains in its success
+    output, and on a partial `profile.conf` failure prints a note when a
+    `direct.allowlist` is left in place for inspection.
+  - `install-kit.sh` prefix upgrades remove obsolete regular files
+    `examples/main.conf` and `examples/main-allowlist`; symlinks and
+    directories at those names are left untouched.
+- **Allowlist entries now accept optional same-line `key=value`
+  metadata attributes, and unknown attributes are refused
+  fail-closed.**
+  - Both `proxy.allowlist` and `direct.allowlist` accept the closed
+    metadata schema `added`, `review_by`, `project`, and `why` on the
+    entry line, each validated (`added` and `review_by` as strict
+    `YYYY-MM-DD` calendar dates). Metadata never auto-expires an
+    entry, never affects enforcement, and never enters compiled
+    policy: only the entry target does.
+  - Unknown attributes are refused fail-closed on both lanes,
+    including reserved future-enforcement keys such as `until`,
+    `trust`, `methods`, and `upload`; `until` (automatic expiration)
+    stays refused until a release that enforces it ships. The
+    collective 3-file schema compatibility and downgrade contract is
+    documented in [Schema compatibility and downgrades](docs/reference/policy-reference.md#schema-compatibility-and-downgrades).
+- **`egresslock-setup import` now takes a profile directory.**
+  - `egresslock-setup import ACCOUNT --from <PROFILE_DIR>` (with
+    `--profile NAME`, `--allowlist PATH`, and `--force`) imports a
+    `profiles/<name>` directory tree instead of a flat conf/allowlist
+    pair.
+- **Engine state records now live under `~/.local/state/egresslock/`.**
+  - The per-profile pin record and pending-revocation record moved from
+    `~/.config/egresslock/<profile>.{pins,revoke-pending}` to
+    `~/.local/state/egresslock/profiles/<profile>/{pins,revoke-pending}`,
+    and `gateway-build.log` moved to
+    `~/.local/state/egresslock/gateway-build.log`; `~/.config/egresslock/`
+    now holds only the operator-owned policy tree
+    (`profiles/<name>/{profile.conf,proxy.allowlist,direct.allowlist}`).
+  - Writers create the `0700` per-profile state directory through
+    symlink-refusing components; read-only `verify` never creates it
+    and fails closed on unreadable or corrupt records.
+  - Existing accounts migrate with the v0.16 migration script (or
+    re-run `egresslock ensure` to regenerate `pins`). An unmigrated
+    pre-v0.16 pending-revocation record left in the old confdir
+    location is never silently ignored: `verify` and `ensure` fail
+    closed with a migration hint until it is moved to the new path or
+    finished.
+- **`teardown` and `uninstall-kit.sh --purge-account-data` clean up the
+  moved state.**
+  - A clean `teardown <profile>` removes the profile's `pins` record and
+    its state directory when empty, while keeping and naming any
+    unfinished `revoke-pending` record.
+  - `--purge-account-data` now deletes both `~/.config/egresslock` and
+    `~/.local/state/egresslock` using the same symlink-safe guard
+    (symlink targets are never touched; symlinked parent components are
+    refused), warns on stderr before deleting each non-empty, symlink,
+    or non-regular `profiles/*/revoke-pending` record (losing a recovery
+    obligation can leave previously authorized connections alive until
+    torn down or rebooted), names any purge failure while continuing the
+    remaining accounts, and exits 1 if a purge failed; without
+    `--purge-account-data` both directories remain.
+- **Profile recreation refuses surviving runtime state.**
+  - `egresslock init`, fresh `egresslock-setup import` (with or without
+    `--force`), and fresh `egresslock-setup init ACCOUNT --init-conf`
+    now refuse exit 1 when `revoke-pending` or stale `pins` exists under
+    `~/.local/state/egresslock/profiles/<name>/`, or when that state
+    path is a symlink, non-directory, or unreadable, naming the exact
+    path(s) and remediation without creating profile files.
+  - `import --force` over an existing profile still preserves `pins`
+    and `revoke-pending` byte-for-byte and prints a `note:` when a
+    preserved `revoke-pending` is non-empty or non-regular; an
+    idempotent `egresslock-setup init ACCOUNT --init-conf` re-run with
+    `profile.conf` and `proxy.allowlist` already present still exits 0
+    untouched even with existing `pins`.
+  - The 4-category state taxonomy, lifecycle ownership matrix, and
+    same-name recreation rule are in [Policy and runtime state
+    ownership](docs/reference/policy-reference.md#policy-and-runtime-state-ownership).
+- **`verify` validates on-disk `proxy.allowlist`.**
+  - `egresslock verify PROFILE`, `verify all`, and `verify --ensured`
+    (`egresslock-verify`) now validate `proxy.allowlist` from disk before
+    probing the runtime and exit 1 fail-closed when it is missing,
+    unreadable, or invalid (including unknown attributes such as
+    `until=`/`trust=`), matching `ensure` and the allowlist-reading
+    commands.
+- **Profile names are capped at 63 characters.**
+  - Every creation/load boundary (`init`, `ensure`/`verify`/named
+    commands, the config loader, `egresslock-setup --profile`, `import`,
+    `doctor`, and `scripts/migrate-v015-to-v016.sh`) now enforces
+    `[a-z0-9][a-z0-9-]*` with 1–63 bytes and refuses longer names with
+    exit 2 (migration script: exit 1) using the canonical invalid-name
+    wording. The cap keeps every derived folder, env-file, container,
+    and nft chain/set name well under Linux `NAME_MAX`.
+  - The migration script fails closed (real run and `--dry-run`) on a
+    valid-charset pre-v0.16 name longer than 63 characters and prints
+    the teardown + rename recipe; explicit `egresslock teardown <name>`
+    keeps a 1–255-byte cleanup escape hatch so pre-cap profiles can
+    still be removed.
+
 ## 0.15.0 - 2026-12-15
 
 > **Operator-important changes:**

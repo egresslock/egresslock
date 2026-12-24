@@ -47,8 +47,8 @@ the firewall table). Rename such objects before the sweep if they must
 survive it.
 
 `teardown all --yes` removes the profiles it finds; `teardown
---orphans` sweeps the kit objects their configs left behind and never
-touches a live profile.
+--orphans` sweeps the kit objects their profile directories left behind
+and never touches a live profile.
 
 ```sh
 # account (one-off) — from your own shell: sudo -iu <account> -- <cmd>
@@ -97,11 +97,19 @@ down the rootless netns — that is a clean result, not a failure. Only
 `kept …`, `note:`, or an `incomplete` line is a finding.
 
 Notes:
-- `teardown all --yes` reads the conf directory's file names only (a
-  malformed conf cannot block it), prints the profiles it selected,
-  and tears down every one.
-- If no profile configs remain, `teardown all` exits 2 with a pointer
-  and only the sweep is needed.
+- `teardown all --yes` reads the `profiles/` directory entry names only
+  (a malformed profile directory cannot block it; an invalid directory
+  name is skipped with a `note:`), prints the profiles it selected, and
+  tears down every one.
+- `teardown <profile>` also prunes that profile's engine state after a
+  clean teardown: it removes the pin record
+  (`~/.local/state/egresslock/profiles/<name>/pins`) and removes the
+  profile state directory when empty. A present pending-revocation
+  record (`revoke-pending`) is kept and named in a `note:` line —
+  finish the revocation with `egresslock ensure PROFILE` before
+  removing the profile state.
+- If no profile directories remain, `teardown all` exits 2 with a
+  pointer and only the sweep is needed.
 - State lives in each account's own store, so teardown touches only
   the invoking account's.
 
@@ -118,12 +126,13 @@ Troubleshooting:
 - `note: could not delete nft table inet …` — teardown found the
   table but could not remove it; the removal command is in the message.
 - `incomplete sweep` — the sweep could not list part of the runtime
-  or could not verify a profile config's ownership, and exits 1; the
+  or could not verify a profile directory's ownership, and exits 1; the
   note above it names what to check or fix, then re-run to confirm.
   `incomplete teardown` is the same disclosure for a named profile or
   `all`.
-- `teardown all found no profile configs …` — the configs are already
-  archived; run `teardown --orphans` to remove what they left behind.
+- `teardown all found no profiles in '<confdir>/profiles'` — the
+  profile directories are already archived; run `teardown --orphans` to
+  remove what they left behind.
 </details>
 
 <details><summary>Applied the AppArmor pasta amendment? Unapply it</summary>
@@ -227,8 +236,30 @@ path (`chmod 644` it and re-run). Genuine stale templates whose kit is
 already gone are still removed.
 </details>
 
-`--purge-account-data` also deletes the account's confdir
-(`~/.config/egresslock`); `--help` lists every option.
+By default both `~/.config/egresslock` (profile directories:
+`profile.conf` and allowlists) and
+`~/.local/state/egresslock` (engine state: profile `pins` /
+`revoke-pending` records, `gateway-build.log`, locks) are kept.
+`--purge-account-data` deletes both directories, using the same
+symlink-safe guard for each: a symlinked directory is removed as a link
+only and its target is untouched; a symlinked parent component
+(`~/.config`, `~/.local`, `~/.local/state`) refuses that purge instead,
+naming the component while the target survives. Before deleting
+`~/.local/state/egresslock`, the purge scans real non-symlink
+`profiles/*/revoke-pending` entries and warns on stderr for each
+present entry that is not an empty regular file — a non-empty file, a
+symlink, or any non-regular entry including a zero-size FIFO or Unix
+socket — before destroying it; losing that recovery obligation means
+previously authorized connections may survive until torn down or
+rebooted; a clean purge (no record, or only an empty regular file)
+emits no such warning. The
+four state categories and the lifecycle ownership contract (including
+the same-name profile-recreation guard) are in
+[Policy and runtime state ownership](../reference/policy-reference.md#policy-and-runtime-state-ownership).
+The run names what it
+purged, removed, refused, or failed to remove (continuing the remaining
+accounts and the final summary; a purge refusal or failure exits 1).
+`--help` lists every option.
 </details>
 
 ### 4. (Optional) Remove the account
@@ -283,7 +314,8 @@ had runtime):
    network: remove it and re-run teardown. If teardown was skipped:
    delete manually with the command in step 2's troubleshooting.
 5. **Account data** (expected residue, not a leak):
-   `~/.config/egresslock` remains unless you purged it.
+   `~/.config/egresslock` and `~/.local/state/egresslock` remain unless
+   you purged them.
 6. **AppArmor** (root): the amendment is gone from the local include
    (`/etc/apparmor.d/local/usr.bin.pasta` or `.../local/pasta`) —
    the `# begin egresslock-setup --apparmor` marker absent; pasta
